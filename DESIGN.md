@@ -191,8 +191,13 @@ an assumed topology.
   reverse order.
 - **Rolling upgrade:** one member at a time; quorum health gate between
   steps.
-- **Backup/restore:** snapshot sidecar to object store (S3 or S3-compatible
-  on-prem); scheduled defrag; restore drill is part of qualification.
+- **Backup/restore (ADR-0011):** policy from the hub, data never through
+  it — each member's backup-restore sidecar snapshots (full + delta,
+  quorum-consistency-checked) directly to object store (S3/AzureBlob,
+  KMS-encrypted); hub receives status only. Restore modes: in-place member
+  restore (fresh PVC seeded from latest snapshot) and quorum-level DR
+  (new quorum seeded from the store). Restore drill is part of
+  qualification.
 - **Certificate rotation:** staged, quorum-preserving, automated; alarms on
   expiry runway.
 - **Quorum loss:** operator detects, **never auto-recovers**.
@@ -304,18 +309,48 @@ bundle must span CA rotations.
 | HyperShift wiring | Operator creates/renews the `etcd-client` clientSecret in each hosted-CP namespace; dual-CA bundles during rotation |
 | Scale path | v1: dedicated NLBs per member endpoint (isolation, simple). At fleet scale: shared NLB per member cluster with one listener port per member endpoint (endpoints may carry ports), trading isolation for cost/quota |
 
-**Open verification item:** whether HyperShift's unmanaged-etcd
-configuration accepts an endpoint *list* or a single endpoint. If single,
-v1 fronts each quorum with one stable VIP (NLB across all members) and an
-upstream contribution adds list support — the per-member pattern is the
-target state. gRPC watch streams through NLBs (idle-timeout vs client
+**Endpoint cardinality (RESOLVED, from `hostedcluster_types.go`):**
+`UnmanagedEtcdSpec.Endpoint` is a **single string** (`^https://` pattern,
+max 255 chars); there is no endpoint list. `EtcdSpec.ManagementType`
+(Managed vs Unmanaged) is immutable after creation. The EtcdSharding
+feature gate adds multiple endpoint+TLS *shards* (per-resource routing
+via `--etcd-servers-overrides`, 1–10, immutable), but each shard is still
+one endpoint — and shards only route kube-apiserver built-in types, not
+CRDs or aggregated APIs. **v1 therefore fronts each quorum with ONE
+stable VIP** (NLB, TCP 2379, targets = all members); an upstream
+contribution for endpoint lists remains the path to the per-member
+pattern. gRPC watch streams through NLBs (idle-timeout vs client
 keepalives) is a spike item.
+
+**Endpoint placement — durability rule:** the endpoint tier must be at
+least as durable as the data tier it serves. NLBs for a quorum live in
+the **member cluster VPCs (or a dedicated shared-services VPC)** attached
+to the Transit Gateway, NOT per-management-cluster: an NLB in management
+cluster A serving hosted CPs on management cluster B couples B's data
+path to A's failure. With TGW providing any-to-any reachability, member-
+local NLBs are reachable from every management cluster, never change
+across hosted-CP moves, and are the single retarget point on member
+replacement. Per-management-cluster NLBs are viable only if each
+management cluster fronts the quorums its own hosted CPs consume —
+acceptable, but adds fan-out retargeting and endpoint churn on moves.
+
+**Hosted control plane mobility (repoint, not restore):** with external
+quorums, moving a guest across management clusters means creating the new
+HostedCluster on the target with the SAME unmanaged-etcd endpoint and
+clientSecret — the new kube-apiserver starts against live, current data.
+Zero etcd RPO; RTO is control-plane provisioning; nodes reconnect via
+Konnectivity exactly as in today's move flow. The managementType
+immutability is irrelevant (a move creates a new HostedCluster object).
+Hard safety gate: the old and new hosted control planes must never run
+against the same quorum simultaneously — enforced by revoking the old
+hosted CP's client certificate before the new one is issued (see
+ADR-0012).
 
 ## 15. Open questions
 
-1. HyperShift unmanaged-etcd endpoint cardinality: single endpoint or
-   list? Determines whether v1 needs a quorum-fronting VIP and an upstream
-   contribution (§14).
+1. ~~HyperShift unmanaged-etcd endpoint cardinality~~ — RESOLVED: single
+   endpoint (API-verified); v1 = one quorum VIP; upstream contribution
+   for lists is the follow-up (§14).
 2. Member agent under multi-hub: one agent per member cluster multiplexing
    hub connections, or one agent per controlling hub (§13)?
 3. On-prem quorum CA root of trust: operator-generated, or anchored to the

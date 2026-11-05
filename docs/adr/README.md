@@ -14,5 +14,8 @@ superseding a decision happens through a new ADR that references it.
 | [0007](0007-network-topology-defaults.md) | Network topology defaults: same-region cloud, VPC peering, overlay only when non-routable | Accepted |
 | [0008](0008-client-exposure-stable-l4-endpoints.md) | Client exposure via stable L4 endpoints and client-side load balancing (HyperShift unmanaged etcd) | Accepted |
 | [0009](0009-fleet-model-multi-quorum-multi-hub.md) | Fleet model: many quorums per member fleet, multiple controlling hubs | Accepted |
+| [0010](0010-single-vip-endpoint-placement.md) | Single quorum VIP endpoint; endpoint tier placed with the members (API-verified cardinality) | Accepted |
+| [0011](0011-backup-restore-architecture.md) | Backup/restore: data plane direct to object store, control plane policy-only | Accepted |
+| [0012](0012-hosted-cp-mobility-repoint.md) | Hosted control plane mobility — repoint, not restore; cert-revocation fencing | Accepted |
 
 Use [`0000-template.md`](0000-template.md) for new records.
