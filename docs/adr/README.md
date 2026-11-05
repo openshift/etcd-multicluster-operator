@@ -1,0 +1,16 @@
+# Architecture Decision Records
+
+Decisions are numbered sequentially and never rewritten once accepted;
+superseding a decision happens through a new ADR that references it.
+
+| ADR | Title | Status |
+|---|---|---|
+| [0001](0001-hub-and-spoke-outbound-agents.md) | Hub-and-spoke control plane with outbound agents | Accepted |
+| [0002](0002-failure-domain-placement-abstraction.md) | Failure-domain placement abstraction (ZoneAware / Labeled / Degraded) | Accepted |
+| [0003](0003-mandatory-etcd-mtls-boundary.md) | Mandatory etcd peer and client mTLS as the security boundary | Accepted |
+| [0004](0004-rtt-measured-tuning.md) | RTT-measured, per-deployment tuning | Accepted |
+| [0005](0005-learner-only-membership.md) | Learner-only membership mutations; no automated quorum-loss recovery | Accepted |
+| [0006](0006-reuse-etcd-druid-operand.md) | Reuse etcd-druid operand patterns | Accepted |
+| [0007](0007-network-topology-defaults.md) | Network topology defaults: same-region cloud, VPC peering, overlay only when non-routable | Accepted |
+
+Use [`0000-template.md`](0000-template.md) for new records.

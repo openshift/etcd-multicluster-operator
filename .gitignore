@@ -1,0 +1,8 @@
+# Editor / OS
+*.swp
+*~
+.DS_Store
+
+# Local scratch
+scratch/
+*.local.yaml
