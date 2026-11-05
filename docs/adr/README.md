@@ -12,5 +12,7 @@ superseding a decision happens through a new ADR that references it.
 | [0005](0005-learner-only-membership.md) | Learner-only membership mutations; no automated quorum-loss recovery | Accepted |
 | [0006](0006-reuse-etcd-druid-operand.md) | Reuse etcd-druid operand patterns | Accepted |
 | [0007](0007-network-topology-defaults.md) | Network topology defaults: same-region cloud, VPC peering, overlay only when non-routable | Accepted |
+| [0008](0008-client-exposure-stable-l4-endpoints.md) | Client exposure via stable L4 endpoints and client-side load balancing (HyperShift unmanaged etcd) | Accepted |
+| [0009](0009-fleet-model-multi-quorum-multi-hub.md) | Fleet model: many quorums per member fleet, multiple controlling hubs | Accepted |
 
 Use [`0000-template.md`](0000-template.md) for new records.

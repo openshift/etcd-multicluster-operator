@@ -40,7 +40,8 @@ the RTT-driven tuning loop.
   same-country DCs with measured RTT under the SLO only).
 - Modifying etcd consensus (no witness/arbiter — unimplemented upstream).
 - Automatic quorum-loss recovery (always gated + manual).
-- Multi-tenant quota/billing integration.
+- Multi-tenant quota/billing integration (fleet-scale multi-tenancy IS in
+  scope — see §13; billing/metering is not).
 
 ## 3. Architecture overview
 
@@ -239,18 +240,90 @@ an assumed topology.
 | Operator split-brain (hub unreachable, members healthy) | Low | Quorum is self-sufficient; hub loss pauses management, not service |
 | Upstream etcd witness never lands | Low | None needed — design assumes voters only |
 
-## 13. Open questions
+## 13. Fleet model: many quorums, multiple control planes
 
-1. Does the managed service need multi-tenancy (many quorums per fleet) in
-   v1, or is one-quorum-per-fleet acceptable?
-2. Client-facing surface: plain etcd gRPC, a proxy, or a Kubernetes API
-   server facade (this choice shapes the product story)?
-3. Should the hub gateway adopt Konnectivity itself (reuse) or a purpose
-   gRPC channel (simpler)? Cost/benefit of reuse vs. dependency.
-4. On-prem quorum CA root of trust: operator-generated, or anchored to the
+Member/data clusters are a **shared fleet**: each hosts members belonging
+to many quorums, and quorums may be owned by **different control-plane
+clusters** (hubs). Implications:
+
+- **Placement invariant unchanged:** every quorum still spreads its members
+  across distinct member clusters/failure domains. A member-cluster outage
+  therefore costs each affected quorum exactly one member — no quorum is
+  ever killed by a single member-cluster loss, no matter how many quorums
+  it carries.
+- **Per-hub capacity partitioning (v1):** each controlling hub gets an
+  explicit slice of each member cluster (node counts, failure-domain
+  slots, members-per-node limits) recorded on the `MemberCluster` CR.
+  Hubs place within their slice only. No cross-hub scheduler — that would
+  reintroduce a distributed-coordination problem the design otherwise
+  avoids. Re-partitioning is an administrative act.
+- **Dedicated node class for members:** etcd is fsync-latency-sensitive;
+  co-locating many members on one node invites disk contention and
+  heartbeat misses. Quorum members run on a dedicated machinepool/node
+  class with an enforced members-per-node limit (1–2), not a
+  recommendation.
+- **Namespacing:** `QuorumMember` resources are namespaced per quorum on
+  the member cluster; hub agents project only their own quorums. PKI
+  remains per-quorum (§7), so cross-hub trust never arises.
+- **Agent model under multi-hub:** a member cluster may host members owned
+  by several hubs. Whether one agent multiplexes several hub connections
+  or one agent runs per hub is an open design question (§15) — the
+  registration/identity model in §7 holds either way.
+
+## 14. Client exposure: surfacing quorums to hosted kube-apiservers
+
+The primary consumers are **kube-apiservers of HyperShift hosted control
+planes** running on management clusters. HyperShift supports this today
+via **unmanaged etcd** (`spec.etcd.unmanaged`): the provider supplies an
+HTTPS endpoint plus a clientSecret (`etcd-client.crt`, `etcd-client.key`,
+`etcd-client-ca.crt`); the control plane operator wires these into the
+kube-apiserver, OpenShift API server, and OAuth server. The provider —
+this service — owns etcd certificate management and renewal, and the CA
+bundle must span CA rotations.
+
+**Binding constraints (verified):**
+1. kube-apiserver fails over automatically among the endpoints configured
+   in `--etcd-servers`, but the endpoint LIST is restart-gated: changing
+   it requires restarting the API servers. The endpoint set must
+   therefore be **stable across member replacement**.
+2. TLS must not terminate at any load balancer: client-certificate mTLS
+   is the security boundary (ADR-0003). This rules out L7/ALB
+   termination; only L4 passthrough is acceptable.
+3. AWS NLB `ip`-type targets may register addresses outside the NLB's VPC
+   (peered VPCs, TGW, DX, VPN; RFC1918/RFC6598 ranges), so a member
+   cluster's NLB can front its local member and be reached from peered
+   management clusters. `instance` targets are same-VPC only.
+
+**Exposure pattern (see ADR-0008 for the decision record):**
+
+| Layer | Choice |
+|---|---|
+| Load balancing | **Client-side** (etcd clientv3 balancer) across all member endpoints; L4 NLB passthrough per endpoint; cross-zone LB disabled |
+| Endpoint shape | Stable per-member DNS names backed by NLBs (cloud) or nodeIP:NodePort DNS (on-prem); member replacement retargets the LB, never the apiserver config |
+| TLS | etcd client mTLS end-to-end; member serving certs carry the client-facing DNS names as SANs; LB is a dumb TCP pipe |
+| HyperShift wiring | Operator creates/renews the `etcd-client` clientSecret in each hosted-CP namespace; dual-CA bundles during rotation |
+| Scale path | v1: dedicated NLBs per member endpoint (isolation, simple). At fleet scale: shared NLB per member cluster with one listener port per member endpoint (endpoints may carry ports), trading isolation for cost/quota |
+
+**Open verification item:** whether HyperShift's unmanaged-etcd
+configuration accepts an endpoint *list* or a single endpoint. If single,
+v1 fronts each quorum with one stable VIP (NLB across all members) and an
+upstream contribution adds list support — the per-member pattern is the
+target state. gRPC watch streams through NLBs (idle-timeout vs client
+keepalives) is a spike item.
+
+## 15. Open questions
+
+1. HyperShift unmanaged-etcd endpoint cardinality: single endpoint or
+   list? Determines whether v1 needs a quorum-fronting VIP and an upstream
+   contribution (§14).
+2. Member agent under multi-hub: one agent per member cluster multiplexing
+   hub connections, or one agent per controlling hub (§13)?
+3. On-prem quorum CA root of trust: operator-generated, or anchored to the
    customer's PKI?
+4. Consumer observability: do hosted-CP owners get quorum health/latency
+   views (per-tenant telemetry surface), or is that operator-internal?
 
-## 14. Build sequence
+## 16. Build sequence
 
 1. **Spike (decision gate):** hand-deployed 3-member quorum over the target
    networks (both profiles); RTT mesh, `etcdctl bench`, overlay penalty if
