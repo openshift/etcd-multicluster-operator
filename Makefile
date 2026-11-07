@@ -9,6 +9,7 @@ DEV_IMAGE := eqo-dev
 DEV_NAME  := eqo-dev
 DEV_WORK  := /workspaces/etcd-quorum-operator
 PODMAN    ?= podman
+DEV_NET   := eqo
 
 # Host uid/gid and podman socket are dynamic (rootless, per-user runtime dir)
 DEV_UID := $(shell id -u)
@@ -16,11 +17,14 @@ DEV_GID := $(shell id -g)
 PODMAN_SOCKET := $(shell $(PODMAN) info --format '{{.Host.RemoteSocket.Path}}' 2>/dev/null \
                  || echo "$(XDG_RUNTIME_DIR)/podman/podman.sock")
 
+# Kubeconfig state lives in the workspace (survives devcontainer recreation)
+KUBECONFIG := $(DEV_WORK)/harness/state/kubeconfig
+
 # Run a command inside the devcontainer (creates it if needed).
 # NB: `podman container inspect` — plain `inspect` also matches images.
 define in-dev
 $(PODMAN) container inspect $(DEV_NAME) >/dev/null 2>&1 || $(PODMAN) start $(DEV_NAME) >/dev/null 2>&1 || true; \
-$(PODMAN) exec -w $(DEV_WORK) -e DEV_CONTAINER_NAME=$(DEV_NAME) $(DEV_NAME)
+$(PODMAN) exec -w $(DEV_WORK) -e DEV_CONTAINER_NAME=$(DEV_NAME) -e KUBECONFIG=$(KUBECONFIG) $(DEV_NAME)
 endef
 
 .PHONY: dev-build dev-up dev-exec dev-down verify-env clusters-up clusters-down \
@@ -32,12 +36,14 @@ dev-build:
 	  -t $(DEV_IMAGE) .devcontainer
 
 dev-up: dev-build
+	@$(PODMAN) network inspect $(DEV_NET) >/dev/null 2>&1 || $(PODMAN) network create $(DEV_NET)
 	@if ! $(PODMAN) container inspect $(DEV_NAME) >/dev/null 2>&1; then \
 	  $(PODMAN) run -d --name $(DEV_NAME) \
 	    --userns=keep-id --security-opt label=disable \
+	    --network $(DEV_NET) \
 	    -v $(PODMAN_SOCKET):/podman/podman.sock \
 	    -v $(CURDIR):$(DEV_WORK) \
-	    -w $(DEV_WORK) -e DEV_CONTAINER_NAME=$(DEV_NAME) \
+	    -w $(DEV_WORK) -e DEV_CONTAINER_NAME=$(DEV_NAME) -e KUBECONFIG=$(KUBECONFIG) \
 	    $(DEV_IMAGE) >/dev/null \
 	  && echo "$(DEV_NAME) started (socket: $(PODMAN_SOCKET))"; \
 	else \
@@ -46,7 +52,7 @@ dev-up: dev-build
 	fi
 
 dev-exec: dev-up
-	@$(PODMAN) exec -it -w $(DEV_WORK) -e DEV_CONTAINER_NAME=$(DEV_NAME) $(DEV_NAME) bash
+	@$(PODMAN) exec -it -w $(DEV_WORK) -e DEV_CONTAINER_NAME=$(DEV_NAME) -e KUBECONFIG=$(KUBECONFIG) $(DEV_NAME) bash
 
 dev-down:
 	$(PODMAN) rm -f $(DEV_NAME) >/dev/null 2>&1 || true

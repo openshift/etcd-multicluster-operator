@@ -18,6 +18,7 @@
   "runArgs": [
     "--userns=keep-id",
     "--security-opt", "label=disable",
+    "--network", "eqo",
     "-v", "${localEnv:XDG_RUNTIME_DIR}/podman/podman.sock:/podman/podman.sock"
   ],
   "postCreateCommand": "mkdir -p ~/.kube && git config --global safe.directory /workspaces/etcd-quorum-operator"

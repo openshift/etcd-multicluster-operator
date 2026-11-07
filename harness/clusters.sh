@@ -35,6 +35,20 @@ attach_self_to_kind_network() {
   fi
 }
 
+# Ensure a cluster's context exists in $KUBECONFIG (recovers contexts for
+# clusters created before the current kubeconfig state file existed).
+ensure_context() { # ensure_context <cluster>
+  local cluster="$1" tmp merged
+  if kubectl config get-contexts -o name 2>/dev/null | grep -qx "kind-$cluster"; then
+    return 0
+  fi
+  tmp="$(mktemp)"; merged="$(mktemp)"
+  kind get kubeconfig --name "$cluster" > "$tmp"
+  KUBECONFIG="$KUBECONFIG:$tmp" kubectl config view --flatten > "$merged"
+  mv "$merged" "$KUBECONFIG"; rm -f "$tmp"
+  log "$cluster: context recovered into $KUBECONFIG"
+}
+
 create() {
   for c in "${CLUSTERS[@]}"; do
     if kind get clusters 2>/dev/null | grep -qx "$c"; then
@@ -45,6 +59,7 @@ create() {
       kind create cluster --config "$cfg" --wait 180s
       rm -f "$cfg"
     fi
+    ensure_context "$c"
     fixup_kubeconfig "$c"
   done
   attach_self_to_kind_network

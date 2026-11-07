@@ -20,6 +20,11 @@ CERT_MANAGER_VERSION="v1.21.3"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-$ROOT/e2e-artifacts}"
 
+# Kubeconfig state lives in the workspace so it survives devcontainer
+# recreation; the Makefile exports the same path.
+export KUBECONFIG="${KUBECONFIG:-$ROOT/harness/state/kubeconfig}"
+mkdir -p "$(dirname "$KUBECONFIG")"
+
 log()  { printf '[%s] %s\n' "$(basename "$0")" "$*"; }
 fail() { printf '[%s] FAIL: %s\n' "$(basename "$0")" "$*" >&2; exit 1; }
 

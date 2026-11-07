@@ -9,4 +9,5 @@ scratch/
 
 # Harness artifacts
 e2e-artifacts/
+harness/state/
 *.kubeconfig
