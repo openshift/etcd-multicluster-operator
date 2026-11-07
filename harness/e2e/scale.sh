@@ -98,6 +98,57 @@ for dp in dp2 dp3; do
     bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
 done
 
+# --- flip back mid-growth, then rejoin (ADR-0019 hardening) ---------------
+log "growing again to 3, then flipping back mid-growth"
+kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" --type merge -p '{
+  "spec": {"members": 3, "dataPlanes": [
+    {"name": "dp1", "kubeconfigSecret": {"name": "dp1-kubeconfig"}},
+    {"name": "dp2", "kubeconfigSecret": {"name": "dp2-kubeconfig"}},
+    {"name": "dp3", "kubeconfigSecret": {"name": "dp3-kubeconfig"}}
+  ]}}' >/dev/null
+# Land mid-growth: the reconcile starts within ~1s, and each member's
+# learner add + data-clean + projection takes several seconds.
+sleep 3
+kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" --type merge -p '{
+  "spec": {"members": 1, "dataPlanes": [
+    {"name": "dp1", "kubeconfigSecret": {"name": "dp1-kubeconfig"}}
+  ]}}' >/dev/null
+
+wait_for "flipped-back quorum healthy on 1 member" 600 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+      -o jsonpath='{.status.members[*].dataPlane}')\" = dp1 ]"
+
+FLIP_JSON="$(members_json)"
+assert "flip-back converged to exactly 1 voter" \
+  bash -c "echo '$FLIP_JSON' | jq -e '(.members | length) == 1 and .members[0].name == \"quorum1-dp1\"' >/dev/null"
+
+for dp in dp2 dp3; do
+  wait_for "flip-back left no orphaned projection on $dp" 300 \
+    bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
+  assert "flip-back left no orphaned projection on $dp" \
+    bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
+done
+
+log "rejoining removed data planes (stale data auto-cleaned)"
+kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" --type merge -p '{
+  "spec": {"members": 3, "dataPlanes": [
+    {"name": "dp1", "kubeconfigSecret": {"name": "dp1-kubeconfig"}},
+    {"name": "dp2", "kubeconfigSecret": {"name": "dp2-kubeconfig"}},
+    {"name": "dp3", "kubeconfigSecret": {"name": "dp3-kubeconfig"}}
+  ]}}' >/dev/null
+
+wait_for "rejoined quorum healthy on 3 members" 600 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+      -o jsonpath='{.status.members[*].health}')\" = 'Healthy Healthy Healthy' ]"
+
+REJOIN_JSON="$(members_json)"
+assert "rejoined to exactly 3 voters, no learners" \
+  bash -c "echo '$REJOIN_JSON' | jq -e '(.members | length) == 3 and ([.members[] | select(.isLearner == true)] | length) == 0' >/dev/null"
+
 # --- writer results -------------------------------------------------------
 kill -TERM "$WRITER_PID" 2>/dev/null || true
 wait "$WRITER_PID" 2>/dev/null || true

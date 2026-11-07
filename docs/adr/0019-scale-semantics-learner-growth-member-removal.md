@@ -47,9 +47,27 @@ reference after it disappears from spec.
 timeout, and health probes use freshly computed placement endpoints —
 membership changes leave endpoints dead mid-flight, and clientv3 calls
 carry no deadline of their own; an unbounded call wedges the reconcile
-worker (observed once during bring-up). Removed members' hostPath data
-stays on their nodes (ADR-0016 scope): a removed data plane cannot
-rejoin the same quorum without data cleanup.
+worker (observed once during bring-up). Membership mutations are
+generation-guarded: before changing membership, the reconciler re-reads
+the quorum through the manager's uncached API reader and aborts if the
+live generation no longer matches its snapshot — a reconcile holding a
+pre-flip spec must never re-add members that a newer spec just removed,
+and the informer cache can lag a just-applied patch by seconds.
+
+**Member attribution and stale data:** the quorum records
+`status.knownMembers` (member name, data plane, peer URL) so removal —
+including unstarted learners, which etcd lists namelessly — attributes
+members to their data planes for projection cleanup; mid-growth
+flip-backs would otherwise orphan a crashlooping pod and namespace on
+the abandoned plane. Before a member joins, a short-lived root busybox
+pod on its node (hostPath mount of the data parent) wipes any stale
+member data: data left by a removed membership makes a rejoining etcd
+resume a dead member ID and never start, since etcd ignores the
+--initial-* flags whenever a data dir exists. A started learner that is
+already catching up is never wiped. The cleaner requires `pods`
+create/delete on the data-plane service account and executes with
+hostPath access — production hardening (dedicated node class, scoped
+hostPath, or agent-side cleanup per ADR-0001) is a recorded follow-up.
 
 ### Testing (design attribute)
 
@@ -57,15 +75,22 @@ Webhook matrix (Ginkgo unit + envtest API roundtrips): sizes 1/3
 admitted, 2/5 and count mismatches rejected, superset/subset transition
 rules, same-size swap rejected. Harness e2e (`harness/e2e/scale.sh`):
 fresh single-member quorum → grow to 3 voters (no learners) → shrink to
-the survivor, under a continuous writer — durability of the counter and
-bounded write failures across both directions.
+the survivor → flip back to 1 mid-growth (no orphaned projections) →
+rejoin the removed planes (stale data auto-cleaned) — all under a
+continuous writer, asserting durability of the counter and bounded
+write failures throughout.
 
 ## Consequences
 
 + Single-member quorums grow to three without downtime or data loss;
   shrinks preserve the survivor's data and quorum availability.
++ Mid-operation spec flip-backs converge to the latest applied spec
+  through the same gated operations, with no orphaned projections and
+  working rejoins.
 + One membership engine covers growth and orphan cleanup, and the
   learner flow is the seam ADR-0005's member replacement will reuse.
 − Same-size member replacement and five-member quorums remain future
-  work; a removed data plane's stale data blocks its rejoin (cleanup is
-  harness/manual until PVCs land).
+  work.
+− The data-plane service account can create root pods with hostPath
+  access (the cleaner); production deployments must scope this before
+  trusting the data planes' kubeconfig distribution.
