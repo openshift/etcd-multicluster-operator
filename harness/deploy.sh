@@ -67,15 +67,22 @@ EOF
 }
 
 operators() {
+  # The harness reuses the mutable :dev tag, so always restart after
+  # applying — an unchanged manifest would otherwise keep the old pods
+  # (imagePullPolicy: Always only matters when a pod starts).
   for dp in "${DATA_PLANES[@]}"; do
     local ctx; ctx="$(kctx "$dp")"
     kubectl --context "$ctx" apply -k "$ROOT/harness/kustomize/member-operator" >/dev/null
+    kubectl --context "$ctx" -n quorum-member-operator-system rollout restart \
+      deployment/quorum-member-operator-controller-manager >/dev/null
     kubectl --context "$ctx" -n quorum-member-operator-system rollout status \
       deployment/quorum-member-operator-controller-manager --timeout=180s >/dev/null
   done
   log "member operators ready on ${DATA_PLANES[*]}"
 
   kubectl --context "$MGMT_CTX" apply -k "$ROOT/harness/kustomize/control-operator" >/dev/null
+  kubectl --context "$MGMT_CTX" -n quorum-control-operator-system rollout restart \
+    deployment/quorum-control-operator-controller-manager >/dev/null
   kubectl --context "$MGMT_CTX" -n quorum-control-operator-system rollout status \
     deployment/quorum-control-operator-controller-manager --timeout=180s >/dev/null
   log "control operator ready on mgmt"

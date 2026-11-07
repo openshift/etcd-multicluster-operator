@@ -24,11 +24,18 @@ build_operand() {
 build_operators() {
   [ -d "$ROOT/operator" ] || fail "operator/ submodule not checked out (M2)"
   [ -d "$ROOT/control" ]  || fail "control/ submodule not checked out (M3)"
-  (cd "$ROOT/operator" && make docker-build CONTAINER_TOOL=podman IMG="$REGISTRY_PULL_HOST/etcd-member-operator:dev" \
-                          && podman push --tls-verify=false "$REGISTRY_PUSH_HOST/etcd-member-operator:dev")
-  (cd "$ROOT/control"  && make docker-build CONTAINER_TOOL=podman IMG="$REGISTRY_PULL_HOST/etcd-quorum-control:dev" \
-                         && podman push --tls-verify=false "$REGISTRY_PUSH_HOST/etcd-quorum-control:dev")
-  log "operator images pushed"
+  for repo in operator control; do
+    local image
+    case "$repo" in
+      operator) image="etcd-member-operator" ;;
+      control)  image="etcd-quorum-control" ;;
+    esac
+    (cd "$ROOT/$repo" \
+      && make docker-build CONTAINER_TOOL=podman IMG="$REGISTRY_PULL_HOST/$image:dev" \
+      && podman tag "$REGISTRY_PULL_HOST/$image:dev" "$REGISTRY_PUSH_HOST/$image:dev" \
+      && podman push --tls-verify=false "$REGISTRY_PUSH_HOST/$image:dev" >/dev/null)
+    log "pushed $REGISTRY_PULL_HOST/$image:dev"
+  done
 }
 
 case "$1" in
