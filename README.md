@@ -44,9 +44,11 @@ exhaust the default 128 — kind's rootless docs call for the same raise).
 The e2e suites prove the MVP gates: a 3-member mTLS quorum forms across
 the data planes (`create`); a controlled 3.5.35 → 3.6.16 rolling update
 under a continuous writer loses no writes and never mutates membership
-(`update`); deleting the `EtcdQuorum` removes everything it created
-(`destroy`). `make dev-exec` opens a shell in the devcontainer;
-suite artifacts land in `e2e-artifacts/` on failure.
+(`update`); a single-member quorum grows to three via learner joins and
+shrinks back to the survivor with data durable and writes flowing
+throughout (`scale`, ADR-0019); deleting the `EtcdQuorum` removes
+everything it created (`destroy`). `make dev-exec` opens a shell in the
+devcontainer; suite artifacts land in `e2e-artifacts/` on failure.
 
 ## Prior art (verified 2026-11-05)
 

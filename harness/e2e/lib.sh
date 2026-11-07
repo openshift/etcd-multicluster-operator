@@ -23,6 +23,16 @@ finish() { # finish — exit nonzero if any assertion failed, dump artifacts
   log "all assertions passed"
 }
 
+# wait_namespaces_gone — after deleting the EtcdQuorum, its finalizer
+# removes the per-quorum namespace from every data plane; recreation
+# must wait out that (asynchronous) termination or projection races it.
+wait_namespaces_gone() {
+  for dp in "${DATA_PLANES[@]}"; do
+    wait_for "namespace $QUORUM_NAME gone on $dp" 180 \
+      bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
+  done
+}
+
 # cert material: extract client cert for $QUORUM_NAME from mgmt into a tmpdir
 client_cert_dir() {
   local dir; dir="$(mktemp -d /tmp/quorum-client-XXXXXX)"
