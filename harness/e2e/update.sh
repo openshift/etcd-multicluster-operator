@@ -65,4 +65,21 @@ version_ok="$(echo "$VERSIONS" | jq -r "[.[] | .Status.version] | all(. == \"${e
 assert "all members report ${expected_version} ($(echo "$VERSIONS" | jq -c '[.[] | .Status.version]'))" \
   test "$version_ok" = "true"
 
+# Downgrade attempts must be rejected at admission (ADR-0018). The
+# rejections happen before any pull, so the fabricated major-decrease
+# image tag never needs to exist.
+MINOR_ERR="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" --type merge \
+  -p "{\"spec\":{\"image\":\"kind-registry:5000/etcd-member:${ETCD_IMAGE_V1}\"}}" 2>&1 || true)"
+assert "minor downgrade denied at admission" \
+  bash -c "echo '$MINOR_ERR' | grep -q 'downgrade from ${ETCD_IMAGE_V2#v} to ${ETCD_IMAGE_V1#v}'"
+
+MAJOR_ERR="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" --type merge \
+  -p '{"spec":{"image":"kind-registry:5000/etcd-member:v2.0.0"}}' 2>&1 || true)"
+assert "major downgrade denied at admission" \
+  bash -c "echo '$MAJOR_ERR' | grep -q 'downgrade from ${ETCD_IMAGE_V2#v} to 2.0.0'"
+
+assert "spec.image unchanged after denied downgrades" bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+      -o jsonpath='{.spec.image}')\" = '$NEW_IMAGE' ]"
+
 finish

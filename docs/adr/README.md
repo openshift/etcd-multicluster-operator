@@ -22,5 +22,6 @@ superseding a decision happens through a new ADR that references it.
 | [0015](0015-cert-manager-hub-pki.md) | cert-manager as the hub PKI mechanism | Accepted |
 | [0016](0016-mvp-operand-shape.md) | MVP operand shape — bare hostNetwork pod, thin etcd image | Accepted |
 | [0017](0017-mvp-membership-update-model.md) | MVP membership and update model — static bootstrap, restart-in-place updates | Accepted |
+| [0018](0018-reject-etcd-version-downgrades-at-admission.md) | Reject etcd version downgrades at admission | Accepted |
 
 Use [`0000-template.md`](0000-template.md) for new records.

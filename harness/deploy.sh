@@ -85,7 +85,14 @@ operators() {
     deployment/quorum-control-operator-controller-manager >/dev/null
   kubectl --context "$MGMT_CTX" -n quorum-control-operator-system rollout status \
     deployment/quorum-control-operator-controller-manager --timeout=180s >/dev/null
-  log "control operator ready on mgmt"
+
+  # The validating webhook (ADR-0018) only serves once cert-manager has
+  # injected the CA into its configuration.
+  wait_for "webhook CA injected" 120 bash -c "
+    [ -n \"\$(kubectl --context $MGMT_CTX get validatingwebhookconfiguration \
+        quorum-control-operator-validating-webhook-configuration \
+        -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null)\" ]"
+  log "control operator ready on mgmt (webhook live)"
 }
 
 case "$1" in
