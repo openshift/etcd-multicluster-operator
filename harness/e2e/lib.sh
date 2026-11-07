@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Shared helpers for the e2e suites (create/update/destroy). Suites run
+# inside the devcontainer against the kind fleet (ADR-0013).
+
+# assert <description> <command...> — print PASS/FAIL, count failures
+E2E_FAILURES=0
+assert() {
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    printf 'PASS  %s\n' "$desc"
+  else
+    printf 'FAIL  %s\n' "$desc"
+    E2E_FAILURES=$((E2E_FAILURES + 1))
+  fi
+}
+
+finish() { # finish — exit nonzero if any assertion failed, dump artifacts
+  if [ "$E2E_FAILURES" -gt 0 ]; then
+    dump_artifacts
+    fail "$E2E_FAILURES assertion(s) failed"
+  fi
+  log "all assertions passed"
+}
+
+# cert material: extract client cert for $QUORUM_NAME from mgmt into a tmpdir
+client_cert_dir() {
+  local dir; dir="$(mktemp -d /tmp/quorum-client-XXXXXX)"
+  kubectl --context "$(kctx mgmt)" -n "$QUORUM_NAMESPACE" get secret \
+    "${QUORUM_NAME}-client-tls" -o jsonpath='{.data.ca\.crt}'   | base64 -d > "$dir/ca.crt"
+  kubectl --context "$(kctx mgmt)" -n "$QUORUM_NAMESPACE" get secret \
+    "${QUORUM_NAME}-client-tls" -o jsonpath='{.data.tls\.crt}'  | base64 -d > "$dir/tls.crt"
+  kubectl --context "$(kctx mgmt)" -n "$QUORUM_NAMESPACE" get secret \
+    "${QUORUM_NAME}-client-tls" -o jsonpath='{.data.tls\.key}'  | base64 -d > "$dir/tls.key"
+  echo "$dir"
+}
+
+# etcd_client <certdir> <endpoints...> — run etcdctl with client mTLS
+etcd_client() {
+  local dir="$1"; shift
+  ETCDCTL_API=3 etcdctl \
+    --cacert="$dir/ca.crt" --cert="$dir/tls.crt" --key="$dir/tls.key" \
+    --endpoints="$*" "$@"
+}

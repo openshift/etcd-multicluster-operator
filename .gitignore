@@ -6,3 +6,7 @@
 # Local scratch
 scratch/
 *.local.yaml
+
+# Harness artifacts
+e2e-artifacts/
+*.kubeconfig

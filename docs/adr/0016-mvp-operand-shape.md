@@ -1,0 +1,38 @@
+# ADR-0016: MVP operand shape — bare hostNetwork pod, thin etcd image
+
+- **Status:** Accepted
+- **Date:** 2026-11-07
+
+## Context
+
+ADR-0006 adopts etcd-druid's operand patterns (wrapper + backup-restore
+sidecars) as the target state. For the MVP the operand must merely run a
+single etcd member reliably on each data plane. The official
+`gcr.io/etcd-development/etcd` image (distroless, `CMD ["/usr/local/bin/etcd"]`,
+etcd/etcdctl at `/usr/local/bin`) is sufficient. Member pods are hostNetwork
+on the data plane's single control-plane node, which kind taints; and
+Deployment/StatefulSet rolling creates cannot be used because two
+hostNetwork pods cannot both bind the member ports (12379/12380 per
+ADR-0013).
+
+## Decision
+
+The MVP operand is a thin image `FROM` the official etcd image (version via
+build-arg; the operand repository exists to own later customization). The
+data-plane operator reconciles a **bare Pod**, not a workload controller:
+hostNetwork, pinned by nodeSelector to the node whose IP is the member's
+advertised address, tolerating the control-plane taint, member data on a
+hostPath directory, TLS material mounted from Secrets projected by control
+(ADR-0015).
+
+## Consequences
+
++ Zero reinvention of etcd packaging; the upgrade demo is an image tag flip.
++ Explicit member lifecycle in the operator is exactly the seam the full
+  design wants — druid-shaped sidecars slot into the same pod later.
+− Bare pods carry no rollout or scale semantics — deliberate: membership is
+  the operator's job, not a replica set's (ADR-0017).
+− hostPath data is dev-harness-only; real deployments need PVCs and the
+  dedicated node class of ADR-0009.
+− Defers ADR-0006 patterns (backup-restore sidecar, defrag, snapshots) —
+  recorded, not abandoned.

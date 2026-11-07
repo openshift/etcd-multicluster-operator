@@ -1,0 +1,51 @@
+# Devcontainer for the etcd-quorum-operator harness (ADR-0013).
+#
+# Runs as a rootless podman container that mounts the HOST user podman socket,
+# so kind clusters created from in here are siblings on the host (never
+# nested). Tool versions are pinned to match the development host.
+FROM registry.fedoraproject.org/fedora:45
+
+ARG GO_VERSION=1.27.3
+ARG KIND_VERSION=v0.33.0
+ARG KUBECTL_VERSION=v1.37.2
+ARG KUBEBUILDER_VERSION=v4.16.0
+ARG ETCDCTL_VERSION=v3.5.35
+
+RUN dnf install -y --setopt=install_weak_deps=False \
+      podman git make jq curl tar gzip less procps-ng findutils \
+    && dnf clean all
+
+# Go toolchain
+RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
+      | tar -C /usr/local -xz
+
+# Pinned CLIs (ARG values are full release tags; retry rides out CDN hiccups)
+RUN curl -fsSLo /usr/local/bin/kind --retry 5 --retry-delay 3 --retry-all-errors \
+      "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64" \
+    && chmod +x /usr/local/bin/kind \
+    && curl -fsSLo /usr/local/bin/kubectl --retry 5 --retry-delay 3 --retry-all-errors \
+      "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
+    && chmod +x /usr/local/bin/kubectl \
+    && curl -fsSLo /usr/local/bin/kubebuilder --retry 5 --retry-delay 3 --retry-all-errors \
+      "https://github.com/kubernetes-sigs/kubebuilder/releases/download/${KUBEBUILDER_VERSION}/kubebuilder_linux_amd64" \
+    && chmod +x /usr/local/bin/kubebuilder \
+    && curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors \
+      "https://github.com/etcd-io/etcd/releases/download/${ETCDCTL_VERSION}/etcd-${ETCDCTL_VERSION}-linux-amd64.tar.gz" \
+      | tar -xz -C /usr/local/bin --strip-components=1 \
+      "etcd-${ETCDCTL_VERSION}-linux-amd64/etcdctl" \
+    && chmod +x /usr/local/bin/etcdctl
+
+# Non-root user matching the host uid/gid (socket + bind-mount ownership);
+# passed as build args by the Makefile — rootless keep-id requires it.
+ARG DEV_UID=1000
+ARG DEV_GID=1000
+RUN groupadd -g ${DEV_GID} dev && useradd -m -u ${DEV_UID} -g dev dev
+USER dev
+WORKDIR /workspaces/etcd-quorum-operator
+
+ENV PATH=/usr/local/go/bin:/home/dev/go/bin:${PATH} \
+    CONTAINER_HOST=unix:///podman/podman.sock \
+    KIND_EXPERIMENTAL_PROVIDER=podman \
+    GOPRIVATE=gitlab.cee.redhat.com/*
+
+CMD ["sleep", "infinity"]

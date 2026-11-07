@@ -6,7 +6,9 @@ independent OpenShift/Kubernetes clusters — a control-plane cluster running
 the primary operator, member clusters on cloud (zone-aware) and bare metal
 (no zone awareness) hosting one etcd member each.
 
-**Status:** design phase. No code yet.
+**Status:** design phase; MVP harness and vertical slice under construction
+(see [ADR-0013](docs/adr/0013-mvp-dev-test-harness.md) through
+[ADR-0017](docs/adr/0017-mvp-membership-update-model.md)).
 
 ## Contents
 
