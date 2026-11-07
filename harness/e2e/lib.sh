@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Shared helpers for the e2e suites (create/update/destroy). Suites run
 # inside the devcontainer against the kind fleet (ADR-0013).
+source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 
 # assert <description> <command...> — print PASS/FAIL, count failures
 E2E_FAILURES=0
@@ -34,10 +35,12 @@ client_cert_dir() {
   echo "$dir"
 }
 
-# etcd_client <certdir> <endpoints...> — run etcdctl with client mTLS
+# etcd_client <certdir> <endpoints> <command...> — run etcdctl with client
+# mTLS; <endpoints> is a single comma- or space-separated string.
 etcd_client() {
-  local dir="$1"; shift
+  local dir="$1" eps="$2"; shift 2
+  local endpoints="${eps// /,}"
   ETCDCTL_API=3 etcdctl \
     --cacert="$dir/ca.crt" --cert="$dir/tls.crt" --key="$dir/tls.key" \
-    --endpoints="$*" "$@"
+    --endpoints="$endpoints" "$@"
 }
