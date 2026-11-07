@@ -51,6 +51,18 @@ wait_for() {
   log "ready: $desc"
 }
 
+# clean_member_data <quorum> — remove hostPath member data from every dp
+# node. Dev-harness stand-in for PVC deletion (ADR-0016): hostPath data
+# outlives the CRs, and stale data poisons re-creation (etcd refuses to
+# downgrade onto newer-format data). Run after the quorum is deleted.
+clean_member_data() {
+  local quorum="$1"
+  for c in "${DATA_PLANES[@]}"; do
+    podman exec "${c}${KIND_NODE_SUFFIX}" rm -rf "/var/lib/etcd-quorum/$quorum" 2>/dev/null || true
+  done
+  log "member data dirs removed for $quorum"
+}
+
 # dump_artifacts — collect cluster state for debugging a failed suite
 dump_artifacts() {
   mkdir -p "$ARTIFACTS_DIR"

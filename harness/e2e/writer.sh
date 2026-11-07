@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Continuous writer for the update-availability suite (M5): puts a monotonically
-# increasing counter every 500ms with per-op retries; a put that still fails
-# after the retry budget counts as one availability failure.
+# Continuous writer for the update-availability suite (M5): puts a
+# monotonically increasing counter every 500ms with per-op retries; a put
+# that still fails after the retry budget counts as one availability
+# failure. The final line reports successful writes, hard failures, and
+# the last acknowledged value (the no-lost-writes oracle).
 #
 # usage: writer.sh <certdir> <endpoints-csv> <results-file>
 set -euo pipefail
@@ -12,8 +14,10 @@ certdir="$1"; endpoints="$2"; results="$3"
 
 : > "$results"
 i=0
+writes=0
 failures=0
-trap 'printf "done writes=%d failures=%d\n" "$i" "$failures" >> "$results"; exit 0' INT TERM
+last_written=""
+trap 'printf "done writes=%d failures=%d last=%s\n" "$writes" "$failures" "$last_written" >> "$results"; exit 0' INT TERM
 
 while true; do
   i=$((i + 1))
@@ -24,7 +28,10 @@ while true; do
     fi
     sleep 2
   done
-  if [ "$ok" -ne 1 ]; then
+  if [ "$ok" -eq 1 ]; then
+    writes=$((writes + 1))
+    last_written="$i"
+  else
     failures=$((failures + 1))
     printf '%s write-failure counter=%d\n' "$(date -Ins)" "$i" >> "$results"
   fi

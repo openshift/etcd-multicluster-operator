@@ -13,6 +13,7 @@ if kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdquorum "$QUORUM_NAME" >/dev/null
   wait_for "old EtcdQuorum removed" 180 \
     bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdquorum '$QUORUM_NAME'"
+  clean_member_data "$QUORUM_NAME"
 fi
 
 log "applying EtcdQuorum $QUORUM_NAME"
