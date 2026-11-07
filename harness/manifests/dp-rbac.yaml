@@ -1,0 +1,49 @@
+# Identity and permissions the control operator uses on each data plane
+# (ADR-0014). Applied by harness/deploy.sh to dp1-3. The token Secret is
+# long-lived (harness scope; production narrows this and uses short-lived
+# credentials — recorded in the ADR).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: quorum-control
+  namespace: quorum-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: quorum-control
+rules:
+  - apiGroups: ["quorum.io"]
+    resources: ["quorummembers", "quorummembers/status", "quorummembers/finalizers"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: quorum-control
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: quorum-control
+subjects:
+  - kind: ServiceAccount
+    name: quorum-control
+    namespace: quorum-system
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: quorum-control-token
+  namespace: quorum-system
+  annotations:
+    kubernetes.io/service-account.name: quorum-control
+type: kubernetes.io/service-account-token

@@ -1,0 +1,13 @@
+# Dev-loop pull policy: the harness reuses the mutable :dev tag, so the
+# manager must always pull. Production images use immutable tags and can
+# keep IfNotPresent.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: controller-manager
+spec:
+  template:
+    spec:
+      containers:
+        - name: manager
+          imagePullPolicy: Always
