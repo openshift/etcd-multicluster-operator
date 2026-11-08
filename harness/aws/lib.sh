@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Shared library for the AWS test fleet scripts (#7). Source this from
+# every harness/aws/*.sh script.
+#
+# These scripts run on the HOST, not in the devcontainer: they need the
+# host's AWS CLI credentials (the scuppett-dev profile), and nothing in
+# them touches podman or kind.
+
+# Safety net for callers that forget; see ADR-0023.
+set -euo pipefail
+
+AWS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$AWS_DIR/../.." && pwd)"
+# shellcheck source-path=SCRIPTDIR source=params.env
+source "$AWS_DIR/params.env"
+
+AWS_STATE_DIR="$ROOT/harness/state/aws"
+mkdir -p "$AWS_STATE_DIR"
+
+log()  { printf '[%s] %s\n' "$(basename "$0")" "$*"; }
+fail() { printf '[%s] FAIL: %s\n' "$(basename "$0")" "$*" >&2; exit 1; }
+
+# awsx <aws args...> — the AWS CLI pinned to the fleet profile and region
+awsx() { aws --profile "$AWS_PROFILE" --region "$AWS_REGION" "$@"; }
+
+vpc_stack()     { echo "$FLEET-$1-vpc"; }
+bastion_stack() { echo "$FLEET-$1-bastion"; }
+
+# known_cluster <name> — exit 0 iff <name> is a fleet member
+known_cluster() {
+  local c
+  for c in "${AWS_CLUSTERS[@]}"; do
+    if [ "$c" = "$1" ]; then return 0; fi
+  done
+  return 1
+}
+
+# stack_status <stack> — CloudFormation status, or NONE if absent
+stack_status() {
+  awsx cloudformation describe-stacks --stack-name "$1" \
+    --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo NONE
+}
+
+# stack_output <stack> <key> — one output value (empty if absent)
+stack_output() {
+  awsx cloudformation describe-stacks --stack-name "$1" \
+    --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
+}
+
+# require_identity — fail fast with a clear message on expired credentials
+require_identity() {
+  local arn
+  arn="$(awsx sts get-caller-identity --query Arn --output text 2>/dev/null)" \
+    || fail "no valid AWS credentials for profile $AWS_PROFILE (aws login?)"
+  log "AWS identity: $arn ($AWS_REGION)"
+}
