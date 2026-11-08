@@ -5,7 +5,7 @@
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
-usage() { echo "usage: $0 all|cert-manager|rbac|operators" >&2; exit 2; }
+usage() { echo "usage: $0 all|cert-manager|rbac|operators|vip" >&2; exit 2; }
 [ $# -eq 1 ] || usage
 
 MGMT_CTX="$(kctx mgmt)"
@@ -95,10 +95,28 @@ operators() {
   log "control operator ready on mgmt (webhook live)"
 }
 
+vip() {
+  # Render the quorum CR from the template — spec.endpoint must carry the
+  # live mgmt node IP, which the checked-in control/ sample cannot — then
+  # bring up the VIP and its retarget watch loop (ADR-0022).
+  sed -e "s/__VIP_HOST__/$(node_ip mgmt)/" -e "s/__VIP_PORT__/$VIP_PORT/" \
+    "$ROOT/harness/manifests/quorum1.yaml.tpl" > "$ROOT/harness/state/quorum1.yaml"
+  log "quorum1 rendered to harness/state/quorum1.yaml (endpoint $(vip_url))"
+  "$ROOT/harness/vip/vip.sh" up
+  if [ -f "$VIP_WATCH_PIDFILE" ] && kill -0 "$(cat "$VIP_WATCH_PIDFILE")" 2>/dev/null \
+     && grep -q "vip.sh" "/proc/$(cat "$VIP_WATCH_PIDFILE")/cmdline" 2>/dev/null; then
+    log "VIP watch loop already running (pid $(cat "$VIP_WATCH_PIDFILE"))"
+  else
+    nohup "$ROOT/harness/vip/vip.sh" watch >> "$VIP_WATCH_LOG" 2>&1 &
+    log "VIP watch loop started (pid $!)"
+  fi
+}
+
 case "$1" in
-  all)         cert_manager; rbac; operators ;;
+  all)         cert_manager; rbac; operators; vip ;;
   cert-manager) cert_manager ;;
   rbac)        rbac ;;
   operators)   operators ;;
+  vip)         vip ;;
   *) usage ;;
 esac

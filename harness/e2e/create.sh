@@ -5,7 +5,10 @@ set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
 MGMT="$(kctx mgmt)"
-SAMPLE="$ROOT/control/config/samples/quorum_v1alpha1_etcdquorum.yaml"
+# The rendered quorum CR (deploy.sh templates the mgmt node IP into
+# spec.endpoint; the checked-in sample cannot carry a dynamic address).
+RENDERED="$ROOT/harness/state/quorum1.yaml"
+[ -f "$RENDERED" ] || fail "quorum template not rendered — run 'make deploy' first"
 
 # Start from a clean slate (also exercises the destroy path).
 if kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" >/dev/null 2>&1; then
@@ -18,7 +21,7 @@ if kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME
 fi
 
 log "applying EtcdQuorum $QUORUM_NAME"
-kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f "$SAMPLE" >/dev/null
+kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f "$RENDERED" >/dev/null
 
 wait_for "QuorumHealthy=True" 300 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
