@@ -5,6 +5,13 @@
 # has tool parity for fast iteration, but `make e2e` from a clean state is
 # expected to run from the devcontainer path.
 
+# Recipes run under bash with -e and pipefail (#1): a command piped into
+# a filter (the M10 masking shape) fails the target instead of taking the
+# filter's exit status. .ONESHELL stays off — recipes are single-line and
+# it would change error attribution.
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+
 DEV_IMAGE := eqo-dev
 DEV_NAME  := eqo-dev
 DEV_WORK  := /workspaces/etcd-quorum-operator
