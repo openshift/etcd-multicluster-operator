@@ -8,6 +8,8 @@ in **us-east-2**. These scripts run on the **host** with the
 |---|---|
 | `network.sh` | one VPC + one bastion/NAT instance per fleet member |
 | `tgw.sh` | the fleet Transit Gateway and each VPC's attachment + routes |
+| `clusters.sh` | one EKS Auto Mode cluster per fleet member |
+| `node-probe.sh` | storage/SELinux/fsync probe of a data-plane node |
 
 ## Layout
 
@@ -55,8 +57,51 @@ otherwise untouched; `attach` refuses to replace an existing
 `FLEET_SUMMARY_CIDR` route that points elsewhere. The attachment takes one
 subnet per AZ, preferring subnets with no internet-gateway route.
 
-Teardown order: `tgw.sh down` before `network.sh destroy` (a VPC with a
-TGW attachment cannot be deleted).
+    harness/aws/clusters.sh create           # all members (mgmt, dp1-dp4)
+    harness/aws/clusters.sh create dp1       # one member
+    harness/aws/clusters.sh render dp1       # print the eksctl config only
+    harness/aws/clusters.sh status           # cluster status + nodes
+    harness/aws/clusters.sh kubeconfig       # rewrite all contexts
+    harness/aws/clusters.sh destroy dp4      # member NodePool, then cluster
+    harness/aws/node-probe.sh dp1            # data path, SELinux, fsync
+
+## EKS
+
+Every cluster is EKS Auto Mode (Kubernetes `EKS_VERSION`) in its member's
+VPC, on the three private subnets, with the private API endpoint plus a
+public endpoint limited to `EKS_ADMIN_CIDRS`. Authentication is access
+entries only (`authenticationMode: API`); the creating principal is
+cluster admin. The cluster and node roles are the account's standard Auto
+Mode roles (`AmazonEKSAutoClusterRole`, `AmazonEKSAutoNodeRole`).
+
+- **mgmt** runs Auto Mode's built-in `general-purpose` and `system` node
+  pools.
+- **dp1–dp4** run no built-in pools. Each gets the `eqo-member` NodeClass
+  (node role, the VPC's private subnets, the cluster security group), an
+  EC2 access entry for the node role with `AmazonEKSAutoNodePolicy`, and
+  one static NodePool `eqo-member`: `replicas: 1`,
+  `MEMBER_INSTANCE_TYPE` (i4i.large, local NVMe), on-demand, pinned to
+  `DP_ZONE` (dp1/dp2/dp3 in distinct AZs), `expireAfter:
+  MEMBER_EXPIRE_AFTER`. No taints or member labels: members run on
+  ordinary workers.
+
+Each cluster security group admits `CLUSTER_SG_PORTS` (443 for the private
+API endpoint, 12379/12380 for etcd member client/peer traffic) from
+`FLEET_SUMMARY_CIDR`, so mgmt reaches every data-plane API and members
+reach each other over the TGW.
+
+Kubeconfig contexts `eqo-mgmt`, `eqo-dp1`… are written to
+`harness/state/aws/kubeconfig`, separate from the kind harness:
+
+    kubectl --kubeconfig harness/state/aws/kubeconfig --context eqo-dp1 get nodes
+
+Auto Mode replaces a node at `expireAfter` (capped at 21 days) and on
+drift; members are hostNetwork with the node IP as peer identity, so a
+node roll is a member replacement on that data plane.
+
+Teardown order: `clusters.sh destroy` (every cluster), then `tgw.sh down`,
+then `network.sh destroy` (a VPC with a TGW attachment, cluster ENIs, or
+load balancers cannot be deleted).
 
 Reach a bastion with
 `aws ssm start-session --profile scuppett-dev --region us-east-2 --target <instance>`
@@ -84,3 +129,7 @@ off; enabling SSM + ECR endpoints in `params.env` would add $0.15/hr per
 VPC.
 
 Transit Gateway: $0.05/hr per VPC attachment plus $0.02/GB processed.
+
+EKS: $0.10/hr per cluster. Data planes: one i4i.large each ($0.172/hr plus
+the $0.0206/hr Auto Mode fee). mgmt: whatever its built-in pools launch
+(Auto Mode fee per node on top of EC2).

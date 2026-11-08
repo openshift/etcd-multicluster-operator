@@ -17,7 +17,9 @@ source "$AWS_DIR/params.env"
 AWS_STATE_DIR="$ROOT/harness/state/aws"
 mkdir -p "$AWS_STATE_DIR"
 
-log()  { printf '[%s] %s\n' "$(basename "$0")" "$*"; }
+# Progress goes to stderr so subcommands that print data (render, status)
+# keep stdout clean.
+log()  { printf '[%s] %s\n' "$(basename "$0")" "$*" >&2; }
 fail() { printf '[%s] FAIL: %s\n' "$(basename "$0")" "$*" >&2; exit 1; }
 
 # awsx <aws args...> — the AWS CLI pinned to the fleet profile and region
