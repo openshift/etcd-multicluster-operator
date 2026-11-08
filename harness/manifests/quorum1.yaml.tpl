@@ -12,7 +12,11 @@ metadata:
   namespace: quorum-system
 spec:
   members: 3
-  image: kind-registry:5000/etcd-member:v3.5.35
+  # Bottom rung of the origin-etcd ladder (harness/lib.sh, #16/#27);
+  # the update suite rolls up from here. Digest-pinned: etcdVersion
+  # carries the ordering information (ADR-0025).
+  image: __ETCD_IMAGE_V1__
+  etcdVersion: "__ETCD_VERSION_V1__"
   endpoint:
     host: __VIP_HOST__
     port: __VIP_PORT__

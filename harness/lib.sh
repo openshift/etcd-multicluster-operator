@@ -19,15 +19,30 @@ REGISTRY_PULL_HOST="kind-registry:5000" # image-reference path (node-side name)
 
 QUORUM_NAME="quorum1"
 QUORUM_NAMESPACE="quorum-system"        # operators + kubeconfig secrets on mgmt
-ETCD_IMAGE_V1="v3.5.35"
-ETCD_IMAGE_V2="v3.6.16"
-# The image ladder stops at V2. An in-place roll onto 3.7.0 panics on
-# any member whose WAL crosses a version line (v1-era entries fail to
-# unmarshal under 3.7.0), and downgrades are denied at admission
-# (ADR-0018) — a quorum at V2 has no rung left. Updates become
-# replace-based, so no member ever carries WAL across a version line:
-# #27. Until that lands, the consumer suite skips its rolling-update
-# act when the quorum is already at V2.
+
+# Operand image ladder (#16): members run the OKD build of OpenShift's
+# etcd, quay.io/openshift/origin-etcd, directly — digest-pinned. The
+# tag -> digest and tag -> etcd version map lives HERE and nowhere else
+# (the operand submodule is gone; this is the single source). The
+# rungs, all verified 2026-11-08:
+#   4.22 -> etcd 3.6.5   5.0 -> etcd 3.6.13   5.1 -> etcd 3.6.16
+# The ladder STOPS at 5.1 / etcd 3.6.16 (#27): 3.7.0 is too new for
+# this project (it does not track the leading edge), and an in-place
+# roll onto it panics on any member whose WAL crosses a version line
+# while downgrades are denied at admission (ADR-0018/0025) — a quorum
+# at the top rung has no rung left. Updates past 3.6.16 become
+# replace-based so no member ever carries WAL across a version line.
+# Do not add a higher rung.
+ETCD_IMAGE_REPO="quay.io/openshift/origin-etcd"
+ETCD_IMAGE_V1_DIGEST="sha256:8e2ec5973ea5bec500b2652e69eeb3a6a94fe6fd2ef4ac9aadcacf562e887722" # tag 4.22
+ETCD_IMAGE_V2_DIGEST="sha256:b8958953a28913b0f2a03d06f903d89c627ea7dd93f89df1c2526d681612bcb6" # tag 5.0
+ETCD_IMAGE_V3_DIGEST="sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5" # tag 5.1 (top, #27)
+ETCD_IMAGE_V1="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V1_DIGEST"
+ETCD_IMAGE_V2="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V2_DIGEST"
+ETCD_IMAGE_V3="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V3_DIGEST"
+ETCD_VERSION_V1="3.6.5"   # origin-etcd:4.22
+ETCD_VERSION_V2="3.6.13"  # origin-etcd:5.0
+ETCD_VERSION_V3="3.6.16"  # origin-etcd:5.1
 CERT_MANAGER_VERSION="v1.21.3"
 
 # VIP (ADR-0022): the single stable L4 endpoint fronting the quorum —

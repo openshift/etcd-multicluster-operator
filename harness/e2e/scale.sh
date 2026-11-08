@@ -26,7 +26,8 @@ metadata:
   name: $QUORUM_NAME
 spec:
   members: 1
-  image: kind-registry:5000/etcd-member:${ETCD_IMAGE_V1}
+  image: ${ETCD_IMAGE_V1}
+  etcdVersion: "${ETCD_VERSION_V1}"
   endpoint:
     host: $(vip_host)
     port: $VIP_PORT

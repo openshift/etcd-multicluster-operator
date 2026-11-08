@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
-# E2E suite: update — flip the operand image (3.5.35 -> 3.6.16) under a
-# continuous writer and assert availability is maintained (M5 gate).
-# Requires a healthy quorum1 (run create.sh first).
+# E2E suite: update — roll the operand up the origin-etcd ladder
+# (4.22/3.6.5 -> 5.0/3.6.13 -> 5.1/3.6.16, the top rung — #27) under a
+# continuous writer and assert availability is maintained (M5 gate,
+# re-based for #16). Requires a healthy quorum1 (run create.sh first).
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
 MGMT="$(kctx mgmt)"
-OLD_IMAGE="kind-registry:5000/etcd-member:${ETCD_IMAGE_V1}"
-NEW_IMAGE="kind-registry:5000/etcd-member:${ETCD_IMAGE_V2}"
 
-# Preconditions: quorum healthy on the old image.
-wait_for "quorum1 healthy on ${ETCD_IMAGE_V1}" 300 bash -c "
+# Preconditions: quorum healthy on the bottom rung.
+wait_for "quorum1 healthy on ${ETCD_VERSION_V1}" 300 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
-      -o jsonpath='{.status.appliedImage}')\" = '$OLD_IMAGE' ]"
+      -o jsonpath='{.status.appliedImage}')\" = '$ETCD_IMAGE_V1' ]"
 
 CERTDIR="$(client_cert_dir)"
 ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
@@ -27,18 +26,26 @@ WRITER_PID=$!
 trap 'kill -TERM $WRITER_PID 2>/dev/null || true' EXIT
 log "writer started (pid $WRITER_PID)"
 
-# Flip the image.
-log "patching spec.image -> ${ETCD_IMAGE_V2}"
-kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" --type merge \
-  -p "{\"spec\":{\"image\":\"$NEW_IMAGE\"}}" >/dev/null
+# roll_to <rung-image> <rung-version> — one ladder rung: flip spec.image
+# and spec.etcdVersion together (ADR-0025) and wait out the controlled
+# roll (per-member gate is 180s inside control).
+roll_to() {
+  local image="$1" version="$2"
+  log "patching spec.image -> ${image##*@} / etcdVersion -> $version"
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" --type merge \
+    -p "{\"spec\":{\"image\":\"$image\",\"etcdVersion\":\"$version\"}}" >/dev/null
+  wait_for "appliedImage=${image##*@}" 600 bash -c "
+    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+        -o jsonpath='{.status.appliedImage}')\" = '$image' ]"
+  wait_for "QuorumHealthy=True on $version" 120 bash -c "
+    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+        -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+}
 
-# Wait for the roll to complete (per-member gate is 180s inside control).
-wait_for "appliedImage=${ETCD_IMAGE_V2}" 600 bash -c "
-  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
-      -o jsonpath='{.status.appliedImage}')\" = '$NEW_IMAGE' ]"
-wait_for "QuorumHealthy=True on ${ETCD_IMAGE_V2}" 120 bash -c "
-  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
-      -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+# The re-based version path: both rungs of the ladder, ending at the
+# top (5.1 / 3.6.16, #27).
+roll_to "$ETCD_IMAGE_V2" "$ETCD_VERSION_V2"
+roll_to "$ETCD_IMAGE_V3" "$ETCD_VERSION_V3"
 
 # Stop the writer and collect results.
 kill -TERM "$WRITER_PID" 2>/dev/null || true
@@ -57,29 +64,31 @@ assert "no lost writes: last acknowledged counter durable (got '$FINAL', >= '${L
   test "$FINAL" -ge "${LAST:-0}"
 
 AFTER_IDS="$(etcd_client "$CERTDIR" "$ENDPOINTS" member list -w json | jq -r '.members[].id' | sort | tr '\n' ',')"
-assert "membership unchanged by the roll" test "$BEFORE_IDS" = "$AFTER_IDS"
+assert "membership unchanged by the rolls" test "$BEFORE_IDS" = "$AFTER_IDS"
 
 VERSIONS="$(etcd_client "$CERTDIR" "https://$(node_ip dp1):12379" endpoint status --cluster -w json)"
-expected_version="${ETCD_IMAGE_V2#v}" # etcd reports versions without the tag's v prefix
-version_ok="$(echo "$VERSIONS" | jq -r "[.[] | .Status.version] | all(. == \"${expected_version}\")")"
-assert "all members report ${expected_version} ($(echo "$VERSIONS" | jq -c '[.[] | .Status.version]'))" \
+version_ok="$(echo "$VERSIONS" | jq -r "[.[] | .Status.version] | all(. == \"${ETCD_VERSION_V3}\")")"
+assert "all members report ${ETCD_VERSION_V3} ($(echo "$VERSIONS" | jq -c '[.[] | .Status.version]'))" \
   test "$version_ok" = "true"
 
-# Downgrade attempts must be rejected at admission (ADR-0018). The
-# rejections happen before any pull, so the fabricated major-decrease
-# image tag never needs to exist.
+# Downgrade attempts must be rejected at admission (ADR-0018/0025). The
+# guard compares spec.etcdVersion, so the denials never reference an
+# image and happen before any pull.
 MINOR_ERR="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" --type merge \
-  -p "{\"spec\":{\"image\":\"kind-registry:5000/etcd-member:${ETCD_IMAGE_V1}\"}}" 2>&1 || true)"
+  -p "{\"spec\":{\"etcdVersion\":\"${ETCD_VERSION_V1}\"}}" 2>&1 || true)"
 assert "minor downgrade denied at admission" \
-  bash -c "echo '$MINOR_ERR' | grep -q 'downgrade from ${ETCD_IMAGE_V2#v} to ${ETCD_IMAGE_V1#v}'"
+  bash -c "echo '$MINOR_ERR' | grep -q 'downgrade from ${ETCD_VERSION_V3} to ${ETCD_VERSION_V1}'"
 
 MAJOR_ERR="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" --type merge \
-  -p '{"spec":{"image":"kind-registry:5000/etcd-member:v2.0.0"}}' 2>&1 || true)"
+  -p '{"spec":{"etcdVersion":"2.0.0"}}' 2>&1 || true)"
 assert "major downgrade denied at admission" \
-  bash -c "echo '$MAJOR_ERR' | grep -q 'downgrade from ${ETCD_IMAGE_V2#v} to 2.0.0'"
+  bash -c "echo '$MAJOR_ERR' | grep -q 'downgrade from ${ETCD_VERSION_V3} to 2.0.0'"
 
 assert "spec.image unchanged after denied downgrades" bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
-      -o jsonpath='{.spec.image}')\" = '$NEW_IMAGE' ]"
+      -o jsonpath='{.spec.image}')\" = '$ETCD_IMAGE_V3' ]"
+assert "spec.etcdVersion unchanged after denied downgrades" bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+      -o jsonpath='{.spec.etcdVersion}')\" = '${ETCD_VERSION_V3}' ]"
 
 finish
