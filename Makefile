@@ -97,5 +97,5 @@ e2e-destroy: dev-up
 e2e: e2e-create e2e-update e2e-scale e2e-replace e2e-destroy
 	@echo "e2e: all suites green"
 
-clean: dev-down clusters-down
+clean: clusters-down dev-down
 	rm -rf e2e-artifacts
