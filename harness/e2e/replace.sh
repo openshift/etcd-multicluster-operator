@@ -77,14 +77,29 @@ assert "no learners remain" \
   bash -c "echo '$ACT1_JSON' | jq -e '[.members[] | select(.isLearner == true)] | length == 0' >/dev/null"
 
 # ADR-0005 ordering proof: the replacement was promoted BEFORE the
-# retiree was removed.
-# Timestamps come from event records; the assignments are guarded so a
-# missing event fails the assertion below rather than the script.
-PROMOTED_AT="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get events --sort-by=.lastTimestamp \
-  -o jsonpath='{range .items[?(@.reason=="MemberPromoted")]}{.lastTimestamp}{"\n"}{end}' | tail -1 || true)"
-REMOVED_AT="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get events --sort-by=.lastTimestamp \
-  -o jsonpath='{range .items[?(@.reason=="MemberRemoved")]}{.message} {.lastTimestamp}{"\n"}{end}' \
-  | grep "quorum1-$RETIREE" | tail -1 | awk '{print $NF}' || true)"
+# retiree was removed — this replacement's promotion and this retiree's
+# removal, specifically. Timestamps come from event records, falling
+# back to the control operator's log when the record was dropped: the
+# client-go event correlator spam-filters a source to 25 events per
+# object per 5 minutes (no per-reason split), and #16's faster joins
+# make the chain event-dense enough to cross that line — the operator's
+# log carries every record, emitted ahead of the filter. Both
+# assignments are guarded so a missing record fails the assertion below
+# rather than the script.
+member_record_at() { # member_record_at <reason> <message-match> — last matching record's timestamp
+  local ts
+  ts="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get events --sort-by=.lastTimestamp \
+    -o jsonpath="{range .items[?(@.reason==\"$1\")]}{.message} {.lastTimestamp}{\"\\n\"}{end}" \
+    | grep -F "$2" | tail -1 | awk '{print $NF}' || true)"
+  if [ -z "$ts" ]; then
+    ts="$(kubectl --context "$MGMT" -n quorum-control-operator-system \
+      logs deployment/quorum-control-operator-controller-manager 2>/dev/null \
+      | grep -F "$2" | tail -1 | cut -f1 || true)"
+  fi
+  echo "$ts"
+}
+PROMOTED_AT="$(member_record_at MemberPromoted "quorum1-$REPLACEMENT promoted to voter")"
+REMOVED_AT="$(member_record_at MemberRemoved "quorum1-$RETIREE removed from the quorum")"
 assert "replacement promoted before retiree removed (join-first ordering)" \
   test -n "$PROMOTED_AT" -a -n "$REMOVED_AT" -a ! "$PROMOTED_AT" '>' "$REMOVED_AT"
 
