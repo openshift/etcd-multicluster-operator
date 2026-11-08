@@ -44,6 +44,14 @@ assert "dp1 member pod is hostNetwork on dp1-control-plane" \
   bash -c "[ \"\$(kubectl --context $(kctx dp1) -n $QUORUM_NAME get pod $QUORUM_NAME-dp1 -o jsonpath='{.spec.hostNetwork}')\" = true ] &&
            [ \"\$(kubectl --context $(kctx dp1) -n $QUORUM_NAME get pod $QUORUM_NAME-dp1 -o jsonpath='{.spec.nodeName}')\" = dp1-control-plane ]"
 
+# Members run the digest-pinned OKD origin-etcd image directly, straight
+# from the ladder in lib.sh — no local operand build (#16).
+for dp in dp1 dp2 dp3; do
+  assert "member pod on $dp runs the digest-pinned origin-etcd image" \
+    bash -c "[ \"\$(kubectl --context $(kctx $dp) -n $QUORUM_NAME get pod $QUORUM_NAME-$dp \
+        -o jsonpath='{.spec.containers[?(@.name==\"etcd\")].image}')\" = '$ETCD_IMAGE_V1' ]"
+done
+
 MEMBERS="$(etcd_client "$CERTDIR" "$ENDPOINTS" member list -w json)"
 assert "member list has exactly 3 voters" \
   bash -c "[ \"\$(echo '$MEMBERS' | jq '.members | length')\" = 3 ] &&

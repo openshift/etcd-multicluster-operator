@@ -108,45 +108,50 @@ probes_clean() {
 }
 
 # --- Act A: rolling update — the update.sh flip, one ladder rung up ------
-# Downgrades are denied at admission (ADR-0018), so the rung above the
-# current image is the only direction (V1 -> V2 standalone, V2 -> V3
-# mid-chain after update.sh).
+# Downgrades are denied at admission (ADR-0018/0025), so the rung above
+# the current one is the only direction (V1 -> V2 standalone; the chain
+# re-creates the quorum at V1 in scale.sh before this suite runs).
 act_rolling_update() {
-  local current target before_ids after_ids
+  local current target target_version before_ids after_ids
   current="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" \
     -o jsonpath='{.status.appliedImage}')"
   case "$current" in
     *"$ETCD_IMAGE_V1")
-      target="${REGISTRY_PULL_HOST}/etcd-member:${ETCD_IMAGE_V2}"
+      target="$ETCD_IMAGE_V2"; target_version="$ETCD_VERSION_V2"
       ;;
     *"$ETCD_IMAGE_V2")
-      # The ladder stops at V2 (harness/lib.sh, #27): 3.7.0 panics on
-      # members whose WAL crosses a version line, and downgrades are
-      # denied at admission (ADR-0018) — no higher rung exists. Skip,
-      # not fail: mid-chain, update.sh already proved the in-place
-      # roll on the V1 -> V2 rung.
-      log "act A: quorum already at ${ETCD_IMAGE_V2} — rolling update skipped (ladder stops at V2, #27)"
+      target="$ETCD_IMAGE_V3"; target_version="$ETCD_VERSION_V3"
+      ;;
+    *"$ETCD_IMAGE_V3")
+      # The ladder stops at V3 (harness/lib.sh, #27): 5.1 / etcd 3.6.16
+      # is the top rung — 3.7.0 panics on members whose WAL crosses a
+      # version line, and downgrades are denied at admission
+      # (ADR-0018/0025), so no higher rung exists. Skip, not fail:
+      # mid-chain, update.sh already proved the in-place rolls.
+      log "act A: quorum already at ${ETCD_IMAGE_V3} (ladder top) — rolling update skipped (#27)"
       findings ""
-      findings "## act A — rolling update: skipped (quorum already at ${ETCD_IMAGE_V2}; ladder stops at V2, #27)"
+      findings "## act A — rolling update: skipped (quorum already at the ladder top ${ETCD_IMAGE_V3}, etcd ${ETCD_VERSION_V3}; #27)"
       return 0
       ;;
-    *) fail "act A: quorum image $current is not on the V1 -> V2 ladder" ;;
+    *) fail "act A: quorum image $current is not on the origin-etcd ladder (harness/lib.sh)" ;;
   esac
+  from_version="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" \
+    -o jsonpath='{.spec.etcdVersion}')"
   before_ids="$(voters_json | jq -r '.members[].id' | sort | tr '\n' ',')"
   oracle_start A-rolling-update
-  log "act A: patching spec.image -> $target"
+  log "act A: patching spec.image -> ${target##*@} / etcdVersion -> $target_version"
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" \
-    --type merge -p "{\"spec\":{\"image\":\"$target\"}}" >/dev/null
-  wait_for "rolled to ${target##*:}" 600 bash -c "
+    --type merge -p "{\"spec\":{\"image\":\"$target\",\"etcdVersion\":\"$target_version\"}}" >/dev/null
+  wait_for "rolled to ${target##*@}" 600 bash -c "
     [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
         -o jsonpath='{.status.appliedImage}')\" = '$target' ]"
-  wait_for "QuorumHealthy=True on ${target##*:}" 120 bash -c "
+  wait_for "QuorumHealthy=True on $target_version" 120 bash -c "
     [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
         -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
   sleep 10 # post-healthy soak: recovery writes land in the measurement
   oracle_stop
   findings ""
-  findings "## act A — rolling update (${current##*:} -> ${target##*:})"
+  findings "## act A — rolling update (etcd $from_version -> $target_version)"
   assert_oracle A-rolling-update churn
   after_ids="$(voters_json | jq -r '.members[].id' | sort | tr '\n' ',')"
   assert "[A] membership unchanged by the roll" test "$before_ids" = "$after_ids"
@@ -205,9 +210,10 @@ act_dead_member() {
   restarts_before="$(kubectl --context "$(kctx "$dead")" -n "$QUORUM_NAME" get pod "$QUORUM_NAME-$dead" \
     -o jsonpath='{.status.containerStatuses[0].restartCount}')"
   log "act C: killing member etcd on $dead (kubelet will restart the container; the window is the churn)"
-  # Surgical: the member runs as /usr/local/bin/etcd --name=quorum1-<dp>;
-  # the node's own control-plane etcd (bare 'etcd') must survive.
-  podman exec "${dead}-control-plane" pkill -f "/usr/local/bin/etcd --name=$QUORUM_NAME-" \
+  # Surgical: the member runs as /usr/bin/etcd --name=quorum1-<dp>
+  # (OpenShift etcd layout, #16); the node's own control-plane etcd
+  # (bare 'etcd') must survive.
+  podman exec "${dead}-control-plane" pkill -f "/usr/bin/etcd --name=$QUORUM_NAME-" \
     || fail "act C: member etcd process not found on $dead (pattern mismatch?)"
   sleep 5 # the dead window: the consumer must keep serving on the survivors
   # The restart is asynchronous (kubelet restart + status sync), so poll

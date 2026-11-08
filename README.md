@@ -24,8 +24,10 @@ assertions.
   devcontainer.
 - Submodules: [`control/`](control) (management-cluster operator,
   `EtcdQuorum`), [`operator/`](operator) (data-plane operator,
-  `QuorumMember`), [`operand/`](operand) (etcd member image). Clone with
-  `--recursive`.
+  `QuorumMember`). Clone with `--recursive`. Members run the
+  digest-pinned OKD origin-etcd image directly (#16) — there is no
+  operand submodule; the tag→digest/version pin map lives in
+  `harness/lib.sh`.
 
 ## MVP vertical slice — quickstart
 
@@ -39,13 +41,14 @@ exhaust the default 128 — kind's rootless docs call for the same raise).
 
     make verify-env     # tool + podman-socket checks inside the devcontainer
     make clusters-up    # mgmt + dp1-4 on one podman network, + registry
-    make images         # operand (3.5.35 + 3.6.16) and both operator images
+    make images         # both operator images, VIP and oracle (the operand is origin-etcd, pulled from quay.io)
     make deploy         # cert-manager on mgmt, dp identities, operators
     make e2e            # create -> update -> scale -> replace -> destroy
     make clusters-down  # remove clusters, registry, network
 
 The e2e suites prove the MVP gates: a 3-member mTLS quorum forms across
-the data planes (`create`); a controlled 3.5.35 → 3.6.16 rolling update
+the data planes (`create`); a controlled rolling update up the origin-etcd
+ladder (4.22/3.6.5 → 5.0/3.6.13 → 5.1/3.6.16, the top rung — #27)
 under a continuous writer loses no writes and never mutates membership
 (`update`); a single-member quorum grows to three via learner joins and
 shrinks back to the survivor with data durable and writes flowing

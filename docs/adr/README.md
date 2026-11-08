@@ -20,15 +20,16 @@ superseding a decision happens through a new ADR that references it.
 | [0013](0013-mvp-dev-test-harness.md) | MVP dev/test harness — kind×4 on rootless podman, devcontainer-driven | Accepted |
 | [0014](0014-mvp-hub-member-communications.md) | MVP hub→member communications — direct Kubernetes API access | Accepted |
 | [0015](0015-cert-manager-hub-pki.md) | cert-manager as the hub PKI mechanism | Accepted |
-| [0016](0016-mvp-operand-shape.md) | MVP operand shape — bare hostNetwork pod, thin etcd image | Accepted |
+| [0016](0016-mvp-operand-shape.md) | MVP operand shape — bare hostNetwork pod, thin etcd image | Accepted (superseded in part by [0025](0025-origin-etcd-operand-and-explicit-etcdversion.md), #16) |
 | [0017](0017-mvp-membership-update-model.md) | MVP membership and update model — static bootstrap, restart-in-place updates | Accepted |
-| [0018](0018-reject-etcd-version-downgrades-at-admission.md) | Reject etcd version downgrades at admission | Accepted |
+| [0018](0018-reject-etcd-version-downgrades-at-admission.md) | Reject etcd version downgrades at admission | Accepted (amended by [0025](0025-origin-etcd-operand-and-explicit-etcdversion.md)) |
 | [0019](0019-scale-semantics-learner-growth-member-removal.md) | Scale semantics — 1↔3 via learner joins and member removal | Accepted |
 | [0020](0020-adopt-openshift-api-conventions.md) | Adopt OpenShift API conventions; kube-api-linter enforcement | Accepted |
 | [0021](0021-member-replacement-data-plane-swap.md) | Member replacement — one-for-one data plane swap | Accepted |
 | [0022](0022-endpoint-tier-and-consumer-validation.md) | Endpoint tier and consumer validation — one VIP proven by a kube-apiserver under churn | Accepted |
 | [0023](0023-harness-failure-enforcement.md) | Harness failure enforcement — pipefail, .SHELLFLAGS, pipeline lint, meta-test proof | Accepted |
 | [0024](0024-repo-renames-and-api-group-move.md) | Repository renames and API group move — etcd-multicluster | Accepted |
+| [0025](0025-origin-etcd-operand-and-explicit-etcdversion.md) | OKD origin-etcd operand and explicit spec.etcdVersion | Accepted |
 
 Use [`0000-template.md`](0000-template.md) for new records.
 

@@ -26,7 +26,8 @@ metadata:
   name: $QUORUM_NAME
 spec:
   members: 1
-  image: kind-registry:5000/etcd-member:${ETCD_IMAGE_V1}
+  image: ${ETCD_IMAGE_V1}
+  etcdVersion: "${ETCD_VERSION_V1}"
   endpoint:
     host: $(vip_host)
     port: $VIP_PORT
@@ -110,14 +111,23 @@ kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME"
     {"name": "dp3", "kubeconfigSecret": {"name": "dp3-kubeconfig"}}
   ]}}' >/dev/null
 # Land mid-growth: the reconcile starts within ~1s, and each member's
-# learner add + data-clean + projection takes several seconds.
+# learner add + projection takes several seconds.
 sleep 3
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" --type merge -p '{
   "spec": {"members": 1, "dataPlanes": [
     {"name": "dp1", "kubeconfigSecret": {"name": "dp1-kubeconfig"}}
   ]}}' >/dev/null
+FLIPBACK_GEN="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" \
+  -o jsonpath='{.metadata.generation}')"
 
+# The regrow is deliberately left un-observed, so the object still
+# carries the healthy-on-1 status of the first shrink — matching this
+# wait's target. Gate on the controller having observed the flip-back
+# generation before trusting the condition, or the membership sample
+# below races the still-running grow reconcile.
 wait_for "flipped-back quorum healthy on 1 member" 600 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+      -o jsonpath='{.status.observedGeneration}')\" -ge '$FLIPBACK_GEN' ] &&
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \

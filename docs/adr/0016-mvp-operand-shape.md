@@ -1,6 +1,6 @@
 # ADR-0016: MVP operand shape — bare hostNetwork pod, thin etcd image
 
-- **Status:** Accepted
+- **Status:** Accepted — superseded in part by [ADR-0025](0025-origin-etcd-operand-and-explicit-etcdversion.md) (#16): the operand is now the OKD origin-etcd image consumed directly (digest-pinned, `/usr/bin` layout), not a thin wrapper on the upstream image
 - **Date:** 2026-11-07
 
 ## Context
