@@ -103,5 +103,5 @@ quiesces it. Zero write failures and durable data across both acts.
   loss instead).
 − Same-name rebuild remains unsupported (identity collision); a
   rebuilt cluster must join under a new data-plane name.
-− Automatic failure detection (triggering replacement without an
-  owner-driven spec change) is future work.
+− Automatic failure detection (replacement without an owner-driven spec
+  change) is not implemented (work item #24).

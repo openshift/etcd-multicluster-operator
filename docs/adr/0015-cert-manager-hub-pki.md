@@ -23,8 +23,8 @@ serves etcd's client and peer listeners and the peer client-auth role — and
 a client `Certificate` for consumers (control health checks, e2e). The
 control operator copies issued Secrets to the data planes next to the
 projected `QuorumMember`. Renewal is picked up by the copy's idempotent
-reconcile; restarting member pods on renewed certs is deferred. `--peer-auto-tls`
-remains prohibited (ADR-0003).
+reconcile; member pods are **not** restarted when certificates renew.
+`--peer-auto-tls` remains prohibited (ADR-0003).
 
 ## Consequences
 
@@ -33,5 +33,6 @@ remains prohibited (ADR-0003).
 + The security posture of ADR-0003 is real from the first MVP demo — the e2e
   suite asserts unauthenticated and plain-HTTP clients are rejected.
 − A hard dependency on cert-manager on the hub for any quorum to function.
-− Renewal propagation is reconciliation-lag-based, and member pods must
-  eventually restart to serve renewed certs — deferred with eyes open.
+− Renewal propagation is reconciliation-lag-based, and member pods are not
+  restarted on renewal, so a running member does not serve a renewed
+  certificate until it restarts (work item #19).

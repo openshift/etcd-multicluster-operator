@@ -32,7 +32,7 @@ hostPath directory, TLS material mounted from Secrets projected by control
   design wants — druid-shaped sidecars slot into the same pod later.
 − Bare pods carry no rollout or scale semantics — deliberate: membership is
   the operator's job, not a replica set's (ADR-0017).
-− hostPath data is dev-harness-only; real deployments need PVCs and the
-  dedicated node class of ADR-0009.
-− Defers ADR-0006 patterns (backup-restore sidecar, defrag, snapshots) —
-  recorded, not abandoned.
+− hostPath data is dev-harness-only. Real deployments require PVCs and the
+  dedicated node class of ADR-0009 (work item #13).
+− ADR-0006 patterns (backup-restore sidecar, defrag, snapshots) are not
+  implemented (work items #6, #15).

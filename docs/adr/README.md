@@ -28,3 +28,12 @@ superseding a decision happens through a new ADR that references it.
 | [0021](0021-member-replacement-data-plane-swap.md) | Member replacement — one-for-one data plane swap | Accepted |
 
 Use [`0000-template.md`](0000-template.md) for new records.
+
+## Writing conventions
+
+- An ADR records a decision and the context that produced it. Consequences
+  may state **current limitations** ("X is not supported") but not **plans**
+  ("X will be added later"). Each limitation points at the work item that
+  owns it.
+- Priorities, sequencing, TODOs, and open questions live as GitLab work
+  items on this project, never in an ADR, README, or `AGENTS.md`.

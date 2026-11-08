@@ -6,9 +6,12 @@ independent OpenShift/Kubernetes clusters — a control-plane cluster running
 the primary operator, member clusters on cloud (zone-aware) and bare metal
 (no zone awareness) hosting one etcd member each.
 
-**Status:** design phase + working MVP vertical slice (see
-[ADR-0013](docs/adr/0013-mvp-dev-test-harness.md) through
-[ADR-0017](docs/adr/0017-mvp-membership-update-model.md)).
+**Status:** working vertical slice — M1–M11 complete. A 3-member mTLS
+etcd quorum forms across kind clusters, rolls images without losing
+writes, scales 1↔3, and replaces members (healthy retirement and
+dead-plane recovery). ADR-0001 through ADR-0021 are accepted; the
+harness chain is `create → update → scale → replace → destroy`, 49
+assertions.
 
 ## Contents
 
@@ -16,8 +19,8 @@ the primary operator, member clusters on cloud (zone-aware) and bare metal
   CRD model, security model, deployment profiles, risks, build sequence).
 - [`docs/adr/`](docs/adr/) — architecture decision records. Index:
   [`docs/adr/README.md`](docs/adr/README.md).
-- [`harness/`](harness/) + `Makefile` — the MVP dev/test harness
-  (ADR-0013): 4 kind clusters on rootless podman, driven from a
+- [`harness/`](harness/) + `Makefile` — the dev/test harness
+  (ADR-0013): 5 kind clusters on rootless podman, driven from a
   devcontainer.
 - Submodules: [`control/`](control) (management-cluster operator,
   `EtcdQuorum`), [`operator/`](operator) (data-plane operator,
@@ -26,19 +29,19 @@ the primary operator, member clusters on cloud (zone-aware) and bare metal
 
 ## MVP vertical slice — quickstart
 
-Everything runs from the devcontainer against four kind clusters
-(`mgmt` + `dp1`–`dp3`) on rootless podman, with a local registry and
+Everything runs from the devcontainer against five kind clusters
+(`mgmt` + `dp1`–`dp4`) on rootless podman, with a local registry and
 cert-manager-issued mTLS (ADR-0013/0015). Host prerequisites: rootless
 podman with the user socket active
 (`systemctl --user enable --now podman.socket`) and
-`fs.inotify.max_user_instances >= 1024` (four systemd-running kind nodes
+`fs.inotify.max_user_instances >= 1024` (five systemd-running kind nodes
 exhaust the default 128 — kind's rootless docs call for the same raise).
 
     make verify-env     # tool + podman-socket checks inside the devcontainer
-    make clusters-up    # mgmt + dp1-3 on one podman network, + registry
+    make clusters-up    # mgmt + dp1-4 on one podman network, + registry
     make images         # operand (3.5.35 + 3.6.16) and both operator images
     make deploy         # cert-manager on mgmt, dp identities, operators
-    make e2e            # create -> update (availability) -> destroy suites
+    make e2e            # create -> update -> scale -> replace -> destroy
     make clusters-down  # remove clusters, registry, network
 
 The e2e suites prove the MVP gates: a 3-member mTLS quorum forms across
@@ -109,9 +112,8 @@ watchdog-clean run is the only kind that counts as green.
   pattern NOT portable to etcd: witness is an unimplemented proposal,
   etcd-io/etcd#20696).
 
-## Spike first
+## Where work is tracked
 
-No operator code before the latency spike passes: hand-deploy a 3-member
-quorum across the intended cluster locations, measure RTT mesh and p99
-write latency (`etcdctl bench`), and compare against the service SLO.
-See DESIGN.md §14.
+Priorities, open questions, and planned work live as **GitLab work items**
+on this project, not in repository documents. ADRs record decisions and
+the limitations they carry; the issues carry what to do next.
