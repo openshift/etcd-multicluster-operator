@@ -21,7 +21,7 @@
 #   watchdog.sh [interval-seconds]   monitor + remediate (default 60s)
 #   watchdog.sh --report            print interventions; exit 1 if any
 #   watchdog.sh --clear             empty the intervention log
-set -uo pipefail
+set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
 INTERVENTIONS="$ROOT/harness/state/watchdog.log"

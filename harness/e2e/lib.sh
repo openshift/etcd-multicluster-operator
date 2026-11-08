@@ -3,6 +3,10 @@
 # inside the devcontainer against the kind fleet (ADR-0013).
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 
+# Safety net for callers that forget, not the enforcement mechanism
+# (#1); the meta-test plus the pipeline lint are the guarantee.
+set -euo pipefail
+
 # assert <description> <command...> — print PASS/FAIL, count failures
 E2E_FAILURES=0
 assert() {
