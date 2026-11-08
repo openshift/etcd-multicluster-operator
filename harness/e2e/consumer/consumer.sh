@@ -11,41 +11,48 @@
 # ships no kubelet probes — the harness is this pod's health manager;
 # /readyz answers authenticated requests.) The kubelet (re)starts the
 # pod when the manifest file changes — the same recovery path as plane
-# recovery (M11). Run INSIDE the devcontainer.
+# recovery (M11). Run INSIDE the devcontainer. Constants and teardown
+# live in ../lib.sh, shared with the consumer e2e suite.
 set -euo pipefail
 source "$(dirname "$0")/../lib.sh"
 
-MGMT_NODE="mgmt${KIND_NODE_SUFFIX}"
-CONSUMER_NAME="kube-apiserver-quorum17"
-# Must match --secure-port (and the named probe port) in the template;
-# the node's own apiserver owns 6443.
-CONSUMER_PORT=6444
-NODE_MANIFEST_DIR="/etc/kubernetes/manifests"
-NODE_CERT_DIR="/etc/quorum-client"
-RENDERED="$ROOT/harness/state/$CONSUMER_NAME.yaml" # gitignored, like quorum1.yaml
-
 # 1. Render the manifest with the live VIP address.
 sed -e "s/__VIP_HOST__/$(vip_host)/" -e "s/__VIP_PORT__/$VIP_PORT/" \
-  "$ROOT/harness/e2e/consumer/kube-apiserver.yaml.tpl" > "$RENDERED"
+  "$ROOT/harness/e2e/consumer/kube-apiserver.yaml.tpl" > "$CONSUMER_RENDERED"
 log "rendered $CONSUMER_NAME: --etcd-servers=$(vip_url)"
 
 # 2. Quorum client cert/key/CA onto the node; the template mounts
-# $NODE_CERT_DIR (hostPath) into the pod for the etcd client flags.
+# $CONSUMER_CERT_DIR (hostPath) into the pod for the etcd client flags.
 CERTDIR="$(client_cert_dir)"
-podman exec "$MGMT_NODE" mkdir -p "$NODE_CERT_DIR"
-podman cp "$CERTDIR/ca.crt"  "$MGMT_NODE:$NODE_CERT_DIR/ca.crt"
-podman cp "$CERTDIR/tls.crt" "$MGMT_NODE:$NODE_CERT_DIR/tls.crt"
-podman cp "$CERTDIR/tls.key" "$MGMT_NODE:$NODE_CERT_DIR/tls.key"
-log "client certs installed on $MGMT_NODE:$NODE_CERT_DIR"
+podman exec "$MGMT_NODE" mkdir -p "$CONSUMER_CERT_DIR"
+podman cp "$CERTDIR/ca.crt"  "$MGMT_NODE:$CONSUMER_CERT_DIR/ca.crt"
+podman cp "$CERTDIR/tls.crt" "$MGMT_NODE:$CONSUMER_CERT_DIR/tls.crt"
+podman cp "$CERTDIR/tls.key" "$MGMT_NODE:$CONSUMER_CERT_DIR/tls.key"
+log "client certs installed on $MGMT_NODE:$CONSUMER_CERT_DIR"
 
-# 3. Install the manifest; the kubelet picks it up and starts the pod.
-podman cp "$RENDERED" "$MGMT_NODE:$NODE_MANIFEST_DIR/$CONSUMER_NAME.yaml"
-log "manifest installed on $MGMT_NODE:$NODE_MANIFEST_DIR/$CONSUMER_NAME.yaml"
+# 3. Install the manifest atomically: cp to a dotfile the kubelet
+# ignores, then rename into place. A direct cp onto the live manifest
+# is read mid-write as an empty file and the kubelet needlessly kills
+# and recreates the static pod on every bring-up.
+podman cp "$CONSUMER_RENDERED" "$MGMT_NODE:$CONSUMER_MANIFEST_DIR/.$CONSUMER_NAME.yaml.part"
+podman exec "$MGMT_NODE" mv "$CONSUMER_MANIFEST_DIR/.$CONSUMER_NAME.yaml.part" \
+  "$CONSUMER_MANIFEST_DIR/$CONSUMER_NAME.yaml"
+log "manifest installed on $MGMT_NODE:$CONSUMER_MANIFEST_DIR/$CONSUMER_NAME.yaml"
 
-# 4. Wait for durable evidence that the consumer is writing through the
-# VIP: keys under its --etcd-prefix in the quorum, read back through
-# the same VIP. The consumer's only storage is the VIP, so keys under
-# the prefix can only have arrived through the endpoint.
+# 4. Wait for the consumer to be up and writing through the VIP. The
+# kubelet must have the static pod Running — a cold boot takes seconds,
+# and the keys under /registry-quorum17 persist across runs, so they
+# alone cannot gate a re-run — and /readyz must answer an authenticated
+# request (AlwaysAllow disables anonymous auth on this apiserver). The
+# durable evidence, keys under the --etcd-prefix read back through the
+# same VIP, is asserted last: the consumer's only storage is the VIP,
+# so keys under the prefix can only have arrived through the endpoint.
+wait_for "consumer static pod Running" 300 bash -c "
+  [ \"\$(kubectl --context $(kctx mgmt) -n kube-system get pod $CONSUMER_NAME-$MGMT_NODE \
+      -o jsonpath='{.status.phase}')\" = Running ]"
+ADMINS="$(consumer_admin_certs)"
+wait_for "consumer /readyz ok (authenticated)" 300 consumer_readyz "$ADMINS"
+rm -rf "$ADMINS"
 deadline=$(( $(date +%s) + 300 ))
 while true; do
   keys="$(etcd_client "$CERTDIR" "$(vip_url)" get /registry-quorum17 --prefix --keys-only 2>/dev/null | wc -l || true)"

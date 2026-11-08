@@ -228,8 +228,14 @@ func runWriter(ctx context.Context, cs *kubernetes.Clientset, namespace string, 
 // previous oracle run already created it.
 func writeProbe(ctx context.Context, cs *kubernetes.Clientset, namespace, name string, seq int) (uint64, error) {
 	probe := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
-		Data:       map[string]string{"seq": strconv.Itoa(seq), "ts": time.Now().UTC().Format(time.RFC3339Nano)},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			// lets the suite delete the probes between churn acts
+			// (collection delete through the consumer's own API)
+			Labels: map[string]string{"quorum.io/oracle-probe": "true"},
+		},
+		Data: map[string]string{"seq": strconv.Itoa(seq), "ts": time.Now().UTC().Format(time.RFC3339Nano)},
 	}
 	out, err := cs.CoreV1().ConfigMaps(namespace).Create(ctx, probe, metav1.CreateOptions{})
 	if err == nil {
@@ -243,6 +249,9 @@ func writeProbe(ctx context.Context, cs *kubernetes.Clientset, namespace, name s
 		return 0, err
 	}
 	existing.Data = probe.Data
+	// carry the label so probes left unlabeled by an older oracle run
+	// still match the suite's collection delete
+	existing.Labels = probe.Labels
 	out, err = cs.CoreV1().ConfigMaps(namespace).Update(ctx, existing, metav1.UpdateOptions{})
 	if err != nil {
 		return 0, err
@@ -425,6 +434,11 @@ func main() {
 		log.Fatalf("load kubeconfig %s: %v", *kubeconfig, err)
 	}
 	cfg.Host = *server
+	// Saturate the VIP, not the client: the rest.Config defaults to
+	// 5 QPS / burst 10, which rate-limits the oracle itself to ~200ms
+	// per request and drowns the signal being measured.
+	cfg.QPS = 200
+	cfg.Burst = 400
 
 	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {

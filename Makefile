@@ -29,7 +29,7 @@ endef
 
 .PHONY: dev-build dev-up dev-exec dev-down verify-env clusters-up clusters-down \
         clusters-status registry-up images deploy vip-up vip-down vip-status \
-        e2e-create e2e-update e2e-destroy e2e clean
+        e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy e2e clean
 
 dev-build:
 	$(PODMAN) build --build-arg DEV_UID=$(DEV_UID) --build-arg DEV_GID=$(DEV_GID) \
@@ -97,13 +97,16 @@ e2e-update: dev-up
 e2e-scale: dev-up
 	@$(call in-dev) harness/e2e/scale.sh
 
+e2e-consumer: dev-up
+	@$(call in-dev) harness/e2e/consumer.sh
+
 e2e-replace: dev-up
 	@$(call in-dev) harness/e2e/replace.sh
 
 e2e-destroy: dev-up
 	@$(call in-dev) harness/e2e/destroy.sh
 
-e2e: e2e-create e2e-update e2e-scale e2e-replace e2e-destroy
+e2e: e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy
 	@echo "e2e: all suites green"
 
 clean: clusters-down dev-down

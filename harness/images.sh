@@ -16,7 +16,7 @@ push_image() { # push_image <local-tag> — tag for both registry names and push
 
 build_operand() {
   [ -d "$ROOT/operand" ] || fail "operand/ submodule not checked out (M1)"
-  for v in "$ETCD_IMAGE_V1" "$ETCD_IMAGE_V2"; do
+  for v in "$ETCD_IMAGE_V1" "$ETCD_IMAGE_V2" "$ETCD_IMAGE_V3"; do
     (cd "$ROOT/operand" && make build ETCD_VERSION="$v" && make push ETCD_VERSION="$v")
   done
 }
