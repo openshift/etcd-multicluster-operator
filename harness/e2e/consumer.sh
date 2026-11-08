@@ -210,8 +210,16 @@ act_dead_member() {
   podman exec "${dead}-control-plane" pkill -f "/usr/local/bin/etcd --name=$QUORUM_NAME-" \
     || fail "act C: member etcd process not found on $dead (pattern mismatch?)"
   sleep 5 # the dead window: the consumer must keep serving on the survivors
-  restarts_after="$(kubectl --context "$(kctx "$dead")" -n "$QUORUM_NAME" get pod "$QUORUM_NAME-$dead" \
-    -o jsonpath='{.status.containerStatuses[0].restartCount}')"
+  # The restart is asynchronous (kubelet restart + status sync), so poll
+  # for it rather than sampling once — the kill itself is already proven
+  # by pkill's exit status above.
+  restarts_after="$restarts_before"
+  for _ in $(seq 1 15); do
+    restarts_after="$(kubectl --context "$(kctx "$dead")" -n "$QUORUM_NAME" get pod "$QUORUM_NAME-$dead" \
+      -o jsonpath='{.status.containerStatuses[0].restartCount}' 2>/dev/null || echo 0)"
+    [ "${restarts_after:-0}" -gt "${restarts_before:-1}" ] && break
+    sleep 1
+  done
   assert "[C] member container restarted by the kill (restarts: ${restarts_before:-?} -> ${restarts_after:-?})" \
     test "${restarts_after:-0}" -gt "${restarts_before:-1}"
   ready_ok=1
