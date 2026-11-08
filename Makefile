@@ -36,7 +36,8 @@ endef
 
 .PHONY: dev-build dev-up dev-exec dev-down verify-env clusters-up clusters-down \
         clusters-status registry-up images deploy vip-up vip-down vip-status \
-        e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy e2e clean
+        e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy \
+        lint meta-test e2e clean
 
 dev-build:
 	$(PODMAN) build --build-arg DEV_UID=$(DEV_UID) --build-arg DEV_GID=$(DEV_GID) \
@@ -116,7 +117,10 @@ e2e-destroy: dev-up
 lint: dev-up
 	@$(call in-dev) harness/lint-pipelines.sh
 
-e2e: lint e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy
+meta-test: dev-up
+	@$(call in-dev) harness/meta-test.sh
+
+e2e: lint meta-test e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy
 	@echo "e2e: all suites green"
 
 clean: clusters-down dev-down
