@@ -20,7 +20,7 @@ fi
 
 log "creating $QUORUM_NAME with a single member on dp1"
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<EOF
-apiVersion: quorum.io/v1alpha1
+apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdQuorum
 metadata:
   name: $QUORUM_NAME

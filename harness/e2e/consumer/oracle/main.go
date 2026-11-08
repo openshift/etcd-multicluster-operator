@@ -233,7 +233,7 @@ func writeProbe(ctx context.Context, cs *kubernetes.Clientset, namespace, name s
 			Namespace: namespace,
 			// lets the suite delete the probes between churn acts
 			// (collection delete through the consumer's own API)
-			Labels: map[string]string{"quorum.io/oracle-probe": "true"},
+			Labels: map[string]string{"etcd-multicluster.managed.openshift.io/oracle-probe": "true"},
 		},
 		Data: map[string]string{"seq": strconv.Itoa(seq), "ts": time.Now().UTC().Format(time.RFC3339Nano)},
 	}

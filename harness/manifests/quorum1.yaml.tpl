@@ -5,7 +5,7 @@
 # harness/state/quorum1.yaml (gitignored), which e2e/create.sh applies.
 # The port is 22379, not 2379, because the kind node's own kubelet etcd
 # owns 2379 (ADR-0016); production profiles use 2379.
-apiVersion: quorum.io/v1alpha1
+apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdQuorum
 metadata:
   name: quorum1

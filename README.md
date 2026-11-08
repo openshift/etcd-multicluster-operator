@@ -1,4 +1,4 @@
-# etcd-quorum-operator
+# etcd-multicluster-operator
 
 Design repository for a multi-cluster etcd quorum operator: a Kubernetes
 operator that provisions and operates an etcd quorum spanning multiple

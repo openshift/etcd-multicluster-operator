@@ -1,4 +1,4 @@
-# etcd-quorum-operator — MVP harness entrypoints (ADR-0013).
+# etcd-multicluster-operator — MVP harness entrypoints (ADR-0013).
 #
 # The devcontainer (eqo-dev) is the canonical environment: targets that
 # touch clusters or run suites execute INSIDE it via podman exec. The host
@@ -14,7 +14,7 @@ SHELL := /bin/bash
 
 DEV_IMAGE := eqo-dev
 DEV_NAME  := eqo-dev
-DEV_WORK  := /workspaces/etcd-quorum-operator
+DEV_WORK  := /workspaces/etcd-multicluster-operator
 PODMAN    ?= podman
 DEV_NET   := eqo
 

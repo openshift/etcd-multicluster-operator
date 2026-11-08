@@ -1,5 +1,5 @@
 {
-  "name": "etcd-quorum-operator",
+  "name": "etcd-multicluster-operator",
   "build": {
     "dockerfile": "Containerfile",
     "args": {
@@ -8,7 +8,7 @@
     }
   },
   "remoteUser": "dev",
-  "workspaceFolder": "/workspaces/etcd-quorum-operator",
+  "workspaceFolder": "/workspaces/etcd-multicluster-operator",
   "containerEnv": {
     "CONTAINER_HOST": "unix:///podman/podman.sock",
     "KIND_EXPERIMENTAL_PROVIDER": "podman",
@@ -21,5 +21,5 @@
     "--network", "eqo",
     "-v", "${localEnv:XDG_RUNTIME_DIR}/podman/podman.sock:/podman/podman.sock"
   ],
-  "postCreateCommand": "mkdir -p ~/.kube && git config --global safe.directory /workspaces/etcd-quorum-operator"
+  "postCreateCommand": "mkdir -p ~/.kube && git config --global safe.directory /workspaces/etcd-multicluster-operator"
 }

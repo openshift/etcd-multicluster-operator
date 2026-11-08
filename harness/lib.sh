@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared library for the etcd-quorum-operator harness (ADR-0013).
+# Shared library for the etcd-multicluster-operator harness (ADR-0013).
 # Source this from every harness/*.sh and harness/e2e/*.sh script.
 
 # Safety net for callers that forget, not the enforcement mechanism:

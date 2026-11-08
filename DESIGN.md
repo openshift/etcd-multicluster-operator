@@ -1,7 +1,7 @@
 # Multi-Cluster etcd Quorum Service — High-Level Design
 
 **Status:** Draft v0.1 · **Date:** 2026-11-05 · **Owner:** S. Cuppett
-**Working name:** `quorum-operator` (system) / API group `quorum.io` (placeholder)
+**System:** `etcd-multicluster-operator` / API group `etcd-multicluster.managed.openshift.io` (ADR-0024)
 
 ---
 
@@ -96,7 +96,7 @@ Raft peer traffic never flows through the hub.
 
 **`EtcdQuorum`** (hub-scoped) — the service instance:
 ```yaml
-apiVersion: quorum.io/v1alpha1
+apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdQuorum
 spec:
   topology:
@@ -136,7 +136,7 @@ Placement Resolver decides what a failure domain means.**
 | Mode | When | Mechanism | Verification |
 |---|---|---|---|
 | **ZoneAware** | Cloud member clusters | `topologySpreadConstraints` on `topology.kubernetes.io/zone` + per-AZ machinepool/subnet pinning (ROSA subnets are AZ-scoped) | Operator reads actual node/pod zones; condition `PlacementVerified=False` if any two members share a zone |
-| **Labeled** | On-prem with labeling discipline | User labels nodes (e.g. `quorum.io/failure-domain: rack-3` / `site-b`); members pinned by node affinity to distinct values | Operator requires the labels to exist and be distinct across members; missing label blocks placement, not warns |
+| **Labeled** | On-prem with labeling discipline | User labels nodes (e.g. `etcd-multicluster.managed.openshift.io/failure-domain: rack-3` / `site-b`); members pinned by node affinity to distinct values | Operator requires the labels to exist and be distinct across members; missing label blocks placement, not warns |
 | **Degraded** | On-prem without any labels | No pinning; member lands on any suitable node | Quorum runs, but status surfaces a **prominent warning**: failure-domain isolation NOT provided — this is a support-boundary statement, not a log line |
 
 This keeps one operator, one CRD, one reconcile loop; only the placement
@@ -349,7 +349,7 @@ ADR-0012).
 ## 15. Work items
 
 Open questions, sequencing, and planned work are tracked as GitLab work
-items on this project (`scuppett/etcd-quorum-operator`), not in this
+items on this project (`scuppett/etcd-multicluster-operator`), not in this
 document. Known gaps that shaped the current implementation:
 
 | Gap | Work item |

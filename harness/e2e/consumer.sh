@@ -103,7 +103,7 @@ assert_oracle() {
 probes_clean() {
   curl -sf -o /dev/null --cacert "$ADMINS/ca.crt" --cert "$ADMINS/admin.crt" \
     --key "$ADMINS/admin.key" -X DELETE \
-    "https://$(vip_host):$CONSUMER_PORT/api/v1/namespaces/default/configmaps?labelSelector=quorum.io%2Foracle-probe"
+    "https://$(vip_host):$CONSUMER_PORT/api/v1/namespaces/default/configmaps?labelSelector=etcd-multicluster.managed.openshift.io%2Foracle-probe"
   log "probe ConfigMaps cleaned for the next act"
 }
 
@@ -274,7 +274,7 @@ act_vip_death() {
   deadline=$(( $(date +%s) + 60 ))
   while true; do
     count="$(curl -sf --cacert "$ADMINS/ca.crt" --cert "$ADMINS/admin.crt" --key "$ADMINS/admin.key" \
-      "https://$(vip_host):$CONSUMER_PORT/api/v1/namespaces/default/configmaps?labelSelector=quorum.io%2Foracle-probe" \
+      "https://$(vip_host):$CONSUMER_PORT/api/v1/namespaces/default/configmaps?labelSelector=etcd-multicluster.managed.openshift.io%2Foracle-probe" \
       | jq -r '.items | length' || echo 0)"
     if [ "${count:-0}" -ge 5 ]; then break; fi
     if [ "$(date +%s)" -ge "$deadline" ]; then

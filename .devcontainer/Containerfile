@@ -1,4 +1,4 @@
-# Devcontainer for the etcd-quorum-operator harness (ADR-0013).
+# Devcontainer for the etcd-multicluster-operator harness (ADR-0013).
 #
 # Runs as a rootless podman container that mounts the HOST user podman socket,
 # so kind clusters created from in here are siblings on the host (never
@@ -41,7 +41,7 @@ ARG DEV_UID=1000
 ARG DEV_GID=1000
 RUN groupadd -g ${DEV_GID} dev && useradd -m -u ${DEV_UID} -g dev dev
 USER dev
-WORKDIR /workspaces/etcd-quorum-operator
+WORKDIR /workspaces/etcd-multicluster-operator
 
 ENV PATH=/usr/local/go/bin:/home/dev/go/bin:${PATH} \
     CONTAINER_HOST=unix:///podman/podman.sock \
