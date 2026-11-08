@@ -15,9 +15,13 @@ QUORUM_NAME="quorum1"
 QUORUM_NAMESPACE="quorum-system"        # operators + kubeconfig secrets on mgmt
 ETCD_IMAGE_V1="v3.5.35"
 ETCD_IMAGE_V2="v3.6.16"
-ETCD_IMAGE_V3="v3.7.0" # #17 image-ladder rung: the consumer suite's
-                       # rolling update needs a rung above whatever
-                       # update.sh left (downgrades are denied, ADR-0018)
+# The image ladder stops at V2. An in-place roll onto 3.7.0 panics on
+# any member whose WAL crosses a version line (v1-era entries fail to
+# unmarshal under 3.7.0), and downgrades are denied at admission
+# (ADR-0018) — a quorum at V2 has no rung left. Updates become
+# replace-based, so no member ever carries WAL across a version line:
+# #27. Until that lands, the consumer suite skips its rolling-update
+# act when the quorum is already at V2.
 CERT_MANAGER_VERSION="v1.21.3"
 
 # VIP (ADR-0022): the single stable L4 endpoint fronting the quorum —

@@ -116,9 +116,21 @@ act_rolling_update() {
   current="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" \
     -o jsonpath='{.status.appliedImage}')"
   case "$current" in
-    *"$ETCD_IMAGE_V1") target="${REGISTRY_PULL_HOST}/etcd-member:${ETCD_IMAGE_V2}" ;;
-    *"$ETCD_IMAGE_V2") target="${REGISTRY_PULL_HOST}/etcd-member:${ETCD_IMAGE_V3}" ;;
-    *) fail "act A: no higher rung on the image ladder above $current" ;;
+    *"$ETCD_IMAGE_V1")
+      target="${REGISTRY_PULL_HOST}/etcd-member:${ETCD_IMAGE_V2}"
+      ;;
+    *"$ETCD_IMAGE_V2")
+      # The ladder stops at V2 (harness/lib.sh, #27): 3.7.0 panics on
+      # members whose WAL crosses a version line, and downgrades are
+      # denied at admission (ADR-0018) — no higher rung exists. Skip,
+      # not fail: mid-chain, update.sh already proved the in-place
+      # roll on the V1 -> V2 rung.
+      log "act A: quorum already at ${ETCD_IMAGE_V2} — rolling update skipped (ladder stops at V2, #27)"
+      findings ""
+      findings "## act A — rolling update: skipped (quorum already at ${ETCD_IMAGE_V2}; ladder stops at V2, #27)"
+      return 0
+      ;;
+    *) fail "act A: quorum image $current is not on the V1 -> V2 ladder" ;;
   esac
   before_ids="$(voters_json | jq -r '.members[].id' | sort | tr '\n' ',')"
   oracle_start A-rolling-update
