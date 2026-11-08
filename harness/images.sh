@@ -4,7 +4,7 @@
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
-usage() { echo "usage: $0 all|operand|operators" >&2; exit 2; }
+usage() { echo "usage: $0 all|operand|operators|vip" >&2; exit 2; }
 [ $# -eq 1 ] || usage
 
 push_image() { # push_image <local-tag> — tag for both registry names and push
@@ -38,9 +38,21 @@ build_operators() {
   done
 }
 
+build_vip() {
+  # The kind-harness VIP image (ADR-0022): HAProxy L4 passthrough on a
+  # digest-pinned UBI9 base — built in-harness because Red Hat publishes
+  # no standalone UBI HAProxy container (harness/vip/README.md).
+  local image="etcd-quorum-vip"
+  podman build -t "${REGISTRY_PULL_HOST}/${image}:dev" "$ROOT/harness/vip"
+  podman tag "${REGISTRY_PULL_HOST}/${image}:dev" "${REGISTRY_PUSH_HOST}/${image}:dev"
+  podman push --tls-verify=false "${REGISTRY_PUSH_HOST}/${image}:dev" >/dev/null
+  log "pushed ${REGISTRY_PULL_HOST}/${image}:dev"
+}
+
 case "$1" in
-  all)      build_operand; build_operators ;;
+  all)      build_operand; build_operators; build_vip ;;
   operand)  build_operand ;;
   operators) build_operators ;;
+  vip)      build_vip ;;
   *) usage ;;
 esac
