@@ -22,8 +22,8 @@ assertions.
 - [`harness/`](harness/) + `Makefile` — the dev/test harness
   (ADR-0013): 5 kind clusters on rootless podman, driven from a
   devcontainer.
-- Submodules: [`control/`](control) (management-cluster operator,
-  `EtcdQuorum`), [`operator/`](operator) (data-plane operator,
+- Submodules: [`control-operator/`](control-operator) (management-cluster operator,
+  `EtcdQuorum`), [`member-operator/`](member-operator) (data-plane operator,
   `QuorumMember`). Clone with `--recursive`. Members run the
   digest-pinned OKD origin-etcd image directly (#16) — there is no
   operand submodule; the tag→digest/version pin map lives in

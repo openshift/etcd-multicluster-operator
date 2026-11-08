@@ -97,7 +97,7 @@ operators() {
 
 vip() {
   # Render the quorum CR from the template — spec.endpoint must carry the
-  # live mgmt node IP, which the checked-in control/ sample cannot, and
+  # live mgmt node IP, which the checked-in control-operator/ sample cannot, and
   # the operand image/version come from the ladder pin map in lib.sh
   # (#16) — then bring up the VIP and its retarget watch loop (ADR-0022).
   sed -e "s/__VIP_HOST__/$(node_ip mgmt)/" -e "s/__VIP_PORT__/$VIP_PORT/" \

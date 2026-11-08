@@ -2,7 +2,7 @@
 # default kustomization with the harness registry image. Applied to each
 # data-plane cluster by harness/deploy.sh.
 resources:
-  - ../../../operator/config/default
+  - ../../../member-operator/config/default
 
 images:
   - name: controller

@@ -22,13 +22,13 @@ BANNED='gcr\.io|docker\.io|etcd-development'
 # hit is one of the documented, owned exceptions.
 exception_for() {
   case "$1" in
-    control/Dockerfile|operator/Dockerfile)
+    control-operator/Dockerfile|member-operator/Dockerfile)
       # Operator runtime base gcr.io/distroless/static and the builder
       # base documentation (docker.io/library/golang): the FIPS
       # runtime/base swap is owned by #14, not #16.
       [[ "$2" == *gcr.io/distroless* || "$2" == *docker.io/library/golang* ]]
       ;;
-    control/Makefile|operator/Makefile)
+    control-operator/Makefile|member-operator/Makefile)
       # BASE_IMAGE override documentation (docker.io/library/golang):
       # the builder base is #14's scope alongside the runtime base.
       [[ "$2" == *docker.io/library/golang* ]]
@@ -54,7 +54,7 @@ done < <(find "$ROOT/harness" "$ROOT/Makefile" \
             \( -name '*.sh' -o -name '*.yaml' -o -name '*.tpl' \
                -o -name 'Makefile' -o -name 'Containerfile' \) \
             -type f ! -path '*/state/*' ! -name image-gate.sh \
-         && find "$ROOT/control" "$ROOT/operator" \
+         && find "$ROOT/control-operator" "$ROOT/member-operator" \
             \( -name '*.go' -o -name '*.yaml' -o -name 'Makefile' \
                -o -name 'Dockerfile' -o -name '*.yml' \) \
             -type f ! -path '*/vendor/*' ! -path '*/bin/*' \
