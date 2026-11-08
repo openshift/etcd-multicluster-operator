@@ -62,7 +62,7 @@ render_eksctl() {
     pools="nodePools: [general-purpose, system]"$'\n'"  nodeRoleARN: arn:aws:iam::$ACCOUNT_ID:role/$EKS_NODE_ROLE"
   fi
   cidr=""
-  for cidr_i in $EKS_ADMIN_CIDRS; do cidr+="    - $cidr_i"$'\n'; done
+  for cidr_i in $(public_access_cidrs | tr ',' ' '); do cidr+="    - $cidr_i"$'\n'; done
   cat <<EOF
 apiVersion: eksctl.io/v1alpha5
 kind: ClusterConfig
@@ -91,6 +91,37 @@ $cidr  subnets:
     private:
 $subnets
 EOF
+}
+
+# public_access_cidrs — EKS_ADMIN_CIDRS plus every fleet bastion's Elastic
+# IP. An EKS endpoint name resolves to its private addresses only inside
+# the cluster's own VPC; from another fleet VPC it resolves to the public
+# endpoint, reached through that VPC's NAT instance. Allowlisting the NAT
+# addresses lets mgmt reach every data-plane API (and the reverse) without
+# a Route 53 Resolver per VPC.
+public_access_cidrs() {
+  local c bs ip cidrs="$EKS_ADMIN_CIDRS"
+  for c in "${AWS_CLUSTERS[@]}"; do
+    bs="$(bastion_stack "$c")"
+    if [ "$(stack_status "$bs")" = NONE ]; then continue; fi
+    ip="$(stack_output "$bs" BastionPublicIp)"
+    if [ -n "$ip" ]; then cidrs+=" $ip/32"; fi
+  done
+  echo "$cidrs" | tr ' ' '\n' | sort -u | paste -sd, -
+}
+
+# sync_public_access <cluster> — reconcile the public endpoint allowlist
+sync_public_access() {
+  local c="$1" name want have
+  name="$(cluster_name "$c")"
+  want="$(public_access_cidrs)"
+  have="$(awsx eks describe-cluster --name "$name" \
+    --query 'cluster.resourcesVpcConfig.publicAccessCidrs' --output text | tr '\t' '\n' | sort -u | paste -sd, -)"
+  if [ "$want" = "$have" ]; then return 0; fi
+  log "$c: public endpoint allowlist $have -> $want"
+  awsx eks update-cluster-config --name "$name" \
+    --resources-vpc-config "endpointPublicAccess=true,endpointPrivateAccess=true,publicAccessCidrs=$want" >/dev/null
+  awsx eks wait cluster-active --name "$name"
 }
 
 cluster_sg() {
@@ -198,6 +229,7 @@ create_one() {
     awsx eks wait cluster-active --name "$(cluster_name "$c")"
   fi
   write_kubeconfig "$c"
+  sync_public_access "$c"
   open_cluster_sg "$c"
   if is_dp "$c"; then
     node_access_entry "$c"

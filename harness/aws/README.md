@@ -10,6 +10,7 @@ in **us-east-2**. These scripts run on the **host** with the
 | `tgw.sh` | the fleet Transit Gateway and each VPC's attachment + routes |
 | `clusters.sh` | one EKS Auto Mode cluster per fleet member |
 | `node-probe.sh` | storage/SELinux/fsync probe of a data-plane node |
+| `verify.sh` | fleet connectivity: mgmt→data-plane APIs, member↔member ports, NAT egress |
 
 ## Layout
 
@@ -64,6 +65,7 @@ subnet per AZ, preferring subnets with no internet-gateway route.
     harness/aws/clusters.sh kubeconfig       # rewrite all contexts
     harness/aws/clusters.sh destroy dp4      # member NodePool, then cluster
     harness/aws/node-probe.sh dp1            # data path, SELinux, fsync
+    harness/aws/verify.sh                    # 36 PASS/FAIL connectivity checks
 
 ## EKS
 
@@ -87,13 +89,43 @@ Mode roles (`AmazonEKSAutoClusterRole`, `AmazonEKSAutoNodeRole`).
 
 Each cluster security group admits `CLUSTER_SG_PORTS` (443 for the private
 API endpoint, 12379/12380 for etcd member client/peer traffic) from
-`FLEET_SUMMARY_CIDR`, so mgmt reaches every data-plane API and members
-reach each other over the TGW.
+`FLEET_SUMMARY_CIDR`, so members reach each other over the TGW.
+
+**Cross-cluster API access.** An EKS endpoint name resolves to its private
+addresses only inside that cluster's own VPC; from another fleet VPC it
+resolves to the public endpoint. So mgmt reaches the data-plane APIs over
+the public endpoint, egressing through its NAT instance, and `clusters.sh`
+adds every fleet bastion's Elastic IP to each cluster's public allowlist
+(`EKS_ADMIN_CIDRS` plus the bastions). The private endpoints stay
+reachable over the TGW by IP (tcp/443 is open from the fleet range); using
+them by name from another VPC needs Route 53 Resolver forwarding, which
+the fleet does not set up.
 
 Kubeconfig contexts `eqo-mgmt`, `eqo-dp1`… are written to
 `harness/state/aws/kubeconfig`, separate from the kind harness:
 
     kubectl --kubeconfig harness/state/aws/kubeconfig --context eqo-dp1 get nodes
+
+### Data-plane node storage (measured, `node-probe.sh dp1`)
+
+Auto Mode nodes are Bottlerocket: the root filesystem is read-only
+(erofs) and SELinux is enforcing. On i4i.large the instance-store NVMe
+(437 GiB) is mounted at `/mnt/.ephemeral` and bind-mounted for
+`/var/lib/kubelet`, `/var/lib/containerd` and `/var/log/pods`; the rest of
+`/var` is a 20 GiB EBS volume.
+
+| Data path | Device | 2300-byte `dd oflag=dsync`, avg per write |
+|---|---|---|
+| `/var/lib/etcd-quorum` (today's member default) | EBS `/var` | 1792 µs |
+| `/var/lib/kubelet/etcd-quorum` | instance-store NVMe | 172 µs |
+| `/mnt/.ephemeral/etcd-quorum` | instance-store NVMe | 174 µs |
+
+A hostPath under any of these is created and written by a root pod with
+no SELinux options, with `type: spc_t`, and privileged — no extra security
+context is needed for the member to write its data. The member data
+directory must sit on the NVMe mount (e.g. `/var/lib/kubelet/etcd-quorum`)
+on this profile; the default `/var/lib/etcd-quorum` lands on EBS at 10×
+the fsync latency.
 
 Auto Mode replaces a node at `expireAfter` (capped at 21 days) and on
 drift; members are hostNetwork with the node IP as peer identity, so a
