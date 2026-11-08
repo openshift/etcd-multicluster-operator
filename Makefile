@@ -37,7 +37,7 @@ endef
 .PHONY: dev-build dev-up dev-exec dev-down verify-env clusters-up clusters-down \
         clusters-status registry-up images deploy vip-up vip-down vip-status \
         e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy \
-        lint meta-test e2e clean
+        lint meta-test image-gate e2e clean
 
 dev-build:
 	$(PODMAN) build --build-arg DEV_UID=$(DEV_UID) --build-arg DEV_GID=$(DEV_GID) \
@@ -120,7 +120,13 @@ lint: dev-up
 meta-test: dev-up
 	@$(call in-dev) harness/meta-test.sh
 
-e2e: lint meta-test e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy
+# Image gate (#16): fails on any non-Red-Hat registry or upstream etcd
+# image reference in the harness, manifests or code. Runs before the
+# suites.
+image-gate: dev-up
+	@$(call in-dev) harness/image-gate.sh
+
+e2e: lint meta-test image-gate e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy
 	@echo "e2e: all suites green"
 
 clean: clusters-down dev-down
