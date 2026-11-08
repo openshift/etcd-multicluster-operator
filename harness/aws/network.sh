@@ -10,8 +10,8 @@
 # Each member gets two stacks: <fleet>-<cluster>-vpc (vpc.yaml, NAT
 # gateways off) and <fleet>-<cluster>-bastion (bastion.yaml in NAT-instance
 # mode, adding 0.0.0.0/0 -> instance to the VPC's private route tables).
-# This mirrors the existing us-east-2 rosa-vpc + bastion pair. create is
-# idempotent (cloudformation deploy with no-op changesets allowed).
+# create is idempotent (cloudformation deploy with no-op changesets
+# allowed).
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"
 
