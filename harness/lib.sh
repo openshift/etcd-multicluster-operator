@@ -2,8 +2,8 @@
 # Shared library for the etcd-quorum-operator harness (ADR-0013).
 # Source this from every harness/*.sh and harness/e2e/*.sh script.
 
-CLUSTERS=(mgmt dp1 dp2 dp3)
-DATA_PLANES=(dp1 dp2 dp3)
+CLUSTERS=(mgmt dp1 dp2 dp3 dp4)
+DATA_PLANES=(dp1 dp2 dp3 dp4)
 KIND_NETWORK="kind"
 KIND_NODE_SUFFIX="-control-plane"
 

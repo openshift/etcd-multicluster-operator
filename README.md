@@ -46,9 +46,56 @@ the data planes (`create`); a controlled 3.5.35 → 3.6.16 rolling update
 under a continuous writer loses no writes and never mutates membership
 (`update`); a single-member quorum grows to three via learner joins and
 shrinks back to the survivor with data durable and writes flowing
-throughout (`scale`, ADR-0019); deleting the `EtcdQuorum` removes
-everything it created (`destroy`). `make dev-exec` opens a shell in the
-devcontainer; suite artifacts land in `e2e-artifacts/` on failure.
+throughout (`scale`, ADR-0019); a healthy member is retired onto the
+fourth data plane and a dead plane's member is replaced while the
+quorum keeps serving, with the join-first ordering proven from events
+(`replace`, ADR-0021); deleting the `EtcdQuorum` removes everything it
+created (`destroy`). `make dev-exec` opens a shell in the devcontainer;
+suite artifacts land in `e2e-artifacts/` on failure.
+
+## Operational notes (the harness's known sharp edges)
+
+- **Node restarts reassign IPs.** A kind node container that is stopped
+  and started again (the replace suite's outage act does this on
+  purpose) comes back with a *new* IP on the podman bridge, while the
+  harness kubeconfig and the `<dp>-kubeconfig` Secrets on mgmt still
+  point at the old address — the control operator's finalizer and
+  janitor then fail with "no route to host" until the wiring is
+  refreshed. Refresh with `harness/clusters.sh create` (rewrites
+  kubeconfigs; idempotent) followed by `harness/deploy.sh rbac`
+  (refreshes the Secrets on mgmt). The replace suite does this itself
+  after reviving a node — that refresh models the external operator or
+  human who would update a rebuilt plane's kubeconfig, and is part of
+  the tested behavior, not a workaround.
+- **Control operator error backoff.** After a stretch of failed
+  reconciles, controller-runtime retries with exponential backoff (up
+  to ~16 minutes), which looks like a hang. Once the underlying
+  problem is fixed, `kubectl -n quorum-control-operator-system rollout
+  restart deployment/quorum-control-operator-controller-manager` clears
+  it for an immediate retry — but needing to do this is a finding
+  about *why* the reconciles were failing, not a step to automate.
+- **Interrupted chains leave state.** If a suite is killed mid-flight,
+  the next run's clean-slate handles it (CR deletion, namespace waits,
+  member data wipe), but a stopped node must be restarted first
+  (`podman start <dp>-control-plane`) — the replace suite's revival
+  step expects to do the stopping and starting itself.
+
+### Watchdog (opt-in, and interventions are failures)
+
+`harness/watchdog.sh` exists solely to keep **unattended** runs from
+hanging: it detects stuck wiring (a running-but-unreachable plane, the
+control operator dialing stale kubeconfig Secrets) and remediates so
+the run continues. It is **not** started by anything — start it
+explicitly (`podman exec eqo-dev harness/watchdog.sh 60 &`) for long
+automated sessions only.
+
+Every intervention is appended to `harness/state/watchdog.log` and is a
+**genuine issue to fix in the project codebase**, never acceptable
+steady state. After a watchdog-assisted run, `harness/watchdog.sh
+--report` prints the log and **exits nonzero if any interventions
+occurred** — a suite that leaned on the watchdog fails loudly rather
+than passing silently. `--clear` empties the log after triage. A
+watchdog-clean run is the only kind that counts as green.
 
 ## Prior art (verified 2026-11-05)
 

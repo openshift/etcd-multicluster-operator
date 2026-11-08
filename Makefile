@@ -88,10 +88,13 @@ e2e-update: dev-up
 e2e-scale: dev-up
 	@$(call in-dev) harness/e2e/scale.sh
 
+e2e-replace: dev-up
+	@$(call in-dev) harness/e2e/replace.sh
+
 e2e-destroy: dev-up
 	@$(call in-dev) harness/e2e/destroy.sh
 
-e2e: e2e-create e2e-update e2e-scale e2e-destroy
+e2e: e2e-create e2e-update e2e-scale e2e-replace e2e-destroy
 	@echo "e2e: all suites green"
 
 clean: dev-down clusters-down

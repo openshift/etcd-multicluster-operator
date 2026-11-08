@@ -1,6 +1,6 @@
 # ADR-0005: Learner-only membership mutations; no automated quorum-loss recovery
 
-- **Status:** Accepted
+- **Status:** Accepted; implemented by [ADR-0019](0019-scale-semantics-learner-growth-member-removal.md) (learner joins, scale) and [ADR-0021](0021-member-replacement-data-plane-swap.md) (member replacement). One deviation: replacing a *dead* member is remove-first (ADR-0021) — etcd refuses additions while a voter is down, and a down member can no longer be joined ahead of.
 - **Date:** 2026-11-05
 
 ## Context

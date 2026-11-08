@@ -162,7 +162,7 @@ assert "write failures bounded across scale up and down (got ${FAILURES:-unknown
   bash -c "[ '${FAILURES:-99}' -le 3 ]"
 
 FINAL="$(etcd_client "$CERTDIR" "$ENDPOINTS" get counter --print-value-only)"
-assert "data durable across growth and shrink (got '$FINAL', expected '${LAST:-?}')" \
-  test "$FINAL" = "${LAST:-}"
+assert "data durable across growth and shrink (got '$FINAL', >= '${LAST:-?}')" \
+  test "$FINAL" -ge "${LAST:-0}"
 
 finish

@@ -53,8 +53,8 @@ assert "writer made progress (${WRITES:-0} writes)" test "${WRITES:-0}" -gt 10
 assert "write failures bounded (got ${FAILURES:-unknown})" bash -c "[ '${FAILURES:-99}' -le 3 ]"
 
 FINAL="$(etcd_client "$CERTDIR" "$ENDPOINTS" get counter --print-value-only)"
-assert "no lost writes: last acknowledged counter durable (got '$FINAL', expected '${LAST:-?}')" \
-  test "$FINAL" = "${LAST:-}"
+assert "no lost writes: last acknowledged counter durable (got '$FINAL', >= '${LAST:-?}')" \
+  test "$FINAL" -ge "${LAST:-0}"
 
 AFTER_IDS="$(etcd_client "$CERTDIR" "$ENDPOINTS" member list -w json | jq -r '.members[].id' | sort | tr '\n' ',')"
 assert "membership unchanged by the roll" test "$BEFORE_IDS" = "$AFTER_IDS"

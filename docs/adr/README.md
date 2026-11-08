@@ -25,5 +25,6 @@ superseding a decision happens through a new ADR that references it.
 | [0018](0018-reject-etcd-version-downgrades-at-admission.md) | Reject etcd version downgrades at admission | Accepted |
 | [0019](0019-scale-semantics-learner-growth-member-removal.md) | Scale semantics — 1↔3 via learner joins and member removal | Accepted |
 | [0020](0020-adopt-openshift-api-conventions.md) | Adopt OpenShift API conventions; kube-api-linter enforcement | Accepted |
+| [0021](0021-member-replacement-data-plane-swap.md) | Member replacement — one-for-one data plane swap | Accepted |
 
 Use [`0000-template.md`](0000-template.md) for new records.
