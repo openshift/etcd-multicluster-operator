@@ -39,6 +39,10 @@ management-cluster area.
 - An upstream contribution adding endpoint-list support to unmanaged
   etcd remains the path to the per-member endpoint pattern (ADR-0008's
   target state).
+- The consumer validation of this design — including the deliberate
+  kind-harness deviation from the durability rule above and the
+  measured cost of the VIP as a single point of unavailability — is
+  recorded in [ADR-0022](0022-endpoint-tier-and-consumer-validation.md).
 
 ## Consequences
 

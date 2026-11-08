@@ -27,6 +27,9 @@ metadata:
 spec:
   members: 1
   image: kind-registry:5000/etcd-member:${ETCD_IMAGE_V1}
+  endpoint:
+    host: $(vip_host)
+    port: $VIP_PORT
   dataPlanes:
     - name: dp1
       kubeconfigSecret:
