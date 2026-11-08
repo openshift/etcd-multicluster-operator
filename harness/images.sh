@@ -4,7 +4,7 @@
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
-usage() { echo "usage: $0 all|operand|operators|vip" >&2; exit 2; }
+usage() { echo "usage: $0 all|operand|operators|vip|oracle" >&2; exit 2; }
 [ $# -eq 1 ] || usage
 
 push_image() { # push_image <local-tag> — tag for both registry names and push
@@ -49,10 +49,26 @@ build_vip() {
   log "pushed ${REGISTRY_PULL_HOST}/${image}:dev"
 }
 
+build_oracle() {
+  # The #17 consumer oracle (ADR-0022): writes, watch continuity and
+  # readiness against the consumer apiserver. Built with the
+  # devcontainer's pinned Go toolchain and packaged onto the
+  # digest-pinned UBI9 base — no build stage, so the image carries no
+  # toolchain.
+  local dir="$ROOT/harness/e2e/consumer/oracle"
+  local image="etcd-quorum-oracle"
+  (cd "$dir" && CGO_ENABLED=0 go build -o oracle .)
+  podman build -t "${REGISTRY_PULL_HOST}/${image}:dev" "$dir"
+  podman tag "${REGISTRY_PULL_HOST}/${image}:dev" "${REGISTRY_PUSH_HOST}/${image}:dev"
+  podman push --tls-verify=false "${REGISTRY_PUSH_HOST}/${image}:dev" >/dev/null
+  log "pushed ${REGISTRY_PULL_HOST}/${image}:dev"
+}
+
 case "$1" in
-  all)      build_operand; build_operators; build_vip ;;
+  all)      build_operand; build_operators; build_vip; build_oracle ;;
   operand)  build_operand ;;
   operators) build_operators ;;
   vip)      build_vip ;;
+  oracle)   build_oracle ;;
   *) usage ;;
 esac
