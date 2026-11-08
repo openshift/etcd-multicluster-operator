@@ -17,8 +17,17 @@ ETCD_IMAGE_V1="v3.5.35"
 ETCD_IMAGE_V2="v3.6.16"
 CERT_MANAGER_VERSION="v1.21.3"
 
+# VIP (ADR-0022): the single stable L4 endpoint fronting the quorum —
+# the kind stand-in for an internal NLB with ip targets. 22379, not
+# 2379, because the kind node's own kubelet etcd owns 2379/2380
+# (ADR-0016); production profiles use 2379.
+VIP_PORT=22379
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-$ROOT/e2e-artifacts}"
+VIP_STATE="$ROOT/harness/state/vip-configmap.yaml" # last applied VIP config
+VIP_WATCH_PIDFILE="$ROOT/harness/state/vip-watch.pid"
+VIP_WATCH_LOG="$ROOT/harness/state/vip-watch.log"
 
 # Kubeconfig state lives in the workspace so it survives devcontainer
 # recreation; the Makefile exports the same path.
@@ -36,6 +45,28 @@ node_ip() {
 
 # kctx <cluster> — kubectl context name for a kind cluster
 kctx() { echo "kind-$1"; }
+
+# vip_host — the VIP's address: the mgmt node IP, where the hostNetwork
+# VIP pod binds
+vip_host() { node_ip mgmt; }
+
+# vip_url — the single stable client URL consumers point at
+# (status.endpoint)
+vip_url() { echo "https://$(vip_host):$VIP_PORT"; }
+
+# vip_watch_stop — stop the VIP retarget watch loop if it is running
+# (pidfile plus /proc cmdline guard against stale or reused pids)
+vip_watch_stop() {
+  [ -f "$VIP_WATCH_PIDFILE" ] || return 0
+  local pid
+  pid="$(cat "$VIP_WATCH_PIDFILE" 2>/dev/null || true)"
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null \
+     && grep -q "vip.sh" "/proc/$pid/cmdline" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    log "VIP watch loop stopped (pid $pid)"
+  fi
+  rm -f "$VIP_WATCH_PIDFILE"
+}
 
 # wait_for <description> <timeout-seconds> <command...>
 # Re-runs the command until it exits 0; fails the script on timeout.

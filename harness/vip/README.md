@@ -7,6 +7,52 @@ individual members. On kind it is a `hostNetwork` HAProxy deployment on
 the mgmt node, in TCP mode with TCP health checks; client mTLS passes
 straight through (ADR-0003) — the VIP never terminates TLS.
 
+## Shape
+
+- A pod, not a podman container on the kind network: a podman container
+  would get a dynamic IP and `podman -p` publishes on the host, not on a
+  kind node — there would be no stable address for `spec.endpoint.host`
+  or a certificate SAN. The `hostNetwork` deployment on the mgmt node
+  binds the node's IP, which is stable and reachable from every cluster.
+  This deliberately deviates from ADR-0010's durability rule (never
+  exclusively in a management cluster) because the mgmt node is the only
+  shared node on a single-host harness; the EKS phase moves the VIP into
+  a shared-services VPC, and the kind suite compensates by drilling VIP
+  death and recovery.
+- The port is 22379, not 2379: the kind node's own kubelet etcd owns
+  2379/2380 on every node (ADR-0016) and the VIP is `hostNetwork`, so it
+  must bind a different port. The member client port stays 12379
+  (ADR-0016). Production profiles use 2379 — `VIP_PORT` in
+  `harness/lib.sh` is the single knob.
+- L4 TCP passthrough with `option tcp-check` health checks. A plain TCP
+  connect is the same check an NLB performs; a member that answers TCP
+  but cannot serve is a known blackhole risk, absorbed by client
+  reconnect and measured by the consumer suite rather than papered over.
+- The config lives in a ConfigMap mounted at `/etc/haproxy`; the
+  container watches its checksum and reloads with `haproxy -sf` (the new
+  master inherits the listening sockets while the old drains), so a
+  retarget never drops the listener. ConfigMap→file propagation is
+  kubelet-bound (up to ~1 minute on kind); the harness-side watch loop
+  (`vip.sh watch`) applies a new ConfigMap within 3s of
+  `status.endpoints` changing.
+
+## Files
+
+- `Containerfile` — the image (see below).
+- `haproxy.cfg.tpl` — the HAProxy config: `__VIP_PORT__` and
+  `__BACKENDS__` placeholders; the single source of the config.
+- `configmap.yaml.tpl` — ConfigMap wrapper; `vip.sh` injects the
+  rendered config as `__HAPROXY_CFG__`.
+- `deployment.yaml` — the hostNetwork deployment pinned to the mgmt
+  node, running the reload loop.
+- `vip.sh` — the controller: `up | down | status | apply | watch`.
+  `apply` renders the ConfigMap from live `status.endpoints` (the way a
+  target-group controller retargets an NLB) and skips no-op applies;
+  `watch` runs `apply` every 3s, pidfile-guarded against double starts.
+  Run inside the devcontainer (`make vip-up` / `vip-down` /
+  `vip-status`); `harness/deploy.sh` brings it up and starts the watch
+  loop, `harness/clusters.sh destroy` stops it.
+
 ## Image
 
 Built in-harness (`make images`, `harness/images.sh`) and pushed to the
