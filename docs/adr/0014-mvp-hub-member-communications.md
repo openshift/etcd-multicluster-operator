@@ -26,7 +26,8 @@ on the management cluster referenced by
 projected `QuorumMember` CRs and reads their status through these clients,
 and copies issued certificate Secrets to the data planes the same way.
 ADR-0001's outbound agent gateway remains the accepted target-state design;
-this ADR supersedes it for the MVP only.
+this ADR supersedes it for the MVP only. Replacing this transport is tracked
+as work item #18.
 
 ## Consequences
 
@@ -37,5 +38,5 @@ this ADR supersedes it for the MVP only.
 − Data planes accept inbound API connections — acceptable on the dev
   network, unacceptable for the NAT'd on-prem profile ADR-0001 was written
   for.
-− Long-lived service-account tokens with cluster-scoped RBAC; token lifetime
-  and permission scoping are production follow-ups recorded here.
+− Long-lived service-account tokens with cluster-scoped RBAC. Token lifetime
+  and permission scoping are not adequate for production (work item #18).

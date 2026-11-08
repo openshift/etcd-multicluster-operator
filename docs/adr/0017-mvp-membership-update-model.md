@@ -21,9 +21,10 @@ projects it identically to all `QuorumMember`s; all members start with
 control operator patches one member's image at a time — leader last — and
 gates each step on quorum health (all endpoints healthy with the client
 certificate, member list unchanged, restarted member reporting the target
-version) before proceeding. Membership is never mutated by updates. Learner
-joins and member replacement (ADR-0005) are deferred to the next milestone,
-built on the same reconcile skeleton.
+version) before proceeding. Membership is never mutated by updates. At the
+time of this decision, learner joins and member replacement (ADR-0005) were
+not implemented; both have since landed on the same reconcile skeleton
+(ADR-0019, ADR-0021).
 
 ## Consequences
 

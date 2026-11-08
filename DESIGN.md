@@ -317,10 +317,10 @@ feature gate adds multiple endpoint+TLS *shards* (per-resource routing
 via `--etcd-servers-overrides`, 1–10, immutable), but each shard is still
 one endpoint — and shards only route kube-apiserver built-in types, not
 CRDs or aggregated APIs. **v1 therefore fronts each quorum with ONE
-stable VIP** (NLB, TCP 2379, targets = all members); an upstream
-contribution for endpoint lists remains the path to the per-member
-pattern. gRPC watch streams through NLBs (idle-timeout vs client
-keepalives) is a spike item.
+stable VIP** (NLB, TCP 2379, targets = all members). Per-member endpoint
+lists are not available in the consumer API; that limitation and the
+watch-stream behaviour through the VIP are tracked as work items #25 and
+#17.
 
 **Endpoint placement — durability rule:** the endpoint tier must be at
 least as durable as the data tier it serves. NLBs for a quorum live in
@@ -346,27 +346,35 @@ against the same quorum simultaneously — enforced by revoking the old
 hosted CP's client certificate before the new one is issued (see
 ADR-0012).
 
-## 15. Open questions
+## 15. Work items
 
-1. ~~HyperShift unmanaged-etcd endpoint cardinality~~ — RESOLVED: single
-   endpoint (API-verified); v1 = one quorum VIP; upstream contribution
-   for lists is the follow-up (§14).
-2. Member agent under multi-hub: one agent per member cluster multiplexing
-   hub connections, or one agent per controlling hub (§13)?
-3. On-prem quorum CA root of trust: operator-generated, or anchored to the
-   customer's PKI?
-4. Consumer observability: do hosted-CP owners get quorum health/latency
-   views (per-tenant telemetry surface), or is that operator-internal?
+Open questions, sequencing, and planned work are tracked as GitLab work
+items on this project (`scuppett/etcd-quorum-operator`), not in this
+document. Known gaps that shaped the current implementation:
 
-## 16. Build sequence
+| Gap | Work item |
+|---|---|
+| kube-apiserver consumption of a quorum through one stable endpoint | #17 |
+| Per-consumer client certificates (fencing for hosted-CP moves) | #3 |
+| Member agent gateway replacing direct data-plane API access | #18 |
+| PKI lifecycle: renewed-cert rollout, CA rotation, root of trust | #19 |
+| Multi-tenancy coexistence on a shared data-plane fleet | #5 |
+| Backup/restore (OADP/Velero versus etcd snapshots) | #6 |
+| Persistent volumes instead of hostPath | #13 |
+| Real-infrastructure validation (EKS, OpenShift) | #2, #7, #9 |
+| Placement heuristics; five-member quorums; automatic replacement | #8, #23, #24 |
 
-1. **Spike (decision gate):** hand-deployed 3-member quorum over the target
-   networks (both profiles); RTT mesh, `etcdctl bench`, overlay penalty if
-   applicable; kill criteria = p99 write latency vs. SLO.
-2. **EPD + CRD schemas** (§5), placement resolver design detail (§6).
-3. **MVP loop:** hub operator + agent + ZoneAware cloud profile, e2e on 3
-   kind clusters (k8ssandra-style harness), then 3 ROSA clusters.
-4. **On-prem profile:** Labeled + Degraded placement, WireGuard overlay
-   controller, node-IP endpoints.
-5. **Day-2 hardening:** rotation, restore drills, quorum-loss runbook,
-   telemetry/alerting.
+## 16. Implementation history
+
+| Milestone | Delivered | ADRs |
+|---|---|---|
+| M1–M6 | mTLS quorum across three kind data planes; rolling update with zero lost writes; clean destroy | 0013–0017 |
+| M7 | Validating webhook rejecting etcd version downgrades | 0018 |
+| M8 | 1↔3 scaling through learner joins and member removal | 0019 |
+| M9 | Flip-back safety, stale-data auto-clean, generation guard | 0019 |
+| M10 | OpenShift API conventions; `make api-lint` at zero findings | 0020 |
+| M11 | One-swap member replacement; dead-retiree ordering; retired-plane janitor | 0021 |
+
+Everything else this document describes — real-cloud qualification,
+consumer validation with a kube-apiserver, multi-tenancy, placement,
+backup, observability — is not implemented.

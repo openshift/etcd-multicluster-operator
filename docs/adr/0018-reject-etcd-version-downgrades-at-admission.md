@@ -62,5 +62,5 @@ Three layers, per the project's kubebuilder testing convention:
   with unparseable images are incomparable on first update.
 − `QuorumMember` on the data planes stays unguarded by webhooks — the
   data planes do not run cert-manager for the webhook cert machinery,
-  and control owns those CRs; a future agent-based transport (ADR-0001)
-  revisits this.
+  and control owns those CRs. Whether the agent-based transport (ADR-0001)
+  changes this is tracked as work item #18.

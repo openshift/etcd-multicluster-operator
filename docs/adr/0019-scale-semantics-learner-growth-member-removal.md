@@ -66,8 +66,8 @@ resume a dead member ID and never start, since etcd ignores the
 --initial-* flags whenever a data dir exists. A started learner that is
 already catching up is never wiped. The cleaner requires `pods`
 create/delete on the data-plane service account and executes with
-hostPath access — production hardening (dedicated node class, scoped
-hostPath, or agent-side cleanup per ADR-0001) is a recorded follow-up.
+hostPath access. It is not hardened for production: dedicated node class,
+scoped hostPath, or agent-side cleanup (ADR-0001) (work items #4, #18).
 
 ### Testing (design attribute)
 
@@ -87,10 +87,10 @@ write failures throughout.
 + Mid-operation spec flip-backs converge to the latest applied spec
   through the same gated operations, with no orphaned projections and
   working rejoins.
-+ One membership engine covers growth and orphan cleanup, and the
-  learner flow is the seam ADR-0005's member replacement will reuse.
-− Same-size member replacement and five-member quorums remain future
-  work.
++ One membership engine covers growth and orphan cleanup; the learner flow
+  is the seam ADR-0005's member replacement reuses (ADR-0021).
+− Same-size member replacement is not admitted at this size grammar (added
+  by ADR-0021); five-member quorums are not supported (work item #23).
 − The data-plane service account can create root pods with hostPath
   access (the cleaner); production deployments must scope this before
   trusting the data planes' kubeconfig distribution.
