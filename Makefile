@@ -5,6 +5,13 @@
 # has tool parity for fast iteration, but `make e2e` from a clean state is
 # expected to run from the devcontainer path.
 
+# Recipes run under bash with -e and pipefail (#1): a command piped into
+# a filter (the M10 masking shape) fails the target instead of taking the
+# filter's exit status. .ONESHELL stays off — recipes are single-line and
+# it would change error attribution.
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+
 DEV_IMAGE := eqo-dev
 DEV_NAME  := eqo-dev
 DEV_WORK  := /workspaces/etcd-quorum-operator
@@ -29,7 +36,8 @@ endef
 
 .PHONY: dev-build dev-up dev-exec dev-down verify-env clusters-up clusters-down \
         clusters-status registry-up images deploy vip-up vip-down vip-status \
-        e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy e2e clean
+        e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy \
+        lint meta-test e2e clean
 
 dev-build:
 	$(PODMAN) build --build-arg DEV_UID=$(DEV_UID) --build-arg DEV_GID=$(DEV_GID) \
@@ -106,7 +114,13 @@ e2e-replace: dev-up
 e2e-destroy: dev-up
 	@$(call in-dev) harness/e2e/destroy.sh
 
-e2e: e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy
+lint: dev-up
+	@$(call in-dev) harness/lint-pipelines.sh
+
+meta-test: dev-up
+	@$(call in-dev) harness/meta-test.sh
+
+e2e: lint meta-test e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy
 	@echo "e2e: all suites green"
 
 clean: clusters-down dev-down

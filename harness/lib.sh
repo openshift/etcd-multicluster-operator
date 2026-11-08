@@ -2,6 +2,12 @@
 # Shared library for the etcd-quorum-operator harness (ADR-0013).
 # Source this from every harness/*.sh and harness/e2e/*.sh script.
 
+# Safety net for callers that forget, not the enforcement mechanism:
+# sourcing this turns pipefail (and friends) on for the caller's shell.
+# The guarantee that a failing suite cannot report green is the
+# meta-test plus the pipeline lint, not this line (#1).
+set -euo pipefail
+
 CLUSTERS=(mgmt dp1 dp2 dp3 dp4)
 DATA_PLANES=(dp1 dp2 dp3 dp4)
 KIND_NETWORK="kind"
