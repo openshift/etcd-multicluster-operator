@@ -21,13 +21,20 @@ current_endpoints() {
 }
 
 # render_backends <endpoints...> — HAProxy server lines from member
-# client URLs (https://host:port)
+# client URLs (https://host:port). The check keywords are the VIP's
+# failover contract (#17): a member failing two 1s checks is marked
+# down (~2s) and its established sessions are reset
+# (on-marked-down shutdown-sessions), forcing clients pinned to it to
+# reconnect and be redispatched to a healthy member. Without the
+# session reset HAProxy never notices a dead pinned connection
+# (timeout server 3600s) and a consumer rides the dead backend through
+# the whole member restart.
 render_backends() {
   local ep host port
   for ep in "$@"; do
     host="${ep#https://}"; host="${host%%:*}"
     port="${ep##*:}"
-    printf '  server member-%s %s:%s check inter 2s fall 2 rise 1\n' \
+    printf '  server member-%s %s:%s check inter 1s fall 2 rise 2 on-marked-down shutdown-sessions\n' \
       "$(echo "$host" | tr '.:' '--')" "$host" "$port"
   done
 }

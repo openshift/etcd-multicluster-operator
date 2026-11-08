@@ -28,6 +28,13 @@ straight through (ADR-0003) — the VIP never terminates TLS.
   connect is the same check an NLB performs; a member that answers TCP
   but cannot serve is a known blackhole risk, absorbed by client
   reconnect and measured by the consumer suite rather than papered over.
+- A member failing two 1s checks is marked down (~2s) and its
+  established sessions are reset (`on-marked-down shutdown-sessions`,
+  HAProxy 2.8), so a client pinned to it reconnects and is redispatched
+  to a healthy member. Without the reset, `timeout server 3600s` means
+  HAProxy never notices a dead pinned connection and a consumer rides
+  the dead backend through the whole member restart — measured as a
+  ~6.9s unready stretch in #17's rolling-update act before the fix.
 - The config lives in a ConfigMap mounted at `/etc/haproxy`; the
   container watches its checksum and reloads with `haproxy -sf` (the new
   master inherits the listening sockets while the old drains), so a
