@@ -258,8 +258,25 @@ act_dead_member() {
 
 # --- Act D: VIP death — the only endpoint removed, then restored ----------
 act_vip_death() {
-  local scale_back_ms recovery
+  local scale_back_ms recovery count deadline
   oracle_start D-vip-death
+  # Warm-up: writes only flow while the endpoint is up and the outage
+  # blocks the in-flight one, so starting the outage in the same
+  # instant as the oracle races the first write (one run measured a
+  # single write all act). Poll the probe objects until a measurable
+  # stream has landed — a fixed sleep would race the same way.
+  deadline=$(( $(date +%s) + 60 ))
+  while true; do
+    count="$(curl -sf --cacert "$ADMINS/ca.crt" --cert "$ADMINS/admin.crt" --key "$ADMINS/admin.key" \
+      "https://$(vip_host):$CONSUMER_PORT/api/v1/namespaces/default/configmaps?labelSelector=quorum.io%2Foracle-probe" \
+      | jq -r '.items | length' || echo 0)"
+    if [ "${count:-0}" -ge 5 ]; then break; fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      fail "act D: oracle warm-up stalled (${count:-0} probes after 60s)"
+    fi
+    sleep 1
+  done
+  log "act D: oracle warmed up ($count writes before the outage)"
   log "act D: scaling the VIP to zero (the only endpoint gone)"
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" scale "deployment/${QUORUM_NAME}-vip" \
     --replicas=0 >/dev/null
