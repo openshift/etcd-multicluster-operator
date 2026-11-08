@@ -23,8 +23,8 @@ assertions.
   (ADR-0013): 5 kind clusters on rootless podman, driven from a
   devcontainer.
 - Submodules: [`control-operator/`](control-operator) (management-cluster operator,
-  `EtcdQuorum`), [`member-operator/`](member-operator) (data-plane operator,
-  `QuorumMember`). Clone with `--recursive`. Members run the
+  `EtcdCluster`), [`member-operator/`](member-operator) (data-plane operator,
+  `Member`). Clone with `--recursive`. Members run the
   digest-pinned OKD origin-etcd image directly (#16) — there is no
   operand submodule; the tag→digest/version pin map lives in
   `harness/lib.sh`.
@@ -55,7 +55,7 @@ shrinks back to the survivor with data durable and writes flowing
 throughout (`scale`, ADR-0019); a healthy member is retired onto the
 fourth data plane and a dead plane's member is replaced while the
 quorum keeps serving, with the join-first ordering proven from events
-(`replace`, ADR-0021); deleting the `EtcdQuorum` removes everything it
+(`replace`, ADR-0021); deleting the `EtcdCluster` removes everything it
 created (`destroy`). `make dev-exec` opens a shell in the devcontainer;
 suite artifacts land in `e2e-artifacts/` on failure.
 

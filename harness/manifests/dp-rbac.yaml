@@ -14,7 +14,7 @@ metadata:
   name: quorum-control
 rules:
   - apiGroups: ["etcd-multicluster.managed.openshift.io"]
-    resources: ["quorummembers", "quorummembers/status", "quorummembers/finalizers"]
+    resources: ["members", "members/status", "members/finalizers"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: [""]
     resources: ["namespaces"]

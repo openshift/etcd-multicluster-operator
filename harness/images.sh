@@ -21,8 +21,8 @@ build_operators() {
   for repo in member-operator control-operator; do
     local image
     case "$repo" in
-      member-operator)  image="etcd-member-operator" ;;
-      control-operator) image="etcd-quorum-control" ;;
+      member-operator)  image="etcd-multicluster-member-operator" ;;
+      control-operator) image="etcd-multicluster-control-operator" ;;
     esac
     (cd "$ROOT/$repo" \
       && make docker-build CONTAINER_TOOL=podman IMG="$REGISTRY_PULL_HOST/$image:dev" \

@@ -102,8 +102,8 @@ vip() {
   # (#16) — then bring up the VIP and its retarget watch loop (ADR-0022).
   sed -e "s/__VIP_HOST__/$(node_ip mgmt)/" -e "s/__VIP_PORT__/$VIP_PORT/" \
       -e "s|__ETCD_IMAGE_V1__|$ETCD_IMAGE_V1|" -e "s/__ETCD_VERSION_V1__/$ETCD_VERSION_V1/" \
-    "$ROOT/harness/manifests/quorum1.yaml.tpl" > "$ROOT/harness/state/quorum1.yaml"
-  log "quorum1 rendered to harness/state/quorum1.yaml (endpoint $(vip_url))"
+    "$ROOT/harness/manifests/cluster1.yaml.tpl" > "$ROOT/harness/state/cluster1.yaml"
+  log "cluster1 rendered to harness/state/cluster1.yaml (endpoint $(vip_url))"
   "$ROOT/harness/vip/vip.sh" up
   if [ -f "$VIP_WATCH_PIDFILE" ] && kill -0 "$(cat "$VIP_WATCH_PIDFILE")" 2>/dev/null \
      && grep -q "vip.sh" "/proc/$(cat "$VIP_WATCH_PIDFILE")/cmdline" 2>/dev/null; then

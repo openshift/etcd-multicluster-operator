@@ -1,6 +1,7 @@
 # ADR-0024: Repository renames and API group move — etcd-multicluster
 
-- **Status:** Accepted
+- **Status:** Accepted; the kind names and submodule directories it
+  kept unchanged are superseded by ADR-0026
 - **Date:** 2026-11-08
 
 ## Context

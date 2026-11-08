@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# E2E suite: destroy — delete the EtcdQuorum and assert full cleanup
-# across the data planes (M6 gate). Requires a healthy quorum1 (run
+# E2E suite: destroy — delete the EtcdCluster and assert full cleanup
+# across the data planes (M6 gate). Requires a healthy cluster1 (run
 # create.sh first).
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
@@ -9,16 +9,16 @@ MGMT="$(kctx mgmt)"
 
 # Preconditions + evidence captured BEFORE deletion (the client secret
 # is garbage-collected with the quorum).
-wait_for "quorum1 present and healthy" 300 bash -c "
-  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+wait_for "cluster1 present and healthy" 300 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
 CERTDIR="$(client_cert_dir)"
 NODE1="$(node_ip dp1)"
 
-log "deleting EtcdQuorum $QUORUM_NAME"
-kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdquorum "$QUORUM_NAME" >/dev/null
-wait_for "EtcdQuorum removed (finalizer cleared)" 180 \
-  bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdquorum '$QUORUM_NAME'"
+log "deleting EtcdCluster $QUORUM_NAME"
+kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$QUORUM_NAME" >/dev/null
+wait_for "EtcdCluster removed (finalizer cleared)" 180 \
+  bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$QUORUM_NAME'"
 
 # Data-plane cleanup: namespaces (projected CRs, pods, copied Secrets).
 for dp in dp1 dp2 dp3; do
@@ -34,8 +34,8 @@ wait_for "certificates garbage-collected on mgmt" 120 \
 for dp in dp1 dp2 dp3; do
   assert "namespace $QUORUM_NAME gone on $dp" \
     bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
-  assert "no QuorumMembers left on $dp" \
-    bash -c "! kubectl --context $(kctx "$dp") get quorummembers -A 2>/dev/null | grep -q '$QUORUM_NAME'"
+  assert "no Members left on $dp" \
+    bash -c "! kubectl --context $(kctx "$dp") get members -A 2>/dev/null | grep -q '$QUORUM_NAME'"
 done
 
 assert "certificates gone (ownerRef GC)" \

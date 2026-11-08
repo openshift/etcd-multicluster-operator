@@ -10,21 +10,21 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: quorum1-vip
+  name: cluster1-vip
   namespace: quorum-system
   labels:
-    app: quorum1-vip
+    app: cluster1-vip
 spec:
   replicas: 1
   strategy:
     type: Recreate # hostNetwork: two pods would fight over the port
   selector:
     matchLabels:
-      app: quorum1-vip
+      app: cluster1-vip
   template:
     metadata:
       labels:
-        app: quorum1-vip
+        app: cluster1-vip
     spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
@@ -78,4 +78,4 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: quorum1-vip-haproxy
+            name: cluster1-vip-haproxy

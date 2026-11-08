@@ -6,7 +6,7 @@ resources:
 
 images:
   - name: controller
-    newName: kind-registry:5000/etcd-member-operator
+    newName: kind-registry:5000/etcd-multicluster-member-operator
     newTag: dev
 
 patches:

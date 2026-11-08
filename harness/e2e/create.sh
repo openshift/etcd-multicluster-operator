@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# E2E suite: create — apply an EtcdQuorum from scratch and assert a
+# E2E suite: create — apply an EtcdCluster from scratch and assert a
 # healthy 3-member mTLS quorum forms across the data planes (M4 gate).
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
@@ -7,34 +7,34 @@ source "$(dirname "$0")/lib.sh"
 MGMT="$(kctx mgmt)"
 # The rendered quorum CR (deploy.sh templates the mgmt node IP into
 # spec.endpoint; the checked-in sample cannot carry a dynamic address).
-RENDERED="$ROOT/harness/state/quorum1.yaml"
+RENDERED="$ROOT/harness/state/cluster1.yaml"
 [ -f "$RENDERED" ] || fail "quorum template not rendered — run 'make deploy' first"
 
 # Start from a clean slate (also exercises the destroy path).
-if kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" >/dev/null 2>&1; then
+if kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" >/dev/null 2>&1; then
   log "deleting existing $QUORUM_NAME for a fresh run"
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdquorum "$QUORUM_NAME" >/dev/null
-  wait_for "old EtcdQuorum removed" 180 \
-    bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdquorum '$QUORUM_NAME'"
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$QUORUM_NAME" >/dev/null
+  wait_for "old EtcdCluster removed" 180 \
+    bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$QUORUM_NAME'"
   wait_namespaces_gone
   clean_member_data "$QUORUM_NAME"
 fi
 
-log "applying EtcdQuorum $QUORUM_NAME"
+log "applying EtcdCluster $QUORUM_NAME"
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f "$RENDERED" >/dev/null
 
 wait_for "QuorumHealthy=True" 300 bash -c "
-  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
 
 # --- assertions -----------------------------------------------------------
 CERTDIR="$(client_cert_dir)"
-ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
+ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
 NODE1="$(node_ip dp1)"; NODE2="$(node_ip dp2)"; NODE3="$(node_ip dp3)"
 
 for dp in dp1 dp2 dp3; do
-  assert "QuorumMember $QUORUM_NAME-$dp exists on $dp" \
-    kubectl --context "$(kctx "$dp")" -n "$QUORUM_NAME" get quorummember "$QUORUM_NAME-$dp"
+  assert "Member $QUORUM_NAME-$dp exists on $dp" \
+    kubectl --context "$(kctx "$dp")" -n "$QUORUM_NAME" get member "$QUORUM_NAME-$dp"
 done
 assert "3 member pods Running/Ready on their nodes" bash -c "
   [ \"\$(kubectl --context $(kctx dp1) -n $QUORUM_NAME get pod $QUORUM_NAME-dp1 -o jsonpath='{.status.phase}')\" = Running ] &&
