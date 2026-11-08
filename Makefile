@@ -28,8 +28,8 @@ $(PODMAN) exec -w $(DEV_WORK) -e DEV_CONTAINER_NAME=$(DEV_NAME) -e KUBECONFIG=$(
 endef
 
 .PHONY: dev-build dev-up dev-exec dev-down verify-env clusters-up clusters-down \
-        clusters-status registry-up images deploy e2e-create e2e-update \
-        e2e-destroy e2e clean
+        clusters-status registry-up images deploy vip-up vip-down vip-status \
+        e2e-create e2e-update e2e-destroy e2e clean
 
 dev-build:
 	$(PODMAN) build --build-arg DEV_UID=$(DEV_UID) --build-arg DEV_GID=$(DEV_GID) \
@@ -78,6 +78,15 @@ images: dev-up
 
 deploy: dev-up
 	@$(call in-dev) harness/deploy.sh all
+
+vip-up: dev-up
+	@$(call in-dev) harness/vip/vip.sh up
+
+vip-down: dev-up
+	@$(call in-dev) harness/vip/vip.sh down
+
+vip-status: dev-up
+	@$(call in-dev) harness/vip/vip.sh status
 
 e2e-create: dev-up
 	@$(call in-dev) harness/e2e/create.sh

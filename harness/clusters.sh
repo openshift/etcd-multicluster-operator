@@ -68,6 +68,10 @@ create() {
 }
 
 destroy() {
+  # Stop the VIP retarget watch loop (started by deploy.sh) before the
+  # clusters it watches go away, and drop its state.
+  vip_watch_stop
+  rm -f "$VIP_STATE"
   for c in "${CLUSTERS[@]}"; do
     kind delete cluster --name "$c" 2>/dev/null || true
   done
