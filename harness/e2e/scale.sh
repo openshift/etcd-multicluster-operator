@@ -67,7 +67,7 @@ wait_for "grown quorum healthy on 3 members" 600 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
-      -o jsonpath='{.status.members[*].health}')\" = 'Healthy Healthy Healthy' ]"
+      -o jsonpath='{.status.memberStatuses[*].health}')\" = 'Healthy Healthy Healthy' ]"
 
 GROW_JSON="$(members_json)"
 assert "grown to exactly 3 voters, no learners" \
@@ -84,7 +84,7 @@ wait_for "shrunk quorum healthy on 1 member" 600 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
-      -o jsonpath='{.status.members[*].dataPlane}')\" = dp1 ]"
+      -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = dp1 ]"
 
 SHRINK_JSON="$(members_json)"
 assert "shrunk to exactly 1 voter (the survivor, quorum1-dp1)" \
@@ -118,7 +118,7 @@ wait_for "flipped-back quorum healthy on 1 member" 600 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
-      -o jsonpath='{.status.members[*].dataPlane}')\" = dp1 ]"
+      -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = dp1 ]"
 
 FLIP_JSON="$(members_json)"
 assert "flip-back converged to exactly 1 voter" \
@@ -143,7 +143,7 @@ wait_for "rejoined quorum healthy on 3 members" 600 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
-      -o jsonpath='{.status.members[*].health}')\" = 'Healthy Healthy Healthy' ]"
+      -o jsonpath='{.status.memberStatuses[*].health}')\" = 'Healthy Healthy Healthy' ]"
 
 REJOIN_JSON="$(members_json)"
 assert "rejoined to exactly 3 voters, no learners" \
