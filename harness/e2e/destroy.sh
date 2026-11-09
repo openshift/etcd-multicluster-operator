@@ -13,7 +13,9 @@ wait_for "cluster1 present and healthy" 300 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
 CERTDIR="$(client_cert_dir)"
-NODE1="$(node_ip dp1)"
+# The member's port is dynamically assigned; capture its endpoint before
+# the quorum (and with it status.endpoints) is deleted.
+FORMER_EP="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.endpoints[0]}')"
 
 log "deleting EtcdCluster $QUORUM_NAME"
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$QUORUM_NAME" >/dev/null
@@ -46,7 +48,7 @@ assert "CA secret gone (ownerRef GC)" \
   bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get secret '$QUORUM_NAME-ca-tls' 2>/dev/null"
 
 assert "former member endpoint unreachable" \
-  bash -c "! ETCDCTL_API=3 etcdctl --endpoints=https://$NODE1:12379 \
+  bash -c "! ETCDCTL_API=3 etcdctl --endpoints='$FORMER_EP' \
              --cacert='$CERTDIR/ca.crt' --cert='$CERTDIR/tls.crt' --key='$CERTDIR/tls.key' \
              get counter >/dev/null 2>&1"
 
