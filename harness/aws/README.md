@@ -11,6 +11,9 @@ in **us-east-2**. These scripts run on the **host** with the
 | `clusters.sh` | one EKS Auto Mode cluster per fleet member |
 | `node-probe.sh` | storage/SELinux/fsync probe of a data-plane node |
 | `verify.sh` | fleet connectivity: mgmt→data-plane APIs, member↔member ports, NAT egress |
+| `registry.sh` | ECR repos, multi-arch operator/VIP images, mirrored `origin-etcd` operand |
+| `deploy.sh` | cert-manager, operators from ECR, data-plane credentials, Dataplane objects |
+| `e2e/*.sh` | selective launch / operate / stop checks of an EtcdCluster on the fleet |
 
 ## Layout
 
@@ -139,6 +142,47 @@ load balancers cannot be deleted).
 Reach a bastion with
 `aws ssm start-session --profile scuppett-dev --region us-east-2 --target <instance>`
 (the `SsmSessionCommand` output of each bastion stack).
+
+## Images, deploy and selective tests
+
+    harness/aws/registry.sh all              # repos, login, multi-arch build + push, operand mirror, digests
+    harness/aws/deploy.sh all                # cert-manager, rbac/kubeconfigs, operators, Dataplanes
+    harness/aws/e2e/run.sh one three         # launch -> operate -> stop, per profile
+    harness/aws/e2e/launch.sh three          # or any single step
+
+**Images.** `registry.sh` creates four ECR repositories in us-east-2
+(`etcd-multicluster-control-operator`, `-member-operator`, `-vip`, and
+`-origin-etcd` for the operand). The operators and VIP are built for
+`linux/amd64,linux/arm64` — mgmt is Graviton, the data planes are i4i —
+as a manifest list (the builder stage cross-compiles on the host rather
+than emulating). The three `origin-etcd` ladder digests from
+`harness/lib.sh` are copied with `skopeo copy --all --preserve-digests`,
+so each ECR copy has the same digest as the pin (the upstream operand is
+amd64-only, which is all the data planes need). The resulting digest
+references are written to `harness/state/aws-images.env`, which
+`deploy.sh` and the e2e scripts read; nothing is baked into manifests.
+Nodes pull with the node role through the NAT instance.
+
+**Credentials.** The control operator reaches each data plane's public
+API endpoint with the `quorum-control` ServiceAccount token (the kind
+harness's identity, `harness/manifests/dp-rbac.yaml`) in a
+`<dp>-kubeconfig` Secret on mgmt. An exec credential plugin (`aws eks
+get-token`) does not fit the operator today: its image is distroless
+(no aws CLI) and the only credentials available are an IAM user session
+that expires within the hour. A native token provider is the follow-up.
+
+**Selective tests** (`e2e/`, minutes each, idempotent, Kubernetes objects
+only):
+
+| Script | Proves |
+|---|---|
+| `launch.sh one\|three` | clean-slate create; `QuorumHealthy`; member pods Running on ordinary workers (no control-plane label or toleration), ECR operand by digest, data under `/var/lib/kubelet/etcd-multicluster/…`; member list, endpoint health and status from inside the pods |
+| `operate.sh one\|three` | a client pod on dp4 (no member) with the cluster's client Secret: put/get over the endpoint list, a linearizable read per member, txn, delete, no-cert and plain-HTTP rejection |
+| `stop.sh one\|three` | delete: pods, Member objects, namespaces and mgmt Secrets/Certificates gone; reports the member data dir (it outlives the CRs, ADR-0016) and wipes it |
+
+`one` is `eqo-one` on dp1; `three` is `eqo-three` on dp1/dp2/dp3. The
+declared client endpoint is dp1's member URL — the fleet has no VIP/NLB
+yet. Failure state is written to `harness/state/aws-deploy/`.
 
 ## Templates
 
