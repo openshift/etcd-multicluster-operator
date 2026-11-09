@@ -139,9 +139,9 @@ digests() {
       printf 'IMAGE_%s=%s/%s@%s\n' "$(echo "$c" | tr 'a-z-' 'A-Z_')" \
         "$reg" "$(repo_name "$c")" "$(image_digest "$(repo_name "$c")" "$IMAGE_TAG")"
     done
-    printf 'ETCD_IMAGE_V1=%s/%s@%s\n' "$reg" "$ECR_OPERAND_REPO" "$ETCD_IMAGE_V1_DIGEST"
-    printf 'ETCD_IMAGE_V2=%s/%s@%s\n' "$reg" "$ECR_OPERAND_REPO" "$ETCD_IMAGE_V2_DIGEST"
-    printf 'ETCD_IMAGE_V3=%s/%s@%s\n' "$reg" "$ECR_OPERAND_REPO" "$ETCD_IMAGE_V3_DIGEST"
+    printf 'ECR_ETCD_IMAGE_V1=%s/%s@%s\n' "$reg" "$ECR_OPERAND_REPO" "$ETCD_IMAGE_V1_DIGEST"
+    printf 'ECR_ETCD_IMAGE_V2=%s/%s@%s\n' "$reg" "$ECR_OPERAND_REPO" "$ETCD_IMAGE_V2_DIGEST"
+    printf 'ECR_ETCD_IMAGE_V3=%s/%s@%s\n' "$reg" "$ECR_OPERAND_REPO" "$ETCD_IMAGE_V3_DIGEST"
   } > "$out"
   mv "$out" "$AWS_IMAGES_ENV"
   cat "$AWS_IMAGES_ENV"
