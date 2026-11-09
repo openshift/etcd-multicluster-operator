@@ -5,8 +5,11 @@
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
-usage() { echo "usage: $0 all|cert-manager|rbac|operators|vip" >&2; exit 2; }
-[ $# -eq 1 ] || usage
+usage() { echo "usage: $0 all|cert-manager|rbac|operators|vip | dataplanes [dp...]" >&2; exit 2; }
+[ $# -ge 1 ] || usage
+CMD="$1"; shift
+# Only the dataplanes step takes further arguments (the planes to register).
+[ "$CMD" = dataplanes ] || [ $# -eq 0 ] || usage
 
 MGMT_CTX="$(kctx mgmt)"
 
@@ -95,6 +98,29 @@ operators() {
   log "control operator ready on mgmt (webhook live)"
 }
 
+dataplanes() { # dataplanes [dp...] — register the named planes (default: all)
+  # Register the fleet's Dataplane objects (ADR-0027) once the control
+  # operator has installed the CRD; clusters reference them by name and
+  # the webhook rejects references to Dataplanes that do not exist. A
+  # Dataplane reports Ready once its kubeconfig Secret resolves and its
+  # apiserver answers — which also proves the Dataplane controller is up.
+  # Naming planes re-registers just those (the e2e replace suite deletes
+  # and restores planes); each manifest carries a harness-dataplane label
+  # for that.
+  local planes=("$@") dp
+  [ ${#planes[@]} -gt 0 ] || planes=("${DATA_PLANES[@]}")
+  kubectl --context "$MGMT_CTX" wait --for=condition=Established \
+    crd/dataplanes.etcd-multicluster.managed.openshift.io --timeout=60s >/dev/null
+  for dp in "${planes[@]}"; do
+    kubectl --context "$MGMT_CTX" apply -f "$ROOT/harness/manifests/dataplanes.yaml" \
+      -l "harness-dataplane=$dp" >/dev/null
+    wait_for "Dataplane $dp Ready" 120 bash -c "
+      [ \"\$(kubectl --context $MGMT_CTX get dataplane $dp \
+          -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"
+  done
+  log "Dataplanes ${planes[*]} registered and Ready"
+}
+
 vip() {
   # Render the quorum CR from the template — spec.endpoint must carry the
   # live mgmt node IP, which the checked-in control-operator/ sample cannot, and
@@ -114,11 +140,12 @@ vip() {
   fi
 }
 
-case "$1" in
-  all)         cert_manager; rbac; operators; vip ;;
+case "$CMD" in
+  all)         cert_manager; rbac; operators; dataplanes; vip ;;
   cert-manager) cert_manager ;;
   rbac)        rbac ;;
   operators)   operators ;;
+  dataplanes)  dataplanes "$@" ;;
   vip)         vip ;;
   *) usage ;;
 esac
