@@ -20,10 +20,24 @@ if cluster_exists; then
 fi
 for dp in "${PLANES[@]}"; do wipe_data_dir "$dp"; done
 
-# The client endpoint declared on the cluster: the fleet has no VIP/NLB
-# yet, so the first member's client URL stands in for it (its node IP is
-# on every member certificate).
-ENDPOINT_HOST="$(dp_node_ip dp1)"
+# The client endpoint declared on the cluster: the quorum's internal NLB
+# (harness/aws/nlb.sh, ADR-0010), created BEFORE the cluster so its DNS
+# name is in spec.endpoint from the start and lands on every member
+# serving certificate as a SAN — a later endpoint change would re-issue
+# them all. The NLB is harness-owned (provider: external); targets are
+# synced from status.endpoints once the members exist. LAUNCH_NLB=0 falls
+# back to the first member's node IP for a run without AWS changes.
+NLB="$(dirname "$0")/../nlb.sh"
+if [ "${LAUNCH_NLB:-1}" = 1 ]; then
+  "$NLB" up "$NAME" >/dev/null
+  ENDPOINT_HOST="$("$NLB" dns "$NAME")"
+  ENDPOINT_PORT=2379
+  [ -n "$ENDPOINT_HOST" ] || fail "NLB for $NAME has no DNS name"
+else
+  ENDPOINT_HOST="$(dp_node_ip dp1)"
+  ENDPOINT_PORT=12379
+fi
+log "endpoint: $ENDPOINT_HOST:$ENDPOINT_PORT"
 dataplanes=""
 for dp in "${PLANES[@]}"; do dataplanes="$dataplanes
     - name: $dp"; done
@@ -42,7 +56,7 @@ spec:
   etcdVersion: "$OPERAND_VERSION"
   endpoint:
     host: $ENDPOINT_HOST
-    port: 12379
+    port: $ENDPOINT_PORT
   dataplanes:$dataplanes
 YAML
 
@@ -50,6 +64,11 @@ wait_for "QuorumHealthy=True" 900 bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
 log "healthy $(( $(date +%s) - START ))s after apply"
+if [ "${LAUNCH_NLB:-1}" = 1 ]; then
+  "$NLB" sync "$NAME" >/dev/null
+  "$NLB" wait "$NAME" >/dev/null
+  log "NLB targets healthy $(( $(date +%s) - START ))s after apply"
+fi
 
 # --- assertions -----------------------------------------------------------
 N="${#PLANES[@]}"

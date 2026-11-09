@@ -12,6 +12,31 @@ in **us-east-2**. These scripts run on the **host** with the
 | `node-probe.sh` | storage/SELinux/fsync probe of a data-plane node |
 | `verify.sh` | fleet connectivity: mgmt→data-plane APIs, member↔member ports, NAT egress |
 | `e2e/move.sh` | replace a member onto a 4th data plane (#10): declared swap + operator-driven evacuation |
+| `nlb.sh` | the quorum VIP (ADR-0010): one internal NLB per EtcdCluster in dp1's VPC, TCP passthrough, IP targets synced from `status.endpoints` |
+| `e2e/failover.sh` | kill a follower's etcd and measure, through the NLB, how long new connections can still hit it (#17's 5000 ms bound) |
+| `e2e/prober.sh` | in-pod prober for `failover.sh`: sequential fresh-connection PUTs, one line per attempt with the serving member |
+
+### The quorum VIP (harness-owned NLB)
+
+`launch.sh` creates the NLB **before** the EtcdCluster and declares its
+DNS name as `spec.endpoint.host` (port 2379, `provider: external`), so the
+name is a SAN on every member serving certificate from first issuance.
+Changing the endpoint later would make the operator re-issue every member
+certificate. Once the members are up, `nlb.sh sync` registers their client
+endpoints (`status.endpoints`) as IP targets. Addresses outside dp1's VPC
+register with `AvailabilityZone=all` and are reached over the TGW. Re-run
+`sync` after any member move. `LAUNCH_NLB=0` keeps the old behaviour, using
+the first member's node IP, for runs that must not create AWS resources.
+
+Health checks are the NLB minimum: TCP, 5 s interval, 2 failures to mark a
+target unhealthy. An NLB never re-routes a connection whose target refuses
+it, so until then a **new** connection can reach the dead member and be
+reset. `failover.sh` measures that exposure. It is recorded, not asserted
+against #17's 5000 ms bound. What is asserted is the longest run of
+consecutive failures a retrying client sees.
+
+`nlb.sh down <name>` deletes the NLB and its target group. `stop.sh` leaves
+them in place so a re-launch reuses the same name.
 | `registry.sh` | ECR repos, multi-arch operator/VIP images, mirrored `origin-etcd` operand |
 | `deploy.sh` | cert-manager, operators from ECR, data-plane credentials, Dataplane objects |
 | `e2e/*.sh` | selective launch / operate / stop checks of an EtcdCluster on the fleet |
