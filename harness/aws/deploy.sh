@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# Deploy the operators onto the AWS fleet (#7). Run on the HOST, after
+# registry.sh has pushed the images (it writes harness/state/aws-images.env).
+#
+#   harness/aws/deploy.sh cert-manager   cert-manager on mgmt
+#   harness/aws/deploy.sh rbac           quorum-control identity on each data
+#                                        plane + its kubeconfig Secret on mgmt
+#   harness/aws/deploy.sh operators      member operators (data planes) and the
+#                                        control operator (mgmt), from ECR
+#   harness/aws/deploy.sh dataplanes     Dataplane objects, wait for Ready
+#   harness/aws/deploy.sh all            all of the above, in order
+#
+# Only applies Kubernetes objects inside the fleet clusters: nothing here
+# creates, changes or deletes an AWS resource (the EKS describe calls are
+# read-only). Image references come from aws-images.env as digests.
+#
+# Data-plane credentials (interim, #7). The control operator on mgmt reaches
+# each data-plane API through its PUBLIC endpoint (an EKS endpoint name
+# resolves privately only inside its own VPC; the mgmt NAT address is on
+# every cluster's allowlist) with a long-lived ServiceAccount token, the same
+# quorum-control identity as the kind harness (harness/manifests/dp-rbac.yaml).
+# The exec credential plugin (aws eks get-token) was tried first and does not
+# fit today's operator: its runtime image is distroless (no aws CLI, no
+# shell) and the only credentials on hand are the operator's own IAM user
+# session, which expires within the hour. A native token provider replaces
+# this ServiceAccount token.
+# shellcheck source-path=SCRIPTDIR
+source "$(dirname "$0")/../lib.sh"
+# shellcheck source-path=SCRIPTDIR
+source "$(dirname "$0")/lib.sh"
+
+usage() { echo "usage: $0 all|cert-manager|rbac|operators|dataplanes" >&2; exit 2; }
+[ $# -eq 1 ] || usage
+CMD="$1"
+
+KCFG="$AWS_STATE_DIR/kubeconfig"
+DEPLOY_DIR="$ROOT/harness/state/aws-deploy"
+mkdir -p "$DEPLOY_DIR"
+MGMT_CTX="$FLEET-mgmt"
+# Every data plane in the fleet (dp4 is the spare for evacuation tests).
+DPS=()
+for c in "${AWS_CLUSTERS[@]}"; do
+  if [ -n "${DP_ZONE[$c]:-}" ]; then DPS+=("$c"); fi
+done
+
+# kc <member> <kubectl args...> — kubectl against one fleet cluster
+kc() { local c="$1"; shift; kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" "$@"; }
+
+[ -f "$KCFG" ] || fail "no fleet kubeconfig at $KCFG"
+
+load_images() {
+  [ -f "$AWS_IMAGES_ENV" ] || fail "no $AWS_IMAGES_ENV — run harness/aws/registry.sh all first"
+  # shellcheck source=/dev/null
+  source "$AWS_IMAGES_ENV"
+  local v
+  for v in IMAGE_CONTROL_OPERATOR IMAGE_MEMBER_OPERATOR; do
+    [[ "${!v:-}" == *@sha256:* ]] || fail "$v is not a digest reference in $AWS_IMAGES_ENV"
+  done
+}
+
+# overlay <name> <operator-dir> <image> — render a kustomize overlay for the
+# operator's default config with its manager image swapped to the ECR digest
+# (checked in nowhere: the digest is run state). Prints the overlay dir.
+overlay() {
+  local name="$1" base="$2" image="$3" dir
+  dir="$DEPLOY_DIR/kustomize/$name"
+  mkdir -p "$dir"
+  cat > "$dir/kustomization.yaml" <<YAML
+resources:
+  - $(realpath --relative-to="$dir" "$ROOT/$base/config/default")
+images:
+  - name: controller
+    newName: ${image%@*}
+    digest: ${image#*@}
+YAML
+  echo "$dir"
+}
+
+cert_manager() {
+  if kc mgmt -n cert-manager get deployment cert-manager >/dev/null 2>&1; then
+    log "cert-manager already installed"
+  else
+    kc mgmt apply -f \
+      "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml" >/dev/null
+  fi
+  for d in cert-manager cert-manager-webhook cert-manager-cainjector; do
+    kc mgmt -n cert-manager rollout status "deployment/$d" --timeout=300s >/dev/null
+  done
+  log "cert-manager ${CERT_MANAGER_VERSION} ready on mgmt"
+}
+
+rbac() {
+  kc mgmt create namespace "$QUORUM_NAMESPACE" >/dev/null 2>&1 || true
+  local dp
+  for dp in "${DPS[@]}"; do
+    kc "$dp" create namespace "$QUORUM_NAMESPACE" >/dev/null 2>&1 || true
+    kc "$dp" apply -f "$ROOT/harness/manifests/dp-rbac.yaml" >/dev/null
+    wait_for "SA token on $dp" 60 bash -c "
+      [ -n \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $QUORUM_NAMESPACE \
+          get secret quorum-control-token -o jsonpath='{.data.token}')\" ]"
+
+    local token ca server kubeconfig
+    token="$(kc "$dp" -n "$QUORUM_NAMESPACE" get secret quorum-control-token -o jsonpath='{.data.token}' | base64 -d)"
+    # public endpoint + CA straight from EKS (read-only describe)
+    server="$(awsx eks describe-cluster --name "$FLEET-$dp" --query cluster.endpoint --output text)"
+    ca="$(awsx eks describe-cluster --name "$FLEET-$dp" --query cluster.certificateAuthority.data --output text)"
+    [ -n "$token" ] && [ -n "$server" ] && [ -n "$ca" ] || fail "incomplete credentials for $dp"
+
+    kubeconfig="$(mktemp)"
+    cat > "$kubeconfig" <<YAML
+apiVersion: v1
+kind: Config
+clusters:
+- name: $dp
+  cluster:
+    server: $server
+    certificate-authority-data: $ca
+users:
+- name: quorum-control
+  user:
+    token: $token
+contexts:
+- name: $dp
+  context:
+    cluster: $dp
+    user: quorum-control
+current-context: $dp
+YAML
+    kc mgmt -n "$QUORUM_NAMESPACE" create secret generic "${dp}-kubeconfig" \
+      --from-file=kubeconfig="$kubeconfig" --dry-run=client -o yaml \
+      | kc mgmt apply -f - >/dev/null
+    rm -f "$kubeconfig"
+    log "$dp: quorum-control identity + ${dp}-kubeconfig secret on mgmt ($server)"
+  done
+}
+
+operators() {
+  load_images
+  local dp dir
+  for dp in "${DPS[@]}"; do
+    dir="$(overlay "member-operator-$dp" member-operator "$IMAGE_MEMBER_OPERATOR")"
+    kc "$dp" apply -k "$dir" >/dev/null
+    kc "$dp" -n quorum-member-operator-system rollout status \
+      deployment/quorum-member-operator-controller-manager --timeout=300s >/dev/null
+    log "member operator ready on $dp"
+  done
+
+  dir="$(overlay control-operator control-operator "$IMAGE_CONTROL_OPERATOR")"
+  kc mgmt apply -k "$dir" >/dev/null
+  kc mgmt -n quorum-control-operator-system rollout status \
+    deployment/quorum-control-operator-controller-manager --timeout=300s >/dev/null
+  # The validating webhook (ADR-0018) only serves once cert-manager has
+  # injected the CA into its configuration.
+  wait_for "webhook CA injected" 180 bash -c "
+    [ -n \"\$(kubectl --kubeconfig '$KCFG' --context $MGMT_CTX get validatingwebhookconfiguration \
+        quorum-control-operator-validating-webhook-configuration \
+        -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null)\" ]"
+  log "control operator ready on mgmt (webhook live)"
+}
+
+dataplanes() {
+  # Register the Dataplane objects (ADR-0027) and wait for each to report
+  # Ready: its kubeconfig Secret resolves and its apiserver answers a
+  # placeable node. The harness manifest names dp1..dp4.
+  kc mgmt wait --for=condition=Established \
+    crd/dataplanes.etcd-multicluster.managed.openshift.io --timeout=60s >/dev/null
+  kc mgmt apply -f "$ROOT/harness/manifests/dataplanes.yaml" >/dev/null
+  local dp
+  for dp in "${DPS[@]}"; do
+    wait_for "Dataplane $dp Ready" 180 bash -c "
+      [ \"\$(kubectl --kubeconfig '$KCFG' --context $MGMT_CTX get dataplane $dp \
+          -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"
+  done
+  log "Dataplanes ${DPS[*]} registered and Ready"
+}
+
+require_identity
+case "$CMD" in
+  all)          cert_manager; rbac; operators; dataplanes ;;
+  cert-manager) cert_manager ;;
+  rbac)         rbac ;;
+  operators)    operators ;;
+  dataplanes)   dataplanes ;;
+  *) usage ;;
+esac
