@@ -15,6 +15,9 @@ in **us-east-2**. These scripts run on the **host** with the
 | `nlb.sh` | the quorum VIP (ADR-0010): one internal NLB per EtcdCluster in dp1's VPC, TCP passthrough, IP targets synced from `status.endpoints` |
 | `e2e/failover.sh` | kill a follower's etcd and measure, through the NLB, how long new connections can still hit it (#17's 5000 ms bound) |
 | `e2e/prober.sh` | in-pod prober for `failover.sh`: sequential fresh-connection PUTs, one line per attempt with the serving member |
+| `registry.sh` | ECR repos, multi-arch operator/VIP images, mirrored `origin-etcd` operand |
+| `deploy.sh` | cert-manager, operators from ECR, data-plane credentials, Dataplane objects |
+| `e2e/*.sh` | selective launch / operate / stop checks of an EtcdCluster on the fleet |
 
 ### The quorum VIP (harness-owned NLB)
 
@@ -37,9 +40,58 @@ consecutive failures a retrying client sees.
 
 `nlb.sh down <name>` deletes the NLB and its target group. `stop.sh` leaves
 them in place so a re-launch reuses the same name.
-| `registry.sh` | ECR repos, multi-arch operator/VIP images, mirrored `origin-etcd` operand |
-| `deploy.sh` | cert-manager, operators from ECR, data-plane credentials, Dataplane objects |
-| `e2e/*.sh` | selective launch / operate / stop checks of an EtcdCluster on the fleet |
+
+## Runbook: destroy → apply one data plane
+
+Rebuild one data plane in place. This is the drill that proves the fleet's
+rebuild path and the way to replace a plane that has drifted. It touches
+one cluster and nothing else: the VPC, its subnets, the bastion and the
+TGW attachment survive, so only the cluster-generated identities change.
+
+1. **Retire the Dataplane object** on mgmt — first confirm no EtcdCluster
+   names the plane (`kubectl --kubeconfig harness/state/aws/kubeconfig
+   --context eqo-mgmt get etcdclusters -A -o yaml`, look for `dp4` under
+   `spec.dataplanes`), then delete `dataplane dp4` and wait for it to go.
+   If a cluster did use the plane, the delete is held by the finalizer
+   until the operator has evacuated the member (ADR-0027) — do it before
+   step 2, while the plane is still reachable. In this drill no EtcdCluster
+   used dp4, so the delete returned immediately.
+2. **Destroy the cluster**: `harness/aws/clusters.sh destroy dp4`. It
+   deletes the `eqo-member` NodePool, then the eksctl CloudFormation
+   stack. Measured on 2026-11-09: **3m27s**.
+3. **Create it again**: `harness/aws/clusters.sh create dp4`. Reuses the
+   VPC and subnets from `params.env`, creates the cluster, the node access
+   entry, the `eqo-member` NodeClass + NodePool, writes the context.
+   Measured: **11m25s** (the control-plane wait dominates; the cluster
+   stack itself completed at about 11 minutes).
+4. **Re-wire the Kubernetes side**: `harness/aws/deploy.sh rbac &&
+   harness/aws/deploy.sh operators && harness/aws/deploy.sh dataplanes`.
+   This recreates `<dp>-kubeconfig` on mgmt from the new public endpoint,
+   rolls the member operator, and waits for `Dataplane dp4 Ready`.
+   Measured: **66s** (16:54:03 → 16:55:09).
+5. **Check the paths**: `harness/aws/verify.sh` — read the caveat below
+   first if any EtcdCluster is live.
+
+**`EKS_ADMIN_CIDRS` must include the operator's current egress IP.**
+`clusters.sh create` writes the new cluster's public-endpoint allowlist
+from `EKS_ADMIN_CIDRS` plus the five bastion Elastic IPs, and the harness
+on the host reaches that endpoint from its own address. If the egress IP
+changed since the fleet was built, every `kubectl` against the new cluster
+is refused until `EKS_ADMIN_CIDRS` names it. The 2026-11-09 rebuild ran
+with `EKS_ADMIN_CIDRS="136.56.26.9/32 66.187.232.65/32"` and produced the
+same seven-CIDR allowlist as before.
+
+**What changes.** Cluster `createdAt`, endpoint DNS name, cluster security
+group, the node, and the Dataplane object's uid. **What does not.** The
+cluster ARN, the VPC and its three subnets, the public allowlist, the TGW
+attachment, and the Dataplane's Ready state.
+
+**`verify.sh` and a live quorum.** The port matrix starts a `hostNetwork`
+listener on 12379/12380 on every data plane, and on a plane hosting a
+member those ports are already taken. The listener starts socat only on a
+free port and then idles, and where a member owns the port the check is a
+TCP connect labelled `(member listening)`. It therefore passes 36/36 with
+or without a quorum on the fleet.
 
 ## Layout
 
