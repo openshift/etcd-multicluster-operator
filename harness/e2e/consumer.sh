@@ -45,11 +45,11 @@ free_plane() { # free_plane <current...> — first data plane holding no member
 patch_data_planes() { # patch_data_planes <dp...>
   local planes="" dp
   for dp in "$@"; do
-    planes+=", {\"name\": \"$dp\", \"kubeconfigSecret\": {\"name\": \"${dp}-kubeconfig\"}}"
+    planes+=", {\"name\": \"$dp\"}"
   done
   planes="${planes#, }"
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" \
-    --type merge -p "{\"spec\":{\"dataPlanes\":[$planes]}}" >/dev/null
+    --type merge -p "{\"spec\":{\"dataplanes\":[$planes]}}" >/dev/null
 }
 
 voters_json() { etcd_client "$CERTDIR" "$ENDPOINTS" member list -w json; }

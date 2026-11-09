@@ -31,10 +31,8 @@ spec:
   endpoint:
     host: $(vip_host)
     port: $VIP_PORT
-  dataPlanes:
+  dataplanes:
     - name: dp1
-      kubeconfigSecret:
-        name: dp1-kubeconfig
 EOF
 
 wait_for "single-member quorum healthy" 300 bash -c "
@@ -61,10 +59,8 @@ log "writer started (pid $WRITER_PID)"
 # --- grow 1 -> 3 ----------------------------------------------------------
 log "growing to 3 members"
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge -p '{
-  "spec": {"members": 3, "dataPlanes": [
-    {"name": "dp1", "kubeconfigSecret": {"name": "dp1-kubeconfig"}},
-    {"name": "dp2", "kubeconfigSecret": {"name": "dp2-kubeconfig"}},
-    {"name": "dp3", "kubeconfigSecret": {"name": "dp3-kubeconfig"}}
+  "spec": {"members": 3, "dataplanes": [
+    {"name": "dp1"}, {"name": "dp2"}, {"name": "dp3"}
   ]}}' >/dev/null
 
 wait_for "grown quorum healthy on 3 members" 600 bash -c "
@@ -80,8 +76,8 @@ assert "grown to exactly 3 voters, no learners" \
 # --- shrink 3 -> 1 --------------------------------------------------------
 log "shrinking back to 1 member (dp1 survives)"
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge -p '{
-  "spec": {"members": 1, "dataPlanes": [
-    {"name": "dp1", "kubeconfigSecret": {"name": "dp1-kubeconfig"}}
+  "spec": {"members": 1, "dataplanes": [
+    {"name": "dp1"}
   ]}}' >/dev/null
 
 wait_for "shrunk quorum healthy on 1 member" 600 bash -c "
@@ -105,17 +101,15 @@ done
 # --- flip back mid-growth, then rejoin (ADR-0019 hardening) ---------------
 log "growing again to 3, then flipping back mid-growth"
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge -p '{
-  "spec": {"members": 3, "dataPlanes": [
-    {"name": "dp1", "kubeconfigSecret": {"name": "dp1-kubeconfig"}},
-    {"name": "dp2", "kubeconfigSecret": {"name": "dp2-kubeconfig"}},
-    {"name": "dp3", "kubeconfigSecret": {"name": "dp3-kubeconfig"}}
+  "spec": {"members": 3, "dataplanes": [
+    {"name": "dp1"}, {"name": "dp2"}, {"name": "dp3"}
   ]}}' >/dev/null
 # Land mid-growth: the reconcile starts within ~1s, and each member's
 # learner add + projection takes several seconds.
 sleep 3
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge -p '{
-  "spec": {"members": 1, "dataPlanes": [
-    {"name": "dp1", "kubeconfigSecret": {"name": "dp1-kubeconfig"}}
+  "spec": {"members": 1, "dataplanes": [
+    {"name": "dp1"}
   ]}}' >/dev/null
 FLIPBACK_GEN="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
   -o jsonpath='{.metadata.generation}')"
@@ -146,10 +140,8 @@ done
 
 log "rejoining removed data planes (stale data auto-cleaned)"
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge -p '{
-  "spec": {"members": 3, "dataPlanes": [
-    {"name": "dp1", "kubeconfigSecret": {"name": "dp1-kubeconfig"}},
-    {"name": "dp2", "kubeconfigSecret": {"name": "dp2-kubeconfig"}},
-    {"name": "dp3", "kubeconfigSecret": {"name": "dp3-kubeconfig"}}
+  "spec": {"members": 3, "dataplanes": [
+    {"name": "dp1"}, {"name": "dp2"}, {"name": "dp3"}
   ]}}' >/dev/null
 
 wait_for "rejoined quorum healthy on 3 members" 600 bash -c "

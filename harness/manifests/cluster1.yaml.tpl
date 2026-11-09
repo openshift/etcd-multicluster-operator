@@ -20,13 +20,9 @@ spec:
   endpoint:
     host: __VIP_HOST__
     port: __VIP_PORT__
-  dataPlanes:
+  # Dataplanes are referenced by name (ADR-0027); harness/manifests/
+  # dataplanes.yaml registers them and carries the kubeconfig wiring.
+  dataplanes:
     - name: dp1
-      kubeconfigSecret:
-        name: dp1-kubeconfig
     - name: dp2
-      kubeconfigSecret:
-        name: dp2-kubeconfig
     - name: dp3
-      kubeconfigSecret:
-        name: dp3-kubeconfig
