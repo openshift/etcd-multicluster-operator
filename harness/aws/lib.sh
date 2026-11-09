@@ -56,3 +56,9 @@ require_identity() {
     || fail "no valid AWS credentials for profile $AWS_PROFILE (aws login?)"
   log "AWS identity: $arn ($AWS_REGION)"
 }
+
+# ecr_registry — the account's private registry host in the fleet region
+ecr_registry() {
+  printf '%s.dkr.ecr.%s.amazonaws.com\n' \
+    "$(awsx sts get-caller-identity --query Account --output text)" "$AWS_REGION"
+}
