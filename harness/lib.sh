@@ -18,7 +18,7 @@ REGISTRY_PUSH_HOST="localhost:5001"     # build/push path (service-side loopback
 REGISTRY_PULL_HOST="kind-registry:5000" # image-reference path (node-side name)
 
 QUORUM_NAME="cluster1"
-QUORUM_NAMESPACE="quorum-system"        # operators + kubeconfig secrets on mgmt
+QUORUM_NAMESPACE="etcd-multicluster"        # operators + kubeconfig secrets on mgmt
 
 # Operand image ladder (#16): members run the OKD build of OpenShift's
 # etcd, quay.io/openshift/origin-etcd, directly — digest-pinned. The

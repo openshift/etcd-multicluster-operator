@@ -13,7 +13,7 @@ spec:
   failureDomain: harness-dp1
   kubeconfigSecret:
     name: dp1-kubeconfig
-    namespace: quorum-system
+    namespace: etcd-multicluster
 ---
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: Dataplane
@@ -25,7 +25,7 @@ spec:
   failureDomain: harness-dp2
   kubeconfigSecret:
     name: dp2-kubeconfig
-    namespace: quorum-system
+    namespace: etcd-multicluster
 ---
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: Dataplane
@@ -37,7 +37,7 @@ spec:
   failureDomain: harness-dp3
   kubeconfigSecret:
     name: dp3-kubeconfig
-    namespace: quorum-system
+    namespace: etcd-multicluster
 ---
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: Dataplane
@@ -49,4 +49,4 @@ spec:
   failureDomain: harness-dp4
   kubeconfigSecret:
     name: dp4-kubeconfig
-    namespace: quorum-system
+    namespace: etcd-multicluster

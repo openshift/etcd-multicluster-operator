@@ -11,7 +11,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: cluster1-vip
-  namespace: quorum-system
+  namespace: etcd-multicluster
   labels:
     app: cluster1-vip
 spec:

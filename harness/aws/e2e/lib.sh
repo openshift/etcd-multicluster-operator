@@ -63,7 +63,7 @@ dump_state() {
   {
     echo "### mgmt ###"
     kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster -o yaml 2>&1 || true
-    kc mgmt -n quorum-control-operator-system logs deploy/quorum-control-operator-controller-manager --tail=80 2>&1 || true
+    kc mgmt -n etcd-multicluster-operator logs deploy/etcd-multicluster-operator-controller-manager --tail=80 2>&1 || true
     for c in "${PLANES[@]:-dp1}"; do
       echo "### $c ###"
       kc "$c" get pods -A -o wide 2>&1 || true

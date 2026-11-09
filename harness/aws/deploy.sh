@@ -140,20 +140,20 @@ operators() {
   for dp in "${DPS[@]}"; do
     dir="$(overlay "member-operator-$dp" member-operator "$IMAGE_MEMBER_OPERATOR")"
     kc "$dp" apply -k "$dir" >/dev/null
-    kc "$dp" -n quorum-member-operator-system rollout status \
-      deployment/quorum-member-operator-controller-manager --timeout=300s >/dev/null
+    kc "$dp" -n etcd-multicluster-member-operator rollout status \
+      deployment/etcd-multicluster-member-operator-controller-manager --timeout=300s >/dev/null
     log "member operator ready on $dp"
   done
 
   dir="$(overlay control-operator control-operator "$IMAGE_CONTROL_OPERATOR")"
   kc mgmt apply -k "$dir" >/dev/null
-  kc mgmt -n quorum-control-operator-system rollout status \
-    deployment/quorum-control-operator-controller-manager --timeout=300s >/dev/null
+  kc mgmt -n etcd-multicluster-operator rollout status \
+    deployment/etcd-multicluster-operator-controller-manager --timeout=300s >/dev/null
   # The validating webhook (ADR-0018) only serves once cert-manager has
   # injected the CA into its configuration.
   wait_for "webhook CA injected" 180 bash -c "
     [ -n \"\$(kubectl --kubeconfig '$KCFG' --context $MGMT_CTX get validatingwebhookconfiguration \
-        quorum-control-operator-validating-webhook-configuration \
+        etcd-multicluster-operator-validating-webhook-configuration \
         -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null)\" ]"
   log "control operator ready on mgmt (webhook live)"
 }
