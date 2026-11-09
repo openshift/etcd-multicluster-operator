@@ -73,8 +73,13 @@ operators() {
   # The harness reuses the mutable :dev tag, so always restart after
   # applying — an unchanged manifest would otherwise keep the old pods
   # (imagePullPolicy: Always only matters when a pod starts).
+  #
+  # The operator namespaces are platform-owned and created here: kustomize's
+  # `namespace:` field places objects in a namespace, it does not create it,
+  # so a fresh cluster has nothing for the Deployment to land in.
   for dp in "${DATA_PLANES[@]}"; do
     local ctx; ctx="$(kctx "$dp")"
+    kubectl --context "$ctx" create namespace etcd-multicluster-member-operator >/dev/null 2>&1 || true
     kubectl --context "$ctx" apply -k "$ROOT/harness/kustomize/member-operator" >/dev/null
     kubectl --context "$ctx" -n etcd-multicluster-member-operator rollout restart \
       deployment/etcd-multicluster-member-operator-controller-manager >/dev/null
@@ -83,6 +88,7 @@ operators() {
   done
   log "member operators ready on ${DATA_PLANES[*]}"
 
+  kubectl --context "$MGMT_CTX" create namespace etcd-multicluster-operator >/dev/null 2>&1 || true
   kubectl --context "$MGMT_CTX" apply -k "$ROOT/harness/kustomize/control-operator" >/dev/null
   kubectl --context "$MGMT_CTX" -n etcd-multicluster-operator rollout restart \
     deployment/etcd-multicluster-operator-controller-manager >/dev/null
