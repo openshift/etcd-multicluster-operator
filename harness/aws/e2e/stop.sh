@@ -35,19 +35,14 @@ done
 leftover="$(kc mgmt -n "$QUORUM_NAMESPACE" get secret,certificate,issuer -o name | grep -c "/$NAME-" || true)"
 assert "mgmt: no Secret/Certificate/Issuer of $NAME left (got $leftover)" test "$leftover" -eq 0
 
-# hostPath member data outlives the CRs (ADR-0016): nothing in the stop
-# removes it, and the kind harness clears it from the harness side
-# (clean_member_data). Report what the stop left behind — a NOTE, not an
-# assertion, so the gap stays visible — then clear it the same way and
-# assert that the clear worked, so the next run starts clean.
+# The member operator wipes the member's hostPath data before it releases
+# the Member (a finalizer plus a cleaner pod), so by now the namespace is
+# gone the data must be too. If it is not, fail — and clear it anyway so
+# the next run starts clean.
 for dp in "${PLANES[@]}"; do
   state="$(data_dir_state "$dp")"
-  if [ "$state" = present ]; then
-    echo "NOTE  $dp: member data dir persists after the stop (ADR-0016); wiping from the harness"
-    wipe_data_dir "$dp"
-  else
-    echo "NOTE  $dp: member data dir already absent after the stop"
-  fi
-  assert "$dp: member data dir absent after the harness wipe" test "$(data_dir_state "$dp")" = absent
+  log "$dp: member data dir after stop: $state"
+  assert "$dp: member data dir removed by the stop" test "$state" = absent
+  if [ "$state" = present ]; then wipe_data_dir "$dp"; fi
 done
 finish

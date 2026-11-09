@@ -178,7 +178,7 @@ only):
 |---|---|
 | `launch.sh one\|three` | clean-slate create; `QuorumHealthy`; member pods Running on ordinary workers (no control-plane label or toleration), ECR operand by digest, data under `/var/lib/kubelet/etcd-multicluster/…`; member list, endpoint health and status from inside the pods |
 | `operate.sh one\|three` | a client pod on dp4 (no member) with the cluster's client Secret: put/get over the endpoint list, a linearizable read per member, txn, delete, no-cert and plain-HTTP rejection |
-| `stop.sh one\|three` | delete: pods, Member objects, namespaces and mgmt Secrets/Certificates gone; reports the member data dir (it outlives the CRs, ADR-0016) and wipes it |
+| `stop.sh one\|three` | delete: pods, Member objects, namespaces and mgmt Secrets/Certificates gone; member data dir removed from the node by the member operator's delete-time cleanup |
 
 `one` is `eqo-one` on dp1; `three` is `eqo-three` on dp1/dp2/dp3. The
 declared client endpoint is dp1's member URL — the fleet has no VIP/NLB

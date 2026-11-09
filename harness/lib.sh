@@ -116,9 +116,11 @@ MEMBER_DATA_ROOT="$(sed -n 's/^const DefaultDataRoot = "\(.*\)"$/\1/p' \
   "$ROOT/member-operator/api/v1alpha1/member_types.go" 2>/dev/null || true)"
 
 # clean_member_data <quorum> — remove hostPath member data from every dp
-# node. Dev-harness stand-in for PVC deletion (ADR-0016): hostPath data
-# outlives the CRs, and stale data poisons re-creation (etcd refuses to
-# downgrade onto newer-format data). Run after the quorum is deleted.
+# node. The member operator wipes a member's data when its Member is
+# deleted (#7); this is the harness backstop for a clean slate (stale data
+# poisons re-creation: etcd refuses to downgrade onto newer-format data)
+# and covers a deletion that left data behind. Run after the quorum is
+# deleted.
 clean_member_data() {
   local quorum="$1"
   [ -n "$MEMBER_DATA_ROOT" ] || fail "cannot derive the member data root from member-operator/api (DefaultDataRoot)"

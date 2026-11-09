@@ -50,7 +50,7 @@ assert "former member endpoint unreachable" \
              --cacert='$CERTDIR/ca.crt' --cert='$CERTDIR/tls.crt' --key='$CERTDIR/tls.key' \
              get counter >/dev/null 2>&1"
 
-# hostPath data outlives CRs in the dev harness (ADR-0016) — clean it.
+# The member operator wipes data on Member deletion (#7); this is the backstop.
 clean_member_data "$QUORUM_NAME"
 
 finish

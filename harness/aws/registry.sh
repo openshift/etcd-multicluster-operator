@@ -72,7 +72,8 @@ build_one() { # build_one <component>
   manifest="localhost/$repo:$IMAGE_TAG"
   tmp="$(mktemp -d)"
   digestfile="$tmp/digest"
-  trap 'rm -rf "$tmp"' RETURN
+  # shellcheck disable=SC2064 # intentional: tmp is local and gone at RETURN
+  trap "rm -rf '$tmp'" RETURN # expanded now: tmp is local
 
   local dockerfile="$dir/Dockerfile"
   if [ "$c" = vip ]; then

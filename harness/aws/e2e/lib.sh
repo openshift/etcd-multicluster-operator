@@ -160,8 +160,9 @@ teardown_cluster() {
   done
 }
 
-# wipe_data_dir <dp> — remove this cluster's member data from the node, the
-# harness stand-in for PVC deletion (ADR-0016: hostPath data outlives the CRs).
+# wipe_data_dir <dp> — remove this cluster's member data from the node.
+# A clean-slate step before launch and a backstop after a failed stop; the
+# member operator normally wipes it itself when the Member is deleted.
 wipe_data_dir() {
   host_pod "$1" "eqo-wipe-$NAME" \
     "rm -rf /host-kubelet/${DATA_ROOT#/var/lib/kubelet/}/${NAME:?} && echo wiped" >/dev/null
