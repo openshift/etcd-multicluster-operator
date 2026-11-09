@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# AWS fleet e2e: move — replace a member onto a 4th data plane, end to end
+# (#10), with no operator code change: the capability is ADR-0027
+# (Dataplane finalizer + evacuation) and ADR-0021 (add-then-remove).
+#
+# Shape: members=3 on dp1,dp2,dp3 (us-east-2a/2b/2c). dp4 is the 4th data
+# plane and, because it sits in us-east-2a like dp1, it is the one spare
+# that keeps the quorum on three AZs.
+#
+#   Act A (declared move): swap dp1 out and dp4 in on spec.dataplanes.
+#   Act B (operator-driven evacuation): delete dp4's Dataplane object; the
+#     control operator adds the now-free dp1 back and removes the dp4
+#     member, holding the finalizer until it is gone.
+# A continuous writer runs across both acts: no write failures, no lost
+# writes. AWS is untouched — Kubernetes objects only.
+#
+# Usage: move.sh        (run launch-independent; it builds its own cluster)
+set -euo pipefail
+# shellcheck source-path=SCRIPTDIR
+source "$(dirname "$0")/lib.sh"
+
+NAME=eqo-move
+PLANES=(dp1 dp2 dp3)
+SPARE=dp4
+ALL_PLANES=(dp1 dp2 dp3 dp4)
+MOVER=dp1        # leaves in Act A
+ENDPOINT_DP=dp1  # endpoint host declared on the cluster
+
+plane_ready() { # plane_ready <dp>
+  [ "$(kc mgmt get dataplane "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
+}
+
+healthy_on() { # healthy_on <plane...> — QuorumHealthy at the current generation, exact set
+  local expected gen
+  expected="$(printf '%s\n' "$@" | sort | tr '\n' ' ' | sed 's/ $//')"
+  gen="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o jsonpath='{.metadata.generation}')"
+  [ "$(condition_status QuorumHealthy)" = True ] &&
+    [ "$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o jsonpath='{.status.conditions[?(@.type=="QuorumHealthy")].observedGeneration}')" = "$gen" ] &&
+    [ "$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" \
+        -o jsonpath='{.status.memberStatuses[*].dataPlane}' | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ $//')" = "$expected" ]
+}
+
+node_ip() { kc "$1" get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}'; }
+node_zone() { kc "$1" get nodes -o jsonpath='{.items[0].metadata.labels.topology\.kubernetes\.io/zone}'; }
+
+# --- preflight ------------------------------------------------------------
+for dp in "${ALL_PLANES[@]}"; do
+  assert "dataplane $dp registered Ready" plane_ready "$dp"
+done
+finish_ok=$E2E_FAILURES
+
+# --- clean slate ----------------------------------------------------------
+if cluster_exists; then log "removing existing $NAME"; teardown_cluster; fi
+for dp in "${ALL_PLANES[@]}"; do
+  kc "$dp" delete namespace "$NAME" --ignore-not-found --wait=true >/dev/null 2>&1 || true
+  wipe_data_dir "$dp"
+done
+
+MOVER_IP="$(node_ip "$MOVER")"
+SPARE_IP="$(node_ip "$SPARE")"
+log "quorum AZs: dp1=$(node_zone dp1) dp2=$(node_zone dp2) dp3=$(node_zone dp3) spare dp4=$(node_zone "$SPARE")"
+
+# --- launch a 3-member quorum on dp1,dp2,dp3 ------------------------------
+dataplanes=""
+for dp in "${PLANES[@]}"; do dataplanes="$dataplanes
+    - name: $dp"; done
+kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<YAML
+apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
+kind: EtcdCluster
+metadata:
+  name: $NAME
+  namespace: $QUORUM_NAMESPACE
+spec:
+  members: ${#PLANES[@]}
+  image: $OPERAND
+  etcdVersion: "$OPERAND_VERSION"
+  endpoint:
+    host: $(node_ip "$ENDPOINT_DP")
+    port: 12379
+  dataplanes:$dataplanes
+YAML
+wait_for "$NAME healthy on ${PLANES[*]}" 900 healthy_on "${PLANES[@]}"
+assert "launched healthy on ${PLANES[*]}" healthy_on "${PLANES[@]}"
+
+# --- client + continuous writer on dp4 (hosts no member yet) --------------
+TMP="$(mktemp -d)"
+cleanup() { rm -rf "$TMP"; kc "$SPARE" delete namespace "$CLIENT_NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+
+for k in ca.crt tls.crt tls.key; do
+  kc mgmt -n "$QUORUM_NAMESPACE" get secret "$NAME-client-tls" -o jsonpath="{.data.${k//./\\.}}" | base64 -d > "$TMP/$k"
+  [ -s "$TMP/$k" ] || fail "client secret lacks $k"
+done
+kc "$SPARE" delete namespace "$CLIENT_NS" --ignore-not-found --wait >/dev/null
+kc "$SPARE" create namespace "$CLIENT_NS" >/dev/null
+kc "$SPARE" -n "$CLIENT_NS" create secret generic client-tls \
+  --from-file="$TMP/ca.crt" --from-file="$TMP/tls.crt" --from-file="$TMP/tls.key" >/dev/null
+kc "$SPARE" -n "$CLIENT_NS" apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: etcd-client, namespace: $CLIENT_NS}
+spec:
+  terminationGracePeriodSeconds: 0
+  containers:
+  - name: etcdctl
+    image: $OPERAND
+    command: ["/bin/sh", "-c", "sleep 3600"]
+    volumeMounts:
+    - {name: certs, mountPath: /certs, readOnly: true}
+  volumes:
+  - name: certs
+    secret: {secretName: client-tls}
+YAML
+kc "$SPARE" -n "$CLIENT_NS" wait --for=condition=Ready pod/etcd-client --timeout=300s >/dev/null
+
+EPS="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o jsonpath='{.status.endpoints[*]}')"
+EP_CSV="${EPS// /,}"
+log "writer endpoints: $EP_CSV"
+
+# The writer keeps the SAME endpoint list across both acts: an endpoint
+# whose member is removed is retried away in favour of the live ones.
+cat > "$TMP/writer.sh" <<'WSH'
+i=0
+while :; do
+  i=$((i + 1))
+  if /usr/bin/etcdctl --endpoints="$EPS" --cacert=/certs/ca.crt --cert=/certs/tls.crt \
+      --key=/certs/tls.key --command-timeout=5s put /eqo/move/counter "$i" >/dev/null 2>&1; then
+    echo "ok $i"
+  else
+    echo "fail $i"
+  fi
+  sleep 0.5
+done
+WSH
+kc "$SPARE" -n "$CLIENT_NS" exec -i etcd-client -- sh -c 'cat > /tmp/writer.sh' < "$TMP/writer.sh"
+kc "$SPARE" -n "$CLIENT_NS" exec etcd-client -- sh -c \
+  "EPS='$EP_CSV' nohup sh /tmp/writer.sh >/tmp/writer.log 2>&1 & sleep 1; echo started"
+sleep 5
+
+# --- etcd-level helpers, run in THIS shell (kc is a function) --------------
+cur_endpoints() { kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o jsonpath='{.status.endpoints[*]}'; }
+etcdc() { # etcdc <etcdctl args...> over the cluster's live endpoint list
+  local eps; eps="$(cur_endpoints)"
+  kc "$SPARE" -n "$CLIENT_NS" exec etcd-client -- /usr/bin/etcdctl \
+    --endpoints="${eps// /,}" --cacert=/certs/ca.crt --cert=/certs/tls.crt --key=/certs/tls.key "$@"
+}
+voter_count()  { etcdc member list -w json | jq '.members | length'; }
+member_urls()  { etcdc member list -w json | jq -r '.members[].clientURLs[]'; }
+has_member_ip(){ member_urls | grep -q "$1"; }
+
+# --- Act A: declared move — dp1 out, dp4 in -------------------------------
+log "Act A: spec.dataplanes dp1 -> dp4"
+kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$NAME" --type=merge \
+  -p '{"spec":{"dataplanes":[{"name":"dp2"},{"name":"dp3"},{"name":"dp4"}]}}' >/dev/null
+wait_for "$NAME healthy on dp2 dp3 dp4" 900 healthy_on dp2 dp3 dp4
+assert "Act A: quorum healthy on dp2,dp3,dp4 at the new generation" healthy_on dp2 dp3 dp4
+z_spare="$(node_zone "$SPARE")"; z_dp2="$(node_zone dp2)"; z_dp3="$(node_zone dp3)"
+assert "Act A: member set still spans three AZs after the move (${z_dp2}, ${z_dp3}, ${z_spare})" \
+  test "$(printf '%s\n' "$z_dp2" "$z_dp3" "$z_spare" | sort -u | wc -l)" -eq 3
+assert "Act A: dp4 node IP ($SPARE_IP) is a member endpoint in etcd's own member list" \
+  has_member_ip "$SPARE_IP"
+dp1_gone_from_endpoints() { ! printf '%s\n' "$(cur_endpoints)" | grep -q "$MOVER_IP"; }
+assert "Act A: dp1 node IP ($MOVER_IP) is no longer a member endpoint" dp1_gone_from_endpoints
+assert "Act A: exactly three voters in etcd's member list (got $(voter_count))" \
+  test "$(voter_count)" -eq 3
+
+# --- Act B: delete dp4's Dataplane; operator evacuates onto the free dp1 --
+log "Act B: deleting Dataplane dp4 (operator-driven evacuation to dp1)"
+kc mgmt delete dataplane "$SPARE" --wait=false >/dev/null
+wait_for "$NAME healthy on dp1 dp2 dp3 after evacuation" 900 healthy_on dp1 dp2 dp3
+assert "Act B: evacuated member is back on dp1,dp2,dp3" healthy_on dp1 dp2 dp3
+assert "Act B: dp4 node IP is no longer a member endpoint in etcd's member list" \
+  bash -c "! printf '%s\n' \"$(cur_endpoints)\" | grep -q '$SPARE_IP'"
+dp_gone() { ! kc mgmt get dataplane "$1" >/dev/null 2>&1; }
+wait_for "Dataplane dp4 gone after the finalizer" 300 dp_gone "$SPARE"
+assert "Act B: dp4 Dataplane object released and gone" dp_gone "$SPARE"
+
+# restore the registry for later suites
+kc mgmt apply -f "$ROOT/harness/manifests/dataplanes.yaml" >/dev/null
+wait_for "Dataplane dp4 Ready again" 300 plane_ready "$SPARE"
+assert "dp4 Dataplane re-registered and Ready" plane_ready "$SPARE"
+
+# --- writer verdict -------------------------------------------------------
+kc "$SPARE" -n "$CLIENT_NS" exec etcd-client -- pkill -f /tmp/writer.sh >/dev/null 2>&1 || true
+WLOG="$(kc "$SPARE" -n "$CLIENT_NS" exec etcd-client -- cat /tmp/writer.log 2>/dev/null || true)"
+OK="$(printf '%s\n' "$WLOG" | grep -c '^ok ' || true)"
+BAD="$(printf '%s\n' "$WLOG" | grep -c '^fail ' || true)"
+LAST="$(printf '%s\n' "$WLOG" | awk '/^ok /{v=$2} END{print v}' || true)"
+log "writer: ok=$OK fail=$BAD last=$LAST"
+assert "writer ran throughout both acts (>= 40 acknowledged writes, got ${OK:-0})" test "${OK:-0}" -ge 40
+assert "writer had no failed writes across both acts (got ${BAD:-0})" test "${BAD:-0}" -eq 0
+GOT="$(etcdc get /eqo/move/counter --print-value-only)"
+assert "last acknowledged value is readable after both acts (got '$GOT', expected '$LAST')" \
+  test "$GOT" = "$LAST"
+assert "exactly three members after the round trip (got $(voter_count))" test "$(voter_count)" -eq 3
+
+# --- residue --------------------------------------------------------------
+dp1_pods() { kc dp1 -n "$NAME" get pod -o name 2>/dev/null | grep -c . || true; }
+dp_pods()  { kc "$1" -n "$NAME" get pod -o name 2>/dev/null | grep -c . || true; }
+assert "dp1 hosts the returned member pod (found $(dp1_pods))" test "$(dp1_pods)" -ge 1
+assert "dp4 hosts no member pod (found $(dp_pods "$SPARE"))" test "$(dp_pods "$SPARE")" -eq 0
+assert "dp4 member namespace is gone" bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$SPARE get namespace $NAME"
+assert "dp4 member data dir is absent" test "$(data_dir_state "$SPARE")" = absent
+
+# --- teardown -------------------------------------------------------------
+log "tearing down $NAME"
+kc mgmt -n "$QUORUM_NAMESPACE" delete etcdcluster "$NAME" --wait=false >/dev/null
+wait_for "EtcdCluster $NAME removed" 300 bash -c \
+  "! kc mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME"
+for dp in "${ALL_PLANES[@]}"; do
+  wait_for "namespace $NAME gone on $dp" 300 bash -c "! kc $dp get namespace $NAME"
+  wipe_data_dir "$dp"
+done
+
+[ "$E2E_FAILURES" -eq "$finish_ok" ] || true
+finish

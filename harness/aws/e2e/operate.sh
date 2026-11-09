@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# AWS fleet e2e: operation — use a launched EtcdCluster the way a consumer
+# does (#7): mTLS client with the cluster's client Secret, from a pod on
+# dp4 (a plane hosting no member), across the Transit Gateway.
+# Usage: operate.sh one|three   (run launch.sh first)
+set -euo pipefail
+# shellcheck source-path=SCRIPTDIR
+source "$(dirname "$0")/lib.sh"
+profile "${1:-}"
+
+[ "$(condition_status QuorumHealthy)" = True ] || fail "$NAME is not healthy — run launch.sh $1 first"
+N="${#PLANES[@]}"
+ENDPOINTS="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o jsonpath='{.status.endpoints[*]}')"
+EPS="${ENDPOINTS// /,}"
+
+TMP="$(mktemp -d)"
+cleanup() {
+  rm -rf "$TMP"
+  kc "$CLIENT_DP" delete namespace "$CLIENT_NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+# Client material: the cluster's client Secret on mgmt, copied to dp4.
+for k in ca.crt tls.crt tls.key; do
+  kc mgmt -n "$QUORUM_NAMESPACE" get secret "$NAME-client-tls" -o jsonpath="{.data.${k//./\\.}}" \
+    | base64 -d > "$TMP/$k"
+  [ -s "$TMP/$k" ] || fail "client secret $NAME-client-tls lacks $k"
+done
+kc "$CLIENT_DP" delete namespace "$CLIENT_NS" --ignore-not-found --wait >/dev/null
+kc "$CLIENT_DP" create namespace "$CLIENT_NS" >/dev/null
+kc "$CLIENT_DP" -n "$CLIENT_NS" create secret generic client-tls \
+  --from-file="$TMP/ca.crt" --from-file="$TMP/tls.crt" --from-file="$TMP/tls.key" >/dev/null
+kc "$CLIENT_DP" apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: etcd-client
+  namespace: $CLIENT_NS
+spec:
+  terminationGracePeriodSeconds: 0
+  containers:
+  - name: etcdctl
+    image: $OPERAND
+    command: ["/bin/sh", "-c", "sleep 3600"]
+    volumeMounts:
+    - {name: certs, mountPath: /certs, readOnly: true}
+  volumes:
+  - name: certs
+    secret: {secretName: client-tls}
+YAML
+wait_for "client pod Ready on $CLIENT_DP" 300 \
+  kc "$CLIENT_DP" -n "$CLIENT_NS" wait --for=condition=Ready pod/etcd-client --timeout=5s
+
+# cl <endpoints> <etcdctl args...> — etcdctl in the client pod, client mTLS
+cl() {
+  local eps="$1"; shift
+  kc "$CLIENT_DP" -n "$CLIENT_NS" exec etcd-client -- /usr/bin/etcdctl \
+    --endpoints="$eps" --cacert=/certs/ca.crt --cert=/certs/tls.crt --key=/certs/tls.key "$@"
+}
+
+KEY="/eqo/e2e/$NAME"
+VAL="v-$(date +%s)"
+log "client endpoints: $EPS (from $CLIENT_DP)"
+FIRST="${ENDPOINTS%% *}"
+
+# Checks that need a pipeline are small functions, so assert runs them in
+# this shell with cl() in scope.
+voters()   { cl "$EPS" member list -w json | jq -e "(.members | length) == $N"; }
+txn_cas()  { # swap KEY from VAL to "swapped" only if it still holds VAL
+  printf 'value("%s") = "%s"\n\nput %s swapped\n\nput %s lost\n\n' "$KEY" "$VAL" "$KEY" "$KEY" \
+    | kc "$CLIENT_DP" -n "$CLIENT_NS" exec -i etcd-client -- /usr/bin/etcdctl \
+        --endpoints="$EPS" --cacert=/certs/ca.crt --cert=/certs/tls.crt --key=/certs/tls.key txn \
+    | grep -q SUCCESS
+}
+delete_key() { [ "$(cl "$EPS" del "$KEY")" = 1 ] && [ -z "$(cl "$EPS" get "$KEY" --print-value-only)" ]; }
+no_cert()  { ! kc "$CLIENT_DP" -n "$CLIENT_NS" exec etcd-client -- /usr/bin/etcdctl \
+               --endpoints="$FIRST" --cacert=/certs/ca.crt --command-timeout=5s get "$KEY"; }
+plain_http() { ! kc "$CLIENT_DP" -n "$CLIENT_NS" exec etcd-client -- /usr/bin/etcdctl \
+               --endpoints="${FIRST/https:/http:}" --command-timeout=5s get "$KEY"; }
+
+assert "client sees $N voter(s) over the endpoint list" voters
+assert "put through the endpoint list" cl "$EPS" put "$KEY" "$VAL"
+got="$(cl "$EPS" get "$KEY" --print-value-only)"
+assert "get through the endpoint list returns the value (got '$got')" test "$got" = "$VAL"
+
+# Every member answers a linearizable read of the write — replication
+# across the VPCs, one endpoint at a time.
+for ep in $ENDPOINTS; do
+  got="$(cl "$ep" get "$KEY" --print-value-only)"
+  assert "linearizable read of the write via $ep (got '$got')" test "$got" = "$VAL"
+done
+
+assert "txn compare-and-swap succeeds" txn_cas
+got="$(cl "$EPS" get "$KEY" --print-value-only)"
+assert "value after the txn is 'swapped' (got '$got')" test "$got" = swapped
+assert "delete removes the key" delete_key
+assert "client without a certificate is rejected" no_cert
+assert "plain HTTP is rejected" plain_http
+
+finish

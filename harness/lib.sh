@@ -18,7 +18,7 @@ REGISTRY_PUSH_HOST="localhost:5001"     # build/push path (service-side loopback
 REGISTRY_PULL_HOST="kind-registry:5000" # image-reference path (node-side name)
 
 QUORUM_NAME="cluster1"
-QUORUM_NAMESPACE="quorum-system"        # operators + kubeconfig secrets on mgmt
+QUORUM_NAMESPACE="etcd-multicluster"        # operators + kubeconfig secrets on mgmt
 
 # Operand image ladder (#16): members run the OKD build of OpenShift's
 # etcd, quay.io/openshift/origin-etcd, directly — digest-pinned. The
@@ -35,7 +35,14 @@ QUORUM_NAMESPACE="quorum-system"        # operators + kubeconfig secrets on mgmt
 # Do not add a higher rung.
 ETCD_IMAGE_REPO="quay.io/openshift/origin-etcd"
 ETCD_IMAGE_V1_DIGEST="sha256:8e2ec5973ea5bec500b2652e69eeb3a6a94fe6fd2ef4ac9aadcacf562e887722" # tag 4.22
-ETCD_IMAGE_V2_DIGEST="sha256:b8958953a28913b0f2a03d06f903d89c627ea7dd93f89df1c2526d681612bcb6" # tag 5.0
+# tag 5.0 was repointed upstream on 2026-11-09: the previous digest
+# (sha256:b8958953…) now 404s from quay and must not be pinned. 4.22 and
+# 5.1 are unchanged.
+# KNOWN BAD, deferred to #33: this digest runs etcd 3.6.16 (`etcd
+# --version`), not ETCD_VERSION_V2 below. The upgrade suites that use it
+# (update.sh, consumer act A) are out of the make e2e chain until #33
+# finds a real middle rung or reshapes the ladder.
+ETCD_IMAGE_V2_DIGEST="sha256:330bdb7c6abfc7d9a06bf1f198ccffa7cb54e809f5b4fe095c7e66c66502e915" # tag 5.0
 ETCD_IMAGE_V3_DIGEST="sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5" # tag 5.1 (top, #27)
 ETCD_IMAGE_V1="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V1_DIGEST"
 ETCD_IMAGE_V2="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V2_DIGEST"
@@ -64,6 +71,38 @@ mkdir -p "$(dirname "$KUBECONFIG")"
 
 log()  { printf '[%s] %s\n' "$(basename "$0")" "$*"; }
 fail() { printf '[%s] FAIL: %s\n' "$(basename "$0")" "$*" >&2; exit 1; }
+
+# Pre-rename object names (#7). A cluster deployed before the namespace
+# rename keeps a second, fully working operator under these names: leader
+# election cannot stop it (the lease is namespaced) and its failurePolicy:
+# Fail webhook rejects every EtcdCluster once its Service is gone. Both
+# deploy scripts prune them; assert_single_operator then proves it.
+LEGACY_OPERATOR_PATTERN='/(quorum-control-operator-|quorum-member-operator-)'
+
+# prune_legacy_operators <kubectl...> — delete pre-rename operator
+# namespaces and cluster-scoped objects; a no-op on a clean cluster.
+prune_legacy_operators() {
+  local objs
+  objs="$("$@" get namespaces,validatingwebhookconfigurations,mutatingwebhookconfigurations,clusterroles,clusterrolebindings \
+    -o name 2>/dev/null | grep -E "$LEGACY_OPERATOR_PATTERN" || true)"
+  [ -z "$objs" ] && return 0
+  log "pruning $(echo "$objs" | wc -l) pre-rename operator object(s)"
+  # shellcheck disable=SC2086 # one object name per word
+  "$@" delete $objs --ignore-not-found --wait=false >/dev/null
+}
+
+# assert_single_operator <name> <kubectl...> — exactly one Deployment of
+# the named operator may run on a cluster. Two reconcilers on one
+# EtcdCluster split its records across two logs and fight over status.
+assert_single_operator() {
+  local name="$1"; shift
+  local found
+  found="$("$@" get deployments -A --no-headers \
+    -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name 2>/dev/null \
+    | awk -v n="$name" '$2 ~ (n "-controller-manager$") || $2 ~ /^quorum-(control|member)-operator-controller-manager$/' || true)"
+  [ "$(printf '%s\n' "$found" | grep -c .)" -eq 1 ] \
+    || fail "expected exactly one $name Deployment, found: $(printf '%s' "$found" | tr '\n' ';')"
+}
 
 # node_ip <cluster> — the cluster's control-plane node IP on the kind network
 node_ip() {
@@ -110,14 +149,22 @@ wait_for() {
   log "ready: $desc"
 }
 
+# Member data root on the nodes: derived from the member API's
+# DefaultDataRoot so the default has a single definition (#7).
+MEMBER_DATA_ROOT="$(sed -n 's/^const DefaultDataRoot = "\(.*\)"$/\1/p' \
+  "$ROOT/member-operator/api/v1alpha1/member_types.go" 2>/dev/null || true)"
+
 # clean_member_data <quorum> — remove hostPath member data from every dp
-# node. Dev-harness stand-in for PVC deletion (ADR-0016): hostPath data
-# outlives the CRs, and stale data poisons re-creation (etcd refuses to
-# downgrade onto newer-format data). Run after the quorum is deleted.
+# node. The member operator wipes a member's data when its Member is
+# deleted (#7); this is the harness backstop for a clean slate (stale data
+# poisons re-creation: etcd refuses to downgrade onto newer-format data)
+# and covers a deletion that left data behind. Run after the quorum is
+# deleted.
 clean_member_data() {
   local quorum="$1"
+  [ -n "$MEMBER_DATA_ROOT" ] || fail "cannot derive the member data root from member-operator/api (DefaultDataRoot)"
   for c in "${DATA_PLANES[@]}"; do
-    podman exec "${c}${KIND_NODE_SUFFIX}" rm -rf "/var/lib/etcd-quorum/$quorum" 2>/dev/null || true
+    podman exec "${c}${KIND_NODE_SUFFIX}" rm -rf "$MEMBER_DATA_ROOT/$quorum" 2>/dev/null || true
   done
   log "member data dirs removed for $quorum"
 }

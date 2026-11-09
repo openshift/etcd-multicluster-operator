@@ -9,7 +9,7 @@ apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
 metadata:
   name: cluster1
-  namespace: quorum-system
+  namespace: etcd-multicluster
 spec:
   members: 3
   # Bottom rung of the origin-etcd ladder (harness/lib.sh, #16/#27);

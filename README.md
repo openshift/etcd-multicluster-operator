@@ -43,7 +43,7 @@ exhaust the default 128 — kind's rootless docs call for the same raise).
     make clusters-up    # mgmt + dp1-4 on one podman network, + registry
     make images         # both operator images, VIP and oracle (the operand is origin-etcd, pulled from quay.io)
     make deploy         # cert-manager on mgmt, dp identities, operators
-    make e2e            # create -> update -> scale -> replace -> destroy
+    make e2e            # create -> scale -> consumer -> replace -> destroy (update deferred to #33)
     make clusters-down  # remove clusters, registry, network
 
 The e2e suites prove the MVP gates: a 3-member mTLS quorum forms across
@@ -76,8 +76,8 @@ suite artifacts land in `e2e-artifacts/` on failure.
 - **Control operator error backoff.** After a stretch of failed
   reconciles, controller-runtime retries with exponential backoff (up
   to ~16 minutes), which looks like a hang. Once the underlying
-  problem is fixed, `kubectl -n quorum-control-operator-system rollout
-  restart deployment/quorum-control-operator-controller-manager` clears
+  problem is fixed, `kubectl -n etcd-multicluster-operator rollout
+  restart deployment/etcd-multicluster-operator-controller-manager` clears
   it for an immediate retry — but needing to do this is a finding
   about *why* the reconciles were failing, not a step to automate.
 - **Interrupted chains leave state.** If a suite is killed mid-flight,

@@ -67,8 +67,8 @@ needs_remediation() { # a plane is running-but-unreachable via kubeconfig
 }
 
 operator_dials_unreachable() { # control operator's own secret path is stale
-  kubectl --context "$(kctx mgmt)" -n quorum-control-operator-system \
-    logs deployment/quorum-control-operator-controller-manager -c manager --since=10m 2>/dev/null \
+  kubectl --context "$(kctx mgmt)" -n etcd-multicluster-operator \
+    logs deployment/etcd-multicluster-operator-controller-manager -c manager --since=10m 2>/dev/null \
     | grep -q "no route to host"
 }
 
@@ -85,10 +85,10 @@ while true; do
     "$(dirname "$0")/deploy.sh" rbac >/dev/null 2>&1
     if operator_dials_unreachable; then
       wlog "INTERVENTION: restarting control operator to clear error backoff (investigate why it was failing)"
-      kubectl --context "$(kctx mgmt)" -n quorum-control-operator-system \
-        rollout restart deployment/quorum-control-operator-controller-manager >/dev/null 2>&1
-      kubectl --context "$(kctx mgmt)" -n quorum-control-operator-system \
-        rollout status deployment/quorum-control-operator-controller-manager --timeout=120s >/dev/null 2>&1
+      kubectl --context "$(kctx mgmt)" -n etcd-multicluster-operator \
+        rollout restart deployment/etcd-multicluster-operator-controller-manager >/dev/null 2>&1
+      kubectl --context "$(kctx mgmt)" -n etcd-multicluster-operator \
+        rollout status deployment/etcd-multicluster-operator-controller-manager --timeout=120s >/dev/null 2>&1
     fi
     wlog "intervention complete — the run continues, but this counts against it: run 'watchdog.sh --report' to fail the suite"
   fi

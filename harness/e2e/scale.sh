@@ -12,11 +12,16 @@ MGMT="$(kctx mgmt)"
 if kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" >/dev/null 2>&1; then
   log "deleting existing $QUORUM_NAME for a fresh run"
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$QUORUM_NAME" >/dev/null
-  wait_for "old EtcdCluster removed" 180 \
+  wait_for "old EtcdCluster removed" "$CLEANUP_BUDGET_S" \
     bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$QUORUM_NAME'"
   wait_namespaces_gone
-  clean_member_data "$QUORUM_NAME"
 fi
+# Always clear member data, not only after a delete: a previous run that
+# already lost its EtcdCluster can still leave a WAL behind (an abandoned
+# cleanup releases the finalizer by design), and a stale WAL poisons the
+# fresh single-member quorum so it campaigns for peers that no longer
+# exist. The wipe is a no-op when there is nothing to remove.
+clean_member_data "$QUORUM_NAME"
 
 log "creating $QUORUM_NAME with a single member on dp1"
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<EOF

@@ -7,7 +7,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: cluster1-vip-haproxy
-  namespace: quorum-system
+  namespace: etcd-multicluster
   labels:
     app: cluster1-vip
 data:

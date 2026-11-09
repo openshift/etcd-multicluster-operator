@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+# AWS test fleet EKS clusters (#7), EKS Auto Mode. Run on the HOST.
+#
+#   harness/aws/clusters.sh create  [cluster...]   default: all of AWS_CLUSTERS
+#   harness/aws/clusters.sh destroy [cluster...]
+#   harness/aws/clusters.sh render  [cluster...]   print eksctl configs
+#   harness/aws/clusters.sh kubeconfig             (re)write all contexts
+#   harness/aws/clusters.sh status
+#
+# Each cluster is <fleet>-<cluster> in that member's VPC (network.sh), on
+# its three private subnets, private + allowlisted public API endpoint,
+# access entries only (no aws-auth). mgmt gets Auto Mode's built-in node
+# pools; each data plane gets the eqo-member NodeClass and one static
+# NodePool (replicas: 1, MEMBER_INSTANCE_TYPE, on-demand, DP_ZONE). The
+# NodePool carries no taints or member labels: members run on ordinary
+# workers. Kubeconfig contexts (<fleet>-<cluster>) go to
+# harness/state/aws/kubeconfig, separate from the kind harness.
+# shellcheck source-path=SCRIPTDIR
+source "$(dirname "$0")/lib.sh"
+
+usage() { echo "usage: $0 create|destroy|render [cluster...] | kubeconfig | status" >&2; exit 2; }
+[ $# -ge 1 ] || usage
+cmd="$1"; shift
+
+targets=("$@")
+if [ ${#targets[@]} -eq 0 ]; then targets=("${AWS_CLUSTERS[@]}"); fi
+for c in "${targets[@]}"; do
+  known_cluster "$c" || fail "unknown cluster '$c' (known: ${AWS_CLUSTERS[*]})"
+done
+
+EKS_KUBECONFIG="$AWS_STATE_DIR/kubeconfig"
+ACCOUNT_ID=""
+
+cluster_name() { echo "$FLEET-$1"; }
+kctx()         { echo "$FLEET-$1"; }
+is_dp()        { [ -n "${DP_ZONE[$1]:-}" ]; }
+
+eks_status() {
+  awsx eks describe-cluster --name "$(cluster_name "$1")" \
+    --query 'cluster.status' --output text 2>/dev/null || echo NONE
+}
+
+# kc <cluster> <kubectl args...>
+kc() { local c="$1"; shift; kubectl --kubeconfig "$EKS_KUBECONFIG" --context "$(kctx "$c")" "$@"; }
+
+# render_eksctl <cluster> — eksctl ClusterConfig on stdout
+render_eksctl() {
+  local c="$1" vs subnets az sub pools cidr private
+  vs="$(vpc_stack "$c")"
+  [ "$(stack_status "$vs")" != NONE ] || fail "$c: no VPC stack — run network.sh create $c"
+  IFS=, read -r -a private <<< "$(stack_output "$vs" PrivateSubnetIds)"
+  subnets=""
+  while read -r sub az; do
+    subnets+="      $az: {id: $sub}"$'\n'
+  done < <(awsx ec2 describe-subnets --subnet-ids "${private[@]}" \
+             --query 'Subnets[].[SubnetId,AvailabilityZone]' --output text | sort -k2)
+  # eksctl rejects nodeRoleARN with no built-in pools; data-plane nodes
+  # get their role from the eqo-member NodeClass instead.
+  if is_dp "$c"; then
+    pools="nodePools: []"
+  else
+    pools="nodePools: [general-purpose, system]"$'\n'"  nodeRoleARN: arn:aws:iam::$ACCOUNT_ID:role/$EKS_NODE_ROLE"
+  fi
+  cidr=""
+  for cidr_i in $(public_access_cidrs | tr ',' ' '); do cidr+="    - $cidr_i"$'\n'; done
+  cat <<EOF
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+metadata:
+  name: $(cluster_name "$c")
+  region: $AWS_REGION
+  version: "$EKS_VERSION"
+  tags:
+    "eqo:fleet": "$FLEET"
+    "eqo:cluster": "$c"
+iam:
+  serviceRoleARN: arn:aws:iam::$ACCOUNT_ID:role/$EKS_CLUSTER_ROLE
+accessConfig:
+  authenticationMode: API
+  bootstrapClusterCreatorAdminPermissions: true
+autoModeConfig:
+  enabled: true
+  $pools
+vpc:
+  id: $(stack_output "$vs" VpcId)
+  clusterEndpoints:
+    publicAccess: true
+    privateAccess: true
+  publicAccessCIDRs:
+$cidr  subnets:
+    private:
+$subnets
+EOF
+}
+
+# public_access_cidrs — EKS_ADMIN_CIDRS plus every fleet bastion's Elastic
+# IP. An EKS endpoint name resolves to its private addresses only inside
+# the cluster's own VPC; from another fleet VPC it resolves to the public
+# endpoint, reached through that VPC's NAT instance. Allowlisting the NAT
+# addresses lets mgmt reach every data-plane API (and the reverse) without
+# a Route 53 Resolver per VPC.
+public_access_cidrs() {
+  local c bs ip cidrs="$EKS_ADMIN_CIDRS"
+  for c in "${AWS_CLUSTERS[@]}"; do
+    bs="$(bastion_stack "$c")"
+    if [ "$(stack_status "$bs")" = NONE ]; then continue; fi
+    ip="$(stack_output "$bs" BastionPublicIp)"
+    if [ -n "$ip" ]; then cidrs+=" $ip/32"; fi
+  done
+  echo "$cidrs" | tr ' ' '\n' | sort -u | paste -sd, -
+}
+
+# sync_public_access <cluster> — reconcile the public endpoint allowlist
+sync_public_access() {
+  local c="$1" name want have
+  name="$(cluster_name "$c")"
+  want="$(public_access_cidrs)"
+  have="$(awsx eks describe-cluster --name "$name" \
+    --query 'cluster.resourcesVpcConfig.publicAccessCidrs' --output text | tr '\t' '\n' | sort -u | paste -sd, -)"
+  if [ "$want" = "$have" ]; then return 0; fi
+  log "$c: public endpoint allowlist $have -> $want"
+  awsx eks update-cluster-config --name "$name" \
+    --resources-vpc-config "endpointPublicAccess=true,endpointPrivateAccess=true,publicAccessCidrs=$want" >/dev/null
+  awsx eks wait cluster-active --name "$name"
+}
+
+cluster_sg() {
+  awsx eks describe-cluster --name "$(cluster_name "$1")" \
+    --query 'cluster.resourcesVpcConfig.clusterSecurityGroupId' --output text
+}
+
+# open_cluster_sg <cluster> — CLUSTER_SG_PORTS from FLEET_SUMMARY_CIDR
+open_cluster_sg() {
+  local c="$1" sg port have
+  sg="$(cluster_sg "$c")"
+  for port in "${CLUSTER_SG_PORTS[@]}"; do
+    have="$(awsx ec2 describe-security-group-rules \
+      --filters "Name=group-id,Values=$sg" \
+      --query "length(SecurityGroupRules[?!IsEgress && IpProtocol=='tcp' && FromPort==\`$port\` && CidrIpv4=='$FLEET_SUMMARY_CIDR'])" \
+      --output text)"
+    if [ "$have" != 0 ]; then continue; fi
+    awsx ec2 authorize-security-group-ingress --group-id "$sg" \
+      --ip-permissions "IpProtocol=tcp,FromPort=$port,ToPort=$port,IpRanges=[{CidrIp=$FLEET_SUMMARY_CIDR,Description=eqo fleet}]" >/dev/null
+    log "$c: $sg tcp/$port from $FLEET_SUMMARY_CIDR"
+  done
+}
+
+# node_access_entry <cluster> — data planes have no built-in pools, so
+# EKS does not create the Auto Mode node access entry (create-node-class
+# docs): EC2 type + AmazonEKSAutoNodePolicy.
+node_access_entry() {
+  local c="$1" name arn
+  name="$(cluster_name "$c")"; arn="arn:aws:iam::$ACCOUNT_ID:role/$EKS_NODE_ROLE"
+  if awsx eks describe-access-entry --cluster-name "$name" --principal-arn "$arn" >/dev/null 2>&1; then
+    return 0
+  fi
+  awsx eks create-access-entry --cluster-name "$name" --principal-arn "$arn" --type EC2 >/dev/null
+  awsx eks associate-access-policy --cluster-name "$name" --principal-arn "$arn" \
+    --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy \
+    --access-scope type=cluster >/dev/null
+  log "$c: node access entry for $EKS_NODE_ROLE"
+}
+
+# apply_member_pool <cluster> — NodeClass + one static NodePool in DP_ZONE
+apply_member_pool() {
+  local c="$1" zone sg subnet_terms sub
+  zone="${DP_ZONE[$c]}"; sg="$(cluster_sg "$c")"
+  subnet_terms=""
+  for sub in $(stack_output "$(vpc_stack "$c")" PrivateSubnetIds | tr ',' ' '); do
+    subnet_terms+="    - id: $sub"$'\n'
+  done
+  kc "$c" apply -f - >/dev/null <<EOF
+apiVersion: eks.amazonaws.com/v1
+kind: NodeClass
+metadata:
+  name: eqo-member
+spec:
+  role: $EKS_NODE_ROLE
+  subnetSelectorTerms:
+$subnet_terms  securityGroupSelectorTerms:
+    - id: $sg
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: eqo-member
+spec:
+  replicas: 1
+  limits:
+    nodes: 2
+  template:
+    spec:
+      nodeClassRef:
+        group: eks.amazonaws.com
+        kind: NodeClass
+        name: eqo-member
+      expireAfter: $MEMBER_EXPIRE_AFTER
+      requirements:
+        - key: topology.kubernetes.io/zone
+          operator: In
+          values: ["$zone"]
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: ["$MEMBER_INSTANCE_TYPE"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand"]
+EOF
+  log "$c: NodeClass + NodePool eqo-member ($MEMBER_INSTANCE_TYPE, $zone, replicas 1)"
+}
+
+write_kubeconfig() {
+  local c="$1"
+  awsx eks update-kubeconfig --name "$(cluster_name "$c")" --alias "$(kctx "$c")" \
+    --kubeconfig "$EKS_KUBECONFIG" >/dev/null
+  chmod 600 "$EKS_KUBECONFIG"
+}
+
+create_one() {
+  local c="$1" cfg st
+  st="$(eks_status "$c")"
+  if [ "$st" = NONE ]; then
+    cfg="$AWS_STATE_DIR/eksctl-$c.yaml"
+    render_eksctl "$c" > "$cfg"
+    log "$c: eksctl create cluster ($cfg)"
+    eksctl create cluster -f "$cfg" --profile "$AWS_PROFILE" --write-kubeconfig=false
+  else
+    log "$c: cluster $(cluster_name "$c") exists ($st)"
+    awsx eks wait cluster-active --name "$(cluster_name "$c")"
+  fi
+  write_kubeconfig "$c"
+  sync_public_access "$c"
+  open_cluster_sg "$c"
+  if is_dp "$c"; then
+    node_access_entry "$c"
+    apply_member_pool "$c"
+  fi
+  log "$c: ready (context $(kctx "$c"))"
+}
+
+destroy_one() {
+  local c="$1"
+  if [ "$(eks_status "$c")" = NONE ]; then log "$c: no cluster"; return 0; fi
+  # Static NodePools keep their node; delete pools first so Auto Mode
+  # terminates instances before the cluster goes.
+  if is_dp "$c" && kc "$c" get nodepool eqo-member >/dev/null 2>&1; then
+    kc "$c" delete nodepool eqo-member --wait=true --timeout=10m || true
+  fi
+  eksctl delete cluster --name "$(cluster_name "$c")" --region "$AWS_REGION" \
+    --profile "$AWS_PROFILE" --wait
+}
+
+status() {
+  local c st nodes
+  printf '%-5s %-10s %-9s %s\n' CLUSTER STATUS VERSION NODES
+  for c in "${AWS_CLUSTERS[@]}"; do
+    st="$(eks_status "$c")"
+    nodes="-"
+    if [ "$st" = ACTIVE ] && [ -f "$EKS_KUBECONFIG" ]; then
+      nodes="$(kc "$c" get nodes --no-headers \
+        -L node.kubernetes.io/instance-type,topology.kubernetes.io/zone,karpenter.sh/capacity-type \
+        2>/dev/null | awk '{printf "%s(%s,%s,%s,%s) ", $1, $2, $6, $7, $8}' || true)"
+      if [ -z "$nodes" ]; then nodes="none"; fi
+    fi
+    printf '%-5s %-10s %-9s %s\n' "$c" "$st" \
+      "$(awsx eks describe-cluster --name "$(cluster_name "$c")" --query cluster.version --output text 2>/dev/null || echo -)" \
+      "$nodes"
+  done
+}
+
+require_identity
+ACCOUNT_ID="$(awsx sts get-caller-identity --query Account --output text)"
+case "$cmd" in
+  create)     for c in "${targets[@]}"; do create_one "$c"; done ;;
+  destroy)    for c in "${targets[@]}"; do destroy_one "$c"; done ;;
+  kubeconfig) for c in "${AWS_CLUSTERS[@]}"; do
+                if [ "$(eks_status "$c")" = ACTIVE ]; then write_kubeconfig "$c"; fi
+              done
+              log "contexts written to $EKS_KUBECONFIG" ;;
+  status)     status ;;
+  render)     for c in "${targets[@]}"; do render_eksctl "$c"; echo ---; done ;;
+  *) usage ;;
+esac

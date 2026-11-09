@@ -32,6 +32,8 @@ superseding a decision happens through a new ADR that references it.
 | [0025](0025-origin-etcd-operand-and-explicit-etcdversion.md) | OKD origin-etcd operand and explicit spec.etcdVersion | Accepted |
 | [0026](0026-rename-etcdcluster-and-member-objects.md) | Object and submodule renames — EtcdCluster, Member, control-operator/, member-operator/ | Accepted |
 | [0027](0027-dataplane-resource-and-evacuation-semantics.md) | Dataplane resource and evacuation semantics | Accepted |
+| [0028](0028-latency-spike-result-same-region-three-azs.md) | Latency spike result — same-region three-AZ quorum passes the write SLO on stock etcd tuning | Accepted |
+| [0029](0029-aws-quorum-vip-nlb-failover.md) | AWS quorum VIP — harness-owned NLB and the measured failover exposure | Accepted |
 
 Use [`0000-template.md`](0000-template.md) for new records.
 

@@ -73,28 +73,40 @@ operators() {
   # The harness reuses the mutable :dev tag, so always restart after
   # applying — an unchanged manifest would otherwise keep the old pods
   # (imagePullPolicy: Always only matters when a pod starts).
+  #
+  # The operator namespaces are platform-owned and created here: kustomize's
+  # `namespace:` field places objects in a namespace, it does not create it,
+  # so a fresh cluster has nothing for the Deployment to land in.
   for dp in "${DATA_PLANES[@]}"; do
     local ctx; ctx="$(kctx "$dp")"
+    prune_legacy_operators kubectl --context "$ctx"
+    kubectl --context "$ctx" create namespace etcd-multicluster-member-operator >/dev/null 2>&1 || true
     kubectl --context "$ctx" apply -k "$ROOT/harness/kustomize/member-operator" >/dev/null
-    kubectl --context "$ctx" -n quorum-member-operator-system rollout restart \
-      deployment/quorum-member-operator-controller-manager >/dev/null
-    kubectl --context "$ctx" -n quorum-member-operator-system rollout status \
-      deployment/quorum-member-operator-controller-manager --timeout=180s >/dev/null
+    kubectl --context "$ctx" -n etcd-multicluster-member-operator rollout restart \
+      deployment/etcd-multicluster-member-operator-controller-manager >/dev/null
+    kubectl --context "$ctx" -n etcd-multicluster-member-operator rollout status \
+      deployment/etcd-multicluster-member-operator-controller-manager --timeout=180s >/dev/null
+  done
+  for dp in "${DATA_PLANES[@]}"; do
+    assert_single_operator etcd-multicluster-member-operator kubectl --context "$(kctx "$dp")"
   done
   log "member operators ready on ${DATA_PLANES[*]}"
 
+  prune_legacy_operators kubectl --context "$MGMT_CTX"
+  kubectl --context "$MGMT_CTX" create namespace etcd-multicluster-operator >/dev/null 2>&1 || true
   kubectl --context "$MGMT_CTX" apply -k "$ROOT/harness/kustomize/control-operator" >/dev/null
-  kubectl --context "$MGMT_CTX" -n quorum-control-operator-system rollout restart \
-    deployment/quorum-control-operator-controller-manager >/dev/null
-  kubectl --context "$MGMT_CTX" -n quorum-control-operator-system rollout status \
-    deployment/quorum-control-operator-controller-manager --timeout=180s >/dev/null
+  kubectl --context "$MGMT_CTX" -n etcd-multicluster-operator rollout restart \
+    deployment/etcd-multicluster-operator-controller-manager >/dev/null
+  kubectl --context "$MGMT_CTX" -n etcd-multicluster-operator rollout status \
+    deployment/etcd-multicluster-operator-controller-manager --timeout=180s >/dev/null
 
   # The validating webhook (ADR-0018) only serves once cert-manager has
   # injected the CA into its configuration.
   wait_for "webhook CA injected" 120 bash -c "
     [ -n \"\$(kubectl --context $MGMT_CTX get validatingwebhookconfiguration \
-        quorum-control-operator-validating-webhook-configuration \
+        etcd-multicluster-operator-validating-webhook-configuration \
         -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null)\" ]"
+  assert_single_operator etcd-multicluster-operator kubectl --context "$MGMT_CTX"
   log "control operator ready on mgmt (webhook live)"
 }
 

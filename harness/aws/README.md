@@ -1,0 +1,297 @@
+# harness/aws — AWS test fleet
+
+Real-cloud fleet for the latency spike (#2) and the real-cloud e2e (#7),
+in **us-east-2**. These scripts run on the **host** with the
+`scuppett-dev` profile, not in the devcontainer.
+
+| Script | What it owns |
+|---|---|
+| `network.sh` | one VPC + one bastion/NAT instance per fleet member |
+| `tgw.sh` | the fleet Transit Gateway and each VPC's attachment + routes |
+| `clusters.sh` | one EKS Auto Mode cluster per fleet member |
+| `node-probe.sh` | storage/SELinux/fsync probe of a data-plane node |
+| `verify.sh` | fleet connectivity: mgmt→data-plane APIs, member↔member ports, NAT egress |
+| `e2e/move.sh` | replace a member onto a 4th data plane (#10): declared swap + operator-driven evacuation |
+| `nlb.sh` | the quorum VIP (ADR-0010): one internal NLB per EtcdCluster in dp1's VPC, TCP passthrough, IP targets synced from `status.endpoints` |
+| `e2e/failover.sh` | kill a follower's etcd and measure, through the NLB, how long new connections can still hit it (#17's 5000 ms bound) |
+| `e2e/prober.sh` | in-pod prober for `failover.sh`: sequential fresh-connection PUTs, one line per attempt with the serving member |
+| `registry.sh` | ECR repos, multi-arch operator/VIP images, mirrored `origin-etcd` operand |
+| `deploy.sh` | cert-manager, operators from ECR, data-plane credentials, Dataplane objects |
+| `e2e/*.sh` | selective launch / operate / stop checks of an EtcdCluster on the fleet |
+
+### The quorum VIP (harness-owned NLB)
+
+`launch.sh` creates the NLB **before** the EtcdCluster and declares its
+DNS name as `spec.endpoint.host` (port 2379, `provider: external`), so the
+name is a SAN on every member serving certificate from first issuance.
+Changing the endpoint later would make the operator re-issue every member
+certificate. Once the members are up, `nlb.sh sync` registers their client
+endpoints (`status.endpoints`) as IP targets. Addresses outside dp1's VPC
+register with `AvailabilityZone=all` and are reached over the TGW. Re-run
+`sync` after any member move. `LAUNCH_NLB=0` keeps the old behaviour, using
+the first member's node IP, for runs that must not create AWS resources.
+
+Health checks are the NLB minimum: TCP, 5 s interval, 2 failures to mark a
+target unhealthy. An NLB never re-routes a connection whose target refuses
+it, so until then a **new** connection can reach the dead member and be
+reset. `failover.sh` measures that exposure. It is recorded, not asserted
+against #17's 5000 ms bound. What is asserted is the longest run of
+consecutive failures a retrying client sees.
+
+`nlb.sh down <name>` deletes the NLB and its target group. `stop.sh` leaves
+them in place so a re-launch reuses the same name.
+
+## Runbook: destroy → apply one data plane
+
+Rebuild one data plane in place. This is the drill that proves the fleet's
+rebuild path and the way to replace a plane that has drifted. It touches
+one cluster and nothing else: the VPC, its subnets, the bastion and the
+TGW attachment survive, so only the cluster-generated identities change.
+
+1. **Retire the Dataplane object** on mgmt — first confirm no EtcdCluster
+   names the plane (`kubectl --kubeconfig harness/state/aws/kubeconfig
+   --context eqo-mgmt get etcdclusters -A -o yaml`, look for `dp4` under
+   `spec.dataplanes`), then delete `dataplane dp4` and wait for it to go.
+   If a cluster did use the plane, the delete is held by the finalizer
+   until the operator has evacuated the member (ADR-0027) — do it before
+   step 2, while the plane is still reachable. In this drill no EtcdCluster
+   used dp4, so the delete returned immediately.
+2. **Destroy the cluster**: `harness/aws/clusters.sh destroy dp4`. It
+   deletes the `eqo-member` NodePool, then the eksctl CloudFormation
+   stack. Measured on 2026-11-09: **3m27s**.
+3. **Create it again**: `harness/aws/clusters.sh create dp4`. Reuses the
+   VPC and subnets from `params.env`, creates the cluster, the node access
+   entry, the `eqo-member` NodeClass + NodePool, writes the context.
+   Measured: **11m25s** (the control-plane wait dominates; the cluster
+   stack itself completed at about 11 minutes).
+4. **Re-wire the Kubernetes side**: `harness/aws/deploy.sh rbac &&
+   harness/aws/deploy.sh operators && harness/aws/deploy.sh dataplanes`.
+   This recreates `<dp>-kubeconfig` on mgmt from the new public endpoint,
+   rolls the member operator, and waits for `Dataplane dp4 Ready`.
+   Measured: **66s** (16:54:03 → 16:55:09).
+5. **Check the paths**: `harness/aws/verify.sh` — read the caveat below
+   first if any EtcdCluster is live.
+
+**`EKS_ADMIN_CIDRS` must include the operator's current egress IP.**
+`clusters.sh create` writes the new cluster's public-endpoint allowlist
+from `EKS_ADMIN_CIDRS` plus the five bastion Elastic IPs, and the harness
+on the host reaches that endpoint from its own address. If the egress IP
+changed since the fleet was built, every `kubectl` against the new cluster
+is refused until `EKS_ADMIN_CIDRS` names it. The 2026-11-09 rebuild ran
+with `EKS_ADMIN_CIDRS="136.56.26.9/32 66.187.232.65/32"` and produced the
+same seven-CIDR allowlist as before.
+
+**What changes.** Cluster `createdAt`, endpoint DNS name, cluster security
+group, the node, and the Dataplane object's uid. **What does not.** The
+cluster ARN, the VPC and its three subnets, the public allowlist, the TGW
+attachment, and the Dataplane's Ready state.
+
+**`verify.sh` and a live quorum.** The port matrix starts a `hostNetwork`
+listener on 12379/12380 on every data plane, and on a plane hosting a
+member those ports are already taken. The listener starts socat only on a
+free port and then idles, and where a member owns the port the check is a
+TCP connect labelled `(member listening)`. It therefore passes 36/36 with
+or without a quorum on the fleet.
+
+## Layout
+
+| Member | VPC CIDR | Stacks |
+|---|---|---|
+| `mgmt` | 10.20.0.0/16 | `eqo-mgmt-vpc`, `eqo-mgmt-bastion` |
+| `dp1` | 10.21.0.0/16 | `eqo-dp1-vpc`, `eqo-dp1-bastion` |
+| `dp2` | 10.22.0.0/16 | `eqo-dp2-vpc`, `eqo-dp2-bastion` |
+| `dp3` | 10.23.0.0/16 | `eqo-dp3-vpc`, `eqo-dp3-bastion` |
+| `dp4` | 10.24.0.0/16 | `eqo-dp4-vpc`, `eqo-dp4-bastion` |
+
+Every VPC is a /16 inside `FLEET_SUMMARY_CIDR` (10.0.0.0/8), so a single
+summary route per route table reaches the whole fleet over the Transit
+Gateway. `network.sh create` refuses a CIDR already used by another VPC.
+
+Each VPC is `cfn/vpc.yaml` with 3 AZs of /20 public and /20 private
+subnets, NAT gateways off, and the free S3 gateway endpoint. Each bastion
+is `cfn/bastion.yaml` in NAT-instance mode (t4g.small, Elastic IP, SSM
+Session Manager only, no inbound SSH): it adds `0.0.0.0/0 -> instance` to
+the VPC's three private route tables.
+
+## Usage
+
+    harness/aws/network.sh create            # all members, idempotent
+    harness/aws/network.sh create dp1 dp2    # selected members
+    harness/aws/network.sh status            # stacks, bastion state, NAT routes
+    harness/aws/network.sh destroy dp4       # bastion stack, then VPC stack
+
+    harness/aws/tgw.sh up                    # create the TGW (idempotent)
+    harness/aws/tgw.sh attach fleet          # every member VPC that exists
+    harness/aws/tgw.sh attach dp1 vpc-0abc   # members by name, any VPC by ID
+    harness/aws/tgw.sh status                # attachments, routes, TGW table
+    harness/aws/tgw.sh detach vpc-0abc       # routes first, then attachment
+    harness/aws/tgw.sh down                  # detach everything, delete TGW
+
+`network.sh status` checks that every private route table's default route
+targets that VPC's bastion (`NAT ok`).
+
+`tgw.sh` uses one TGW route table (the TGW default): every attachment is
+associated with it and propagates its VPC CIDR, so the TGW holds no static
+routes. In each attached VPC, every route table gets
+`FLEET_SUMMARY_CIDR -> TGW`; the VPC's own CIDR stays local because it is
+more specific. A VPC outside the fleet attaches the same way by ID and is
+otherwise untouched; `attach` refuses to replace an existing
+`FLEET_SUMMARY_CIDR` route that points elsewhere. The attachment takes one
+subnet per AZ, preferring subnets with no internet-gateway route.
+
+    harness/aws/clusters.sh create           # all members (mgmt, dp1-dp4)
+    harness/aws/clusters.sh create dp1       # one member
+    harness/aws/clusters.sh render dp1       # print the eksctl config only
+    harness/aws/clusters.sh status           # cluster status + nodes
+    harness/aws/clusters.sh kubeconfig       # rewrite all contexts
+    harness/aws/clusters.sh destroy dp4      # member NodePool, then cluster
+    harness/aws/node-probe.sh dp1            # data path, SELinux, fsync
+    harness/aws/verify.sh                    # 36 PASS/FAIL connectivity checks
+
+## EKS
+
+Every cluster is EKS Auto Mode (Kubernetes `EKS_VERSION`) in its member's
+VPC, on the three private subnets, with the private API endpoint plus a
+public endpoint limited to `EKS_ADMIN_CIDRS`. Authentication is access
+entries only (`authenticationMode: API`); the creating principal is
+cluster admin. The cluster and node roles are the account's standard Auto
+Mode roles (`AmazonEKSAutoClusterRole`, `AmazonEKSAutoNodeRole`).
+
+- **mgmt** runs Auto Mode's built-in `general-purpose` and `system` node
+  pools.
+- **dp1–dp4** run no built-in pools. Each gets the `eqo-member` NodeClass
+  (node role, the VPC's private subnets, the cluster security group), an
+  EC2 access entry for the node role with `AmazonEKSAutoNodePolicy`, and
+  one static NodePool `eqo-member`: `replicas: 1`,
+  `MEMBER_INSTANCE_TYPE` (i4i.large, local NVMe), on-demand, pinned to
+  `DP_ZONE` (dp1/dp2/dp3 in distinct AZs), `expireAfter:
+  MEMBER_EXPIRE_AFTER`. No taints or member labels: members run on
+  ordinary workers.
+
+Each cluster security group admits `CLUSTER_SG_PORTS` (443 for the private
+API endpoint, 12379/12380 for etcd member client/peer traffic) from
+`FLEET_SUMMARY_CIDR`, so members reach each other over the TGW.
+
+**Cross-cluster API access.** An EKS endpoint name resolves to its private
+addresses only inside that cluster's own VPC; from another fleet VPC it
+resolves to the public endpoint. So mgmt reaches the data-plane APIs over
+the public endpoint, egressing through its NAT instance, and `clusters.sh`
+adds every fleet bastion's Elastic IP to each cluster's public allowlist
+(`EKS_ADMIN_CIDRS` plus the bastions). The private endpoints stay
+reachable over the TGW by IP (tcp/443 is open from the fleet range); using
+them by name from another VPC needs Route 53 Resolver forwarding, which
+the fleet does not set up.
+
+Kubeconfig contexts `eqo-mgmt`, `eqo-dp1`… are written to
+`harness/state/aws/kubeconfig`, separate from the kind harness:
+
+    kubectl --kubeconfig harness/state/aws/kubeconfig --context eqo-dp1 get nodes
+
+### Data-plane node storage (measured, `node-probe.sh dp1`)
+
+Auto Mode nodes are Bottlerocket: the root filesystem is read-only
+(erofs) and SELinux is enforcing. On i4i.large the instance-store NVMe
+(437 GiB) is mounted at `/mnt/.ephemeral` and bind-mounted for
+`/var/lib/kubelet`, `/var/lib/containerd` and `/var/log/pods`; the rest of
+`/var` is a 20 GiB EBS volume.
+
+| Data path | Device | 2300-byte `dd oflag=dsync`, avg per write |
+|---|---|---|
+| `/var/lib/etcd-quorum` (the pre-#7 member default) | EBS `/var` | 1792 µs |
+| `/var/lib/kubelet/etcd-quorum` (the member default is now `/var/lib/kubelet/etcd-multicluster/<cluster>/<member>`) | instance-store NVMe | 172 µs |
+| `/mnt/.ephemeral/etcd-quorum` | instance-store NVMe | 174 µs |
+
+A hostPath under any of these is created and written by a root pod with
+no SELinux options, with `type: spc_t`, and privileged — no extra security
+context is needed for the member to write its data. The member data
+directory must sit on the NVMe mount on this profile, which is why the
+default lives under `/var/lib/kubelet` (the old `/var/lib/etcd-quorum`
+landed on EBS at 10× the fsync latency). Data under `/var/lib/kubelet`
+counts toward the kubelet's nodefs eviction thresholds.
+
+Auto Mode replaces a node at `expireAfter` (capped at 21 days) and on
+drift; members are hostNetwork with the node IP as peer identity, so a
+node roll is a member replacement on that data plane.
+
+Teardown order: `clusters.sh destroy` (every cluster), then `tgw.sh down`,
+then `network.sh destroy` (a VPC with a TGW attachment, cluster ENIs, or
+load balancers cannot be deleted).
+
+Reach a bastion with
+`aws ssm start-session --profile scuppett-dev --region us-east-2 --target <instance>`
+(the `SsmSessionCommand` output of each bastion stack).
+
+## Images, deploy and selective tests
+
+    harness/aws/registry.sh all              # repos, login, multi-arch build + push, operand mirror, digests
+    harness/aws/deploy.sh all                # cert-manager, rbac/kubeconfigs, operators, Dataplanes
+    harness/aws/e2e/run.sh one three         # launch -> operate -> stop, per profile
+    harness/aws/e2e/launch.sh three          # or any single step
+
+**Images.** `registry.sh` creates four ECR repositories in us-east-2
+(`etcd-multicluster-control-operator`, `-member-operator`, `-vip`, and
+`-origin-etcd` for the operand). The operators and VIP are built for
+`linux/amd64,linux/arm64` — mgmt is Graviton, the data planes are i4i —
+as a manifest list (the builder stage cross-compiles on the host rather
+than emulating). The three `origin-etcd` ladder digests from
+`harness/lib.sh` are copied with `skopeo copy --all --preserve-digests`,
+so each ECR copy has the same digest as the pin (the upstream operand is
+amd64-only, which is all the data planes need). The resulting digest
+references are written to `harness/state/aws-images.env`, which
+`deploy.sh` and the e2e scripts read; nothing is baked into manifests.
+Nodes pull with the node role through the NAT instance.
+
+**Credentials.** The control operator reaches each data plane's public
+API endpoint with the `quorum-control` ServiceAccount token (the kind
+harness's identity, `harness/manifests/dp-rbac.yaml`) in a
+`<dp>-kubeconfig` Secret on mgmt. An exec credential plugin (`aws eks
+get-token`) does not fit the operator today: its image is distroless
+(no aws CLI) and the only credentials available are an IAM user session
+that expires within the hour. A native token provider is the follow-up.
+
+**Selective tests** (`e2e/`, minutes each, idempotent, Kubernetes objects
+only):
+
+| Script | Proves |
+|---|---|
+| `launch.sh one\|three` | clean-slate create; `QuorumHealthy`; member pods Running on ordinary workers (no control-plane label or toleration), ECR operand by digest, data under `/var/lib/kubelet/etcd-multicluster/…`; member list, endpoint health and status from inside the pods |
+| `operate.sh one\|three` | a client pod on dp4 (no member) with the cluster's client Secret: put/get over the endpoint list, a linearizable read per member, txn, delete, no-cert and plain-HTTP rejection |
+| `stop.sh one\|three` | delete: pods, Member objects, namespaces and mgmt Secrets/Certificates gone; member data dir removed from the node by the member operator's delete-time cleanup |
+
+A data plane hosts **one** quorum at a time: members are `hostNetwork` on
+12379/12380, so a second cluster's member on the same plane cannot bind.
+This is the known pre-#5 limit (ADR-0013/0016). #5, multi-tenancy
+coexistence, owns the port/endpoint allocation design that lifts it.
+`move.sh` builds `eqo-move` on dp1–dp3, so stop a live quorum there first
+(`stop.sh` keeps its NLB) and relaunch it afterwards.
+
+`one` is `eqo-one` on dp1; `three` is `eqo-three` on dp1/dp2/dp3. The
+declared client endpoint is dp1's member URL — the fleet has no VIP/NLB
+yet. Failure state is written to `harness/state/aws-deploy/`.
+
+## Templates
+
+`cfn/vpc.yaml` and `cfn/bastion.yaml` are vendored unmodified from
+[cuppett/aws-cloudformation-examples](https://github.com/cuppett/aws-cloudformation-examples)
+at commit `ee7029bcf782d4059a2315ff5cbb5ef553309135`:
+
+| File | sha256 |
+|---|---|
+| `cfn/vpc.yaml` | `cc0033e6abbbda0c3756873993dff9b118150a0858ee9401f10768af43fff845` |
+| `cfn/bastion.yaml` | `d834800660264a5e1c1ce2f7cf8ffdc27ecf375c33fe00087a3d870b65a8bcc7` |
+
+Re-vendor by copying from a newer commit and updating this table; both
+pass `cfn-lint` 1.60.0.
+
+## Cost
+
+Per member: one t4g.small ($0.0168/hr) plus its Elastic IPv4 address
+($0.005/hr). The S3 gateway endpoint is free. Interface endpoints are
+off; enabling SSM + ECR endpoints in `params.env` would add $0.15/hr per
+VPC.
+
+Transit Gateway: $0.05/hr per VPC attachment plus $0.02/GB processed.
+
+EKS: $0.10/hr per cluster. Data planes: one i4i.large each ($0.172/hr plus
+the $0.0206/hr Auto Mode fee). mgmt: whatever its built-in pools launch
+(Auto Mode fee per node on top of EC2).

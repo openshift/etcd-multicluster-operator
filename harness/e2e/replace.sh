@@ -97,8 +97,8 @@ member_record_at() { # member_record_at <reason> <message-match> — last matchi
     -o jsonpath="{range .items[?(@.reason==\"$1\")]}{.message} {.lastTimestamp}{\"\\n\"}{end}" \
     | grep -F "$2" | tail -1 | awk '{print $NF}' || true)"
   if [ -z "$ts" ]; then
-    ts="$(kubectl --context "$MGMT" -n quorum-control-operator-system \
-      logs deployment/quorum-control-operator-controller-manager 2>/dev/null \
+    ts="$(kubectl --context "$MGMT" -n etcd-multicluster-operator \
+      logs deployment/etcd-multicluster-operator-controller-manager 2>/dev/null \
       | grep -F "$2" | tail -1 | cut -f1 || true)"
   fi
   echo "$ts"
@@ -249,8 +249,8 @@ evacuation_asserts() {
   # dropped fresh one), and comparing line positions is exact where
   # second-resolution timestamps cannot order two records in one second.
   local oplog promoted removed
-  oplog="$(kubectl --context "$MGMT" -n quorum-control-operator-system \
-    logs deployment/quorum-control-operator-controller-manager --since-time="$since" 2>/dev/null || true)"
+  oplog="$(kubectl --context "$MGMT" -n etcd-multicluster-operator \
+    logs deployment/etcd-multicluster-operator-controller-manager --since-time="$since" 2>/dev/null || true)"
   promoted="$(printf '%s\n' "$oplog" | grep -nF "cluster1-$spare promoted to voter" | tail -1 | cut -d: -f1 || true)"
   removed="$(printf '%s\n' "$oplog" | grep -nF "cluster1-$evacuee removed from the quorum" | tail -1 | cut -d: -f1 || true)"
   assert "$label: replacement promoted before the evacuee was removed (join-first ordering)" \
