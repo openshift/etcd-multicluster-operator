@@ -258,6 +258,11 @@ only):
 | `operate.sh one\|three` | a client pod on dp4 (no member) with the cluster's client Secret: put/get over the endpoint list, a linearizable read per member, txn, delete, no-cert and plain-HTTP rejection |
 | `stop.sh one\|three` | delete: pods, Member objects, namespaces and mgmt Secrets/Certificates gone; member data dir removed from the node by the member operator's delete-time cleanup |
 
+A data plane hosts **one** quorum at a time: members are `hostNetwork` on
+12379/12380, so a second cluster's member on the same plane cannot bind.
+`move.sh` builds `eqo-move` on dp1–dp3, so stop a live quorum there first
+(`stop.sh` keeps its NLB) and relaunch it afterwards.
+
 `one` is `eqo-one` on dp1; `three` is `eqo-three` on dp1/dp2/dp3. The
 declared client endpoint is dp1's member URL — the fleet has no VIP/NLB
 yet. Failure state is written to `harness/state/aws-deploy/`.
