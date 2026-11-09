@@ -23,14 +23,14 @@ wait_healthy_planes() { # wait_healthy_planes <timeout> <plane1> <plane2> <plane
   local expected
   expected="$(printf '%s ' "$@" | sed 's/ $//')"
   wait_for "quorum healthy on $expected" "$timeout" bash -c "
-    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
         -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
-    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
         -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = '$expected' ]"
 }
 
 current_planes() { # current_planes — data planes holding members, one per word
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" \
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
     -o jsonpath='{.status.memberStatuses[*].dataPlane}'
 }
 
@@ -48,7 +48,7 @@ patch_data_planes() { # patch_data_planes <dp...>
     planes+=", {\"name\": \"$dp\", \"kubeconfigSecret\": {\"name\": \"${dp}-kubeconfig\"}}"
   done
   planes="${planes#, }"
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" \
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" \
     --type merge -p "{\"spec\":{\"dataPlanes\":[$planes]}}" >/dev/null
 }
 
@@ -103,7 +103,7 @@ assert_oracle() {
 probes_clean() {
   curl -sf -o /dev/null --cacert "$ADMINS/ca.crt" --cert "$ADMINS/admin.crt" \
     --key "$ADMINS/admin.key" -X DELETE \
-    "https://$(vip_host):$CONSUMER_PORT/api/v1/namespaces/default/configmaps?labelSelector=quorum.io%2Foracle-probe"
+    "https://$(vip_host):$CONSUMER_PORT/api/v1/namespaces/default/configmaps?labelSelector=etcd-multicluster.managed.openshift.io%2Foracle-probe"
   log "probe ConfigMaps cleaned for the next act"
 }
 
@@ -113,7 +113,7 @@ probes_clean() {
 # re-creates the quorum at V1 in scale.sh before this suite runs).
 act_rolling_update() {
   local current target target_version before_ids after_ids
-  current="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" \
+  current="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
     -o jsonpath='{.status.appliedImage}')"
   case "$current" in
     *"$ETCD_IMAGE_V1")
@@ -135,18 +135,18 @@ act_rolling_update() {
       ;;
     *) fail "act A: quorum image $current is not on the origin-etcd ladder (harness/lib.sh)" ;;
   esac
-  from_version="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" \
+  from_version="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
     -o jsonpath='{.spec.etcdVersion}')"
   before_ids="$(voters_json | jq -r '.members[].id' | sort | tr '\n' ',')"
   oracle_start A-rolling-update
   log "act A: patching spec.image -> ${target##*@} / etcdVersion -> $target_version"
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" \
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" \
     --type merge -p "{\"spec\":{\"image\":\"$target\",\"etcdVersion\":\"$target_version\"}}" >/dev/null
   wait_for "rolled to ${target##*@}" 600 bash -c "
-    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
         -o jsonpath='{.status.appliedImage}')\" = '$target' ]"
   wait_for "QuorumHealthy=True on $target_version" 120 bash -c "
-    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
         -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
   sleep 10 # post-healthy soak: recovery writes land in the measurement
   oracle_stop
@@ -178,7 +178,7 @@ act_healthy_replace() {
   log "act B: retiring $retiree onto $replacement (one-for-one swap)"
   patch_data_planes "${new_set[@]}"
   wait_healthy_planes 600 "${new_set[@]}"
-  ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" \
+  ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
     -o jsonpath='{.status.endpoints[*]}')" # membership moved; refresh
   sleep 10
   oracle_stop
@@ -210,7 +210,7 @@ act_dead_member() {
   restarts_before="$(kubectl --context "$(kctx "$dead")" -n "$QUORUM_NAME" get pod "$QUORUM_NAME-$dead" \
     -o jsonpath='{.status.containerStatuses[0].restartCount}')"
   log "act C: killing member etcd on $dead (kubelet will restart the container; the window is the churn)"
-  # Surgical: the member runs as /usr/bin/etcd --name=quorum1-<dp>
+  # Surgical: the member runs as /usr/bin/etcd --name=cluster1-<dp>
   # (OpenShift etcd layout, #16); the node's own control-plane etcd
   # (bare 'etcd') must survive.
   podman exec "${dead}-control-plane" pkill -f "/usr/bin/etcd --name=$QUORUM_NAME-" \
@@ -248,7 +248,7 @@ act_dead_member() {
   revived+=("$free")
   patch_data_planes "${revived[@]}"
   wait_healthy_planes 600 "${revived[@]}"
-  ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" \
+  ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
     -o jsonpath='{.status.endpoints[*]}')" # membership moved; refresh
   sleep 10
   oracle_stop
@@ -274,7 +274,7 @@ act_vip_death() {
   deadline=$(( $(date +%s) + 60 ))
   while true; do
     count="$(curl -sf --cacert "$ADMINS/ca.crt" --cert "$ADMINS/admin.crt" --key "$ADMINS/admin.key" \
-      "https://$(vip_host):$CONSUMER_PORT/api/v1/namespaces/default/configmaps?labelSelector=quorum.io%2Foracle-probe" \
+      "https://$(vip_host):$CONSUMER_PORT/api/v1/namespaces/default/configmaps?labelSelector=etcd-multicluster.managed.openshift.io%2Foracle-probe" \
       | jq -r '.items | length' || echo 0)"
     if [ "${count:-0}" -ge 5 ]; then break; fi
     if [ "$(date +%s)" -ge "$deadline" ]; then
@@ -313,21 +313,21 @@ trap cleanup EXIT
 [ -x "$ORACLE_BIN" ] || fail "oracle binary missing — run 'make images' first"
 mkdir -p "$ARTIFACTS_DIR"
 
-wait_for "quorum1 QuorumHealthy=True" 300 bash -c "
-  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+wait_for "cluster1 QuorumHealthy=True" 300 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
 assert "quorum has 3 members on the data planes" \
-  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.memberStatuses[*].dataPlane}' | wc -w)\" = 3 ]"
 assert "EndpointReady=True (VIP reachable)" \
-  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"EndpointReady\")].status}')\" = True ]"
 assert "VIP deployment ready" \
   bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get deployment $QUORUM_NAME-vip \
       -o jsonpath='{.status.readyReplicas}')\" = 1 ]"
 
 CERTDIR="$(client_cert_dir)"
-ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" \
+ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
   -o jsonpath='{.status.endpoints[*]}')"
 ADMINS="$(consumer_admin_certs)"
 
@@ -336,7 +336,7 @@ ADMINS="$(consumer_admin_certs)"
   echo ""
   echo "- date: $(date -Is)"
   echo "- quorum: $QUORUM_NAME on [$(current_planes)], image $(kubectl --context "$MGMT" \
-  -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" -o jsonpath='{.status.appliedImage}')"
+  -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.appliedImage}')"
   echo "- VIP: $(vip_url) — HAProxy L4 passthrough on the mgmt node"
   echo "- consumer: https://$(vip_host):$CONSUMER_PORT — static pod $CONSUMER_NAME, etcd-prefix /registry-quorum17, no kubelet probes"
   echo "- oracle: ConfigMap writes every 100ms with no retry, bookmarked watch, authenticated /readyz at 1Hz"
@@ -368,7 +368,7 @@ consumer_down
 assert "consumer static pod removed" \
   bash -c "! kubectl --context $MGMT -n kube-system get pod '$CONSUMER_NAME-$MGMT_NODE' >/dev/null 2>&1"
 assert "quorum left healthy for replace.sh" \
-  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
 findings ""
 findings "teardown: consumer removed; quorum left on [$(current_planes)] for replace.sh"

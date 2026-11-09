@@ -1,7 +1,7 @@
 # Multi-Cluster etcd Quorum Service — High-Level Design
 
 **Status:** Draft v0.1 · **Date:** 2026-11-05 · **Owner:** S. Cuppett
-**Working name:** `quorum-operator` (system) / API group `quorum.io` (placeholder)
+**System:** `etcd-multicluster-operator` / API group `etcd-multicluster.managed.openshift.io` (ADR-0024)
 
 ---
 
@@ -24,7 +24,7 @@ the RTT-driven tuning loop.
 ## 2. Goals and non-goals
 
 **Goals**
-- G1: One `EtcdQuorum` CR reconciles a 3- or 5-member etcd quorum across
+- G1: One `EtcdCluster` CR reconciles a 3- or 5-member etcd quorum across
   member clusters, from one control-plane cluster.
 - G2: Uniform security posture over untrusted networks: etcd peer + client
   mTLS is the boundary everywhere; underlay encryption optional.
@@ -48,7 +48,7 @@ the RTT-driven tuning loop.
 ```
                      CONTROL-PLANE CLUSTER (hub)
   ┌────────────────────────────────────────────────────────────┐
-  │  EtcdQuorum CR ──► QUORUM OPERATOR                          │
+  │  EtcdCluster CR ──► QUORUM OPERATOR                         │
   │                     │ decompose        ▲ status/telemetry   │
   │                     ▼                  │                     │
   │              MEMBER AGENT GATEWAY ◄────┘  (outbound-only,   │
@@ -83,10 +83,10 @@ Raft peer traffic never flows through the hub.
 
 | Component | Runs on | Responsibility |
 |---|---|---|
-| **Quorum Operator** | Control-plane cluster | Reconciles `EtcdQuorum`; decomposes into per-member desired state; membership state machine (join/replace/remove via learner); exposes quorum health status |
+| **Quorum Operator** | Control-plane cluster | Reconciles `EtcdCluster`; decomposes into per-member desired state; membership state machine (join/replace/remove via learner); exposes quorum health status |
 | **Member Agent Gateway** | Control-plane cluster | Terminates outbound agent connections (mTLS, per-cluster SPIFFE-style identity); routes projected CRs down, status/telemetry up |
 | **Member Agent** | Each member cluster | Registers with hub; applies projected state locally (StatefulSet, PVC, Service, Secrets); runs connectivity probes; reports status |
-| **Placement Resolver** | Control-plane cluster (in operator) | Provider plugin resolving `EtcdQuorum` placement intent to concrete scheduling constraints — see §6 |
+| **Placement Resolver** | Control-plane cluster (in operator) | Provider plugin resolving `EtcdCluster` placement intent to concrete scheduling constraints — see §6 |
 | **PKI / CA Controller** | Control-plane cluster | Per-quorum CA; issues peer + client certs with correct SANs (stable member endpoints); staged rotation |
 | **Connectivity Prober** | Member cluster (sidecar) | Continuous RTT mesh + TLS handshake checks to peers; feeds tuning derivation and `QuorumHealthy` conditions |
 | **Operand pod** | Member cluster | etcd + lifecycle sidecar (wrapper: validation/init), backup-restore sidecar (snapshot to object store, defrag, member ops) — modeled on etcd-druid |
@@ -94,10 +94,10 @@ Raft peer traffic never flows through the hub.
 
 ## 5. API model (CRDs)
 
-**`EtcdQuorum`** (hub-scoped) — the service instance:
+**`EtcdCluster`** (hub-scoped) — the service instance:
 ```yaml
-apiVersion: quorum.io/v1alpha1
-kind: EtcdQuorum
+apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
+kind: EtcdCluster
 spec:
   topology:
     members: 3                  # or 5
@@ -120,7 +120,7 @@ spec:
 agent identity, provider (`aws|gcp|azure|baremetal`), zone labels present?,
 routable peer networks?, measured egress.
 
-**`QuorumMember`** (member cluster, projected from hub) — the local operand:
+**`Member`** (member cluster, projected from hub) — the local operand:
 pod parameters, cert bundle refs, peer URLs, resolved placement constraints,
 backup schedule.
 
@@ -136,7 +136,7 @@ Placement Resolver decides what a failure domain means.**
 | Mode | When | Mechanism | Verification |
 |---|---|---|---|
 | **ZoneAware** | Cloud member clusters | `topologySpreadConstraints` on `topology.kubernetes.io/zone` + per-AZ machinepool/subnet pinning (ROSA subnets are AZ-scoped) | Operator reads actual node/pod zones; condition `PlacementVerified=False` if any two members share a zone |
-| **Labeled** | On-prem with labeling discipline | User labels nodes (e.g. `quorum.io/failure-domain: rack-3` / `site-b`); members pinned by node affinity to distinct values | Operator requires the labels to exist and be distinct across members; missing label blocks placement, not warns |
+| **Labeled** | On-prem with labeling discipline | User labels nodes (e.g. `etcd-multicluster.managed.openshift.io/failure-domain: rack-3` / `site-b`); members pinned by node affinity to distinct values | Operator requires the labels to exist and be distinct across members; missing label blocks placement, not warns |
 | **Degraded** | On-prem without any labels | No pinning; member lands on any suitable node | Quorum runs, but status surfaces a **prominent warning**: failure-domain isolation NOT provided — this is a support-boundary statement, not a log line |
 
 This keeps one operator, one CRD, one reconcile loop; only the placement
@@ -267,7 +267,7 @@ clusters** (hubs). Implications:
   heartbeat misses. Quorum members run on a dedicated machinepool/node
   class with an enforced members-per-node limit (1–2), not a
   recommendation.
-- **Namespacing:** `QuorumMember` resources are namespaced per quorum on
+- **Namespacing:** `Member` resources are namespaced per quorum on
   the member cluster; hub agents project only their own quorums. PKI
   remains per-quorum (§7), so cross-hub trust never arises.
 - **Agent model under multi-hub:** a member cluster may host members owned
@@ -349,7 +349,7 @@ ADR-0012).
 ## 15. Work items
 
 Open questions, sequencing, and planned work are tracked as GitLab work
-items on this project (`scuppett/etcd-quorum-operator`), not in this
+items on this project (`scuppett/etcd-multicluster-operator`), not in this
 document. Known gaps that shaped the current implementation:
 
 | Gap | Work item |

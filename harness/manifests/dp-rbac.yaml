@@ -13,8 +13,8 @@ kind: ClusterRole
 metadata:
   name: quorum-control
 rules:
-  - apiGroups: ["quorum.io"]
-    resources: ["quorummembers", "quorummembers/status", "quorummembers/finalizers"]
+  - apiGroups: ["etcd-multicluster.managed.openshift.io"]
+    resources: ["members", "members/status", "members/finalizers"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: [""]
     resources: ["namespaces"]

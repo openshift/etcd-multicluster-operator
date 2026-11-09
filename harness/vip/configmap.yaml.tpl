@@ -6,10 +6,10 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: quorum1-vip-haproxy
+  name: cluster1-vip-haproxy
   namespace: quorum-system
   labels:
-    app: quorum1-vip
+    app: cluster1-vip
 data:
   haproxy.cfg: |
 __HAPROXY_CFG__

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # VIP for the kind harness: an L4 passthrough fronting the quorum members —
 # the local stand-in for an internal NLB with ip targets (ADR-0010/0022).
-# Retargets from EtcdQuorum status.endpoints, the way a target-group
+# Retargets from EtcdCluster status.endpoints, the way a target-group
 # controller would. Run INSIDE the devcontainer.
 set -euo pipefail
 source "$(dirname "$0")/../lib.sh"
@@ -16,7 +16,7 @@ usage() { echo "usage: $0 up|down|status|apply|watch" >&2; exit 2; }
 # current_endpoints — the quorum's live member client URLs; empty before
 # the control operator first publishes status.endpoints
 current_endpoints() {
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" \
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
     -o jsonpath='{.status.endpoints[*]}' 2>/dev/null || true
 }
 

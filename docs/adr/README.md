@@ -28,8 +28,9 @@ superseding a decision happens through a new ADR that references it.
 | [0021](0021-member-replacement-data-plane-swap.md) | Member replacement — one-for-one data plane swap | Accepted |
 | [0022](0022-endpoint-tier-and-consumer-validation.md) | Endpoint tier and consumer validation — one VIP proven by a kube-apiserver under churn | Accepted |
 | [0023](0023-harness-failure-enforcement.md) | Harness failure enforcement — pipefail, .SHELLFLAGS, pipeline lint, meta-test proof | Accepted |
-| [0024](0024-repo-renames-and-api-group-move.md) | Repository renames and API group move — etcd-multicluster | Accepted |
+| [0024](0024-repo-renames-and-api-group-move.md) | Repository renames and API group move — etcd-multicluster | Accepted (superseded in part by [0026](0026-rename-etcdcluster-and-member-objects.md), #28) |
 | [0025](0025-origin-etcd-operand-and-explicit-etcdversion.md) | OKD origin-etcd operand and explicit spec.etcdVersion | Accepted |
+| [0026](0026-rename-etcdcluster-and-member-objects.md) | Object and submodule renames — EtcdCluster, Member, control-operator/, member-operator/ | Accepted |
 
 Use [`0000-template.md`](0000-template.md) for new records.
 

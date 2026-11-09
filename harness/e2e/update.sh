@@ -2,19 +2,19 @@
 # E2E suite: update — roll the operand up the origin-etcd ladder
 # (4.22/3.6.5 -> 5.0/3.6.13 -> 5.1/3.6.16, the top rung — #27) under a
 # continuous writer and assert availability is maintained (M5 gate,
-# re-based for #16). Requires a healthy quorum1 (run create.sh first).
+# re-based for #16). Requires a healthy cluster1 (run create.sh first).
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
 MGMT="$(kctx mgmt)"
 
 # Preconditions: quorum healthy on the bottom rung.
-wait_for "quorum1 healthy on ${ETCD_VERSION_V1}" 300 bash -c "
-  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+wait_for "cluster1 healthy on ${ETCD_VERSION_V1}" 300 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.appliedImage}')\" = '$ETCD_IMAGE_V1' ]"
 
 CERTDIR="$(client_cert_dir)"
-ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
+ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
 
 # Membership invariance baseline.
 BEFORE_IDS="$(etcd_client "$CERTDIR" "$ENDPOINTS" member list -w json | jq -r '.members[].id' | sort | tr '\n' ',')"
@@ -32,13 +32,13 @@ log "writer started (pid $WRITER_PID)"
 roll_to() {
   local image="$1" version="$2"
   log "patching spec.image -> ${image##*@} / etcdVersion -> $version"
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" --type merge \
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
     -p "{\"spec\":{\"image\":\"$image\",\"etcdVersion\":\"$version\"}}" >/dev/null
   wait_for "appliedImage=${image##*@}" 600 bash -c "
-    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
         -o jsonpath='{.status.appliedImage}')\" = '$image' ]"
   wait_for "QuorumHealthy=True on $version" 120 bash -c "
-    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
         -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
 }
 
@@ -74,21 +74,21 @@ assert "all members report ${ETCD_VERSION_V3} ($(echo "$VERSIONS" | jq -c '[.[] 
 # Downgrade attempts must be rejected at admission (ADR-0018/0025). The
 # guard compares spec.etcdVersion, so the denials never reference an
 # image and happen before any pull.
-MINOR_ERR="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" --type merge \
+MINOR_ERR="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
   -p "{\"spec\":{\"etcdVersion\":\"${ETCD_VERSION_V1}\"}}" 2>&1 || true)"
 assert "minor downgrade denied at admission" \
   bash -c "echo '$MINOR_ERR' | grep -q 'downgrade from ${ETCD_VERSION_V3} to ${ETCD_VERSION_V1}'"
 
-MAJOR_ERR="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" --type merge \
+MAJOR_ERR="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
   -p '{"spec":{"etcdVersion":"2.0.0"}}' 2>&1 || true)"
 assert "major downgrade denied at admission" \
   bash -c "echo '$MAJOR_ERR' | grep -q 'downgrade from ${ETCD_VERSION_V3} to 2.0.0'"
 
 assert "spec.image unchanged after denied downgrades" bash -c "
-  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.spec.image}')\" = '$ETCD_IMAGE_V3' ]"
 assert "spec.etcdVersion unchanged after denied downgrades" bash -c "
-  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.spec.etcdVersion}')\" = '${ETCD_VERSION_V3}' ]"
 
 finish

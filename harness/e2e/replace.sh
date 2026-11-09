@@ -14,9 +14,9 @@ wait_healthy_planes() { # wait_healthy_planes <timeout> <plane1> <plane2> <plane
   local expected
   expected="$(printf '%s ' "$@" | sed 's/ $//')"
   wait_for "quorum healthy on $expected" "$timeout" bash -c "
-    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
         -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
-    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdquorum $QUORUM_NAME \
+    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
         -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = '$expected' ]"
 }
 
@@ -24,13 +24,13 @@ voters_json() { etcd_client "$CERTDIR" "$ENDPOINTS" member list -w json; }
 
 # --- Act 1: retire a random healthy member onto dp4 ------------------------
 CERTDIR="$(client_cert_dir)"
-ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
+ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
 
 # Current members come from live status, not a hardcoded list — the suite
 # runs after scale.sh, which ends on dp1/dp2/dp3, but stays correct after
 # any prior swap.
-CURRENT=($(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdquorum "$QUORUM_NAME"   -o jsonpath='{.status.memberStatuses[*].dataPlane}'))
-[ "${#CURRENT[@]}" -eq 3 ] || { echo "precondition: quorum1 must have 3 members (has ${#CURRENT[@]})" >&2; exit 2; }
+CURRENT=($(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME"   -o jsonpath='{.status.memberStatuses[*].dataPlane}'))
+[ "${#CURRENT[@]}" -eq 3 ] || { echo "precondition: cluster1 must have 3 members (has ${#CURRENT[@]})" >&2; exit 2; }
 # The replacement is the first plane that is not currently a member —
 # dp4 in the canonical chain (scale ends on dp1/dp2/dp3), or a freed
 # plane on standalone reruns. The retiree cannot be the replacement
@@ -63,7 +63,7 @@ patch_data_planes() { # patch_data_planes <dp...>
     planes+=", {\"name\": \"$dp\", \"kubeconfigSecret\": {\"name\": \"${dp}-kubeconfig\"}}"
   done
   planes="${planes#, }"
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdquorum "$QUORUM_NAME" --type merge \
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
     -p "{\"spec\":{\"dataPlanes\":[$planes]}}" >/dev/null
 }
 patch_data_planes "${NEW_SET[@]}"
@@ -72,7 +72,7 @@ wait_healthy_planes 600 "${NEW_SET[@]}"
 
 ACT1_JSON="$(voters_json)"
 assert "replacement joined as voter on $REPLACEMENT, retiree $RETIREE gone" \
-  bash -c "echo '$ACT1_JSON' | jq -e '(.members | length) == 3 and ([.members[].name] | contains([\"quorum1-$REPLACEMENT\"])) and ([.members[].name | contains(\"quorum1-$RETIREE\")] | any) | not' >/dev/null"
+  bash -c "echo '$ACT1_JSON' | jq -e '(.members | length) == 3 and ([.members[].name] | contains([\"cluster1-$REPLACEMENT\"])) and ([.members[].name | contains(\"cluster1-$RETIREE\")] | any) | not' >/dev/null"
 assert "no learners remain" \
   bash -c "echo '$ACT1_JSON' | jq -e '[.members[] | select(.isLearner == true)] | length == 0' >/dev/null"
 
@@ -98,8 +98,8 @@ member_record_at() { # member_record_at <reason> <message-match> — last matchi
   fi
   echo "$ts"
 }
-PROMOTED_AT="$(member_record_at MemberPromoted "quorum1-$REPLACEMENT promoted to voter")"
-REMOVED_AT="$(member_record_at MemberRemoved "quorum1-$RETIREE removed from the quorum")"
+PROMOTED_AT="$(member_record_at MemberPromoted "cluster1-$REPLACEMENT promoted to voter")"
+REMOVED_AT="$(member_record_at MemberRemoved "cluster1-$RETIREE removed from the quorum")"
 assert "replacement promoted before retiree removed (join-first ordering)" \
   test -n "$PROMOTED_AT" -a -n "$REMOVED_AT" -a ! "$PROMOTED_AT" '>' "$REMOVED_AT"
 
@@ -131,7 +131,7 @@ wait_healthy_planes 600 "${REVIVED_SET[@]}"
 
 ACT2_JSON="$(voters_json)"
 assert "dead member $DEAD replaced by $RETIREE, 3 voters" \
-  bash -c "echo '$ACT2_JSON' | jq -e '(.members | length) == 3 and ([.members[].name] | contains([\"quorum1-$RETIREE\"])) and ([.members[].name | contains(\"quorum1-$DEAD\")] | any) | not' >/dev/null"
+  bash -c "echo '$ACT2_JSON' | jq -e '(.members | length) == 3 and ([.members[].name] | contains([\"cluster1-$RETIREE\"])) and ([.members[].name | contains(\"cluster1-$DEAD\")] | any) | not' >/dev/null"
 
 # --- Writer results --------------------------------------------------------
 kill -TERM "$WRITER_PID" 2>/dev/null || true
@@ -166,6 +166,6 @@ wait_for "$DEAD apiserver back (new address)" 300 \
 wait_for "janitor removed $DEAD's stale projection" 300 \
   bash -c "! kubectl --context $(kctx "$DEAD") get namespace '$QUORUM_NAME' 2>/dev/null"
 assert "revived plane $DEAD holds no membership" \
-  bash -c "! echo '$(voters_json)' | jq -e '[.members[].name] | contains([\"quorum1-$DEAD\"])' >/dev/null"
+  bash -c "! echo '$(voters_json)' | jq -e '[.members[].name] | contains([\"cluster1-$DEAD\"])' >/dev/null"
 
 finish

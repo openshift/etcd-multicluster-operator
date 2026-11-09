@@ -27,7 +27,7 @@ finish() { # finish — exit nonzero if any assertion failed, dump artifacts
   log "all assertions passed"
 }
 
-# wait_namespaces_gone — after deleting the EtcdQuorum, its finalizer
+# wait_namespaces_gone — after deleting the EtcdCluster, its finalizer
 # removes the per-quorum namespace from every data plane; recreation
 # must wait out that (asynchronous) termination or projection races it.
 wait_namespaces_gone() {

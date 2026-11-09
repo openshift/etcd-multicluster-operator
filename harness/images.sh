@@ -16,13 +16,13 @@ push_image() { # push_image <local-tag> — tag for both registry names and push
 }
 
 build_operators() {
-  [ -d "$ROOT/operator" ] || fail "operator/ submodule not checked out (M2)"
-  [ -d "$ROOT/control" ]  || fail "control/ submodule not checked out (M3)"
-  for repo in operator control; do
+  [ -d "$ROOT/member-operator" ]  || fail "member-operator/ submodule not checked out (M2)"
+  [ -d "$ROOT/control-operator" ] || fail "control-operator/ submodule not checked out (M3)"
+  for repo in member-operator control-operator; do
     local image
     case "$repo" in
-      operator) image="etcd-member-operator" ;;
-      control)  image="etcd-quorum-control" ;;
+      member-operator)  image="etcd-multicluster-member-operator" ;;
+      control-operator) image="etcd-multicluster-control-operator" ;;
     esac
     (cd "$ROOT/$repo" \
       && make docker-build CONTAINER_TOOL=podman IMG="$REGISTRY_PULL_HOST/$image:dev" \

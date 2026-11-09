@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared library for the etcd-quorum-operator harness (ADR-0013).
+# Shared library for the etcd-multicluster-operator harness (ADR-0013).
 # Source this from every harness/*.sh and harness/e2e/*.sh script.
 
 # Safety net for callers that forget, not the enforcement mechanism:
@@ -17,7 +17,7 @@ REGISTRY_NAME="kind-registry"
 REGISTRY_PUSH_HOST="localhost:5001"     # build/push path (service-side loopback)
 REGISTRY_PULL_HOST="kind-registry:5000" # image-reference path (node-side name)
 
-QUORUM_NAME="quorum1"
+QUORUM_NAME="cluster1"
 QUORUM_NAMESPACE="quorum-system"        # operators + kubeconfig secrets on mgmt
 
 # Operand image ladder (#16): members run the OKD build of OpenShift's
@@ -129,8 +129,8 @@ dump_artifacts() {
     local ctx; ctx="$(kctx "$c")"
     { echo "### cluster $c ###"
       kubectl --context "$ctx" get pods -A -o wide 2>&1
-      kubectl --context "$ctx" get quorummembers -A 2>&1
-      kubectl --context "$ctx" get etcdquorums -A 2>&1
+      kubectl --context "$ctx" get members -A 2>&1
+      kubectl --context "$ctx" get etcdclusters -A 2>&1
     } > "$ARTIFACTS_DIR/$c.txt" 2>&1
   done
   log "artifacts written to $ARTIFACTS_DIR"

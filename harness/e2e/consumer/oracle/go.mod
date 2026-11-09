@@ -1,4 +1,4 @@
-module gitlab.cee.redhat.com/scuppett/etcd-quorum-operator-oracle
+module gitlab.cee.redhat.com/scuppett/etcd-multicluster-operator-oracle
 
 go 1.26.0
 

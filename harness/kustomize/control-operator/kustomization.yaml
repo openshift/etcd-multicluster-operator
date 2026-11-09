@@ -2,11 +2,11 @@
 # repo's default kustomization with the harness registry image. Applied to
 # the mgmt cluster by harness/deploy.sh.
 resources:
-  - ../../../control/config/default
+  - ../../../control-operator/config/default
 
 images:
   - name: controller
-    newName: kind-registry:5000/etcd-quorum-control
+    newName: kind-registry:5000/etcd-multicluster-control-operator
     newTag: dev
 
 patches:

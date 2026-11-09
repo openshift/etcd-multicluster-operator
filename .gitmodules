@@ -1,6 +1,6 @@
-[submodule "operator"]
-	path = operator
-	url = git@gitlab.cee.redhat.com:scuppett/etcd-quorum-operator-member.git
-[submodule "control"]
-	path = control
-	url = git@gitlab.cee.redhat.com:scuppett/etcd-quorum-operator-control.git
+[submodule "member-operator"]
+	path = member-operator
+	url = git@gitlab.cee.redhat.com:scuppett/etcd-multicluster-member-operator.git
+[submodule "control-operator"]
+	path = control-operator
+	url = git@gitlab.cee.redhat.com:scuppett/etcd-multicluster-control-operator.git
