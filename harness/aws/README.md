@@ -11,6 +11,7 @@ in **us-east-2**. These scripts run on the **host** with the
 | `clusters.sh` | one EKS Auto Mode cluster per fleet member |
 | `node-probe.sh` | storage/SELinux/fsync probe of a data-plane node |
 | `verify.sh` | fleet connectivity: mgmt→data-plane APIs, member↔member ports, NAT egress |
+| `e2e/move.sh` | replace a member onto a 4th data plane (#10): declared swap + operator-driven evacuation |
 | `registry.sh` | ECR repos, multi-arch operator/VIP images, mirrored `origin-etcd` operand |
 | `deploy.sh` | cert-manager, operators from ECR, data-plane credentials, Dataplane objects |
 | `e2e/*.sh` | selective launch / operate / stop checks of an EtcdCluster on the fleet |
