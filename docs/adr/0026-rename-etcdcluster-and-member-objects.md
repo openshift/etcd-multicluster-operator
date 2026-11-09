@@ -67,7 +67,8 @@ member module points at `../member-operator`.
 `initialClusterToken` "by convention the quorum name"), condition
 types (`QuorumHealthy`), the operator and fleet namespaces
 (`quorum-system`, `quorum-*-operator-system`), the hostPath data root
-(`/var/lib/etcd-quorum`), and the VIP/oracle image names. These name
+(`/var/lib/etcd-quorum` at the time; moved by #7, see ADR-0016), and the
+VIP/oracle image names. These name
 the etcd quorum itself or harness-internal resources, not the API
 objects.
 

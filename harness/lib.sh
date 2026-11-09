@@ -110,14 +110,20 @@ wait_for() {
   log "ready: $desc"
 }
 
+# Member data root on the nodes: derived from the member API's
+# DefaultDataRoot so the default has a single definition (#7).
+MEMBER_DATA_ROOT="$(sed -n 's/^const DefaultDataRoot = "\(.*\)"$/\1/p' \
+  "$ROOT/member-operator/api/v1alpha1/member_types.go" 2>/dev/null || true)"
+
 # clean_member_data <quorum> — remove hostPath member data from every dp
 # node. Dev-harness stand-in for PVC deletion (ADR-0016): hostPath data
 # outlives the CRs, and stale data poisons re-creation (etcd refuses to
 # downgrade onto newer-format data). Run after the quorum is deleted.
 clean_member_data() {
   local quorum="$1"
+  [ -n "$MEMBER_DATA_ROOT" ] || fail "cannot derive the member data root from member-operator/api (DefaultDataRoot)"
   for c in "${DATA_PLANES[@]}"; do
-    podman exec "${c}${KIND_NODE_SUFFIX}" rm -rf "/var/lib/etcd-quorum/$quorum" 2>/dev/null || true
+    podman exec "${c}${KIND_NODE_SUFFIX}" rm -rf "$MEMBER_DATA_ROOT/$quorum" 2>/dev/null || true
   done
   log "member data dirs removed for $quorum"
 }

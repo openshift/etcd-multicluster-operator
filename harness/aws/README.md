@@ -116,16 +116,17 @@ Auto Mode nodes are Bottlerocket: the root filesystem is read-only
 
 | Data path | Device | 2300-byte `dd oflag=dsync`, avg per write |
 |---|---|---|
-| `/var/lib/etcd-quorum` (today's member default) | EBS `/var` | 1792 µs |
-| `/var/lib/kubelet/etcd-quorum` | instance-store NVMe | 172 µs |
+| `/var/lib/etcd-quorum` (the pre-#7 member default) | EBS `/var` | 1792 µs |
+| `/var/lib/kubelet/etcd-quorum` (the member default is now `/var/lib/kubelet/etcd-multicluster/<cluster>/<member>`) | instance-store NVMe | 172 µs |
 | `/mnt/.ephemeral/etcd-quorum` | instance-store NVMe | 174 µs |
 
 A hostPath under any of these is created and written by a root pod with
 no SELinux options, with `type: spc_t`, and privileged — no extra security
 context is needed for the member to write its data. The member data
-directory must sit on the NVMe mount (e.g. `/var/lib/kubelet/etcd-quorum`)
-on this profile; the default `/var/lib/etcd-quorum` lands on EBS at 10×
-the fsync latency.
+directory must sit on the NVMe mount on this profile, which is why the
+default lives under `/var/lib/kubelet` (the old `/var/lib/etcd-quorum`
+landed on EBS at 10× the fsync latency). Data under `/var/lib/kubelet`
+counts toward the kubelet's nodefs eviction thresholds.
 
 Auto Mode replaces a node at `expireAfter` (capped at 21 days) and on
 drift; members are hostNetwork with the node IP as peer identity, so a

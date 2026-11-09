@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-05
+- **Amended:** 2026-11-09 (#7) — members run on ordinary workers; see the note at the end
 
 ## Context
 
@@ -45,3 +46,14 @@ tuning preference.
   checks on the member cluster, not just desired-state templates.
 − The agent multiplexing question must be resolved before multi-hub
   fleets ship.
+
+## Amendment (2026-11-09, #7): ordinary workers
+
+The control operator no longer assumes members run on a control-plane
+node, and the member pod no longer tolerates the control-plane taint. A
+member's node is any Ready, schedulable node of its data plane; the
+placement is sticky — the member keeps its node while that node stays
+Ready, because the node IP is the member's peer identity (ADR-0016). The
+dedicated node class above remains how a data plane keeps members apart
+from other workloads (on the AWS fleet: the `eqo-member` NodePool); it is
+now a data-plane concern rather than a control-plane-node convention.

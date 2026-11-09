@@ -36,3 +36,14 @@ hostPath directory, TLS material mounted from Secrets projected by control
   dedicated node class of ADR-0009 (work item #13).
 − ADR-0006 patterns (backup-restore sidecar, defrag, snapshots) are not
   implemented (work items #6, #15).
+
+## Update (2026-11-09, #7)
+
+Superseded in part: members no longer pin to a control-plane node or
+tolerate its taint — they run on any Ready worker (ADR-0009 amendment) —
+and the default hostPath data directory moved from `/var/lib/etcd-quorum`
+to `/var/lib/kubelet/etcd-multicluster/<cluster>/<member>`, node-local
+fast storage on the AWS profile (ADR-0020: the default is
+controller-chosen, so no version bump). Data under `/var/lib/kubelet`
+counts toward the kubelet's nodefs eviction thresholds.
+
