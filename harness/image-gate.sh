@@ -28,6 +28,12 @@ exception_for() {
       # runtime/base swap is owned by #14, not #16.
       [[ "$2" == *gcr.io/distroless* || "$2" == *docker.io/library/golang* ]]
       ;;
+    harness/aws/registry.sh)
+      # Fleet image builds pin the same builder default the operator
+      # Makefiles do (docker.io/library/golang): the FIPS base swap is
+      # #14's scope, exactly as for control-operator/member-operator.
+      [[ "$2" == *docker.io/library/golang* ]]
+      ;;
     control-operator/Makefile|member-operator/Makefile)
       # BASE_IMAGE override documentation (docker.io/library/golang):
       # the builder base is #14's scope alongside the runtime base.

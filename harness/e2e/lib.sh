@@ -30,9 +30,15 @@ finish() { # finish — exit nonzero if any assertion failed, dump artifacts
 # wait_namespaces_gone — after deleting the EtcdCluster, its finalizer
 # removes the per-quorum namespace from every data plane; recreation
 # must wait out that (asynchronous) termination or projection races it.
+# A member delete waits on the member operator's data cleaner, whose own
+# budget is cleanupTimeout = 5m (member-operator/internal/controller/
+# cleanup.go). Any wait that gates on that deletion must exceed 5m, or a
+# slow image pull turns into a harness timeout that looks like a hang.
+CLEANUP_BUDGET_S=420
+
 wait_namespaces_gone() {
   for dp in "${DATA_PLANES[@]}"; do
-    wait_for "namespace $QUORUM_NAME gone on $dp" 180 \
+    wait_for "namespace $QUORUM_NAME gone on $dp" "$CLEANUP_BUDGET_S" \
       bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
   done
 }

@@ -35,7 +35,10 @@ QUORUM_NAMESPACE="quorum-system"        # operators + kubeconfig secrets on mgmt
 # Do not add a higher rung.
 ETCD_IMAGE_REPO="quay.io/openshift/origin-etcd"
 ETCD_IMAGE_V1_DIGEST="sha256:8e2ec5973ea5bec500b2652e69eeb3a6a94fe6fd2ef4ac9aadcacf562e887722" # tag 4.22
-ETCD_IMAGE_V2_DIGEST="sha256:b8958953a28913b0f2a03d06f903d89c627ea7dd93f89df1c2526d681612bcb6" # tag 5.0
+# tag 5.0 was repointed upstream on 2026-11-09: the previous digest
+# (sha256:b8958953…) now 404s from quay and must not be pinned. 4.22 and
+# 5.1 are unchanged.
+ETCD_IMAGE_V2_DIGEST="sha256:330bdb7c6abfc7d9a06bf1f198ccffa7cb54e809f5b4fe095c7e66c66502e915" # tag 5.0
 ETCD_IMAGE_V3_DIGEST="sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5" # tag 5.1 (top, #27)
 ETCD_IMAGE_V1="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V1_DIGEST"
 ETCD_IMAGE_V2="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V2_DIGEST"
