@@ -260,6 +260,8 @@ only):
 
 A data plane hosts **one** quorum at a time: members are `hostNetwork` on
 12379/12380, so a second cluster's member on the same plane cannot bind.
+This is the known pre-#5 limit (ADR-0013/0016). #5, multi-tenancy
+coexistence, owns the port/endpoint allocation design that lifts it.
 `move.sh` builds `eqo-move` on dp1–dp3, so stop a live quorum there first
 (`stop.sh` keeps its NLB) and relaunch it afterwards.
 
