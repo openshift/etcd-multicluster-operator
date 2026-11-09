@@ -79,6 +79,7 @@ operators() {
   # so a fresh cluster has nothing for the Deployment to land in.
   for dp in "${DATA_PLANES[@]}"; do
     local ctx; ctx="$(kctx "$dp")"
+    prune_legacy_operators kubectl --context "$ctx"
     kubectl --context "$ctx" create namespace etcd-multicluster-member-operator >/dev/null 2>&1 || true
     kubectl --context "$ctx" apply -k "$ROOT/harness/kustomize/member-operator" >/dev/null
     kubectl --context "$ctx" -n etcd-multicluster-member-operator rollout restart \
@@ -86,8 +87,12 @@ operators() {
     kubectl --context "$ctx" -n etcd-multicluster-member-operator rollout status \
       deployment/etcd-multicluster-member-operator-controller-manager --timeout=180s >/dev/null
   done
+  for dp in "${DATA_PLANES[@]}"; do
+    assert_single_operator etcd-multicluster-member-operator kubectl --context "$(kctx "$dp")"
+  done
   log "member operators ready on ${DATA_PLANES[*]}"
 
+  prune_legacy_operators kubectl --context "$MGMT_CTX"
   kubectl --context "$MGMT_CTX" create namespace etcd-multicluster-operator >/dev/null 2>&1 || true
   kubectl --context "$MGMT_CTX" apply -k "$ROOT/harness/kustomize/control-operator" >/dev/null
   kubectl --context "$MGMT_CTX" -n etcd-multicluster-operator rollout restart \
@@ -101,6 +106,7 @@ operators() {
     [ -n \"\$(kubectl --context $MGMT_CTX get validatingwebhookconfiguration \
         etcd-multicluster-operator-validating-webhook-configuration \
         -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null)\" ]"
+  assert_single_operator etcd-multicluster-operator kubectl --context "$MGMT_CTX"
   log "control operator ready on mgmt (webhook live)"
 }
 

@@ -139,13 +139,16 @@ operators() {
   local dp dir
   for dp in "${DPS[@]}"; do
     dir="$(overlay "member-operator-$dp" member-operator "$IMAGE_MEMBER_OPERATOR")"
+    prune_legacy_operators kc "$dp"
     kc "$dp" apply -k "$dir" >/dev/null
     kc "$dp" -n etcd-multicluster-member-operator rollout status \
       deployment/etcd-multicluster-member-operator-controller-manager --timeout=300s >/dev/null
+    assert_single_operator etcd-multicluster-member-operator kc "$dp"
     log "member operator ready on $dp"
   done
 
   dir="$(overlay control-operator control-operator "$IMAGE_CONTROL_OPERATOR")"
+  prune_legacy_operators kc mgmt
   kc mgmt apply -k "$dir" >/dev/null
   kc mgmt -n etcd-multicluster-operator rollout status \
     deployment/etcd-multicluster-operator-controller-manager --timeout=300s >/dev/null
@@ -155,6 +158,7 @@ operators() {
     [ -n \"\$(kubectl --kubeconfig '$KCFG' --context $MGMT_CTX get validatingwebhookconfiguration \
         etcd-multicluster-operator-validating-webhook-configuration \
         -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null)\" ]"
+  assert_single_operator etcd-multicluster-operator kc mgmt
   log "control operator ready on mgmt (webhook live)"
 }
 

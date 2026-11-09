@@ -68,6 +68,38 @@ mkdir -p "$(dirname "$KUBECONFIG")"
 log()  { printf '[%s] %s\n' "$(basename "$0")" "$*"; }
 fail() { printf '[%s] FAIL: %s\n' "$(basename "$0")" "$*" >&2; exit 1; }
 
+# Pre-rename object names (#7). A cluster deployed before the namespace
+# rename keeps a second, fully working operator under these names: leader
+# election cannot stop it (the lease is namespaced) and its failurePolicy:
+# Fail webhook rejects every EtcdCluster once its Service is gone. Both
+# deploy scripts prune them; assert_single_operator then proves it.
+LEGACY_OPERATOR_PATTERN='/(quorum-control-operator-|quorum-member-operator-)'
+
+# prune_legacy_operators <kubectl...> — delete pre-rename operator
+# namespaces and cluster-scoped objects; a no-op on a clean cluster.
+prune_legacy_operators() {
+  local objs
+  objs="$("$@" get namespaces,validatingwebhookconfigurations,mutatingwebhookconfigurations,clusterroles,clusterrolebindings \
+    -o name 2>/dev/null | grep -E "$LEGACY_OPERATOR_PATTERN" || true)"
+  [ -z "$objs" ] && return 0
+  log "pruning $(echo "$objs" | wc -l) pre-rename operator object(s)"
+  # shellcheck disable=SC2086 # one object name per word
+  "$@" delete $objs --ignore-not-found --wait=false >/dev/null
+}
+
+# assert_single_operator <name> <kubectl...> — exactly one Deployment of
+# the named operator may run on a cluster. Two reconcilers on one
+# EtcdCluster split its records across two logs and fight over status.
+assert_single_operator() {
+  local name="$1"; shift
+  local found
+  found="$("$@" get deployments -A --no-headers \
+    -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name 2>/dev/null \
+    | awk -v n="$name" '$2 ~ (n "-controller-manager$") || $2 ~ /^quorum-(control|member)-operator-controller-manager$/' || true)"
+  [ "$(printf '%s\n' "$found" | grep -c .)" -eq 1 ] \
+    || fail "expected exactly one $name Deployment, found: $(printf '%s' "$found" | tr '\n' ';')"
+}
+
 # node_ip <cluster> — the cluster's control-plane node IP on the kind network
 node_ip() {
   podman inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
