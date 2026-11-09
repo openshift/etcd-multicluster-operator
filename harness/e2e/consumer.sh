@@ -112,6 +112,16 @@ probes_clean() {
 # the current one is the only direction (V1 -> V2 standalone; the chain
 # re-creates the quorum at V1 in scale.sh before this suite runs).
 act_rolling_update() {
+  # Deferred to #33 with the update suite: the ladder's middle rung is not
+  # a real rung any more (harness/lib.sh, tag 5.0). The chain does not run
+  # update.sh, so the quorum sits at V1 here; rolling it would exercise
+  # the same broken rung. Set CONSUMER_ROLLING_UPDATE=1 to run it anyway.
+  if [ "${CONSUMER_ROLLING_UPDATE:-0}" != 1 ]; then
+    log "act A: rolling update deferred to #33 — skipped"
+    findings ""
+    findings "## act A — rolling update: deferred to #33 (ladder middle rung invalid; see harness/lib.sh)"
+    return 0
+  fi
   local current target target_version before_ids after_ids
   current="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
     -o jsonpath='{.status.appliedImage}')"

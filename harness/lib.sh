@@ -38,6 +38,10 @@ ETCD_IMAGE_V1_DIGEST="sha256:8e2ec5973ea5bec500b2652e69eeb3a6a94fe6fd2ef4ac9aadc
 # tag 5.0 was repointed upstream on 2026-11-09: the previous digest
 # (sha256:b8958953…) now 404s from quay and must not be pinned. 4.22 and
 # 5.1 are unchanged.
+# KNOWN BAD, deferred to #33: this digest runs etcd 3.6.16 (`etcd
+# --version`), not ETCD_VERSION_V2 below. The upgrade suites that use it
+# (update.sh, consumer act A) are out of the make e2e chain until #33
+# finds a real middle rung or reshapes the ladder.
 ETCD_IMAGE_V2_DIGEST="sha256:330bdb7c6abfc7d9a06bf1f198ccffa7cb54e809f5b4fe095c7e66c66502e915" # tag 5.0
 ETCD_IMAGE_V3_DIGEST="sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5" # tag 5.1 (top, #27)
 ETCD_IMAGE_V1="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V1_DIGEST"

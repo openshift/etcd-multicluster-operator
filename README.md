@@ -43,7 +43,7 @@ exhaust the default 128 — kind's rootless docs call for the same raise).
     make clusters-up    # mgmt + dp1-4 on one podman network, + registry
     make images         # both operator images, VIP and oracle (the operand is origin-etcd, pulled from quay.io)
     make deploy         # cert-manager on mgmt, dp identities, operators
-    make e2e            # create -> update -> scale -> replace -> destroy
+    make e2e            # create -> scale -> consumer -> replace -> destroy (update deferred to #33)
     make clusters-down  # remove clusters, registry, network
 
 The e2e suites prove the MVP gates: a 3-member mTLS quorum forms across
