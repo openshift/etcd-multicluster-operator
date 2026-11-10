@@ -61,15 +61,32 @@ wait_endpoint() { # namespace name timeout
         -o jsonpath='{.status.conditions[?(@.type==\"EndpointReady\")].status}')\" = True ]"
 }
 
+# sorted_planes <plane...> — canonical form of a member-plane set.
+# status.memberStatuses order is not part of the API contract and changes
+# between reconciles (observed live: two identical reads seconds apart
+# disagreed), so every set comparison sorts.
+sorted_planes() { printf '%s\n' "$@" | sort | tr '\n' ' ' | sed 's/ $//'; }
+
+# planes_are <namespace> <name> <plane...> — the quorum's status carries
+# exactly this member-plane set, in any order.
+planes_are() {
+  local ns="$1" name="$2"; shift 2
+  local expected got
+  expected="$(sorted_planes "$@")"
+  got="$(kubectl --context "$MGMT" -n "$ns" get etcdcluster "$name" \
+    -o jsonpath='{.status.memberStatuses[*].dataPlane}' | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ $//')"
+  [ "$got" = "$expected" ]
+}
+
 wait_planes() { # namespace name timeout plane...
   local ns="$1" name="$2" timeout="$3"; shift 3
   local expected
-  expected="$(printf '%s ' "$@" | sed 's/ $//')"
-  wait_for "$ns/$name healthy on $expected" "$timeout" bash -c "
+  expected="$(sorted_planes "$@")"
+  wait_for "$ns/$name healthy on {$expected}" "$timeout" bash -c "
     [ \"\$(kubectl --context $MGMT -n $ns get etcdcluster $name \
         -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
     [ \"\$(kubectl --context $MGMT -n $ns get etcdcluster $name \
-        -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = '$expected' ]"
+        -o jsonpath='{.status.memberStatuses[*].dataPlane}' | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ \$//')\" = '$expected' ]"
 }
 
 create_quorum() { # namespace name port plane...
@@ -281,9 +298,7 @@ act_isolation() {
   wait_planes "$QUORUM_NAMESPACE" q1 900 dp1 dp4 dp3
   wait_for "q1 projection gone from retired dp2" 420 \
     bash -c "! kubectl --context $(kctx dp2) get namespace q1 2>/dev/null"
-  assert "q1 replacement joined on dp4" \
-    bash -c "[ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster q1 \
-        -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = 'dp1 dp4 dp3' ]"
+  assert "q1 replacement joined on dp4" planes_are "$QUORUM_NAMESPACE" q1 dp1 dp4 dp3
 
   log "act 2: deleting q1 while q2/q3 keep serving"
   delete_quorum "$QUORUM_NAMESPACE" q1
@@ -299,11 +314,8 @@ act_isolation() {
     "$q3cd" "$(endpoints_of "$QUORUM_NAMESPACE" q3)" "$q3_prefix" q3-isolation
   wait_healthy "$QUORUM_NAMESPACE" q2 180
   wait_healthy "$QUORUM_NAMESPACE" q3 180
-  assert "q2 and q3 still have 3 members on dp1-dp3" bash -c "
-    [ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster q2 \
-        -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = 'dp1 dp2 dp3' ] &&
-    [ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster q3 \
-        -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = 'dp1 dp2 dp3' ]"
+  assert "q2 still has 3 members on dp1-dp3" planes_are "$QUORUM_NAMESPACE" q2 dp1 dp2 dp3
+  assert "q3 still has 3 members on dp1-dp3" planes_are "$QUORUM_NAMESPACE" q3 dp1 dp2 dp3
 }
 
 # --- Act 3: two simulated hubs -------------------------------------------
@@ -462,9 +474,7 @@ act_two_hubs() {
   kubectl --context "$MGMT" -n "$HUB2_NS" patch etcdcluster "$HUB2_QUORUM" --type merge \
     -p '{"spec":{"dataplanes":[{"name":"dp1"},{"name":"dp2"},{"name":"dp4"}]}}' >/dev/null
   wait_planes "$HUB2_NS" "$HUB2_QUORUM" 900 dp1 dp2 dp4
-  assert "hq replacement joined on dp4" \
-    bash -c "[ \"\$(kubectl --context '$MGMT' -n '$HUB2_NS' get etcdcluster '$HUB2_QUORUM' \
-        -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = 'dp1 dp2 dp4' ]"
+  assert "hq replacement joined on dp4" planes_are "$HUB2_NS" "$HUB2_QUORUM" dp1 dp2 dp4
 
   stop_writer q2-two-hubs
   assert_no_gaps "q2 during hub2 member replace" clean \

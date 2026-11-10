@@ -10,14 +10,14 @@ in **us-east-2**. These scripts run on the **host** with the
 | `tgw.sh` | the fleet Transit Gateway and each VPC's attachment + routes |
 | `clusters.sh` | one EKS Auto Mode cluster per fleet member |
 | `node-probe.sh` | storage/SELinux/fsync probe of a data-plane node; `peer-path` and `density` table modes for the #5 measurements (ADR-0030) |
-| `verify.sh` | fleet connectivity: mgmt→data-plane APIs, SG NodePort range, member Services/EndpointSlices and node↔node NodePort paths, the aws-nlb endpoint tier (TG targets == member pod IPs), NAT egress |
+| `verify.sh` | fleet connectivity: mgmt→data-plane APIs, SG NodePort range, member Services/EndpointSlices and node↔node NodePort paths, member PVCs on `etcd-gp3` (ADR-0032), the aws-nlb endpoint tier (TG targets == member pod IPs), NAT egress |
 | `e2e/move.sh` | replace a member onto a 4th data plane (#10): declared swap + operator-driven evacuation |
 | `lbc.sh` | the per-plane AWS Load Balancer Controller (helm + scoped IRSA) and the control operator's NLB-lifecycle role (#35, ADR-0031) |
 | `nlb.sh` | READ-ONLY fleet-VIP helpers (ADR-0031): `dns`, `status`, `tg`, `wait`. The control operator owns the NLB, target groups and listeners; the planes' LBCs own target membership |
 | `e2e/failover.sh` | kill a follower's etcd and measure, through the shared NLB, how long new connections can still hit it (#17's 5000 ms bound); prints the exposure window for ADR-0029/0031 |
 | `e2e/prober.sh` | in-pod prober for `failover.sh`: sequential fresh-connection PUTs, one line per attempt with the serving member |
 | `registry.sh` | ECR repos, multi-arch operator/VIP images, mirrored `origin-etcd` operand |
-| `deploy.sh` | cert-manager, per-plane LBC + IRSA, operators from ECR, data-plane credentials, Dataplane objects |
+| `deploy.sh` | cert-manager, per-plane LBC + IRSA, the `etcd-gp3` StorageClass per plane, operators from ECR, data-plane credentials, Dataplane objects (with the gp3 claim template) |
 | `e2e/*.sh` | selective launch / operate / stop checks of an EtcdCluster on the fleet, plus the shared-NLB multi-quorum suite |
 
 ### The fleet VIP (one shared NLB, operator-owned, ADR-0031)
@@ -114,8 +114,11 @@ attachment, and the Dataplane's Ready state.
 **`verify.sh` and a live quorum.** The SG checks and the mgmt→API checks
 always run. The member path reads every live member's advertised ports
 from `status.endpoints` (never a fixed port): each member Service must
-publish exactly the status NodePorts with `externalTrafficPolicy: Local`,
-kube-proxy must have a ready EndpointSlice, and every other member node
+publish exactly the status NodePorts with the policy its backing requires
+(`Local` for hostPath members, `Cluster` for PVC members — ADR-0032),
+kube-proxy must have a ready EndpointSlice, every member's data claim
+must be Bound on the `etcd-gp3` class and mounted at
+`/var/lib/etcd-member`, and every other member node
 must reach one member on both its client and peer NodePorts over the TGW.
 With no live quorum those rows are reported as skipped — nothing is
 guessed — so the file is green before a quorum exists and gains rows as
@@ -255,6 +258,19 @@ counts toward the kubelet's nodefs eviction thresholds.
 Auto Mode replaces a node at `expireAfter` (capped at 21 days) and on
 drift; members are pod-network pods but advertise the node IP as their
 peer identity, so a node roll is a member replacement on that data plane.
+A PVC-backed member instead survives the roll (ADR-0032).
+
+**Member storage (ADR-0032).** EKS Auto Mode ships no StorageClass, so
+`deploy.sh` applies `etcd-gp3`
+(`ebs.csi.eks.amazonaws.com`, gp3, encrypted, `WaitForFirstConsumer`,
+compute type `auto`) to every data plane, and `deploy.sh dataplanes`
+stamps one 8Gi `data` claim template on `etcd-gp3` into each Dataplane
+(`manifests/dataplane-volume-templates.yaml`). New members therefore run
+on EBS-backed PVCs, unpinned, with a Cluster-traffic-policy Service; the
+shared kind registry stays template-free and keeps the hostPath NVMe path
+above. A member's backing is fixed at creation — existing hostPath
+members keep it until replaced, and storage changes roll out through
+member replacement (ADR-0021/0027).
 
 Teardown order: `clusters.sh destroy` (every cluster), then `tgw.sh down`,
 then `network.sh destroy` and `network.sh destroy vip` (a VPC with a TGW

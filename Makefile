@@ -50,7 +50,7 @@ endef
 
 .PHONY: dev-build dev-up dev-exec dev-down verify-env clusters-up clusters-down \
         clusters-status registry-up images deploy vip-up vip-down vip-status \
-        e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy e2e-multi \
+        e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy e2e-multi e2e-pvc \
         lint meta-test image-gate e2e clean
 
 dev-build:
@@ -134,6 +134,14 @@ e2e-destroy: dev-up
 # harness overlay sets. Run after (or instead of) the single-quorum chain.
 e2e-multi: dev-up
 	@$(call in-dev) harness/e2e/multi.sh
+
+# PVC suite (#13, ADR-0032): cluster1 on real claims from kind's
+# local-path provisioner. Self-contained (patches the Dataplanes for the
+# run and removes the patch at teardown); the kind registry stays
+# template-free, so it is run separately from the hostPath chain, like
+# e2e-multi.
+e2e-pvc: dev-up
+	@$(call in-dev) harness/e2e/pvc.sh
 
 lint: dev-up
 	@$(call in-dev) harness/lint-pipelines.sh

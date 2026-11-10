@@ -44,5 +44,12 @@ for dp in "${PLANES[@]}"; do
   log "$dp: member data dir after stop: $state"
   assert "$dp: member data dir removed by the stop" test "$state" = absent
   if [ "$state" = present ]; then wipe_data_dir "$dp"; fi
+  # A PVC-backed member's data is a claim (#13): the claim and its bound
+  # volume must be gone with the member (reclaim Delete on the class).
+  assert "$dp: no data claim of $NAME left" bash -c "
+    [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pvc -A -o name 2>/dev/null | grep \"/$NAME-\")\" ]"
+  assert "$dp: no PersistentVolume of $NAME left" bash -c "
+    [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pv \
+        -o jsonpath='{range .items[*]}{.spec.claimRef.namespace}/{.spec.claimRef.name}{\"\n\"}{end}' 2>/dev/null | grep \"^$NAME/\")\" ]"
 done
 finish

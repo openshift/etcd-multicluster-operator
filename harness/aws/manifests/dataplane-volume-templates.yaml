@@ -1,0 +1,18 @@
+# Merge patch stamped into every AWS Dataplane's spec (#13, ADR-0032).
+# The shared Dataplane registry (harness/manifests/dataplanes.yaml) stays
+# template-free because kind members are hostPath-backed — the dev fast
+# path; the AWS fleet uses gp3. `data` is the only claim honored today;
+# `wal` is reserved (#15). Members created on a plane receive the template
+# verbatim and keep it for life (storage rolls out through member
+# replacement, #27); members created before the rollout stay on their
+# instance-store hostPath until replaced.
+spec:
+  volumeClaimTemplates:
+    - name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: etcd-gp3
+        resources:
+          requests:
+            storage: 8Gi

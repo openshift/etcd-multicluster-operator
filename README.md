@@ -12,10 +12,11 @@ writes, scales 1↔3, and replaces members (healthy retirement and
 dead-plane recovery). Data planes are a shared fleet: members are
 pod-network pods whose client/peer NodePorts are allocated by each
 plane's API server, and one shared VIP fronts many quorums (ADR-0030,
-#5). ADR-0001 through ADR-0030 are accepted; the single-quorum harness
+#5). ADR-0001 through ADR-0032 are accepted; the single-quorum harness
 chain is `create → scale → consumer → replace → destroy` (110
-assertions), and `make e2e-multi` proves three quorums coexisting on the
-same planes (85 assertions).
+assertions), `make e2e-multi` proves three quorums coexisting on the
+same planes (86 assertions), and `make e2e-pvc` proves a quorum on real
+persistent volumes (83 assertions).
 
 ## Contents
 
@@ -49,6 +50,7 @@ exhaust the default 128 — kind's rootless docs call for the same raise).
     make deploy         # cert-manager on mgmt, dp identities, operators
     make e2e            # create -> scale -> consumer -> replace -> destroy (update deferred to #33)
     make e2e-multi      # three quorums on the same planes, shared VIP (ADR-0030)
+    make e2e-pvc        # cluster1 on real PVCs (kind local-path, ADR-0032)
     make clusters-down  # remove clusters, registry, network
 
 The e2e suites prove the MVP gates: a 3-member mTLS quorum forms across
@@ -61,7 +63,13 @@ throughout (`scale`, ADR-0019); a healthy member is retired onto the
 fourth data plane and a dead plane's member is replaced while the
 quorum keeps serving, with the join-first ordering proven from events
 (`replace`, ADR-0021); deleting the `EtcdCluster` removes everything it
-created (`destroy`). `make dev-exec` opens a shell in the devcontainer;
+created (`destroy`). `make e2e-pvc` proves the PVC-backed path instead of
+the hostPath default (#13, ADR-0032): it patches the Dataplanes with a
+claim template on kind's local-path provisioner, asserts every member's
+Bound claim, provisioned PV, mount, unpinned pod and Cluster traffic
+policy plus the projected template, replaces a member to prove
+create-time stamping, and asserts the claims are deleted with their
+members. `make dev-exec` opens a shell in the devcontainer;
 suite artifacts land in `e2e-artifacts/` on failure.
 
 ## Operational notes (the harness's known sharp edges)

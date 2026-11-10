@@ -199,8 +199,11 @@ dp_gone() { ! kc mgmt get dataplane "$1" >/dev/null 2>&1; }
 wait_for "Dataplane dp4 gone after the finalizer" 300 dp_gone "$SPARE"
 assert "Act B: dp4 Dataplane object released and gone" dp_gone "$SPARE"
 
-# restore the registry for later suites
+# restore the registry for later suites, with the fleet's gp3 claim
+# template (#13, ADR-0032) — the shared registry is template-free for kind
 kc mgmt apply -f "$ROOT/harness/manifests/dataplanes.yaml" >/dev/null
+kc mgmt patch dataplane "$SPARE" --type=merge \
+  --patch-file "$ROOT/harness/aws/manifests/dataplane-volume-templates.yaml" >/dev/null
 wait_for "Dataplane dp4 Ready again" 300 plane_ready "$SPARE"
 assert "dp4 Dataplane re-registered and Ready" plane_ready "$SPARE"
 
@@ -225,6 +228,9 @@ assert "dp1 hosts the returned member pod (found $(dp1_pods))" test "$(dp1_pods)
 assert "dp4 hosts no member pod (found $(dp_pods "$SPARE"))" test "$(dp_pods "$SPARE")" -eq 0
 assert "dp4 member namespace is gone" bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$SPARE get namespace $NAME"
 assert "dp4 member data dir is absent" test "$(data_dir_state "$SPARE")" = absent
+# A PVC-backed member's data is a claim, deleted with the member (#13).
+assert "dp4 holds no member data claim" bash -c \
+  "[ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$SPARE get pvc -A -o name 2>/dev/null | grep \"/$NAME-\")\" ]"
 
 # --- teardown -------------------------------------------------------------
 log "tearing down $NAME"

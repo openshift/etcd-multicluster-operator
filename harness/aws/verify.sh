@@ -17,13 +17,23 @@
 #      NodePorts in status.endpoints, kube-proxy has a ready endpoint for
 #      it (the Service has an EndpointSlice), and every other member node
 #      reaches this member's node on BOTH its client and peer NodePorts
-#      over the TGW. With no live quorum these checks are reported as
+#      over the TGW. The Service policy is checked against the member's
+#      backing from the projected Member spec: Local for hostPath members
+#      (pinned advertise model), Cluster for PVC members (unpinned,
+#      ADR-0032). With no live quorum these checks are reported as
 #      skipped (nothing to dial), never guessed.
 #   2b. the operator-owned endpoint tier (ADR-0031): every live aws-nlb
 #      quorum's status.endpoint is the fleet NLB on its declared port,
 #      and its target group holds exactly the member pod IPs on :2379 —
 #      the set the planes' Load Balancer Controllers reconcile through
 #      TargetGroupBindings. Only read-only nlb.sh verbs are used.
+#   2c. every live member's storage backing (#13, ADR-0032): the data
+#      claim <member>-data exists, is Bound, carries the fleet's gp3
+#      StorageClass and Filesystem volume mode, and the member pod mounts
+#      it at /var/lib/etcd-member. This asserts the post-#13 target state:
+#      a member created before the rollout keeps its hostPath until it is
+#      replaced, and fails these rows until then (storage is immutable for
+#      a member's life).
 #   3. member node egress to the internet through its NAT instance (image
 #      pulls without ECR endpoints).
 # Prints PASS/FAIL per check and exits nonzero on any FAIL. Probe pods are
@@ -119,16 +129,42 @@ tcp_from() {
   kc "$1" -n "$NS" exec client -- bash -c "timeout 5 bash -c 'exec 3<>/dev/tcp/$2/$3'"
 }
 
-# member_service_ok <dp> <namespace> <member> <client-port> <peer-port> —
-# the member's Service publishes exactly the advertised NodePorts and uses
-# the pinned-node policy
+# member_service_ok <dp> <namespace> <member> <client-port> <peer-port>
+# <policy> — the member's Service publishes exactly the advertised
+# NodePorts and uses the policy its backing requires (ADR-0032)
 member_service_ok() {
-  local dp="$1" ns="$2" m="$3" cport="$4" pport="$5"
+  local dp="$1" ns="$2" m="$3" cport="$4" pport="$5" want="$6"
   local got_c got_p policy
   got_c="$(kc "$dp" -n "$ns" get service "$m" -o jsonpath='{.spec.ports[?(@.name=="client")].nodePort}')"
   got_p="$(kc "$dp" -n "$ns" get service "$m" -o jsonpath='{.spec.ports[?(@.name=="peer")].nodePort}')"
   policy="$(kc "$dp" -n "$ns" get service "$m" -o jsonpath='{.spec.externalTrafficPolicy}')"
-  [ "$got_c" = "$cport" ] && [ "$got_p" = "$pport" ] && [ "$policy" = Local ]
+  [ "$got_c" = "$cport" ] && [ "$got_p" = "$pport" ] && [ "$policy" = "$want" ]
+}
+
+# member_pvc_ok <dp> <namespace> <member> — the member's data claim
+# exists, is Bound, uses the fleet's gp3 class and Filesystem mode (#13,
+# ADR-0032). volumeMode unset means the API default, Filesystem.
+member_pvc_ok() {
+  local dp="$1" ns="$2" m="$3" phase class mode
+  phase="$(kc "$dp" -n "$ns" get pvc "$m-data" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+  class="$(kc "$dp" -n "$ns" get pvc "$m-data" -o jsonpath='{.spec.storageClassName}' 2>/dev/null || true)"
+  mode="$(kc "$dp" -n "$ns" get pvc "$m-data" -o jsonpath='{.spec.volumeMode}' 2>/dev/null || true)"
+  [ "$phase" = Bound ] && [ "$class" = "$MEMBER_STORAGE_CLASS" ] \
+    && { [ -z "$mode" ] || [ "$mode" = Filesystem ]; }
+}
+
+# member_pvc_mount_ok <dp> <namespace> <member> — the member pod's etcd
+# container mounts the member's data claim at the member data path
+member_pvc_mount_ok() {
+  local dp="$1" ns="$2" m="$3" ok
+  ok="$(kc "$dp" -n "$ns" get pod "$m" -o json 2>/dev/null | jq -r \
+    --arg path /var/lib/etcd-member --arg claim "$m-data" '
+      .spec as $s
+      | [ $s.containers[]? | select(.name == "etcd") | .volumeMounts[]?
+          | select(.mountPath == $path) | .name ] as $mounted
+      | [ $s.volumes[]? | select(.persistentVolumeClaim.claimName == $claim) | .name ] as $claims
+      | any($mounted[]; . as $n | any($claims[]; . == $n))' 2>/dev/null || true)"
+  [ "$ok" = true ]
 }
 
 # member_endpoints_ok <dp> <namespace> <member> — kube-proxy has a ready
@@ -236,10 +272,17 @@ else
     # The EtcdCluster name is its namespace on the data planes (e2e/lib.sh);
     # $ns is the mgmt-side namespace of the EtcdCluster and does not exist
     # on the member clusters.
-    check "$dp/$quorum: Service $member publishes NodePorts $cport/$pport (Local)" \
-      member_service_ok "$dp" "$quorum" "$member" "$cport" "$pport"
+    # Uniform peer posture (ADR-0032 D6): every member Service is
+    # Cluster-policy, whatever the backing.
+    policy="Cluster"
+    check "$dp/$quorum: Service $member publishes NodePorts $cport/$pport ($policy)" \
+      member_service_ok "$dp" "$quorum" "$member" "$cport" "$pport" "$policy"
     check "$dp/$quorum: kube-proxy has a ready endpoint for $member" \
       member_endpoints_ok "$dp" "$quorum" "$member"
+    check "$dp/$quorum: PVC $member-data Bound on $MEMBER_STORAGE_CLASS (Filesystem)" \
+      member_pvc_ok "$dp" "$quorum" "$member"
+    check "$dp/$quorum: member pod $member mounts PVC $member-data at /var/lib/etcd-member" \
+      member_pvc_mount_ok "$dp" "$quorum" "$member"
   done < "$TMP/members.tsv"
 
   # Endpoint tier: for each live aws-nlb quorum, the consumer URL in

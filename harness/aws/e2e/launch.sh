@@ -87,10 +87,27 @@ for dp in "${PLANES[@]}"; do
   assert "$dp: pod runs the ECR-mirrored operand by digest" bash -c "
     [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
         -o jsonpath='{.spec.containers[?(@.name==\"etcd\")].image}')\" = '$OPERAND' ]"
-  assert "$dp: data hostPath is the default under /var/lib/kubelet" bash -c "
-    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
-        -o jsonpath='{.spec.volumes[?(@.name==\"data\")].hostPath.path}')\" = '$DATA_ROOT/$NAME/$pod' ]"
-  assert "$dp: member data dir exists on the node" test "$(data_dir_state "$dp")" = present
+  # Storage follows the Dataplane's backing (#13, ADR-0032): a plane with a
+  # data claim template places PVC-backed, unpinned members; a plane
+  # without one places hostPath members pinned to their node.
+  if [ -n "$(kc mgmt get dataplane "$dp" -o jsonpath='{.spec.volumeClaimTemplates[*].name}' 2>/dev/null)" ]; then
+    assert "$dp: data claim $pod-data is Bound on $MEMBER_STORAGE_CLASS" bash -c "
+      [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pvc $pod-data \
+          -o jsonpath='{.status.phase}/{.spec.storageClassName}')\" = 'Bound/$MEMBER_STORAGE_CLASS' ]"
+    assert "$dp: pod mounts claim $pod-data as its data volume (no hostPath)" bash -c "
+      [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
+          -o jsonpath='{.spec.volumes[?(@.name==\"data\")].persistentVolumeClaim.claimName}')\" = '$pod-data' ] &&
+      [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
+          -o jsonpath='{.spec.volumes[?(@.name==\"data\")].hostPath.path}')\" ]"
+    assert "$dp: PVC-backed pod is unpinned (no hostname nodeSelector)" bash -c "
+      [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
+          -o jsonpath='{.spec.nodeSelector.kubernetes\.io/hostname}')\" ]"
+  else
+    assert "$dp: data hostPath is the default under /var/lib/kubelet" bash -c "
+      [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
+          -o jsonpath='{.spec.volumes[?(@.name==\"data\")].hostPath.path}')\" = '$DATA_ROOT/$NAME/$pod' ]"
+    assert "$dp: member data dir exists on the node" test "$(data_dir_state "$dp")" = present
+  fi
   CLIENT_NP="$(url_port "$(member_client_endpoint "$dp")")"
   PEER_NP="$(url_port "$(member_peer_endpoint "$dp")")"
   assert "$dp: Service $pod publishes the advertised NodePorts ($CLIENT_NP/$PEER_NP)" bash -c "

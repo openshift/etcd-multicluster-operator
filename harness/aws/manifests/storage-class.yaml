@@ -1,0 +1,25 @@
+# The fleet's gp3 StorageClass (#13, ADR-0032). EKS Auto Mode ships no
+# StorageClass, so the fleet must own one: the EBS CSI add-on it runs
+# (ebs.csi.eks.amazonaws.com) is what serves the claims members create.
+# Applied to every data plane by harness/aws/deploy.sh (operators step),
+# in the same loop as the member operator and before any member exists, so
+# a member placed after the rollout can bind its data claim.
+#
+# WaitForFirstConsumer is required, not cosmetic: the PV must be created
+# in the zone of the node the pod actually lands on (the fleet pins each
+# plane's member NodePool to DP_ZONE), and Karpenter folds a bound PV's
+# topology into later node launches. allowedTopologies keeps the class on
+# Auto Mode-managed nodes, which is the only compute the fleet has.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: etcd-gp3
+provisioner: ebs.csi.eks.amazonaws.com
+volumeBindingMode: WaitForFirstConsumer
+parameters:
+  type: gp3
+  encrypted: "true"
+allowedTopologies:
+  - matchLabelExpressions:
+      - key: eks.amazonaws.com/compute-type
+        values: [auto]
