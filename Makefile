@@ -29,6 +29,20 @@ KUBECONFIG := $(DEV_WORK)/harness/state/kubeconfig
 
 # Run a command inside the devcontainer (creates it if needed).
 # NB: `podman container inspect` — plain `inspect` also matches images.
+#
+# CAUTION — two ways an in-dev result lies about the tree you are editing:
+#   1. The container runs the tree it was CREATED from ($(DEV_WORK) is a bind
+#      mount of the path this Makefile sat at then). Re-checkout or move the
+#      repo and the container keeps executing the OLD tree while make reads
+#      the new one — gates go green or red for code you are not looking at.
+#      Check: podman inspect $(DEV_NAME) --format '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}'
+#      then confirm a marker you just added is visible inside; if not,
+#      `make dev-down dev-up` from the checkout you actually mean.
+#   2. A freshly created container is NOT on the kind network — clusters.sh
+#      attaches it. Until then every in-dev cluster call fails with
+#      "dial tcp <kind-ip>:6443: i/o timeout", which reads like a dead
+#      cluster. Fix: podman network connect kind $(DEV_NAME) (or re-run
+#      `make clusters-up`, which does it).
 define in-dev
 $(PODMAN) container inspect $(DEV_NAME) >/dev/null 2>&1 || $(PODMAN) start $(DEV_NAME) >/dev/null 2>&1 || true; \
 $(PODMAN) exec -w $(DEV_WORK) -e DEV_CONTAINER_NAME=$(DEV_NAME) -e KUBECONFIG=$(KUBECONFIG) $(DEV_NAME)

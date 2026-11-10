@@ -25,6 +25,10 @@ fixup_kubeconfig() { # fixup_kubeconfig <cluster>
 
 attach_self_to_kind_network() {
   # Attach this devcontainer to the kind network so it can reach node IPs.
+  # A RECREATED devcontainer starts unattached again; until this runs, every
+  # cluster call times out with "dial tcp <kind-ip>:6443: i/o timeout" and
+  # looks like a dead cluster (see the CAUTION above `define in-dev` in the
+  # Makefile, which also covers the stale-mount case).
   [ -n "${DEV_CONTAINER_NAME:-}" ] || { log "DEV_CONTAINER_NAME unset — skipping self-attach (run on host?)"; return 0; }
   if podman inspect "$DEV_CONTAINER_NAME" --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' \
       | grep -qw "$KIND_NETWORK"; then
