@@ -133,11 +133,17 @@ meta-test: dev-up
 image-gate: dev-up
 	@$(call in-dev) harness/image-gate.sh
 
+# FIPS gate (#14, ADR-0033): every operator pod must report Go's FIPS
+# 140-3 mode active in its own startup log. Runs after the operators are
+# deployed and before the suites.
+fips-check: dev-up
+	@$(call in-dev) harness/fips-check.sh
+
 # e2e-update is deferred to #33 and left out of the chain: the 5.0 rung's
 # digest (tag repointed upstream 2026-11-09) runs etcd 3.6.16, not the
 # pinned 3.6.13, so the ladder no longer has a real middle rung. The
 # target still exists for running it by hand.
-e2e: lint meta-test image-gate e2e-create e2e-scale e2e-consumer e2e-replace e2e-destroy
+e2e: lint meta-test image-gate fips-check e2e-create e2e-scale e2e-consumer e2e-replace e2e-destroy
 	@echo "e2e: all suites green"
 
 clean: clusters-down dev-down

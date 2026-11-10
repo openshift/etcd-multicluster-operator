@@ -20,10 +20,10 @@
 # every cluster's allowlist) with a long-lived ServiceAccount token, the same
 # quorum-control identity as the kind harness (harness/manifests/dp-rbac.yaml).
 # The exec credential plugin (aws eks get-token) was tried first and does not
-# fit today's operator: its runtime image is distroless (no aws CLI, no
-# shell) and the only credentials on hand are the operator's own IAM user
-# session, which expires within the hour. A native token provider replaces
-# this ServiceAccount token.
+# fit today's operator: its runtime image carries no AWS CLI (Red Hat
+# Hardened Images core-runtime, #14) and the only credentials on hand are the
+# operator's own IAM user session, which expires within the hour. A native
+# token provider replaces this ServiceAccount token.
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/../lib.sh"
 # shellcheck source-path=SCRIPTDIR
@@ -168,6 +168,16 @@ operators() {
         -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null)\" ]"
   assert_single_operator etcd-multicluster-operator kc mgmt
   log "control operator ready on mgmt (webhook live)"
+
+  # FIPS runtime proof (#14, ADR-0033): the same gate the kind chain runs,
+  # read from each operator's own startup log rather than the manifest.
+  local targets=()
+  for dp in "${DPS[@]}"; do
+    targets+=("$FLEET-$dp:etcd-multicluster-member-operator:etcd-multicluster-member-operator-controller-manager")
+  done
+  targets+=("$MGMT_CTX:etcd-multicluster-operator:etcd-multicluster-operator-controller-manager")
+  KUBECONFIG="$KCFG" "$ROOT/harness/fips-check.sh" "${targets[@]}"
+  log "FIPS 140-3 mode active on every operator"
 }
 
 dataplanes() {
