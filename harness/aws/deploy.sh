@@ -5,14 +5,19 @@
 #   harness/aws/deploy.sh cert-manager   cert-manager on mgmt
 #   harness/aws/deploy.sh rbac           quorum-control identity on each data
 #                                        plane + its kubeconfig Secret on mgmt
-#   harness/aws/deploy.sh operators      member operators (data planes) and the
-#                                        control operator (mgmt), from ECR
+#   harness/aws/deploy.sh operators      member operators (data planes), the
+#                                        per-plane LBC, and the control
+#                                        operator (mgmt), from ECR
 #   harness/aws/deploy.sh dataplanes     Dataplane objects, wait for Ready
 #   harness/aws/deploy.sh all            all of the above, in order
 #
-# Only applies Kubernetes objects inside the fleet clusters: nothing here
-# creates, changes or deletes an AWS resource (the EKS describe calls are
-# read-only). Image references come from aws-images.env as digests.
+# Applies Kubernetes objects inside the fleet clusters and installs the
+# control-plane IRSA identities: operators() runs harness/aws/lbc.sh to
+# deploy the per-plane AWS Load Balancer Controller and to create the
+# control operator's NLB-lifecycle role (#35, ADR-0031). The other EKS/CFN
+# calls here are read-only; no NLB, target group or listener is created by
+# this script (the control operator owns those at reconcile time). Image
+# references come from aws-images.env as digests.
 #
 # Data-plane credentials (interim, #7). The control operator on mgmt reaches
 # each data-plane API through its PUBLIC endpoint (an EKS endpoint name
@@ -25,8 +30,10 @@
 # operator's own IAM user session, which expires within the hour. A native
 # token provider replaces this ServiceAccount token.
 # shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
 source "$(dirname "$0")/../lib.sh"
 # shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
 
 usage() { echo "usage: $0 all|cert-manager|rbac|operators|dataplanes" >&2; exit 2; }
@@ -37,6 +44,11 @@ KCFG="$AWS_STATE_DIR/kubeconfig"
 DEPLOY_DIR="$ROOT/harness/state/aws-deploy"
 mkdir -p "$DEPLOY_DIR"
 MGMT_CTX="$FLEET-mgmt"
+# The fleet NLB lives in the dedicated, cluster-less VIP VPC and its
+# private subnets (ADR-0031 D9); the control operator gets that placement
+# as flags. Override NLB_VPC only for a fleet that predates the VIP VPC.
+NLB_VPC="${NLB_VPC:-vip}"
+NLB_NAME="$FLEET-vip"
 # Every data plane in the fleet (dp4 is the spare for evacuation tests).
 DPS=()
 for c in "${AWS_CLUSTERS[@]}"; do
@@ -58,11 +70,14 @@ load_images() {
   done
 }
 
-# overlay <name> <operator-dir> <image> — render a kustomize overlay for the
-# operator's default config with its manager image swapped to the ECR digest
-# (checked in nowhere: the digest is run state). Prints the overlay dir.
+# overlay <name> <operator-dir> <image> [patch...] — render a kustomize
+# overlay for the operator's default config with its manager image swapped
+# to the ECR digest (checked in nowhere: the digest is run state). Optional
+# JSON6902 patch files are copied in and applied to the controller-manager
+# Deployment. Prints the overlay dir.
 overlay() {
-  local name="$1" base="$2" image="$3" dir
+  local name="$1" base="$2" image="$3"; shift 3
+  local dir patch
   dir="$DEPLOY_DIR/kustomize/$name"
   mkdir -p "$dir"
   cat > "$dir/kustomization.yaml" <<YAML
@@ -73,7 +88,43 @@ images:
     newName: ${image%@*}
     digest: ${image#*@}
 YAML
+  if [ $# -gt 0 ]; then
+    printf 'patches:\n' >> "$dir/kustomization.yaml"
+    for patch in "$@"; do
+      cp "$patch" "$dir/$(basename "$patch")"
+      printf '  - path: %s\n    target:\n      kind: Deployment\n      name: controller-manager\n' \
+        "$(basename "$patch")" >> "$dir/kustomization.yaml"
+    done
+  fi
   echo "$dir"
+}
+
+# aws_nlb_args_patch <file> — JSON6902 patch adding the aws-nlb provider
+# flags (#35, ADR-0031) to the control operator. The fleet NLB lives in
+# the dedicated VIP VPC and its private subnets (ADR-0031 D9), matching
+# lbc.sh's assumptions; create it with `network.sh create vip`.
+aws_nlb_args_patch() {
+  local file="$1" vpc subnets
+  vpc="$(stack_output "$(vpc_stack "$NLB_VPC")" VpcId)"
+  subnets="$(stack_output "$(vpc_stack "$NLB_VPC")" PrivateSubnetIds)"
+  [ -n "$vpc" ] && [ "$vpc" != None ] \
+    || fail "no VpcId output from $(vpc_stack "$NLB_VPC") — run network.sh create $NLB_VPC"
+  [ -n "$subnets" ] && [ "$subnets" != None ] \
+    || fail "no PrivateSubnetIds output from $(vpc_stack "$NLB_VPC") — run network.sh create $NLB_VPC"
+  cat > "$file" <<YAML
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --aws-region=$AWS_REGION
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --aws-nlb-name=$NLB_NAME
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --aws-nlb-vpc-id=$vpc
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --aws-nlb-subnets=$subnets
+YAML
 }
 
 cert_manager() {
@@ -137,6 +188,12 @@ YAML
 operators() {
   load_images
   local dp dir
+
+  # Per-plane AWS Load Balancer Controller (#35, ADR-0031): each plane's
+  # LBC reconciles TargetGroupBindings into target registrations, so it
+  # must be live before any quorum declares provider aws-nlb.
+  "$ROOT/harness/aws/lbc.sh" up "${DPS[@]}"
+
   for dp in "${DPS[@]}"; do
     dir="$(overlay "member-operator-$dp" member-operator "$IMAGE_MEMBER_OPERATOR")"
     prune_legacy_operators kc "$dp"
@@ -147,7 +204,13 @@ operators() {
     log "member operator ready on $dp"
   done
 
-  dir="$(overlay control-operator control-operator "$IMAGE_CONTROL_OPERATOR")"
+  # The control operator's IRSA role and SA annotation must exist before
+  # its Deployment is applied (ADR-0031 D5).
+  "$ROOT/harness/aws/lbc.sh" mgmt-role
+
+  aws_nlb_args_patch "$DEPLOY_DIR/control-operator-aws-nlb-args.yaml"
+  dir="$(overlay control-operator control-operator "$IMAGE_CONTROL_OPERATOR" \
+          "$DEPLOY_DIR/control-operator-aws-nlb-args.yaml")"
   prune_legacy_operators kc mgmt
   kc mgmt apply -k "$dir" >/dev/null
   # Match the kind harness overlay (harness/kustomize/control-operator):

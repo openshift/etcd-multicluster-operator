@@ -16,6 +16,12 @@ rules:
   - apiGroups: ["etcd-multicluster.managed.openshift.io"]
     resources: ["members", "members/status", "members/finalizers"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # aws-nlb provider (#35, ADR-0031): the control operator projects a
+  # TargetGroupBinding per member into the member's namespace; the plane's
+  # AWS Load Balancer Controller reconciles it into target registrations.
+  - apiGroups: ["elbv2.k8s.aws"]
+    resources: ["targetgroupbindings"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get", "list", "create", "delete"]

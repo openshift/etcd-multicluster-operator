@@ -12,6 +12,11 @@ profile "${1:-}"
 N="${#PLANES[@]}"
 ENDPOINTS="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o jsonpath='{.status.endpoints[*]}')"
 EPS="${ENDPOINTS// /,}"
+# The consumer URL is the one a kube-apiserver would be wired to: the
+# operator-resolved fleet NLB listener in status.endpoint (ADR-0031 D1).
+VIP="$(status_endpoint)"
+[ -n "$VIP" ] || fail "$NAME publishes no status.endpoint — run launch.sh $1 first"
+log "consumer endpoint: $VIP (from status.endpoint)"
 
 TMP="$(mktemp -d)"
 cleanup() {
@@ -61,7 +66,6 @@ cl() {
 KEY="/eqo/e2e/$NAME"
 VAL="v-$(date +%s)"
 log "client endpoints: $EPS (from $CLIENT_DP)"
-FIRST="${ENDPOINTS%% *}"
 
 # Checks that need a pipeline are small functions, so assert runs them in
 # this shell with cl() in scope.
@@ -74,9 +78,16 @@ txn_cas()  { # swap KEY from VAL to "swapped" only if it still holds VAL
 }
 delete_key() { [ "$(cl "$EPS" del "$KEY")" = 1 ] && [ -z "$(cl "$EPS" get "$KEY" --print-value-only)" ]; }
 no_cert()  { ! kc "$CLIENT_DP" -n "$CLIENT_NS" exec etcd-client -- /usr/bin/etcdctl \
-               --endpoints="$FIRST" --cacert=/certs/ca.crt --command-timeout=5s get "$KEY"; }
+               --endpoints="$VIP" --cacert=/certs/ca.crt --command-timeout=5s get "$KEY"; }
 plain_http() { ! kc "$CLIENT_DP" -n "$CLIENT_NS" exec etcd-client -- /usr/bin/etcdctl \
-               --endpoints="${FIRST/https:/http:}" --command-timeout=5s get "$KEY"; }
+               --endpoints="${VIP/https:/http:}" --command-timeout=5s get "$KEY"; }
+
+# The published consumer URL, not the member list, is what a hosted
+# kube-apiserver is wired to; exercise it through the same L4 VIP.
+assert "a PUT through the published status.endpoint verifies TLS and succeeds" \
+  cl "$VIP" put "$KEY" "$VAL"
+got="$(cl "$VIP" get "$KEY" --print-value-only)"
+assert "get through the published status.endpoint returns the value (got '$got')" test "$got" = "$VAL"
 
 assert "client sees $N voter(s) over the endpoint list" voters
 assert "put through the endpoint list" cl "$EPS" put "$KEY" "$VAL"

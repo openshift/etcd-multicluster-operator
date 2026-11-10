@@ -7,9 +7,10 @@
 #   harness/aws/tgw.sh down                detach everything, delete the TGW
 #   harness/aws/tgw.sh status
 #
-# A <target> is a fleet member name (mgmt, dp1, ...), "fleet" for every
-# member whose VPC stack exists, or any VPC ID (vpc-...) — an existing VPC
-# outside the fleet attaches the same way and is left otherwise untouched.
+# A <target> is a fleet VPC name (mgmt, dp1, ..., or vip for the
+# cluster-less VIP VPC that hosts the fleet NLB), "fleet" for every VPC
+# whose stack exists, or any VPC ID (vpc-...) — an existing VPC outside the
+# fleet attaches the same way and is left otherwise untouched.
 #
 # One TGW route table (the TGW default): every attachment is associated
 # with it and propagates its CIDR into it, so the TGW needs no static
@@ -68,13 +69,13 @@ resolve_targets() {
     case "$t" in
       vpc-*) echo "$t" ;;
       fleet)
-        for c in "${AWS_CLUSTERS[@]}"; do
+        for c in "${FLEET_VPCS[@]}"; do
           if [ "$(stack_status "$(vpc_stack "$c")")" != NONE ]; then
             stack_output "$(vpc_stack "$c")" VpcId
           fi
         done ;;
       *)
-        known_cluster "$t" || fail "unknown target '$t' (fleet member, 'fleet', or vpc-id)"
+        known_vpc_target "$t" || fail "unknown target '$t' (fleet VPC name, 'fleet', or vpc-id)"
         vpc="$(stack_output "$(vpc_stack "$t")" VpcId 2>/dev/null || true)"
         [ -n "$vpc" ] || fail "$t: no VPC stack — run network.sh create $t first"
         echo "$vpc" ;;

@@ -19,6 +19,11 @@
 #      reaches this member's node on BOTH its client and peer NodePorts
 #      over the TGW. With no live quorum these checks are reported as
 #      skipped (nothing to dial), never guessed.
+#   2b. the operator-owned endpoint tier (ADR-0031): every live aws-nlb
+#      quorum's status.endpoint is the fleet NLB on its declared port,
+#      and its target group holds exactly the member pod IPs on :2379 —
+#      the set the planes' Load Balancer Controllers reconcile through
+#      TargetGroupBindings. Only read-only nlb.sh verbs are used.
 #   3. member node egress to the internet through its NAT instance (image
 #      pulls without ECR endpoints).
 # Prints PASS/FAIL per check and exits nonzero on any FAIL. Probe pods are
@@ -135,6 +140,40 @@ member_endpoints_ok() {
   [ -n "$ips" ]
 }
 
+# --- endpoint tier (ADR-0031): the operator-owned fleet NLB --------------
+NLB="$AWS_DIR/nlb.sh"
+
+# tg_targets <quorum> — the target table nlb.sh reads, "ip:port" sorted
+tg_targets() {
+  { "$NLB" status "$1" 2>/dev/null || true; } | awk 'NF >= 2 {print $1 ":" $2}' | sort -u
+}
+
+# member_pod_targets <quorum> — every member EndpointSlice address on the
+# etcd container port (2379): what the planes' LBCs register (D3)
+member_pod_targets() {
+  local q="$1" c ips
+  for c in "${DPS[@]}"; do
+    ips="$(kc "$c" -n "$q" get endpointslice -l "kubernetes.io/service-name=$q-$c" \
+      -o jsonpath='{.items[*].endpoints[*].addresses[*]}' 2>/dev/null || true)"
+    for ip in $ips; do printf '%s:2379\n' "$ip"; done
+  done | sort -u
+}
+
+# tg_tracks_pods <quorum> — AWS target membership equals the member pod IPs
+tg_tracks_pods() {
+  local want have
+  want="$(member_pod_targets "$1")"
+  have="$(tg_targets "$1")"
+  [ -n "$have" ] && [ "$have" = "$want" ]
+}
+
+# endpoint_is_nlb <url> <port> — status.endpoint is the fleet NLB on the
+# quorum's declared listener port
+endpoint_is_nlb() {
+  local dns; dns="$("$NLB" dns 2>/dev/null || true)"
+  [ -n "$dns" ] && [ "$1" = "https://$dns:$2" ]
+}
+
 require_identity
 
 # --- 0. cluster SGs admit the NodePort range and the API port ------------
@@ -202,6 +241,25 @@ else
     check "$dp/$quorum: kube-proxy has a ready endpoint for $member" \
       member_endpoints_ok "$dp" "$quorum" "$member"
   done < "$TMP/members.tsv"
+
+  # Endpoint tier: for each live aws-nlb quorum, the consumer URL in
+  # status.endpoint and the target group the LBCs maintain.
+  jq -r '.items[]
+         | select((.spec.endpoint.provider // "external") == "aws-nlb")
+         | [.metadata.namespace, .metadata.name,
+            (.spec.endpoint.port // 2379 | tostring), (.status.endpoint // "")]
+         | @tsv' "$TMP/etcdclusters.json" > "$TMP/awsnlb-quorums.tsv" 2>/dev/null || true
+  if [ ! -s "$TMP/awsnlb-quorums.tsv" ]; then
+    log "no live aws-nlb quorums; endpoint-tier checks skipped (run after launch)"
+  else
+    while IFS=$'\t' read -r ns quorum port url; do
+      [ -n "$quorum" ] || continue
+      check "$ns/$quorum: status.endpoint is the fleet NLB on :$port" \
+        endpoint_is_nlb "$url" "$port"
+      check "$ns/$quorum: TG targets equal the member pod IPs on :2379" \
+        tg_tracks_pods "$quorum"
+    done < "$TMP/awsnlb-quorums.tsv"
+  fi
 
   # Node <-> node over the two NodePorts of ONE member: the raft peer path
   # across VPCs over the TGW, admitted by the NodePort-range SG rule.

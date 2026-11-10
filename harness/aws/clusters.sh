@@ -148,15 +148,21 @@ ensure_sg_rule() {
 }
 
 # open_cluster_sg <cluster> — fleet-wide ingress the operators and members
-# need: the private API port, and the whole NodePort range for the
-# dynamically assigned per-member client/peer NodePorts (ADR-0030). The
-# pre-#5 per-port client/peer rules are harmless leftovers until the next
-# fleet rebuild.
+# need: the private API port, the whole NodePort range for the
+# dynamically assigned per-member client/peer NodePorts (ADR-0030), and
+# the member client port 2379 for the aws-nlb pod-IP target path — the
+# NLB health checks and consumer traffic now reach podIP:2379 directly
+# from the VIP VPC instead of nodeIP:NodePort (ADR-0031 D1-D3;
+# gate-found at the #35 cue point: targets registered but
+# Target.FailedHealthChecks because only 30000-32767 was open). The
+# pre-#5 per-port client/peer rules are harmless leftovers until the
+# next fleet rebuild.
 open_cluster_sg() {
   local c="$1" sg
   sg="$(cluster_sg "$c")"
   ensure_sg_rule "$c" "$sg" "$CLUSTER_SG_API_PORT" "$CLUSTER_SG_API_PORT" "eqo fleet API"
   ensure_sg_rule "$c" "$sg" "$NODEPORT_RANGE_START" "$NODEPORT_RANGE_END" "eqo fleet NodePorts"
+  ensure_sg_rule "$c" "$sg" 2379 2379 "eqo fleet pod client port (aws-nlb pod-IP targets)"
 }
 
 # node_access_entry <cluster> — data planes have no built-in pools, so

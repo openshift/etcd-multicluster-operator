@@ -28,6 +28,12 @@ awsx() { aws --profile "$AWS_PROFILE" --region "$AWS_REGION" "$@"; }
 vpc_stack()     { echo "$FLEET-$1-vpc"; }
 bastion_stack() { echo "$FLEET-$1-bastion"; }
 
+# Fleet VPCs: every cluster plus the dedicated, cluster-less VIP VPC that
+# hosts the fleet NLB (#35, ADR-0031 D9). Shared with the scripts that
+# source this library.
+# shellcheck disable=SC2034
+FLEET_VPCS=("${AWS_CLUSTERS[@]}" "$VIP_VPC_NAME")
+
 # known_cluster <name> — exit 0 iff <name> is a fleet member
 known_cluster() {
   local c
@@ -35,6 +41,12 @@ known_cluster() {
     if [ "$c" = "$1" ]; then return 0; fi
   done
   return 1
+}
+
+# known_vpc_target <name> — a fleet VPC name: a cluster or the VIP VPC
+known_vpc_target() {
+  known_cluster "$1" && return 0
+  [ "$1" = "$VIP_VPC_NAME" ]
 }
 
 # stack_status <stack> — CloudFormation status, or NONE if absent

@@ -5,20 +5,25 @@
 #
 # Shape (2-3 quorums on dp1-dp3, spare dp4):
 #   1. K quorums created sequentially, each with its own endpoint listener
-#      port on the fleet NLB (sequential from 2379; first keeps 2379),
-#      its own CA/namespace/NodePorts. Every member port is distinct on
-#      every plane — the plane's API server is the allocator.
+#      port on the operator-owned fleet NLB (sequential from 2379; first
+#      keeps 2379), its own CA/namespace/NodePorts. Every member port is
+#      distinct on every plane — the plane's API server is the allocator.
 #   2. Lifecycle isolation: writers on the other quorums while q1 has a
 #      member replaced onto dp4, then is deleted; zero failed writes and
-#      zero data gaps, no residue, then q1's listener detached.
-#   3. Move: q2's member moved onto dp4 (the rebuilt spare) and the shared
-#      NLB retargeted with per-target ports (`nlb.sh sync`); the target
-#      table must equal status.endpoints exactly.
+#      zero data gaps, no residue, then q1's listener removed by the
+#      operator's finalizer.
+#   3. Move: q2's member moved onto dp4 (the rebuilt spare); the LBC
+#      retargets the target group from member EndpointSlices, so the TG
+#      must equal the union of member pod IPs on 2379.
 #   4. Failover on q1 ONLY: its follower's etcd is held down; q1 recovers
 #      through its own listener while q2's writer through the shared NLB
 #      is unaffected (shared blast domain measured, not hidden).
-#   5. Teardown: delete every suite quorum, detach its listener/TG, wipe
-#      node data. The fleet NLB itself stays up for other quorums.
+#   5. Teardown: delete every suite quorum and wipe node data. The
+#      operator's aws-nlb finalizer removes each listener/TG; the fleet
+#      NLB itself stays up for other quorums.
+#
+# The harness never creates, syncs or detaches AWS resources (ADR-0031):
+# nlb.sh is read-only here and AWS state is the truth the assertions read.
 #
 # Usage: multi.sh        (QUORUM_COUNT=2|3, BASE_PORT=2379 overrides)
 set -euo pipefail
@@ -131,15 +136,16 @@ spec:
   image: $OPERAND
   etcdVersion: "$OPERAND_VERSION"
   endpoint:
-    host: $NLB_DNS
+    provider: aws-nlb
     port: $port
   dataplanes:$planes
 YAML
   wait_healthy "$q" 900
-  "$NLB" attach "$q" >/dev/null
-  "$NLB" sync "$q" >/dev/null
+  # EndpointReady gates on the listener plus every target of the quorum's
+  # target group being healthy (ADR-0031 D1); the LBC owns the targets.
+  wait_endpoint_ready 600 "$q"
   "$NLB" wait "$q" >/dev/null
-  log "$q healthy; listener :$port attached and targets healthy"
+  log "$q healthy; listener :$port ready and targets healthy"
 }
 
 delete_quorum() { # q
@@ -152,7 +158,8 @@ delete_quorum() { # q
       "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace $q 2>/dev/null"
     wipe_data_dir "$dp"
   done
-  "$NLB" detach "$q" >/dev/null 2>&1 || log "WARN: could not detach $q from the NLB"
+  # The operator's aws-nlb finalizer removed the listener and target group
+  # with the EtcdCluster; there is nothing for the harness to detach.
 }
 
 # --- client pod on dp4 (hosts a member only during the move acts) ---------
@@ -194,8 +201,8 @@ YAML
     kc "$SPARE" -n "$WRITER_NS" wait --for=condition=Ready pod/etcd-client --timeout=5s
 }
 
-vip_of() { # q
-  printf 'https://%s:%s' "$NLB_DNS" "$(port_of "$1")"
+vip_of() { # q — the consumer URL the operator resolved
+  status_endpoint "$1"
 }
 
 start_writer() { # q prefix
@@ -262,9 +269,9 @@ nodeports_distinct() {
 # --- Act 1: create K quorums through the shared NLB -----------------------
 act_create() {
   local i q dp
-  "$NLB" up >/dev/null
+  # nlb.sh only reads: the control operator created the fleet NLB.
   NLB_DNS="$("$NLB" dns)"
-  [ -n "$NLB_DNS" ] || fail "fleet NLB has no DNS name"
+  [ -n "$NLB_DNS" ] || fail "the control operator has not created the fleet NLB yet"
   log "fleet NLB: $NLB_DNS; quorums: ${QUORUMS[*]} ports: ${PORTS[*]}"
   for i in "${!QUORUMS[@]}"; do
     create_quorum "${QUORUMS[$i]}" "${PORTS[$i]}"
@@ -272,9 +279,12 @@ act_create() {
   for i in "${!QUORUMS[@]}"; do
     q="${QUORUMS[$i]}"
     assert "$q declares endpoint port ${PORTS[$i]}" test "$(port_of "$q")" = "${PORTS[$i]}"
+    assert "$q status.endpoint is $NLB_DNS:${PORTS[$i]}" \
+      endpoint_is_fleet_nlb "$q" "${PORTS[$i]}"
     assert "$q is healthy with 3 members" bash -c "
       [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $q \
           -o jsonpath='{.status.memberStatuses[*].dataPlane}' | wc -w)\" = 3 ]"
+    assert "$q TG targets are its member pod IPs on :2379" tg_tracks_pods "$q"
   done
   for dp in "${PLANES[@]}"; do nodeports_distinct "$dp"; done
   assert "the NLB fronts $QUORUM_COUNT listeners (got $(listener_count))" \
@@ -295,8 +305,10 @@ act_isolation() {
     -p '{"spec":{"dataplanes":[{"name":"dp1"},{"name":"dp2"},{"name":"dp4"}]}}' >/dev/null
   wait_planes "${QUORUMS[0]}" dp1 dp2 dp4
   wait_healthy "${QUORUMS[0]}" 900
-  "$NLB" sync "${QUORUMS[0]}" >/dev/null
+  wait_endpoint_ready 900 "${QUORUMS[0]}"
   "$NLB" wait "${QUORUMS[0]}" >/dev/null
+  assert "${QUORUMS[0]} TG targets follow the member pods after the replace" \
+    tg_tracks_pods "${QUORUMS[0]}"
   for i in $(seq 1 $((QUORUM_COUNT - 1))); do
     q="${QUORUMS[$i]}"
     stop_writer "$q"
@@ -306,23 +318,23 @@ act_isolation() {
 
 # --- Act 3: move a member onto the rebuilt dp4 ----------------------------
 act_move() {
-  local q="${QUORUMS[1]:-${QUORUMS[0]}}" observer="" cand want have prefix
+  local q="${QUORUMS[1]:-${QUORUMS[0]}}" observer="" cand prefix
   for cand in "${QUORUMS[@]}"; do [ "$cand" != "$q" ] && observer="$cand"; done
   if [ -n "$observer" ]; then
     prefix="multi/$observer/move"
     start_writer "$observer" "$prefix"
     wait_writer "$observer"
   fi
-  log "act 3: moving $q's dp2 member onto $SPARE and retargeting the shared NLB"
+  log "act 3: moving $q's dp2 member onto $SPARE; the LBC retargets its TG"
   kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$q" --type=merge \
     -p '{"spec":{"dataplanes":[{"name":"dp1"},{"name":"dp4"},{"name":"dp3"}]}}' >/dev/null
   wait_planes "$q" dp1 dp4 dp3
   wait_healthy "$q" 900
-  "$NLB" sync "$q" >/dev/null
+  wait_endpoint_ready 900 "$q"
   "$NLB" wait "$q" >/dev/null
-  want="$(endpoints_of "$q" | tr ' ' '\n' | sed -nE 's#^https://([^:]+):([0-9]+).*#\1:\2#p' | sort -u)"
-  have="$("$NLB" status "$q" | awk '{print $1":"$2}' | sort -u || true)"
-  assert "act 3: NLB target table equals status.endpoints for $q" test "$want" = "$have"
+  assert "act 3: TG targets equal the member pod IPs on :2379 for $q" tg_tracks_pods "$q"
+  assert "act 3: $q still publishes three member endpoints" \
+    test "$(endpoints_of "$q" | wc -w)" -eq 3
   assert "act 3: $q healthy on dp1,dp4,dp3" bash -c "
     [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $q \
         -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = 'dp1 dp4 dp3' ]"
@@ -366,11 +378,14 @@ YAML
     p=\"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$victim -n default get pod eqo-multi-killer \
         -o jsonpath='{.status.phase}')\"; [ \"\$p\" = Succeeded ] || [ \"\$p\" = Failed ]"
   wait_healthy "$q" 300
-  # The victim may have been replaced in place (new pod, new NodePort) while
-  # the quorum stayed healthy; re-sync so the TG reflects live endpoints
-  # before waiting on target health (found at the #5 AWS cue point).
-  "$NLB" sync "$q" >/dev/null
+  # The victim may have been replaced in place (new pod, new IP); the LBC
+  # deregisters/registers from the EndpointSlice, so waiting on
+  # EndpointReady and the target group re-confirms live membership
+  # (found at the #5 AWS cue point when this was a harness sync).
+  wait_endpoint_ready 300 "$q"
   "$NLB" wait "$q" >/dev/null
+  assert "act 4: TG targets are the surviving member pod IPs on :2379 for $q" \
+    tg_tracks_pods "$q"
   stop_writer "$other"
   assert_writer "$other through the shared NLB during $q failover" "$other" "$prefix"
   assert "act 4: $q recovered with 3 voters" bash -c "

@@ -2,6 +2,11 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-09
+- **Superseded in part:** [ADR-0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md)
+  — D4's harness-owned NLB and per-target NodePort registrations for the
+  **client** path (targets are now member pod IPs on 2379, registered by
+  the planes' Load Balancer Controllers). D1/D2, D3, D5–D8, the peer
+  path, the certificate-SAN contract and `status.endpoints` stand (#35)
 - **Supersedes in part:** [ADR-0013](0013-mvp-dev-test-harness.md) and
   [ADR-0016](0016-mvp-operand-shape.md) — their `hostNetwork` member pods
   and fixed client/peer ports 12379/12380

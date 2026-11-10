@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
-# Shared helpers for the AWS fleet e2e scripts (#7): selective, short
+# Shared helpers for the AWS fleet e2e scripts (#7, #35): selective, short
 # launch / operation / stop checks of an EtcdCluster against the live EKS
-# fleet. Run on the HOST. They touch only Kubernetes objects inside the
-# fleet clusters — never an AWS resource — and are idempotent: each starts
+# fleet. Run on the HOST. They mutate only Kubernetes objects inside the
+# fleet clusters — AWS is read-only here (nlb.sh) and is the truth the
+# endpoint assertions compare against — and are idempotent: each starts
 # from a clean slate for its own cluster name.
+#
+# Endpoint tier (ADR-0031): every quorum declares `provider: aws-nlb` and
+# no host. The control operator owns the fleet NLB, the per-quorum target
+# group and listener, and the TargetGroupBinding each plane's AWS Load
+# Balancer Controller reconciles into pod-IP registrations. The suites
+# therefore never create, sync or detach AWS resources; they wait on
+# EndpointReady and read the consumer URL from status.endpoint.
 #
 # Profiles (the EtcdCluster name is also its namespace on the data planes):
 #   one    eqo-one    1 member on dp1
@@ -22,8 +30,13 @@ KCFG="$AWS_STATE_DIR/kubeconfig"
 source "$AWS_IMAGES_ENV"
 OPERAND="${ECR_ETCD_IMAGE_V3:?run harness/aws/registry.sh digests}"
 # Version of the operand rung mirrored as ECR_ETCD_IMAGE_V3 (lib.sh ladder).
+# These are shared with every script that sources this library; unused here
+# alone.
+# shellcheck disable=SC2034
 OPERAND_VERSION="$ETCD_VERSION_V3"
+# shellcheck disable=SC2034
 CLIENT_DP=dp4
+# shellcheck disable=SC2034
 CLIENT_NS=eqo-e2e-client
 DATA_ROOT="$MEMBER_DATA_ROOT"
 NLB_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/nlb.sh"
@@ -80,6 +93,70 @@ cluster_exists() { kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" >/dev/
 condition_status() { # condition_status <type> — status of an EtcdCluster condition
   kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" \
     -o jsonpath="{.status.conditions[?(@.type==\"$1\")].status}"
+}
+
+# status_endpoint [quorum] — the quorum's consumer URL as the control
+# operator resolved it (https://<nlb-dns>:<port>). Consumers read this,
+# never spec.endpoint.host: with provider aws-nlb the host does not exist
+# until the operator has created the fleet NLB (ADR-0031 D1).
+status_endpoint() {
+  kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "${1:-$NAME}" -o jsonpath='{.status.endpoint}'
+}
+
+# wait_endpoint_ready [timeout] [quorum] — EndpointReady=True. For an
+# aws-nlb quorum that means the listener exists AND every target of the
+# quorum's target group is healthy (ADR-0031 D1), so it subsumes a target
+# health wait without the harness ever driving the registration.
+wait_endpoint_ready() {
+  local timeout="${1:-600}" q="${2:-$NAME}"
+  wait_for "EndpointReady=True on $q" "$timeout" bash -c "
+    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $q \
+        -o jsonpath='{.status.conditions[?(@.type==\"EndpointReady\")].status}')\" = True ]"
+}
+
+# endpoint_is_fleet_nlb <quorum> <port> — status.endpoint is exactly the
+# fleet NLB's DNS name on the quorum's listener port. nlb.sh dns only
+# reads AWS state; the comparison never mutates anything.
+endpoint_is_fleet_nlb() {
+  local dns; dns="$("$NLB_SH" dns 2>/dev/null || true)"
+  [ -n "$dns" ] && [ "$(status_endpoint "$1")" = "https://$dns:$2" ]
+}
+
+# nlb_targets <quorum> — the target table the NLB reports, one "ip:port"
+# per line (sorted, unique). AWS stays the truth; nlb.sh only reads it.
+nlb_targets() {
+  { "$NLB_SH" status "$1" 2>/dev/null || true; } \
+    | awk 'NF >= 2 {print $1 ":" $2}' | sort -u
+}
+
+# member_pod_ips <quorum> <dp> — the member Service's pod IPs from its
+# EndpointSlice: the addresses the plane's LBC registers (ADR-0031 D3)
+member_pod_ips() {
+  kc "$2" -n "$1" get endpointslice -l "kubernetes.io/service-name=$1-$2" \
+    -o jsonpath='{.items[*].endpoints[*].addresses[*]}' 2>/dev/null || true
+}
+
+# expected_tg_targets <quorum> — the union of the quorum's member pod IPs
+# on the member container port (2379): what its target group must contain.
+# Every data plane is scanned, not just the profile's PLANES: a move or an
+# evacuation changes the member set, and only namespaces that exist carry
+# a member's EndpointSlice (ADR-0031 D3).
+expected_tg_targets() {
+  local q="$1" dp ip
+  for dp in "${AWS_CLUSTERS[@]}"; do
+    [ -n "${DP_ZONE[$dp]:-}" ] || continue
+    for ip in $(member_pod_ips "$q" "$dp"); do printf '%s:2379\n' "$ip"; done
+  done | sort -u
+}
+
+# tg_tracks_pods <quorum> — the target group equals the member pod-IP
+# union: LBC reconciliation owns target membership now, so a move or a
+# restart retargets the NLB without a harness sync.
+tg_tracks_pods() {
+  local want have
+  want="$(expected_tg_targets "$1")"
+  have="$(nlb_targets "$1")"
+  [ -n "$have" ] && [ "$have" = "$want" ]
 }
 
 # dp_node_ip <dp> — internal IP of the data plane's (single) worker
@@ -174,11 +251,10 @@ teardown_cluster() {
     wait_for "namespace $NAME gone on $dp" 300 bash -c "
       ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace $NAME"
   done
-  # Drop this quorum's listener and target group from the shared fleet
-  # NLB. The NLB itself stays up for every other quorum; no-op when absent.
-  if [ -n "$("$NLB_SH" dns 2>/dev/null || true)" ]; then
-    "$NLB_SH" detach "$NAME" >/dev/null 2>&1 || log "WARN: could not detach $NAME from the NLB"
-  fi
+  # No listener/target-group cleanup here: the control operator's aws-nlb
+  # finalizer deletes this quorum's listener and target group, and deletes
+  # the fleet NLB once its last listener is gone (ADR-0031 D2). The suites
+  # never mutate the NLB.
 }
 
 # wipe_data_dir <dp> — remove this cluster's member data from the node.
