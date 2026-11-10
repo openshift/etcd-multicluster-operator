@@ -274,6 +274,26 @@ self-managed chart versus operator-native target registration — is
 deferred to the ROSA work item (#9) with spike evidence. Nothing in this
 ADR's decisions depends on how the LBC is installed.
 
+### EKS Auto Mode interplay (observed at the cue point)
+
+The dev fleet's data planes are EKS Auto Mode clusters, which ship their
+own LBC deployment in `kube-system` **and their own TargetGroupBinding
+CRD** (`eks.amazonaws.com/v1`) alongside the chart's
+`elbv2.k8s.aws/v1beta1`. Two consequences, both observed live:
+
+- The helm release **adopts the Auto Mode deployment name**; the
+  reconciling identity is therefore the harness-scoped `eqo-<plane>-lbc`
+  role (confirmed by the 403 principals during the cue point), not
+  EKS's service-linked identity. Whether Auto Mode reconciles the
+  adopted deployment back over a longer window is unverified — flagged
+  into the ROSA work item, where the controller install path is decided
+  anyway.
+- With both CRDs served, a bare `kubectl get targetgroupbindings`
+  resolves to the **Auto Mode** CRD and silently shows nothing; the
+  operator's bindings must be queried as
+  `targetgroupbindings.elbv2.k8s.aws`. The rendered GVK is always
+  explicit (unstructured), so the operator itself is unaffected.
+
 ## Consequences
 
 + Target membership is watch-driven and controller-owned: a member move,
