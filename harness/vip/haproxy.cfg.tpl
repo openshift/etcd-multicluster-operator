@@ -10,11 +10,7 @@ defaults
   retries 1
   option redispatch
 
-frontend quorum_vip
-  bind :__VIP_PORT__
-  default_backend members
-
-backend members
-  balance roundrobin
-  option tcp-check
-__BACKENDS__
+# One frontend/backend section pair per quorum, rendered by
+# harness/vip/vip.sh: the bind port is the quorum's spec.endpoint.port
+# and the backends are its status.endpoints (per-member host:port).
+__SECTIONS__

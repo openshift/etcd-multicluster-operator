@@ -35,7 +35,7 @@ spec:
   etcdVersion: "${ETCD_VERSION_V1}"
   endpoint:
     host: $(vip_host)
-    port: $VIP_PORT
+    port: $(quorum_endpoint_port 0)
   dataplanes:
     - name: dp1
 EOF

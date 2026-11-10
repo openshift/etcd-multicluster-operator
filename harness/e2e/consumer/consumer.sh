@@ -17,9 +17,9 @@ set -euo pipefail
 source "$(dirname "$0")/../lib.sh"
 
 # 1. Render the manifest with the live VIP address.
-sed -e "s/__VIP_HOST__/$(vip_host)/" -e "s/__VIP_PORT__/$VIP_PORT/" \
+sed -e "s/__VIP_HOST__/$(vip_host)/" -e "s/__VIP_PORT__/$(quorum_endpoint_port 0)/" \
   "$ROOT/harness/e2e/consumer/kube-apiserver.yaml.tpl" > "$CONSUMER_RENDERED"
-log "rendered $CONSUMER_NAME: --etcd-servers=$(vip_url)"
+log "rendered $CONSUMER_NAME: --etcd-servers=$(vip_url "$(quorum_endpoint_port 0)")"
 
 # 2. Quorum client cert/key/CA onto the node; the template mounts
 # $CONSUMER_CERT_DIR (hostPath) into the pod for the etcd client flags.

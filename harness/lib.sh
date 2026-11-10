@@ -52,11 +52,23 @@ ETCD_VERSION_V2="3.6.13"  # origin-etcd:5.0
 ETCD_VERSION_V3="3.6.16"  # origin-etcd:5.1
 CERT_MANAGER_VERSION="v1.21.3"
 
-# VIP (ADR-0022): the single stable L4 endpoint fronting the quorum —
-# the kind stand-in for an internal NLB with ip targets. 22379, not
-# 2379, because the kind node's own kubelet etcd owns 2379/2380
-# (ADR-0016); production profiles use 2379.
-VIP_PORT=22379
+# VIP (ADR-0022/0030): ONE shared L4 endpoint fronting every quorum —
+# the kind stand-in for an internal NLB with ip targets. Each quorum
+# declares its own listener port in spec.endpoint.port; the first keeps
+# the base port and later quorums step by 2. 22379, not 2379, because
+# the kind node's own kubelet etcd owns 2379/2380 (ADR-0016);
+# production profiles use 2379.
+VIP_BASE_PORT=22379
+
+# The shared VIP's fleet-level object names (ADR-0030): ONE deployment
+# and ConfigMap serve every quorum, one listener section per quorum.
+VIP_NAME="etcd-vip"
+VIP_CONFIGMAP="etcd-vip-haproxy"
+VIP_NAMESPACE="${VIP_NAMESPACE:-$QUORUM_NAMESPACE}"
+
+# quorum_endpoint_port <index> — the VIP port a quorum declares:
+# VIP_BASE_PORT + 2*index (index 0 keeps the base port).
+quorum_endpoint_port() { echo $(( VIP_BASE_PORT + 2 * ${1:-0} )); }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-$ROOT/e2e-artifacts}"
@@ -117,9 +129,10 @@ kctx() { echo "kind-$1"; }
 # VIP pod binds
 vip_host() { node_ip mgmt; }
 
-# vip_url — the single stable client URL consumers point at
-# (status.endpoint)
-vip_url() { echo "https://$(vip_host):$VIP_PORT"; }
+# vip_url [port] — a quorum's stable client URL (status.endpoint). The
+# default port is the first quorum's (VIP_BASE_PORT); every quorum has
+# its own listener on the shared VIP (ADR-0030).
+vip_url() { echo "https://$(vip_host):${1:-$VIP_BASE_PORT}"; }
 
 # vip_watch_stop — stop the VIP retarget watch loop if it is running
 # (pidfile plus /proc cmdline guard against stale or reused pids)

@@ -1,15 +1,15 @@
-# The VIP's HAProxy config, rendered by harness/vip/vip.sh: it renders
-# haproxy.cfg.tpl (VIP_PORT plus server lines from status.endpoints) and
-# injects the result as __HAPROXY_CFG__. The deployment mounts this
-# ConfigMap at /etc/haproxy and reloads on change, so a retarget never
-# drops the listener (ADR-0022).
+# The shared VIP's HAProxy config, rendered by harness/vip/vip.sh: one
+# frontend/backend section per quorum (haproxy.cfg.tpl plus server lines
+# from each quorum's status.endpoints) injected as __HAPROXY_CFG__. The
+# deployment mounts this ConfigMap at /etc/haproxy and reloads on change,
+# so a retarget never drops any quorum's listener (ADR-0022/0030).
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: cluster1-vip-haproxy
-  namespace: etcd-multicluster
+  name: __VIP_CONFIGMAP__
+  namespace: __VIP_NAMESPACE__
   labels:
-    app: cluster1-vip
+    app: __VIP_NAME__
 data:
   haproxy.cfg: |
 __HAPROXY_CFG__
