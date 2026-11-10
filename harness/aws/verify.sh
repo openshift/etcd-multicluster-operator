@@ -141,29 +141,6 @@ member_service_ok() {
   [ "$got_c" = "$cport" ] && [ "$got_p" = "$pport" ] && [ "$policy" = "$want" ]
 }
 
-# member_backing <dp> <namespace> <member> — "pvc" or "hostpath", from the
-# projected Member's spec, never from live cluster state (ADR-0032)
-member_backing() {
-  local dp="$1" ns="$2" m="$3"
-  if [ -n "$(kc "$dp" -n "$ns" get member "$m" \
-      -o jsonpath='{.spec.volumeClaimTemplates}' 2>/dev/null || true)" ]; then
-    printf 'pvc'
-  else
-    printf 'hostpath'
-  fi
-}
-
-# member_traffic_policy <dp> <namespace> <member> — the Service policy the
-# member's backing requires: Cluster for PVC members (unpinned, any live
-# node answers), Local for hostPath members (pinned advertise model)
-member_traffic_policy() {
-  if [ "$(member_backing "$1" "$2" "$3")" = pvc ]; then
-    printf 'Cluster'
-  else
-    printf 'Local'
-  fi
-}
-
 # member_pvc_ok <dp> <namespace> <member> — the member's data claim
 # exists, is Bound, uses the fleet's gp3 class and Filesystem mode (#13,
 # ADR-0032). volumeMode unset means the API default, Filesystem.
@@ -295,7 +272,9 @@ else
     # The EtcdCluster name is its namespace on the data planes (e2e/lib.sh);
     # $ns is the mgmt-side namespace of the EtcdCluster and does not exist
     # on the member clusters.
-    policy="$(member_traffic_policy "$dp" "$quorum" "$member")"
+    # Uniform peer posture (ADR-0032 D6): every member Service is
+    # Cluster-policy, whatever the backing.
+    policy="Cluster"
     check "$dp/$quorum: Service $member publishes NodePorts $cport/$pport ($policy)" \
       member_service_ok "$dp" "$quorum" "$member" "$cport" "$pport" "$policy"
     check "$dp/$quorum: kube-proxy has a ready endpoint for $member" \
