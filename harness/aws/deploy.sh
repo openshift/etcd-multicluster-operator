@@ -195,6 +195,11 @@ operators() {
   "$ROOT/harness/aws/lbc.sh" up "${DPS[@]}"
 
   for dp in "${DPS[@]}"; do
+    # Storage first (#13, ADR-0032): EKS Auto Mode ships no StorageClass,
+    # and a member placed on this plane claims gp3. Applied in the same
+    # step as the member operator because that is the step that makes a
+    # plane able to host members; it is idempotent, so a re-run is safe.
+    kc "$dp" apply -f "$ROOT/harness/aws/manifests/storage-class.yaml" >/dev/null
     dir="$(overlay "member-operator-$dp" member-operator "$IMAGE_MEMBER_OPERATOR")"
     prune_legacy_operators kc "$dp"
     kc "$dp" apply -k "$dir" >/dev/null
@@ -252,11 +257,18 @@ dataplanes() {
   kc mgmt apply -f "$ROOT/harness/manifests/dataplanes.yaml" >/dev/null
   local dp
   for dp in "${DPS[@]}"; do
+    # Stamp the gp3 claim template into the plane's Dataplane (#13,
+    # ADR-0032). A merge patch, so the shared registry stays
+    # template-free for kind and re-running is a no-op; members created
+    # on this plane from now on run on PVCs, existing members keep the
+    # backing they were born with (immutable for life).
+    kc mgmt patch dataplane "$dp" --type=merge \
+      --patch-file "$ROOT/harness/aws/manifests/dataplane-volume-templates.yaml" >/dev/null
     wait_for "Dataplane $dp Ready" 180 bash -c "
       [ \"\$(kubectl --kubeconfig '$KCFG' --context $MGMT_CTX get dataplane $dp \
           -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"
   done
-  log "Dataplanes ${DPS[*]} registered and Ready"
+  log "Dataplanes ${DPS[*]} registered and Ready (gp3 volume templates)"
 }
 
 require_identity

@@ -199,8 +199,11 @@ dp_gone() { ! kc mgmt get dataplane "$1" >/dev/null 2>&1; }
 wait_for "Dataplane dp4 gone after the finalizer" 300 dp_gone "$SPARE"
 assert "Act B: dp4 Dataplane object released and gone" dp_gone "$SPARE"
 
-# restore the registry for later suites
+# restore the registry for later suites, with the fleet's gp3 claim
+# template (#13, ADR-0032) — the shared registry is template-free for kind
 kc mgmt apply -f "$ROOT/harness/manifests/dataplanes.yaml" >/dev/null
+kc mgmt patch dataplane "$SPARE" --type=merge \
+  --patch-file "$ROOT/harness/aws/manifests/dataplane-volume-templates.yaml" >/dev/null
 wait_for "Dataplane dp4 Ready again" 300 plane_ready "$SPARE"
 assert "dp4 Dataplane re-registered and Ready" plane_ready "$SPARE"
 
