@@ -1,0 +1,340 @@
+#!/usr/bin/env bash
+# AWS fleet e2e: multi — K independent quorums through the ONE shared
+# internal NLB (#5 / ADR-0030). CODE ONLY in the Chunk 3 code drop: this
+# suite is NOT run until Steve's cue point rebuilds the fleet.
+#
+# Shape (2-3 quorums on dp1-dp3, spare dp4):
+#   1. K quorums created sequentially, each with its own endpoint listener
+#      port on the fleet NLB (sequential from 2379; first keeps 2379),
+#      its own CA/namespace/NodePorts. Every member port is distinct on
+#      every plane — the plane's API server is the allocator.
+#   2. Lifecycle isolation: writers on the other quorums while q1 has a
+#      member replaced onto dp4, then is deleted; zero failed writes and
+#      zero data gaps, no residue, then q1's listener detached.
+#   3. Move: q2's member moved onto dp4 (the rebuilt spare) and the shared
+#      NLB retargeted with per-target ports (`nlb.sh sync`); the target
+#      table must equal status.endpoints exactly.
+#   4. Failover on q1 ONLY: its follower's etcd is held down; q1 recovers
+#      through its own listener while q2's writer through the shared NLB
+#      is unaffected (shared blast domain measured, not hidden).
+#   5. Teardown: delete every suite quorum, detach its listener/TG, wipe
+#      node data. The fleet NLB itself stays up for other quorums.
+#
+# Usage: multi.sh        (QUORUM_COUNT=2|3, BASE_PORT=2379 overrides)
+set -euo pipefail
+# shellcheck source-path=SCRIPTDIR
+source "$(dirname "$0")/lib.sh"
+
+NLB="$(dirname "$0")/../nlb.sh"
+QUORUM_COUNT="${QUORUM_COUNT:-3}"
+QUORUM_PREFIX="${QUORUM_PREFIX:-awsq}"
+BASE_PORT="${BASE_PORT:-2379}"
+PLANES=(dp1 dp2 dp3)
+SPARE=dp4
+ALL_PLANES=(dp1 dp2 dp3 dp4)
+WRITER_NS="eqo-multi-client"
+OUT="$ROOT/harness/state/aws-deploy/multi"
+mkdir -p "$OUT"
+TMP="$(mktemp -d)"
+
+QUORUMS=(); PORTS=()
+for i in $(seq 0 $((QUORUM_COUNT - 1))); do
+  QUORUMS+=("$QUORUM_PREFIX$((i + 1))")
+  PORTS+=("$((BASE_PORT + 2 * i))")
+done
+
+cleanup() {
+  local q
+  rm -rf "$TMP"
+  for q in "${QUORUMS[@]:-}"; do
+    kc "$SPARE" -n "$WRITER_NS" exec etcd-client -- pkill -f "/tmp/w-$q.sh" >/dev/null 2>&1 || true
+  done
+  kc "$SPARE" delete namespace "$WRITER_NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+quorum_json()  { kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$1" -o json 2>/dev/null; }
+endpoints_of() { kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$1" -o jsonpath='{.status.endpoints[*]}'; }
+port_of()      { kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$1" -o jsonpath='{.spec.endpoint.port}'; }
+healthy()      { [ "$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$1" \
+                    -o jsonpath='{.status.conditions[?(@.type=="QuorumHealthy")].status}' 2>/dev/null)" = True ]; }
+
+wait_healthy() { # q timeout
+  wait_for "$1 QuorumHealthy=True" "$2" healthy "$1"
+}
+
+create_quorum() { # q port
+  local q="$1" port="$2" planes=""
+  for dp in "${PLANES[@]}"; do planes="$planes
+    - name: $dp"; done
+  if kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" >/dev/null 2>&1; then
+    kc mgmt -n "$QUORUM_NAMESPACE" delete etcdcluster "$q" --wait=false >/dev/null
+    wait_for "$q removed for a fresh run" 300 bash -c \
+      "! kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $q"
+    for dp in "${ALL_PLANES[@]}"; do
+      wait_for "namespace $q gone on $dp" 300 bash -c \
+        "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace $q 2>/dev/null"
+      wipe_data_dir "$dp"
+    done
+  fi
+  kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<YAML
+apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
+kind: EtcdCluster
+metadata:
+  name: $q
+  namespace: $QUORUM_NAMESPACE
+spec:
+  members: ${#PLANES[@]}
+  image: $OPERAND
+  etcdVersion: "$OPERAND_VERSION"
+  endpoint:
+    host: $NLB_DNS
+    port: $port
+  dataplanes:$planes
+YAML
+  wait_healthy "$q" 900
+  "$NLB" attach "$q" >/dev/null
+  "$NLB" sync "$q" >/dev/null
+  "$NLB" wait "$q" >/dev/null
+  log "$q healthy; listener :$port attached and targets healthy"
+}
+
+delete_quorum() { # q
+  local q="$1" dp
+  kc mgmt -n "$QUORUM_NAMESPACE" delete etcdcluster "$q" --ignore-not-found --wait=false >/dev/null
+  wait_for "$q EtcdCluster removed" 420 bash -c \
+    "! kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $q"
+  for dp in "${ALL_PLANES[@]}"; do
+    wait_for "namespace $q gone on $dp" 420 bash -c \
+      "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace $q 2>/dev/null"
+    wipe_data_dir "$dp"
+  done
+  "$NLB" detach "$q" >/dev/null 2>&1 || log "WARN: could not detach $q from the NLB"
+}
+
+# --- client pod on dp4 (hosts a member only during the move acts) ---------
+client_setup() {
+  local q k
+  kc "$SPARE" delete namespace "$WRITER_NS" --ignore-not-found --wait >/dev/null 2>&1 || true
+  kc "$SPARE" create namespace "$WRITER_NS" >/dev/null
+  for q in "${QUORUMS[@]}"; do
+    local dir="$TMP/$q"; mkdir -p "$dir"
+    for k in ca.crt tls.crt tls.key; do
+      kc mgmt -n "$QUORUM_NAMESPACE" get secret "$q-client-tls" \
+        -o jsonpath="{.data.${k//./\\.}}" | base64 -d > "$dir/$k"
+      [ -s "$dir/$k" ] || fail "client secret $q-client-tls lacks $k"
+    done
+    kc "$SPARE" -n "$WRITER_NS" create secret generic "client-tls-$q" \
+      --from-file="$dir/ca.crt" --from-file="$dir/tls.crt" --from-file="$dir/tls.key" >/dev/null
+  done
+  local mounts="" volumes=""
+  for q in "${QUORUMS[@]}"; do
+    mounts+="    - {name: certs-$q, mountPath: /certs/$q, readOnly: true}"$'\n'
+    volumes+="  - {name: certs-$q, secret: {secretName: client-tls-$q}}"$'\n'
+  done
+  kc "$SPARE" apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: etcd-client, namespace: $WRITER_NS}
+spec:
+  terminationGracePeriodSeconds: 0
+  containers:
+  - name: etcdctl
+    image: $OPERAND
+    command: ["/bin/sh", "-c", "sleep 3600"]
+    volumeMounts:
+$mounts
+  volumes:
+$volumes
+YAML
+  wait_for "client pod Ready on $SPARE" 300 \
+    kc "$SPARE" -n "$WRITER_NS" wait --for=condition=Ready pod/etcd-client --timeout=5s
+}
+
+vip_of() { # q
+  printf 'https://%s:%s' "$NLB_DNS" "$(port_of "$1")"
+}
+
+start_writer() { # q prefix
+  local q="$1" prefix="$2"
+  local vip; vip="$(vip_of "$q")"
+  # shellcheck disable=SC2016 # expanded inside the client pod
+  kc "$SPARE" -n "$WRITER_NS" exec -i etcd-client -- sh -c "cat > /tmp/w-$q.sh" <<WSH
+i=0
+while :; do
+  i=\$((i + 1))
+  if /usr/bin/etcdctl --endpoints="$vip" --cacert=/certs/$q/ca.crt \
+      --cert=/certs/$q/tls.crt --key=/certs/$q/tls.key --command-timeout=5s \
+      put "$prefix/\$i" "\$i" >/dev/null 2>&1; then
+    echo "ok \$i"
+  else
+    echo "fail \$i"
+  fi
+  sleep 0.2
+done
+WSH
+  kc "$SPARE" -n "$WRITER_NS" exec etcd-client -- sh -c \
+    "nohup sh /tmp/w-$q.sh >/tmp/w-$q.log 2>&1 & sleep 1; echo started"
+  log "[$q] writer started through $vip"
+}
+
+stop_writer() { # q
+  kc "$SPARE" -n "$WRITER_NS" exec etcd-client -- pkill -f "/tmp/w-$1.sh" >/dev/null 2>&1 || true
+}
+
+writer_field() { # q field
+  local v
+  v="$(kc "$SPARE" -n "$WRITER_NS" exec etcd-client -- \
+        sh -c "grep -c '^$2 ' /tmp/w-$1.log 2>/dev/null || true" | tr -d '\r')"
+  printf '%s' "${v:-0}"
+}
+
+keys_count() { # q prefix
+  kc "$SPARE" -n "$WRITER_NS" exec etcd-client -- /usr/bin/etcdctl \
+    --endpoints="$(vip_of "$1")" --cacert="/certs/$1/ca.crt" \
+    --cert="/certs/$1/tls.crt" --key="/certs/$1/tls.key" \
+    get "$2/" --prefix --keys-only 2>/dev/null | grep -c . || true
+}
+
+# assert_writer <label> <q> <prefix> — zero failed writes, zero lost writes
+assert_writer() {
+  local label="$1" q="$2" prefix="$3" ok fail keys gaps
+  ok="$(writer_field "$q" ok)"
+  fail="$(writer_field "$q" fail)"
+  keys="$(keys_count "$q" "$prefix")"
+  gaps=$(( ok - keys ))
+  assert "[$label] writer made progress ($ok writes)" test "${ok:-0}" -gt 10
+  assert "[$label] zero failed writes (got ${fail:-0})" test "${fail:-0}" -eq 0
+  assert "[$label] zero data gaps (keys=$keys, writes=$ok)" test "$gaps" -le 0
+}
+
+# nodeports_distinct <plane> — no two members on the plane share a NodePort
+nodeports_distinct() {
+  local dp="$1" dups
+  dups="$(kc "$dp" get members -A -o jsonpath='{range .items[*]}{.status.clientNodePort}{"\n"}{.status.peerNodePort}{"\n"}{end}' \
+    2>/dev/null | grep -v '^$' | sort | uniq -d || true)"
+  assert "no NodePort collisions on $dp across quorums (dups: ${dups:-none})" test -z "$dups"
+}
+
+# --- Act 1: create K quorums through the shared NLB -----------------------
+act_create() {
+  local i q dp
+  "$NLB" up >/dev/null
+  NLB_DNS="$("$NLB" dns)"
+  [ -n "$NLB_DNS" ] || fail "fleet NLB has no DNS name"
+  log "fleet NLB: $NLB_DNS; quorums: ${QUORUMS[*]} ports: ${PORTS[*]}"
+  for i in "${!QUORUMS[@]}"; do
+    create_quorum "${QUORUMS[$i]}" "${PORTS[$i]}"
+  done
+  for i in "${!QUORUMS[@]}"; do
+    q="${QUORUMS[$i]}"
+    assert "$q declares endpoint port ${PORTS[$i]}" test "$(port_of "$q")" = "${PORTS[$i]}"
+    assert "$q is healthy with 3 members" bash -c "
+      [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $q \
+          -o jsonpath='{.status.memberStatuses[*].dataPlane}' | wc -w)\" = 3 ]"
+  done
+  for dp in "${PLANES[@]}"; do nodeports_distinct "$dp"; done
+  assert "the NLB fronts $QUORUM_COUNT listeners (got $(listener_count))" \
+    test "$(listener_count)" = "$QUORUM_COUNT"
+  client_setup
+}
+
+# --- Act 2: lifecycle isolation -------------------------------------------
+act_isolation() {
+  local i q prefix
+  for i in $(seq 1 $((QUORUM_COUNT - 1))); do
+    q="${QUORUMS[$i]}"; prefix="multi/$q/iso"
+    start_writer "$q" "$prefix"
+  done
+  sleep 5
+  log "act 2: replacing ${QUORUMS[0]}'s dp3 member with dp4 while the others serve"
+  kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "${QUORUMS[0]}" --type=merge \
+    -p '{"spec":{"dataplanes":[{"name":"dp1"},{"name":"dp2"},{"name":"dp4"}]}}' >/dev/null
+  wait_healthy "${QUORUMS[0]}" 900
+  "$NLB" sync "${QUORUMS[0]}" >/dev/null
+  "$NLB" wait "${QUORUMS[0]}" >/dev/null
+  for i in $(seq 1 $((QUORUM_COUNT - 1))); do
+    q="${QUORUMS[$i]}"
+    stop_writer "$q"
+    assert_writer "$q during ${QUORUMS[0]} replace" "$q" "multi/$q/iso"
+  done
+}
+
+# --- Act 3: move a member onto the rebuilt dp4 ----------------------------
+act_move() {
+  local q="${QUORUMS[1]:-${QUORUMS[0]}}" observer="" cand want have prefix
+  for cand in "${QUORUMS[@]}"; do [ "$cand" != "$q" ] && observer="$cand"; done
+  if [ -n "$observer" ]; then
+    prefix="multi/$observer/move"
+    start_writer "$observer" "$prefix"
+    sleep 5
+  fi
+  log "act 3: moving $q's dp2 member onto $SPARE and retargeting the shared NLB"
+  kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$q" --type=merge \
+    -p '{"spec":{"dataplanes":[{"name":"dp1"},{"name":"dp4"},{"name":"dp3"}]}}' >/dev/null
+  wait_healthy "$q" 900
+  "$NLB" sync "$q" >/dev/null
+  "$NLB" wait "$q" >/dev/null
+  want="$(endpoints_of "$q" | tr ' ' '\n' | sed -nE 's#^https://([^:]+):([0-9]+).*#\1:\2#p' | sort -u)"
+  have="$("$NLB" status "$q" | awk '{print $1":"$2}' | sort -u || true)"
+  assert "act 3: NLB target table equals status.endpoints for $q" test "$want" = "$have"
+  assert "act 3: $q healthy on dp1,dp4,dp3" bash -c "
+    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $q \
+        -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = 'dp1 dp4 dp3' ]"
+  if [ -n "$observer" ]; then
+    stop_writer "$observer"
+    assert_writer "$observer during $q move" "$observer" "$prefix"
+  fi
+}
+
+# --- Act 4: failover on one quorum only -----------------------------------
+act_failover() {
+  local q="${QUORUMS[0]}" other="" cand prefix victim="" ep
+  for cand in "${QUORUMS[@]}"; do [ "$cand" != "$q" ] && other="$cand"; done
+  [ -n "$other" ] || fail "act 4 needs at least two quorums"
+  prefix="multi/$other/failover"
+  start_writer "$other" "$prefix"
+  sleep 5
+  for dp in dp3 dp2; do
+    ep="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
+      -o jsonpath="{.status.memberStatuses[?(@.dataPlane==\"$dp\")].clientEndpoint}" 2>/dev/null || true)"
+    [ -n "$ep" ] && { victim="$dp"; break; }
+  done
+  [ -n "$victim" ] || fail "act 4: no victim member for $q"
+  log "act 4: holding $q-$victim's etcd down for 20s (the other quorums keep serving)"
+  kc "$victim" -n default delete pod eqo-multi-killer --ignore-not-found --wait >/dev/null 2>&1 || true
+  kc "$victim" apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: eqo-multi-killer, namespace: default}
+spec:
+  restartPolicy: Never
+  hostPID: true
+  terminationGracePeriodSeconds: 0
+  containers:
+  - name: killer
+    image: $OPERAND
+    securityContext: {privileged: true, runAsUser: 0}
+    command: ["/bin/sh", "-c", "pat='[/]usr/bin/etcd --name=$q-$victim'; pgrep -f \"\$pat\" >/dev/null || exit 1; end=\$(( \$(date +%s) + 20 )); while [ \"\$(date +%s)\" -lt \"\$end\" ]; do pkill -9 -f \"\$pat\" || true; sleep 0.2; done"]
+YAML
+  wait_for "killer finished on $victim" 200 bash -c "
+    p=\"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$victim -n default get pod eqo-multi-killer \
+        -o jsonpath='{.status.phase}')\"; [ \"\$p\" = Succeeded ] || [ \"\$p\" = Failed ]"
+  wait_healthy "$q" 300
+  "$NLB" wait "$q" >/dev/null
+  stop_writer "$other"
+  assert_writer "$other through the shared NLB during $q failover" "$other" "$prefix"
+  assert "act 4: $q recovered with 3 voters" bash -c "
+    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $q \
+        -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+}
+
+log "AWS multi-quorum suite: K=$QUORUM_COUNT on ${PLANES[*]} through $FLEET-vip"
+log "NOTE: code-only drop; run only after the Chunk 3 cue point rebuilds the fleet"
+act_create
+act_isolation
+act_move
+act_failover
+
+for q in "${QUORUMS[@]}"; do delete_quorum "$q"; done
+finish

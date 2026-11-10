@@ -26,6 +26,7 @@ OPERAND_VERSION="$ETCD_VERSION_V3"
 CLIENT_DP=dp4
 CLIENT_NS=eqo-e2e-client
 DATA_ROOT="$MEMBER_DATA_ROOT"
+NLB_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/nlb.sh"
 
 kc() { local c="$1"; shift; kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" "$@"; }
 
@@ -89,13 +90,28 @@ dp_node_ip() {
 # member_pod <dp> — the member pod name on a data plane
 member_pod() { echo "$NAME-$1"; }
 
+# url_ip <https://ip:port> / url_port <https://ip:port>
+url_ip()   { printf '%s' "$1" | sed -nE 's#^https://([^:]+):([0-9]+).*#\1#p'; }
+url_port() { printf '%s' "$1" | sed -nE 's#^https://([^:]+):([0-9]+).*#\2#p'; }
+
+# member_endpoint <dp> <clientEndpoint|peerEndpoint> — the member's
+# advertised URL from EtcdCluster status (nodeIP:assigned NodePort)
+member_endpoint() {
+  kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" \
+    -o jsonpath="{.status.memberStatuses[?(@.dataPlane==\"$1\")].$2}"
+}
+member_client_endpoint() { member_endpoint "$1" clientEndpoint; }
+member_peer_endpoint()   { member_endpoint "$1" peerEndpoint; }
+
 # etcdctl_in <dp> <etcdctl args...> — run etcdctl inside that data plane's
-# member pod, against its own advertised address, with the pod's own mTLS
-# material (the path the readiness probe uses).
+# member pod, against the member's OWN advertised client endpoint, with the
+# pod's own mTLS material (the path the readiness probe uses).
 etcdctl_in() {
-  local dp="$1"; shift
+  local dp="$1" ep; shift
+  ep="$(member_client_endpoint "$dp")"
+  [ -n "$ep" ] || fail "no client endpoint for $NAME on $dp"
   kc "$dp" -n "$NAME" exec "$(member_pod "$dp")" -c etcd -- /usr/bin/etcdctl \
-    --endpoints="https://$(dp_node_ip "$dp"):12379" \
+    --endpoints="$ep" \
     --cacert=/etc/etcd/tls/ca/ca.crt --cert=/etc/etcd/tls/server/tls.crt \
     --key=/etc/etcd/tls/server/tls.key "$@"
 }
@@ -158,6 +174,11 @@ teardown_cluster() {
     wait_for "namespace $NAME gone on $dp" 300 bash -c "
       ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace $NAME"
   done
+  # Drop this quorum's listener and target group from the shared fleet
+  # NLB. The NLB itself stays up for every other quorum; no-op when absent.
+  if [ -n "$("$NLB_SH" dns 2>/dev/null || true)" ]; then
+    "$NLB_SH" detach "$NAME" >/dev/null 2>&1 || log "WARN: could not detach $NAME from the NLB"
+  fi
 }
 
 # wipe_data_dir <dp> — remove this cluster's member data from the node.

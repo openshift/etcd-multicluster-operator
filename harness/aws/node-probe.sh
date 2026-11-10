@@ -4,9 +4,11 @@
 #
 #   harness/aws/node-probe.sh <cluster>
 #
-# Starts one pod shaped like an etcd member — hostNetwork, root, hostPath
-# under MEMBER_DATA_ROOT, the operand's base image — on the cluster's
-# eqo-member node and reports, as PASS/FAIL lines:
+# Starts one hostNetwork probe pod — root, hostPath under MEMBER_DATA_ROOT,
+# the operand's base image — on the cluster's eqo-member node and reports,
+# as PASS/FAIL lines (members themselves are pod-network now, ADR-0030;
+# the probe stays hostNetwork to reach the node's filesystem and devices
+# directly):
 #   1. where MEMBER_DATA_ROOT and the kubelet dir live (device, fs, NVMe?)
 #   2. whether the hostPath can be created and written (read-only root FS)
 #   3. the smallest SELinux context that can write it: none, then spc_t
