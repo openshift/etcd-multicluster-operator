@@ -23,7 +23,8 @@
 #   client streak    longest run of consecutive failed attempts. What a
 #                    consumer that retries on a fresh connection sees.
 #                    Asserted < 5000 ms (#17's max_unready bound).
-# Touches only Kubernetes objects; the NLB must already exist (launch.sh).
+# Touches only Kubernetes objects; the operator's NLB, listener and target
+# group must already be ready (launch.sh, ADR-0031). nlb.sh is read-only.
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"
@@ -39,13 +40,15 @@ OUT="$ROOT/harness/state/aws-deploy/failover"
 mkdir -p "$OUT"
 
 [ "$(condition_status QuorumHealthy)" = True ] || fail "$NAME is not healthy — run launch.sh three first"
-VIP_HOST="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o jsonpath='{.spec.endpoint.host}')"
-VIP_PORT="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o jsonpath='{.spec.endpoint.port}')"
+VIP="$(status_endpoint)"
+[ -n "$VIP" ] || fail "$NAME publishes no status.endpoint — run launch.sh three first"
+VIP_HOST="$(url_ip "$VIP")"
+VIP_PORT="$(url_port "$VIP")"
 NLB_DNS="$("$NLB" dns)"
-assert "spec.endpoint is the quorum's NLB ($VIP_HOST)" test -n "$NLB_DNS" -a "$VIP_HOST" = "$NLB_DNS"
-"$NLB" sync "$NAME" >/dev/null
+assert "status.endpoint is the quorum's NLB ($VIP_HOST)" test -n "$NLB_DNS" -a "$VIP_HOST" = "$NLB_DNS"
+assert "status.endpoint port is the declared listener port" test "$VIP_PORT" = "$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o jsonpath='{.spec.endpoint.port}')"
+wait_endpoint_ready 300
 "$NLB" wait "$NAME" >/dev/null
-VIP="https://$VIP_HOST:$VIP_PORT"
 
 # --- client pod on dp4 ------------------------------------------------------
 TMP="$(mktemp -d)"
@@ -103,14 +106,18 @@ for dp in dp3 dp2 dp1; do
     '.[] | select(.Endpoint == $ep) | (.Status.leader == .Status.header.member_id)')"
   if [ "$leader" = false ]; then
     VICTIM="$dp"; VICTIM_EP="$ep"
-    VICTIM_IP="$(url_ip "$ep")"; VICTIM_PORT="$(url_port "$ep")"
     break
   fi
 done
 [ -n "$VICTIM" ] || fail "no follower found in: $STATUS"
 VICTIM_ID="$(echo "$STATUS" | jq -r --arg ep "$VICTIM_EP" \
   '.[] | select(.Endpoint == $ep) | .Status.header.member_id')"
-log "victim: $VICTIM ($VICTIM_IP, member $VICTIM_ID, follower)"
+# Targets are member pod IPs on the container port (ADR-0031 D3), not the
+# advertised NodePorts: read the address from the member's EndpointSlice.
+VICTIM_POD_IP="$(member_pod_ips "$NAME" "$VICTIM" | tr ' ' '\n' | head -1 || true)"
+[ -n "$VICTIM_POD_IP" ] || fail "no pod IP in $NAME-$VICTIM's EndpointSlice"
+VICTIM_PORT=2379
+log "victim: $VICTIM ($VICTIM_POD_IP:$VICTIM_PORT, member $VICTIM_ID, follower)"
 
 # --- run: prober + target-health poller + killer --------------------------------
 DUR=$(( BASELINE_S + HOLD_S + TAIL_S ))
@@ -119,9 +126,11 @@ kc "$CLIENT_DP" -n "$CLIENT_NS" exec prober -- sh /prober/prober.sh "$VIP" "$DUR
 PROBER_PID=$!
 
 TG="$("$NLB" tg "$NAME")"
+# The NLB lives in the dedicated VIP VPC, so every member pod IP is a
+# cross-VPC target: register with AvailabilityZone=all, as the LBC does.
 ( end=$(( $(date +%s) + DUR )); while [ "$(date +%s)" -lt "$end" ]; do
     s="$(awsx elbv2 describe-target-health --target-group-arn "$TG" \
-      --targets "Id=$VICTIM_IP,Port=$VICTIM_PORT$( [ "$VICTIM" = dp1 ] || echo ',AvailabilityZone=all')" \
+      --targets "Id=$VICTIM_POD_IP,Port=$VICTIM_PORT,AvailabilityZone=all" \
       --query 'TargetHealthDescriptions[0].TargetHealth.State' --output text 2>/dev/null || echo error)"
     echo "$(date +%s%3N) $s"; sleep 1
   done ) > "$OUT/target-health.txt" &
@@ -200,8 +209,9 @@ UNHEALTHY_AT="$(awk -v k="$KILL_AT" '$1 >= k && $2 != "healthy" {print $1; exit}
 UNHEALTHY_AFTER=$(( ${UNHEALTHY_AT:-0} > 0 ? UNHEALTHY_AT - KILL_AT : -1 ))
 
 log "baseline: $BASE_N attempts, $BASE_FAIL failed, $MEMBERS_SEEN distinct members served (victim $VICTIM_SEEN times)"
-log "hold: $WIN_N attempts, $WIN_FAIL failed, $VICTIM_HOLD served by the victim; exposure +${EXPOSURE}ms"
-log "NLB marked $VICTIM_IP not-healthy +${UNHEALTHY_AFTER}ms (host poll, 1s resolution)"
+log "hold: $WIN_N attempts, $WIN_FAIL failed, $VICTIM_HOLD served by the victim"
+log "exposure window (for ADR-0029/0031, recorded not gated): +${EXPOSURE}ms"
+log "NLB marked $VICTIM_POD_IP:$VICTIM_PORT not-healthy +${UNHEALTHY_AFTER}ms (host poll, 1s resolution)"
 log "longest consecutive-failure streak: ${STREAK}ms (bound ${BOUND_MS}ms)"
 
 assert "baseline: no failed attempt before the kill (got $BASE_FAIL of $BASE_N)" test "$BASE_FAIL" -eq 0
@@ -223,6 +233,7 @@ assert "no failed attempts once recovered (from release+30s, got $TAIL_FAIL)" te
 wait_for "$NAME QuorumHealthy again" 300 bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+wait_endpoint_ready 300
 "$NLB" wait "$NAME" >/dev/null
 MEMBERS_JSON="$(etcdctl_in dp1 member list -w json)"
 assert "$VICTIM's member is a voter again (3 voters, no learners)" bash -c "
@@ -232,6 +243,7 @@ assert "every NLB target healthy again" bash -c "! '$NLB' status '$NAME' | awk '
 
 {
   echo "## NLB failover ($NAME, victim $VICTIM follower, hold ${HOLD_S}s, ${INTERVAL_MS}ms fresh-connection PUTs from $CLIENT_DP)"
+  echo "- VIP: $VIP (status.endpoint; listener on the operator-owned fleet NLB in the dedicated VIP VPC)"
   echo "- exposure window (kill -> last failed new connection): ${EXPOSURE}ms"
   echo "- NLB target not-healthy after: ${UNHEALTHY_AFTER}ms (1s host poll)"
   echo "- during hold: $WIN_FAIL of $WIN_N attempts failed, $VICTIM_HOLD answered by the victim"

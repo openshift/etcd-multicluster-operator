@@ -20,26 +20,17 @@ if cluster_exists; then
 fi
 for dp in "${PLANES[@]}"; do wipe_data_dir "$dp"; done
 
-# The client endpoint declared on the cluster: ONE listener port on the
-# fleet-shared internal NLB (harness/aws/nlb.sh, ADR-0010/0030), created
-# before the cluster so its DNS name is in spec.endpoint from the start
-# and lands on every member serving certificate as a SAN — a later host
-# change would re-issue them all. Ports are sequential from 2379; the
-# first quorum keeps 2379. The NLB is harness-owned (provider: external);
-# targets are synced from status.endpoints once the members exist.
-# LAUNCH_NLB=0 falls back to the first member's node IP and patches its
-# assigned NodePort into spec.endpoint.port after launch (cert SANs are
-# host-based; the port change re-issues nothing).
+# The client endpoint is declared, never resolved by the harness. With
+# provider aws-nlb the control operator owns the fleet NLB, this quorum's
+# target group and listener, and renders one TargetGroupBinding per
+# member; each plane's AWS Load Balancer Controller reconciles those into
+# pod-IP registrations (ADR-0031 D1-D3). spec.endpoint.host is omitted:
+# the operator publishes the consumer URL in status.endpoint once the NLB
+# exists, and that DNS name lands on every member serving certificate as
+# a SAN. Ports are sequential from 2379; the first quorum keeps 2379.
 NLB="$(dirname "$0")/../nlb.sh"
 ENDPOINT_PORT="${ENDPOINT_PORT:-2379}"
-if [ "${LAUNCH_NLB:-1}" = 1 ]; then
-  "$NLB" up >/dev/null
-  ENDPOINT_HOST="$("$NLB" dns)"
-  [ -n "$ENDPOINT_HOST" ] || fail "fleet NLB has no DNS name"
-else
-  ENDPOINT_HOST="$(dp_node_ip dp1)"
-fi
-log "endpoint: $ENDPOINT_HOST:$ENDPOINT_PORT"
+log "endpoint: provider aws-nlb, listener port $ENDPOINT_PORT"
 dataplanes=""
 for dp in "${PLANES[@]}"; do dataplanes="$dataplanes
     - name: $dp"; done
@@ -57,7 +48,7 @@ spec:
   image: $OPERAND
   etcdVersion: "$OPERAND_VERSION"
   endpoint:
-    host: $ENDPOINT_HOST
+    provider: aws-nlb
     port: $ENDPOINT_PORT
   dataplanes:$dataplanes
 YAML
@@ -66,24 +57,12 @@ wait_for "QuorumHealthy=True" 900 bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
 log "healthy $(( $(date +%s) - START ))s after apply"
-if [ "${LAUNCH_NLB:-1}" = 1 ]; then
-  "$NLB" attach "$NAME" >/dev/null
-  "$NLB" sync "$NAME" >/dev/null
-  "$NLB" wait "$NAME" >/dev/null
-  log "NLB listener :$ENDPOINT_PORT healthy $(( $(date +%s) - START ))s after apply"
-else
-  # No NLB: the member's client NodePort is only known now. Endpoint ports
-  # are not in certificate SANs, so patching it re-issues nothing.
-  actual_port="$(url_port "$(member_client_endpoint dp1)")"
-  [ -n "$actual_port" ] || fail "dp1 member publishes no client endpoint"
-  kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$NAME" --type=merge \
-    -p "{\"spec\":{\"endpoint\":{\"port\":$actual_port}}}" >/dev/null
-  ENDPOINT_PORT="$actual_port"
-  log "endpoint patched to the dp1 member's assigned NodePort $ENDPOINT_PORT"
-fi
-wait_for "EndpointReady=True" 300 bash -c "
-  [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
-      -o jsonpath='{.status.conditions[?(@.type==\"EndpointReady\")].status}')\" = True ]"
+# EndpointReady carries the listener + target health; the wait below is
+# the read-only AWS confirmation the harness asserts on (nlb.sh never
+# mutates the fleet).
+wait_endpoint_ready 600
+"$NLB" wait "$NAME" >/dev/null
+log "endpoint $(status_endpoint) healthy $(( $(date +%s) - START ))s after apply"
 
 # --- assertions -----------------------------------------------------------
 N="${#PLANES[@]}"
@@ -146,6 +125,13 @@ assert "status.endpoints ports are all in the NodePort range ($NODEPORT_RANGE_ST
     [ \"\$p\" -ge $NODEPORT_RANGE_START ] && [ \"\$p\" -le $NODEPORT_RANGE_END ] || exit 1
   done"
 assert "EndpointReady=True" test "$(condition_status EndpointReady)" = True
+assert "status.endpoint is the fleet NLB on :$ENDPOINT_PORT (got $(status_endpoint))" \
+  endpoint_is_fleet_nlb "$NAME" "$ENDPOINT_PORT"
+assert "spec.endpoint.host is empty for provider aws-nlb (resolved in status only)" bash -c "
+  [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
+      -o jsonpath='{.spec.endpoint.host}')\" ]"
+assert "target group targets are the member pod IPs on :2379 (got $(nlb_targets "$NAME" | paste -sd, -))" \
+  tg_tracks_pods "$NAME"
 
 echo "-- member list:";  etcdctl_in dp1 member list -w table
 echo "-- endpoint status:"; etcdctl_in dp1 endpoint status --cluster -w table
