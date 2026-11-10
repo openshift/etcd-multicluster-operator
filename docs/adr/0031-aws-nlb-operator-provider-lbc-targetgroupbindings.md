@@ -195,7 +195,31 @@ Consequences of the severed boundary:
   DP/VIP attachments beyond what that return traffic requires.
 - **TGW ownership.** The Transit Gateway is owned by the DP account; the
   mgmt account's VPC reaches it through a cross-account VPC attachment
-  (RAM resource share plus acceptance).
+  (RAM resource share plus acceptance). That attachment is the network
+  analog of the one IAM edge: mgmt is a *consumer* of DP-owned
+  infrastructure, and the DP account can revoke the share unilaterally —
+  severing is a delete, not a re-architecture.
+- **Why mgmt attaches at all: exactly two flows.** (1) Consumers — the
+  hosted kube-apiservers living beside the control operator — dial the
+  VIP NLB. (2) The control operator reaches the data planes' **private**
+  EKS API endpoints to project Members and render TargetGroupBindings.
+  Nothing else crosses the boundary in either direction.
+- **EKS control planes stay private.** Cluster API endpoints are
+  private-only. An EKS private endpoint is reachable only from networks
+  attached to the TGW, so flow (2) *requires* the mgmt attachment: with
+  private endpoints and no attachment, the control operator cannot
+  reconcile the fleet. The DP cluster security groups admit 443 from the
+  mgmt CIDR only. Dev caveat: the harness currently writes kubeconfigs
+  from the host against public endpoints; flipping the dev fleet to
+  private-only needs a bastion/proxy kubectl path first — recorded as a
+  harness follow-up, and dev may keep public endpoints until it exists.
+- **Endgame: mgmt's attachment can go to zero.** PrivateLink (the VIP
+  NLB exposed as a VPC endpoint service consumed by the mgmt/consumer
+  accounts) replaces flow (1), and #18's outbound member-agent replaces
+  flow (2). Note the tension: #18 is DP-initiated *toward* mgmt, against
+  the severed DP→mgmt direction — if built, its gateway belongs in a
+  small DMZ, not the mgmt VPC proper. Recorded as the escalation path,
+  not the current design.
 - **Plane LBC roles stay same-account inside the DP account.** Planes and
   target groups are both there, so the TGB cross-account fields
   (`iamRoleArnToAssume` / `assumeRoleExternalId`) are **not** needed for
