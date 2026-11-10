@@ -1,0 +1,15 @@
+# Harness-only manager flags (ADR-0009/0030):
+#   --max-members-per-node=0  each kind data plane is a single node, so
+#                             the multi-quorum suites need uncapped
+#                             density; the binary default (2) stays the
+#                             production setting.
+#   --watch-namespace=...     scope this hub to the harness quorum
+#                             namespace so a second simulated hub can own
+#                             a disjoint namespace on the same management
+#                             cluster.
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --max-members-per-node=0
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --watch-namespace=etcd-multicluster

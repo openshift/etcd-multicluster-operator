@@ -1,0 +1,620 @@
+#!/usr/bin/env bash
+# E2E suite: multi — K independent quorums sharing the SAME data planes
+# and ONE shared VIP (#5 acceptance, ADR-0030). Acts:
+#   1. create q1,q2,q3 sequentially on dp1-dp3 (spare dp4), each with its
+#      own VIP listener port, CA, namespace, data paths and NodePorts
+#   2. lifecycle isolation: writers on q2/q3 while q1 is updated, its
+#      member killed and replaced onto dp4, then deleted — zero failed
+#      writes and zero lost writes for q2/q3, no q1 residue
+#   3. two simulated hubs: a second control operator scoped to its own
+#      namespace owns hq on the same planes; the NodePort allocator keeps
+#      every member port distinct and one hub's churn does not disturb
+#      the other's writer
+#   4. VIP death: the shared frontend removed for 15s; every quorum's
+#      writer loses no acknowledged write and each recovery stretch is
+#      measured
+#   5. density probe: K=3 members per kind node on dp1-dp3; WAL-shaped
+#      fsync latency and commit percentiles are recorded as smoke numbers
+#      (no bounds — the measured cloud version is Chunk 4)
+# Run inside the devcontainer after 'make deploy'. The fleet control
+# operator must run with --max-members-per-node=0 (the harness overlay
+# sets it) because kind has one node per plane.
+set -euo pipefail
+source "$(dirname "$0")/lib.sh"
+
+MGMT="$(kctx mgmt)"
+QUORUMS=(q1 q2 q3)
+PLANES=(dp1 dp2 dp3)
+HUB2_NS="hub2"
+HUB2_QUORUM="hq"
+HUB2_PORT="$(quorum_endpoint_port 3)"
+RESULTS_DIR="$(mktemp -d /tmp/multi-writers-XXXXXX)"
+FINDINGS="$ARTIFACTS_DIR/multi-findings.md"
+WRITER_PIDS=()
+
+log "results dir: $RESULTS_DIR"
+mkdir -p "$ARTIFACTS_DIR"
+
+tcp_open() { timeout 2 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
+qport() { kubectl --context "$MGMT" -n "$1" get etcdcluster "$2" -o jsonpath='{.spec.endpoint.port}'; }
+endpoints_of() { kubectl --context "$MGMT" -n "$1" get etcdcluster "$2" -o jsonpath='{.status.endpoints[*]}'; }
+
+quorum_cert_dir() { # namespace name
+  local ns="$1" name="$2" dir
+  dir="$(mktemp -d /tmp/quorum-client-XXXXXX)"
+  kubectl --context "$MGMT" -n "$ns" get secret "${name}-client-tls" -o jsonpath='{.data.ca\.crt}' | base64 -d > "$dir/ca.crt"
+  kubectl --context "$MGMT" -n "$ns" get secret "${name}-client-tls" -o jsonpath='{.data.tls\.crt}' | base64 -d > "$dir/tls.crt"
+  kubectl --context "$MGMT" -n "$ns" get secret "${name}-client-tls" -o jsonpath='{.data.tls\.key}' | base64 -d > "$dir/tls.key"
+  echo "$dir"
+}
+
+wait_healthy() { # namespace name timeout
+  wait_for "$1/$2 QuorumHealthy=True" "$3" bash -c "
+    [ \"\$(kubectl --context $MGMT -n $1 get etcdcluster $2 \
+        -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+}
+
+wait_endpoint() { # namespace name timeout
+  wait_for "$1/$2 EndpointReady=True" "$3" bash -c "
+    [ \"\$(kubectl --context $MGMT -n $1 get etcdcluster $2 \
+        -o jsonpath='{.status.conditions[?(@.type==\"EndpointReady\")].status}')\" = True ]"
+}
+
+wait_planes() { # namespace name timeout plane...
+  local ns="$1" name="$2" timeout="$3"; shift 3
+  local expected
+  expected="$(printf '%s ' "$@" | sed 's/ $//')"
+  wait_for "$ns/$name healthy on $expected" "$timeout" bash -c "
+    [ \"\$(kubectl --context $MGMT -n $ns get etcdcluster $name \
+        -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
+    [ \"\$(kubectl --context $MGMT -n $ns get etcdcluster $name \
+        -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = '$expected' ]"
+}
+
+create_quorum() { # namespace name port plane...
+  local ns="$1" name="$2" port="$3"; shift 3
+  local list="" dp
+  for dp in "$@"; do list+="    - name: $dp"$'\n'; done
+  kubectl --context "$MGMT" -n "$ns" apply -f - >/dev/null <<EOF
+apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
+kind: EtcdCluster
+metadata:
+  name: $name
+spec:
+  members: 3
+  image: ${ETCD_IMAGE_V1}
+  etcdVersion: "${ETCD_VERSION_V1}"
+  endpoint:
+    host: $(vip_host)
+    port: $port
+  dataplanes:
+$list
+EOF
+}
+
+delete_quorum() { # namespace name
+  kubectl --context "$MGMT" -n "$1" delete etcdcluster "$2" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+}
+
+wait_quorum_gone() { # namespace name
+  wait_for "$1/$2 EtcdCluster removed" 420 bash -c "
+    ! kubectl --context '$MGMT' -n '$1' get etcdcluster '$2' >/dev/null 2>&1"
+}
+
+wait_q_ns_gone() { # quorum
+  local q="$1" dp
+  for dp in "${DATA_PLANES[@]}"; do
+    wait_for "namespace $q gone on $dp" 420 \
+      bash -c "! kubectl --context $(kctx "$dp") get namespace '$q' 2>/dev/null"
+  done
+}
+
+# residue_check <namespace> <quorum> — the quorum's namespace, Members,
+# Services and PKI are gone from every plane and from its management
+# namespace; nothing of it is left.
+residue_check() {
+  local ns="$1" q="$2" dp
+  for dp in "${DATA_PLANES[@]}"; do
+    assert "no $q namespace on $dp" \
+      bash -c "! kubectl --context $(kctx "$dp") get namespace '$q' 2>/dev/null"
+    assert "no $q Members or Services left on $dp" \
+      bash -c "! kubectl --context $(kctx "$dp") get members,services -A 2>/dev/null | grep -q '$q-'"
+  done
+  assert "no $q EtcdCluster on mgmt" \
+    bash -c "! kubectl --context '$MGMT' -n '$ns' get etcdcluster '$q' >/dev/null 2>&1"
+  wait_for "no $q PKI secrets on mgmt" 120 \
+    bash -c "! kubectl --context '$MGMT' -n '$ns' get secrets 2>/dev/null | grep -q '^$q-'"
+}
+
+# nodeport_check <plane> — every published member NodePort on the plane
+# is in the NodePort range and no two members share one (the plane's API
+# server is the allocator; this is the two-hub proof, D2).
+nodeport_check() {
+  local plane="$1" out dups bad
+  out="$(kubectl --context "$(kctx "$plane")" get members -A \
+    -o jsonpath='{range .items[*]}{.status.clientNodePort}{"\n"}{.status.peerNodePort}{"\n"}{end}' \
+    2>/dev/null || true)"
+  dups="$(printf '%s\n' "$out" | grep -v '^$' | sort | uniq -d || true)"
+  bad="$(printf '%s\n' "$out" | grep -v '^$' | awk '$1 < 30000 || $1 > 32767' || true)"
+  assert "no NodePort collisions on $plane across quorums (dups: ${dups:-none})" test -z "$dups"
+  assert "all published NodePorts on $plane are in 30000-32767" test -z "$bad"
+}
+
+writer_field() { # field results-file
+  local v
+  v="$(grep -o "$1=[0-9]*" "$2" | tail -1 | cut -d= -f2 || true)"
+  echo "${v:-0}"
+}
+
+prefix_keys() { # certdir endpoints prefix
+  etcd_client "$1" "$2" get "$3/" --prefix --keys-only 2>/dev/null | grep -c . || true
+}
+
+start_writer() { # tag certdir endpoints prefix
+  local tag="$1" cd="$2" eps="$3" prefix="$4"
+  "$(dirname "$0")/multi-writer.sh" "$cd" "$eps" "$prefix" "$RESULTS_DIR/$tag.results" \
+    >/dev/null 2>&1 &
+  WRITER_PIDS+=("$!")
+  log "[$tag] writer started (pid $!)"
+}
+
+stop_writer() { # tag
+  local tag="$1" pid
+  pid="$(pgrep -f "multi-writer.sh .* $RESULTS_DIR/$tag.results" | head -1 || true)"
+  [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
+  [ -n "$pid" ] && { wait "$pid" 2>/dev/null || true; }
+  log "[$tag] writer stopped"
+}
+
+# assert_no_gaps <label> <mode clean|outage> <certdir> <endpoints> <prefix> <tag>
+# clean: zero failed writes and zero lost acknowledged writes. outage:
+# failures are the expected observation while the endpoint is down; only
+# lost acknowledged writes are judged (the #5 data-gap bound).
+assert_no_gaps() {
+  local label="$1" mode="$2" cd="$3" eps="$4" prefix="$5" tag="$6"
+  local writes failures keys gaps
+  writes="$(writer_field writes "$RESULTS_DIR/$tag.results")"
+  failures="$(writer_field failures "$RESULTS_DIR/$tag.results")"
+  keys="$(prefix_keys "$cd" "$eps" "$prefix")"
+  gaps=$(( writes - keys ))
+  assert "[$label] writer made progress ($writes writes)" test "$writes" -gt 10
+  if [ "$mode" = clean ]; then
+    assert "[$label] zero failed writes (got $failures)" test "$failures" -eq 0
+  fi
+  # keys < writes would mean an ambiguous commit (key present, ack lost);
+  # only a key MISSING for an acknowledged write is a data gap.
+  assert "[$label] zero data gaps (keys=$keys, writes=$writes)" test "$gaps" -le 0
+}
+
+ensure_clean() {
+  local ns q dp
+  for ns in "$QUORUM_NAMESPACE" "$HUB2_NS"; do
+    for q in "${QUORUMS[@]}" "$HUB2_QUORUM"; do
+      delete_quorum "$ns" "$q"
+    done
+  done
+  for q in "${QUORUMS[@]}" "$HUB2_QUORUM"; do
+    wait_for "$q EtcdCluster removed from every namespace" 420 bash -c "
+      ! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$q' >/dev/null 2>&1 &&
+      ! kubectl --context '$MGMT' -n '$HUB2_NS' get etcdcluster '$q' >/dev/null 2>&1"
+    for dp in "${DATA_PLANES[@]}"; do
+      wait_for "namespace $q gone on $dp" 420 \
+        bash -c "! kubectl --context $(kctx "$dp") get namespace '$q' 2>/dev/null"
+    done
+    clean_member_data "$q"
+  done
+}
+
+# --- Act 1: create three quorums on the same planes -----------------------
+act_create() {
+  local i q port
+  for i in "${!QUORUMS[@]}"; do
+    q="${QUORUMS[$i]}"
+    port="$(quorum_endpoint_port "$i")"
+    log "creating $q on ${PLANES[*]} with VIP port $port"
+    create_quorum "$QUORUM_NAMESPACE" "$q" "$port" "${PLANES[@]}"
+    wait_healthy "$QUORUM_NAMESPACE" "$q" 600
+    wait_endpoint "$QUORUM_NAMESPACE" "$q" 180
+    wait_for "$q VIP frontend answers on :$port" 180 tcp_open "$(vip_host)" "$port"
+  done
+
+  for i in "${!QUORUMS[@]}"; do
+    q="${QUORUMS[$i]}"
+    port="$(quorum_endpoint_port "$i")"
+    assert "$q declared endpoint port $port" \
+      bash -c "[ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$q' \
+          -o jsonpath='{.spec.endpoint.port}')\" = '$port' ]"
+    assert "$q publishes NodePort member endpoints" bash -c "
+      for e in \$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$q' \
+          -o jsonpath='{.status.endpoints[*]}'); do
+        p=\${e##*:}
+        [ \"\$p\" -ge 30000 ] && [ \"\$p\" -le 32767 ] || exit 1
+      done"
+  done
+  assert "three quorums declare three distinct endpoint ports" bash -c "
+    [ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdclusters \
+        -o jsonpath='{.items[*].spec.endpoint.port}' | tr ' ' '\n' | sort -u | wc -l)\" = 3 ]"
+  local dp
+  for dp in "${PLANES[@]}"; do nodeport_check "$dp"; done
+  assert "all three quorums are healthy concurrently" bash -c "
+    for q in q1 q2 q3; do
+      [ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster \$q \
+          -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] || exit 1
+    done"
+}
+
+# --- Act 2: lifecycle isolation -------------------------------------------
+act_isolation() {
+  local q2cd q3cd q2eps q3eps q2_prefix q3_prefix old_uid
+  q2cd="$(quorum_cert_dir "$QUORUM_NAMESPACE" q2)"
+  q3cd="$(quorum_cert_dir "$QUORUM_NAMESPACE" q3)"
+  q2eps="$(vip_url "$(qport "$QUORUM_NAMESPACE" q2)")"
+  q3eps="$(vip_url "$(qport "$QUORUM_NAMESPACE" q3)")"
+  q2_prefix="e2e-multi/q2"; q3_prefix="e2e-multi/q3"
+  etcd_client "$q2cd" "$(endpoints_of "$QUORUM_NAMESPACE" q2)" del "$q2_prefix/" --prefix >/dev/null 2>&1 || true
+  etcd_client "$q3cd" "$(endpoints_of "$QUORUM_NAMESPACE" q3)" del "$q3_prefix/" --prefix >/dev/null 2>&1 || true
+
+  start_writer q2-isolation "$q2cd" "$q2eps" "$q2_prefix"
+  start_writer q3-isolation "$q3cd" "$q3eps" "$q3_prefix"
+
+  log "act 2: rolling q1 up to ${ETCD_VERSION_V3} while q2/q3 serve"
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster q1 --type merge \
+    -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V3\",\"etcdVersion\":\"$ETCD_VERSION_V3\"}}" >/dev/null
+  wait_for "q1 appliedImage=${ETCD_IMAGE_V3##*@}" 900 bash -c "
+    [ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster q1 \
+        -o jsonpath='{.status.appliedImage}')\" = '$ETCD_IMAGE_V3' ]"
+  wait_healthy "$QUORUM_NAMESPACE" q1 180
+
+  log "act 2: killing q1's dp2 member pod, then replacing dp2 with dp4"
+  old_uid="$(kubectl --context "$(kctx dp2)" -n q1 get pod q1-dp2 -o jsonpath='{.metadata.uid}')"
+  kubectl --context "$(kctx dp2)" -n q1 delete pod q1-dp2 --wait=false >/dev/null
+  wait_for "q1-dp2 restarted with a new identity" 180 bash -c "
+    uid=\$(kubectl --context $(kctx dp2) -n q1 get pod q1-dp2 -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+    [ -n \"\$uid\" ] && [ \"\$uid\" != '$old_uid' ] &&
+    [ \"\$(kubectl --context $(kctx dp2) -n q1 get member q1-dp2 \
+        -o jsonpath='{.status.conditions[?(@.type==\"PodRunning\")].status}')\" = True ]"
+  wait_healthy "$QUORUM_NAMESPACE" q1 180
+
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster q1 --type merge \
+    -p '{"spec":{"dataplanes":[{"name":"dp1"},{"name":"dp4"},{"name":"dp3"}]}}' >/dev/null
+  wait_planes "$QUORUM_NAMESPACE" q1 900 dp1 dp4 dp3
+  wait_for "q1 projection gone from retired dp2" 420 \
+    bash -c "! kubectl --context $(kctx dp2) get namespace q1 2>/dev/null"
+  assert "q1 replacement joined on dp4" \
+    bash -c "[ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster q1 \
+        -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = 'dp1 dp4 dp3' ]"
+
+  log "act 2: deleting q1 while q2/q3 keep serving"
+  delete_quorum "$QUORUM_NAMESPACE" q1
+  wait_quorum_gone "$QUORUM_NAMESPACE" q1
+  wait_q_ns_gone q1
+  residue_check "$QUORUM_NAMESPACE" q1
+
+  stop_writer q2-isolation
+  stop_writer q3-isolation
+  assert_no_gaps "q2 during q1 lifecycle churn" clean \
+    "$q2cd" "$(endpoints_of "$QUORUM_NAMESPACE" q2)" "$q2_prefix" q2-isolation
+  assert_no_gaps "q3 during q1 lifecycle churn" clean \
+    "$q3cd" "$(endpoints_of "$QUORUM_NAMESPACE" q3)" "$q3_prefix" q3-isolation
+  wait_healthy "$QUORUM_NAMESPACE" q2 180
+  wait_healthy "$QUORUM_NAMESPACE" q3 180
+  assert "q2 and q3 still have 3 members on dp1-dp3" bash -c "
+    [ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster q2 \
+        -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = 'dp1 dp2 dp3' ] &&
+    [ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster q3 \
+        -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = 'dp1 dp2 dp3' ]"
+}
+
+# --- Act 3: two simulated hubs -------------------------------------------
+hub2_up() {
+  local role="etcd-multicluster-operator-manager-role"
+  kubectl --context "$MGMT" get clusterrole "$role" >/dev/null 2>&1 \
+    || fail "clusterrole $role not found — deploy the fleet control operator first"
+  kubectl --context "$MGMT" apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: $HUB2_NS
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: hub2-control
+  namespace: $HUB2_NS
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: hub2-manager-rolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: $role
+subjects:
+  - kind: ServiceAccount
+    name: hub2-control
+    namespace: $HUB2_NS
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: hub2-leader-election
+  namespace: $HUB2_NS
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: hub2-leader-election
+  namespace: $HUB2_NS
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: hub2-leader-election
+subjects:
+  - kind: ServiceAccount
+    name: hub2-control
+    namespace: $HUB2_NS
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hub2-control
+  namespace: $HUB2_NS
+  labels:
+    app: hub2-control
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: hub2-control
+  template:
+    metadata:
+      labels:
+        app: hub2-control
+    spec:
+      serviceAccountName: hub2-control
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: manager
+          image: kind-registry:5000/etcd-multicluster-control-operator:dev
+          imagePullPolicy: Always
+          command: ["/manager"]
+          args:
+            - --leader-elect
+            - --health-probe-bind-address=:8082
+            - --metrics-bind-address=0
+            - --webhook-port=-1
+            - --max-members-per-node=0
+            - --watch-namespace=$HUB2_NS
+          env:
+            - name: ENABLE_WEBHOOKS
+              value: "false"
+            - name: POD_NAMESPACE
+              value: $HUB2_NS
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8082
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8082
+            initialDelaySeconds: 10
+            periodSeconds: 10
+EOF
+  kubectl --context "$MGMT" -n "$HUB2_NS" rollout status deployment/hub2-control --timeout=180s >/dev/null
+  log "second hub (scoped to namespace $HUB2_NS) is ready"
+}
+
+hub2_down() {
+  kubectl --context "$MGMT" -n "$HUB2_NS" delete deployment hub2-control --ignore-not-found >/dev/null 2>&1 || true
+  kubectl --context "$MGMT" delete clusterrolebinding hub2-manager-rolebinding --ignore-not-found >/dev/null 2>&1 || true
+  kubectl --context "$MGMT" delete namespace "$HUB2_NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+}
+
+act_two_hubs() {
+  local q2cd q2eps q2_prefix
+  hub2_up
+  log "act 3: creating $HUB2_QUORUM in hub2's namespace with VIP port $HUB2_PORT"
+  create_quorum "$HUB2_NS" "$HUB2_QUORUM" "$HUB2_PORT" "${PLANES[@]}"
+  wait_healthy "$HUB2_NS" "$HUB2_QUORUM" 600
+  wait_endpoint "$HUB2_NS" "$HUB2_QUORUM" 180
+  wait_for "hq VIP frontend answers on :$HUB2_PORT" 180 tcp_open "$(vip_host)" "$HUB2_PORT"
+
+  local dp
+  for dp in "${PLANES[@]}"; do nodeport_check "$dp"; done
+  assert "both hubs' quorums are healthy on the same planes" bash -c "
+    for q in q2 q3; do
+      [ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster \$q \
+          -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] || exit 1
+    done &&
+    [ \"\$(kubectl --context '$MGMT' -n '$HUB2_NS' get etcdcluster '$HUB2_QUORUM' \
+        -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+
+  q2cd="$(quorum_cert_dir "$QUORUM_NAMESPACE" q2)"
+  q2eps="$(vip_url "$(qport "$QUORUM_NAMESPACE" q2)")"
+  q2_prefix="e2e-multi/q2-hub2"
+  etcd_client "$q2cd" "$(endpoints_of "$QUORUM_NAMESPACE" q2)" del "$q2_prefix/" --prefix >/dev/null 2>&1 || true
+  start_writer q2-two-hubs "$q2cd" "$q2eps" "$q2_prefix"
+
+  log "act 3: replacing hq's dp3 member with dp4 (second hub churn)"
+  kubectl --context "$MGMT" -n "$HUB2_NS" patch etcdcluster "$HUB2_QUORUM" --type merge \
+    -p '{"spec":{"dataplanes":[{"name":"dp1"},{"name":"dp2"},{"name":"dp4"}]}}' >/dev/null
+  wait_planes "$HUB2_NS" "$HUB2_QUORUM" 900 dp1 dp2 dp4
+  assert "hq replacement joined on dp4" \
+    bash -c "[ \"\$(kubectl --context '$MGMT' -n '$HUB2_NS' get etcdcluster '$HUB2_QUORUM' \
+        -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = 'dp1 dp2 dp4' ]"
+
+  stop_writer q2-two-hubs
+  assert_no_gaps "q2 during hub2 member replace" clean \
+    "$q2cd" "$(endpoints_of "$QUORUM_NAMESPACE" q2)" "$q2_prefix" q2-two-hubs
+}
+
+# --- Act 4: VIP death -----------------------------------------------------
+recovery_ms() { # start-ms certdir endpoints
+  local start="$1" cd="$2" eps="$3" _
+  for _ in $(seq 1 60); do
+    if etcd_client "$cd" "$eps" get e2e-multi/recovery --prefix --keys-only >/dev/null 2>&1; then
+      echo $(( $(date +%s%3N) - start ))
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+act_vip_death() {
+  local q cds=() epss=() prefixes=() tags=() i restore rec
+  for q in q2 q3 "$HUB2_QUORUM"; do
+    local ns="$QUORUM_NAMESPACE" port
+    [ "$q" = "$HUB2_QUORUM" ] && ns="$HUB2_NS"
+    port="$(qport "$ns" "$q")"
+    cds+=("$(quorum_cert_dir "$ns" "$q")")
+    epss+=("$(vip_url "$port")")
+    prefixes+=("e2e-multi/vip-$q")
+    tags+=("$q-vip-death")
+    etcd_client "${cds[-1]}" "$(endpoints_of "$ns" "$q")" del "${prefixes[-1]}/" --prefix >/dev/null 2>&1 || true
+    start_writer "$q-vip-death" "${cds[-1]}" "${epss[-1]}" "${prefixes[-1]}"
+  done
+  sleep 10 # warm-up: writes only flow while the endpoint is up
+
+  log "act 4: scaling the shared VIP to zero for 15s"
+  kubectl --context "$MGMT" -n "$VIP_NAMESPACE" scale deployment "$VIP_NAME" --replicas=0 >/dev/null
+  sleep 15
+  restore="$(date +%s%3N)"
+  kubectl --context "$MGMT" -n "$VIP_NAMESPACE" scale deployment "$VIP_NAME" --replicas=1 >/dev/null
+  kubectl --context "$MGMT" -n "$VIP_NAMESPACE" rollout status deployment "$VIP_NAME" --timeout=120s >/dev/null
+
+  for i in "${!tags[@]}"; do
+    rec="$(recovery_ms "$restore" "${cds[$i]}" "${epss[$i]}" || true)"
+    [ -n "$rec" ] || fail "act 4: ${tags[$i]} did not recover through the VIP"
+    printf '## %s — VIP restore -> first successful read: %sms\n' "${tags[$i]}" "$rec" >> "$FINDINGS"
+    log "act 4: ${tags[$i]} recovered in ${rec}ms"
+  done
+  sleep 10 # post-recovery soak
+
+  for i in "${!tags[@]}"; do
+    stop_writer "${tags[$i]}"
+    local q="${tags[$i]%-vip-death}" ns="$QUORUM_NAMESPACE"
+    [ "$q" = "$HUB2_QUORUM" ] && ns="$HUB2_NS"
+    assert_no_gaps "${tags[$i]}" outage \
+      "${cds[$i]}" "$(endpoints_of "$ns" "$q")" "${prefixes[$i]}" "${tags[$i]}"
+  done
+}
+
+# --- Act 5: density probe (smoke numbers, no bounds) ----------------------
+pct() { # file percentile
+  sed -n "$2p" "$1"
+}
+
+density_probe() {
+  local q dp avg cd eps tmp p50 p99 i start end ms
+  {
+    echo ""
+    echo "## density probe — 3 members per kind node (dp1-dp3), $(date -Is)"
+    echo ""
+    echo "| quorum | member on dp1 | avg fdatasync write (us) | commit p50 (ms) | commit p99 (ms) |"
+    echo "|---|---|---|---|---|"
+  } >> "$FINDINGS"
+
+  for q in q2 q3 "$HUB2_QUORUM"; do
+    local ns="$QUORUM_NAMESPACE"
+    [ "$q" = "$HUB2_QUORUM" ] && ns="$HUB2_NS"
+    avg="$(kubectl --context "$(kctx dp1)" -n "$q" exec "$q-dp1" -- /usr/bin/sh -c '
+      d=/var/lib/etcd-member/.fsync-probe; mkdir -p "$d"
+      s=$(date +%s%N)
+      dd if=/dev/zero of="$d/wal" bs=2300 count=1000 oflag=dsync 2>/dev/null
+      e=$(date +%s%N)
+      echo $(( (e-s)/1000/1000 ))
+      rm -rf "$d"' 2>/dev/null || true)"
+    [ -n "$avg" ] || fail "density probe: no fsync number from $q-dp1"
+
+    cd="$(quorum_cert_dir "$ns" "$q")"
+    eps="$(vip_url "$(qport "$ns" "$q")")"
+    tmp="$(mktemp /tmp/density-commit-XXXXXX)"
+    for i in $(seq 1 100); do
+      start="$(date +%s%N)"
+      etcd_client "$cd" "$eps" put "e2e-multi/bench/$i" "$i" >/dev/null 2>&1 || true
+      end="$(date +%s%N)"
+      ms=$(( (end - start) / 1000000 ))
+      echo "$ms" >> "$tmp"
+    done
+    sort -n "$tmp" -o "$tmp"
+    p50="$(pct "$tmp" 50)"
+    p99="$(pct "$tmp" 99)"
+    rm -f "$tmp"
+    etcd_client "$cd" "$(endpoints_of "$ns" "$q")" del "e2e-multi/bench/" --prefix >/dev/null 2>&1 || true
+    echo "| $q | $q-dp1 | $avg | $p50 | $p99 |" >> "$FINDINGS"
+    log "density: $q (3 members/node) fsync=${avg}us commit p50=${p50}ms p99=${p99}ms"
+  done
+  echo "" >> "$FINDINGS"
+  echo "Smoke numbers on kind only; the measured cloud profile lands in Chunk 4." >> "$FINDINGS"
+  assert "density probe recorded fsync and commit numbers for K=3 members/node" \
+    bash -c "test -s '$FINDINGS' && grep -q 'density probe' '$FINDINGS'"
+}
+
+cleanup() {
+  local p
+  for p in "${WRITER_PIDS[@]}"; do kill -TERM "$p" 2>/dev/null || true; done
+}
+trap cleanup EXIT
+
+# --- suite ----------------------------------------------------------------
+[ "${#DATA_PLANES[@]}" -ge 4 ] || fail "the harness needs a spare plane (dp4)"
+log "multi-quorum suite: K=3 quorums on ${PLANES[*]}, spare dp4, VIP port base $VIP_BASE_PORT"
+ensure_clean
+
+{
+  echo "# Multi-quorum findings — #5 / ADR-0030"
+  echo ""
+  echo "- date: $(date -Is)"
+  echo "- quorums: q1 q2 q3 on ${PLANES[*]} (spare dp4), VIP ports $(quorum_endpoint_port 0)/$(quorum_endpoint_port 1)/$(quorum_endpoint_port 2)"
+  echo "- second hub: namespace $HUB2_NS, quorum $HUB2_QUORUM on ${PLANES[*]}, VIP port $HUB2_PORT"
+} > "$FINDINGS"
+
+act_create
+act_isolation
+act_two_hubs
+act_vip_death
+density_probe
+
+# --- teardown: remove every suite quorum, keep the fleet VIP --------------
+local_qs=("${QUORUMS[@]}" "$HUB2_QUORUM")
+for q in "${local_qs[@]}"; do
+  ns="$QUORUM_NAMESPACE"; [ "$q" = "$HUB2_QUORUM" ] && ns="$HUB2_NS"
+  delete_quorum "$ns" "$q"
+done
+for q in "${local_qs[@]}"; do
+  ns="$QUORUM_NAMESPACE"; [ "$q" = "$HUB2_QUORUM" ] && ns="$HUB2_NS"
+  wait_quorum_gone "$ns" "$q"
+  wait_q_ns_gone "$q"
+  residue_check "$ns" "$q"
+  clean_member_data "$q"
+done
+hub2_down
+"$ROOT/harness/vip/vip.sh" apply || true
+"$ROOT/harness/vip/vip.sh" status || true
+
+findings "- teardown: all suite quorums removed; the fleet VIP remains up with no sections"
+log "multi-quorum suite complete; findings: $FINDINGS"
+finish

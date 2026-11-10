@@ -31,6 +31,12 @@ wait_for "QuorumHealthy=True" 300 bash -c "
 CERTDIR="$(client_cert_dir)"
 ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
 EP1="${ENDPOINTS%% *}" # per-member ports are assigned dynamically now
+# The suite's quorum is index 0 of the fleet's quorum list, so its VIP
+# listener port follows the same rule multi.sh uses for later quorums.
+EXPECTED_PORT="$(quorum_endpoint_port 0)"
+assert "spec.endpoint.port follows the suite's quorum index ($EXPECTED_PORT)" \
+  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.spec.endpoint.port}')\" = '$EXPECTED_PORT' ]"
 
 for dp in dp1 dp2 dp3; do
   assert "Member $QUORUM_NAME-$dp exists on $dp" \
