@@ -229,12 +229,40 @@ Consequences of the severed boundary:
   mgmt account through PrivateLink — instead of TGW routing — is the
   available next step if the TGW path is judged too broad.
 
-**Current limitation:** the operator has no cross-account assume-role
-flags yet; today it uses the default AWS credential chain, which in the
-single-account dev fleet is the IRSA role on mgmt. The optional
-`--aws-nlb-assume-role-arn` and `--aws-nlb-external-id` flags (unset =
-same-account) land as a small follow-up commit on the control-operator
-branch; #35 owns it.
+**Current limitation, being closed:** the cross-account assume-role flags
+(`--aws-nlb-assume-role-arn`, `--aws-nlb-external-id`; unset = same-account
+dev, the default AWS credential chain — IRSA in-cluster) landed on the
+control-operator branch with this work.
+
+### D11 — Scale-out: multiple NLBs per control operator
+
+**The ceiling is real and hard:** *Listeners per Network Load Balancer* is
+**50 and not adjustable** (AWS NLB quotas; NLBs-per-Region 50 and
+target-groups-per-Region 3,000 are adjustable). Each quorum consumes
+exactly one listener on its NLB (its `spec.endpoint.port`; D7 enforces
+host:port uniqueness), so one fleet NLB fronts at most 50 quorums — the
+binding constraint is the listener quota, not the 64K port space. With
+cross-zone load balancing on, targets-per-NLB is additionally capped at
+500 (~166 three-member quorums) — above the listener wall, but worth
+recording.
+
+**Two supported growth paths:**
+
+- **Today, zero code: shard by operator instance.** Each control-operator
+  deployment manages exactly one NLB (`--aws-nlb-name`); running N
+  operator deployments — partitioned by hub/`--watch-namespace` — yields N
+  NLBs with no shared state. Acceptable while fleet counts are small.
+- **The product path: an NLB pool inside the provider.** The architecture
+  below the provider is already NLB-agnostic: target groups are regional
+  resources attached to whichever NLB fronts them, TGBs point at TG ARNs
+  (they never name an NLB), and consumers pin the per-quorum
+  `status.endpoint`. A pool (`<name>-0..N`, first-fit listener-slot
+  placement or explicit per-quorum assignment) is therefore
+  provider-scoped work — NLB ensure/delete over a list, listener
+  placement policy, `status.endpoint` naming the chosen NLB, and the
+  port-conflict scan keyed on resolved host:port (ports may repeat
+  across NLB hosts). Member-operator, plane LBCs and consumers are
+  untouched. Tracked as its own work item; not built here.
 
 ## ROSA posture
 
