@@ -236,7 +236,7 @@ mgmt_policy_json() {
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:loadbalancer/net/$NLB_NAME/*",
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:listener/net/$NLB_NAME/*",
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/$FLEET-*",
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/*-tg"
+        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/*-tg/*"
       ]
     },
     {
@@ -256,7 +256,7 @@ mgmt_policy_json() {
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:loadbalancer/net/$NLB_NAME/*",
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:listener/net/$NLB_NAME/*",
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/$FLEET-*",
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/*-tg"
+        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/*-tg/*"
       ]
     }
   ]
