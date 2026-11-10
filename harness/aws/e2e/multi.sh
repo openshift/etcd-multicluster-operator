@@ -63,8 +63,51 @@ wait_healthy() { # q timeout
   wait_for "$1 QuorumHealthy=True" "$2" healthy "$1"
 }
 
+# listener_count — how many listeners the fleet NLB fronts on THIS suite's
+# ports. eqo-three legitimately shares the fleet NLB when the multi suite
+# runs at the cue point, so the raw listener total is QUORUM_COUNT + 1;
+# only the suite's own ports are asserted (found at the #5 AWS cue point).
+listener_count() {
+  local filter port
+  filter=""
+  for port in "${PORTS[@]}"; do
+    filter="${filter:+$filter || }Port==\`$port\`"
+  done
+  awsx elbv2 describe-listeners --load-balancer-arn \
+    "$(awsx elbv2 describe-load-balancers --names "$FLEET-vip" \
+        --query 'LoadBalancers[0].LoadBalancerArn' --output text)" \
+    --query "length(Listeners[?$filter])" --output text
+}
+
+# wait_planes <q> <planes...> — converge on the requested member placement
+# before syncing the NLB. QuorumHealthy stays True through an add-then-remove
+# dataplane transition, so wait_healthy alone returns before the move lands
+# and a sync captures the pre-move endpoints (found at the #5 AWS cue point:
+# act 2 synced a stale dp3 target that later deadlocked act 4's health wait).
+wait_planes() {
+  local q="$1" want; shift
+  want="$*"
+  wait_for "$q members on $want" 900 bash -c "
+    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE \
+        get etcdcluster $q -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = '$want' ]"
+}
+
+# wait_writer <q> — the writer loop has actually made successful writes
+# before an act starts churning the fleet (a just-started writer otherwise
+# records its own startup as the act's result; found at the #5 AWS cue point).
+# NB: wait_for runs the predicate via a function name, not bash -c — a bash
+# -c subprocess has no access to this script's kc() helper.
+writer_producing() { [ "$(writer_field "$1" ok)" -ge 5 ]; }
+wait_writer() {
+  wait_for "$1 writer producing" 300 writer_producing "$1"
+}
+
 create_quorum() { # q port
   local q="$1" port="$2" planes=""
+  # The aws e2e lib's single-quorum helpers (wipe_data_dir et al.) key off
+  # the global NAME; set it so the fresh-run wipe path works (found at the
+  # #5 AWS cue point: "NAME: unbound variable" rerunning over leftovers).
+  NAME="$q"
   for dp in "${PLANES[@]}"; do planes="$planes
     - name: $dp"; done
   if kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" >/dev/null 2>&1; then
@@ -245,11 +288,12 @@ act_isolation() {
   for i in $(seq 1 $((QUORUM_COUNT - 1))); do
     q="${QUORUMS[$i]}"; prefix="multi/$q/iso"
     start_writer "$q" "$prefix"
+    wait_writer "$q"
   done
-  sleep 5
   log "act 2: replacing ${QUORUMS[0]}'s dp3 member with dp4 while the others serve"
   kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "${QUORUMS[0]}" --type=merge \
     -p '{"spec":{"dataplanes":[{"name":"dp1"},{"name":"dp2"},{"name":"dp4"}]}}' >/dev/null
+  wait_planes "${QUORUMS[0]}" dp1 dp2 dp4
   wait_healthy "${QUORUMS[0]}" 900
   "$NLB" sync "${QUORUMS[0]}" >/dev/null
   "$NLB" wait "${QUORUMS[0]}" >/dev/null
@@ -267,11 +311,12 @@ act_move() {
   if [ -n "$observer" ]; then
     prefix="multi/$observer/move"
     start_writer "$observer" "$prefix"
-    sleep 5
+    wait_writer "$observer"
   fi
   log "act 3: moving $q's dp2 member onto $SPARE and retargeting the shared NLB"
   kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$q" --type=merge \
     -p '{"spec":{"dataplanes":[{"name":"dp1"},{"name":"dp4"},{"name":"dp3"}]}}' >/dev/null
+  wait_planes "$q" dp1 dp4 dp3
   wait_healthy "$q" 900
   "$NLB" sync "$q" >/dev/null
   "$NLB" wait "$q" >/dev/null
@@ -294,7 +339,7 @@ act_failover() {
   [ -n "$other" ] || fail "act 4 needs at least two quorums"
   prefix="multi/$other/failover"
   start_writer "$other" "$prefix"
-  sleep 5
+  wait_writer "$other"
   for dp in dp3 dp2; do
     ep="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
       -o jsonpath="{.status.memberStatuses[?(@.dataPlane==\"$dp\")].clientEndpoint}" 2>/dev/null || true)"
@@ -321,6 +366,10 @@ YAML
     p=\"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$victim -n default get pod eqo-multi-killer \
         -o jsonpath='{.status.phase}')\"; [ \"\$p\" = Succeeded ] || [ \"\$p\" = Failed ]"
   wait_healthy "$q" 300
+  # The victim may have been replaced in place (new pod, new NodePort) while
+  # the quorum stayed healthy; re-sync so the TG reflects live endpoints
+  # before waiting on target health (found at the #5 AWS cue point).
+  "$NLB" sync "$q" >/dev/null
   "$NLB" wait "$q" >/dev/null
   stop_writer "$other"
   assert_writer "$other through the shared NLB during $q failover" "$other" "$prefix"

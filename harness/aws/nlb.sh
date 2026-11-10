@@ -54,7 +54,7 @@ usage() {
 CMD="$1"
 NAME=""
 case "$CMD" in
-  up|dns|down)          [ $# -eq 1 ] || usage ;;
+  up|dns|down|listeners) [ $# -eq 1 ] || usage ;;
   attach|sync|wait|status|tg|detach) [ $# -eq 2 ] || usage; NAME="$2" ;;
   *) usage ;;
 esac
@@ -307,14 +307,18 @@ down() {
 # The identity banner goes to stderr so `up`/`dns` stdout stays clean.
 require_identity >&2
 case "$CMD" in
-  up)     up ;;
-  dns)    dns ;;
-  attach) attach ;;
-  sync)   sync ;;
-  wait)   wait_healthy ;;
-  status) status ;;
-  tg)     tg_cmd ;;
-  detach) detach ;;
-  down)   down ;;
+  up)        up ;;
+  dns)       dns ;;
+  attach)    attach ;;
+  sync)      sync ;;
+  wait)      wait_healthy ;;
+  status)    status ;;
+  tg)        tg_cmd ;;
+  detach)    detach ;;
+  down)      down ;;
+  # listeners — print how many listeners the fleet NLB fronts (one per
+  # attached quorum). The e2e multi suite asserts on this count.
+  listeners) awsx elbv2 describe-listeners --load-balancer-arn "$(lb_arn)" \
+               --query 'length(Listeners)' --output text ;;
   *) usage ;;
 esac
