@@ -185,16 +185,23 @@ requirement for #3; it is not built here.
 
 | Backing | Device | 2300-byte `dsync`, avg per write |
 |---|---|---|
-| hostPath default (today) | instance-store NVMe (`/var/lib/kubelet`) | 172 µs |
+| hostPath default (today) | instance-store NVMe (`/var/lib/kubelet`, xfs) | 172 µs (#7); 144–150 µs (#13) |
 | EBS-backed `/var` (the pre-#7 default) | EBS | 1792 µs |
-| PVC member (`etcd-gp3`) | EBS gp3 (3000 IOPS baseline) | not yet measured on this fleet |
+| PVC member (`etcd-gp3`) | EBS gp3, 3000 IOPS / 125 MB/s baseline, ext4 | **2759–2774 µs** |
+
+Measured 2026-11-10 on eqo-dp1 with the probe's recipe (2000 × 2300-byte
+`dd oflag=dsync`, three runs per target, one pod mounting both an
+`etcd-gp3` claim and an instance-store hostPath on the same node): gp3 is
+~19× instance-store NVMe per synchronous WAL-sized write. That sits inside
+etcd's operational guidance (WAL fsync p99 under 10 ms) but is the largest
+single term in a write's latency on this fleet.
 
 gp3 is selected for **production durability across node replacement**;
-the instance-store profile remains the latency choice (#7). gp3's dsync
-latency on this fleet is unmeasured — #13 owns recording it, and the
-latency budget is the acceptance test. The available alternatives are
-provisioned-IOPS gp3 or io2, or the reserved `wal` claim on instance-store
-NVMe (#15).
+the instance-store profile remains the latency choice (#7). Where gp3's
+latency exceeds a workload's budget, the alternatives are provisioned-IOPS
+gp3 or io2, or the reserved `wal` claim on instance-store NVMe with data on
+gp3 (#15) — WAL loss on node replacement is then recovered by the member's
+replace path rather than by the volume.
 
 ## Consequences
 
@@ -211,9 +218,9 @@ NVMe (#15).
   pod: the root/capability requirement leaves the PVC path (#4).
 + The NLB consumer path is untouched and self-healing (pod-IP targets,
   ADR-0031).
-− gp3 `dsync` latency is worse than instance-store NVMe; the measured
-  delta belongs in the latency budget, and the WAL-on-NVMe alternative is
-  the #15 seam.
+− gp3 `dsync` latency is ~19× instance-store NVMe (2.76 ms vs 0.15 ms per
+  2300-byte write on this fleet); the delta belongs in the latency
+  budget, and the WAL-on-NVMe alternative is the #15 seam.
 − PVC members are durable and self-rescheduling but not
   self-*re-advertising*: anchor-node death leaves the member
   running-with-data and unreachable until the re-advertise act (#24).
