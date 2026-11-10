@@ -269,13 +269,17 @@ nodeports_distinct() {
 # --- Act 1: create K quorums through the shared NLB -----------------------
 act_create() {
   local i q dp
-  # nlb.sh only reads: the control operator created the fleet NLB.
-  NLB_DNS="$("$NLB" dns)"
-  [ -n "$NLB_DNS" ] || fail "the control operator has not created the fleet NLB yet"
-  log "fleet NLB: $NLB_DNS; quorums: ${QUORUMS[*]} ports: ${PORTS[*]}"
+  # nlb.sh only reads. The control operator creates the fleet NLB for the
+  # first aws-nlb quorum and deletes it with the last (ADR-0031), so on a
+  # fleet with no standing quorum it exists only after create_quorum.
+  log "quorums: ${QUORUMS[*]} ports: ${PORTS[*]}"
   for i in "${!QUORUMS[@]}"; do
     create_quorum "${QUORUMS[$i]}" "${PORTS[$i]}"
   done
+  wait_for "the control operator created the fleet NLB" 600 \
+    bash -c "[ -n \"\$('$NLB' dns 2>/dev/null)\" ]"
+  NLB_DNS="$("$NLB" dns)"
+  log "fleet NLB: $NLB_DNS"
   for i in "${!QUORUMS[@]}"; do
     q="${QUORUMS[$i]}"
     assert "$q declares endpoint port ${PORTS[$i]}" test "$(port_of "$q")" = "${PORTS[$i]}"
