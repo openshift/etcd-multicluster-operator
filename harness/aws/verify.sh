@@ -194,10 +194,13 @@ else
     [ -n "$dp" ] || continue
     cport="$(url_port "$client_url")"; pport="$(url_port "$peer_url")"
     member="$quorum-$dp"
+    # The EtcdCluster name is its namespace on the data planes (e2e/lib.sh);
+    # $ns is the mgmt-side namespace of the EtcdCluster and does not exist
+    # on the member clusters.
     check "$dp/$quorum: Service $member publishes NodePorts $cport/$pport (Local)" \
-      member_service_ok "$dp" "$ns" "$member" "$cport" "$pport"
+      member_service_ok "$dp" "$quorum" "$member" "$cport" "$pport"
     check "$dp/$quorum: kube-proxy has a ready endpoint for $member" \
-      member_endpoints_ok "$dp" "$ns" "$member"
+      member_endpoints_ok "$dp" "$quorum" "$member"
   done < "$TMP/members.tsv"
 
   # Node <-> node over the two NodePorts of ONE member: the raft peer path
