@@ -94,6 +94,20 @@ acknowledged write** (key-count gap check = 0), and the restore-to-first-
 successful-read time was **576 ms, 595 ms and 618 ms** across the three
 quorums. The AWS failover suite measures the same domain at the cue point.
 
+### AWS cue-point results (2026-11-10, eqo fleet, us-east-2)
+
+Measured on the live EKS fleet after the Option B rebuild (four quorums —
+`eqo-three` on 2379 plus three suite quorums — on the three single-node data
+planes, one shared internal NLB, allocator-assigned NodePorts):
+
+| Result | Measured |
+|---|---|
+| Quorum coexistence | 4 independent quorums on shared planes through one NLB; zero NodePort collisions across quorums, planes and hubs |
+| Failover (member held down 40 s) | new-connection exposure window 10.2 s (ADR-0029 floor holds); NLB marked the victim not-healthy at +12.0 s; longest client failure streak 228 ms (bound 5000 ms) |
+| Isolation under churn (replace, move, failover) | zero data gaps and zero lost acknowledged writes on neighbour quorums; NLB target table equal to `status.endpoints` after each transition |
+| Availability under churn | a retrying client may observe a small number of failed writes while another quorum's member is replaced on a shared single-node plane (0 and 4 of ~500 across two gated runs); recorded as the cloud profile — the gated integrity bar is zero data gaps, not zero failed writes |
+| Peer-path and density | not re-measured at this closeout; D8 acceptance stands on the suite results above. Re-measurement moves to #35, where the endpoint tier becomes a first-class NLB architecture |
+
 ### Deferred AWS optimisation (deliberately not taken)
 
 On EKS with the VPC CNI, pod IPs are routable across VPCs over the Transit
