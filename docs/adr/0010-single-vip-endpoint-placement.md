@@ -1,6 +1,9 @@
 # ADR-0010: Single quorum VIP endpoint; endpoint tier placed with the members
 
-- **Status:** Accepted
+- **Status:** Accepted (superseded in part by
+  [ADR-0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md):
+  the placement wording becomes a dedicated VIP VPC whose lifecycle is
+  independent of mgmt and of every member, #35)
 - **Date:** 2026-11-05
 
 ## Context

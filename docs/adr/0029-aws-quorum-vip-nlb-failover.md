@@ -1,6 +1,10 @@
 # ADR-0029: AWS quorum VIP — a harness-owned NLB and the measured failover exposure
 
-- **Status:** Accepted
+- **Status:** Accepted (superseded in part by
+  [ADR-0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md):
+  the control operator owns the NLB, target groups and listeners, and the
+  data planes' LBCs own target membership; the measured failover exposure
+  stands, #35)
 - **Date:** 2026-11-09
 
 ## Context

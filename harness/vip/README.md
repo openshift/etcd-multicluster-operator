@@ -8,6 +8,13 @@ shared `hostNetwork` HAProxy deployment on the mgmt node, in TCP mode
 with TCP health checks; client mTLS passes straight through (ADR-0003) —
 the VIP never terminates TLS.
 
+**kind is unchanged by ADR-0031.** The control operator's `aws-nlb`
+endpoint provider is the AWS profile's implementation of this same tier:
+the operator owns the fleet NLB, per-quorum target groups and listeners,
+and `TargetGroupBinding`s drive the planes' Load Balancer Controllers.
+Kind keeps `provider: external` and this HAProxy VIP — it is still the
+local stand-in, and the `external` path is untouched.
+
 ## Shape
 
 - A pod, not a podman container on the kind network: a podman container
@@ -17,9 +24,9 @@ the VIP never terminates TLS.
   binds the node's IP, which is stable and reachable from every cluster.
   This deliberately deviates from ADR-0010's durability rule (never
   exclusively in a management cluster) because the mgmt node is the only
-  shared node on a single-host harness; the EKS phase moves the VIP into
-  a shared-services VPC, and the kind suite compensates by drilling VIP
-  death and recovery.
+  shared node on a single-host harness; the EKS profile implements that
+  rule as a dedicated, cluster-less VIP VPC (ADR-0031 D9), and the kind
+  suite compensates by drilling VIP death and recovery.
 - **One deployment, one section pair per quorum.** `vip.sh` sweeps every
   live `EtcdCluster` in every namespace and renders a `frontend`/`backend`
   pair for each: the bind port is that quorum's declared

@@ -6,52 +6,65 @@ in **us-east-2**. These scripts run on the **host** with the
 
 | Script | What it owns |
 |---|---|
-| `network.sh` | one VPC + one bastion/NAT instance per fleet member |
+| `network.sh` | one VPC + one bastion/NAT instance per fleet member, plus the cluster-less VIP VPC that hosts the fleet NLB |
 | `tgw.sh` | the fleet Transit Gateway and each VPC's attachment + routes |
 | `clusters.sh` | one EKS Auto Mode cluster per fleet member |
 | `node-probe.sh` | storage/SELinux/fsync probe of a data-plane node; `peer-path` and `density` table modes for the #5 measurements (ADR-0030) |
-| `verify.sh` | fleet connectivity: mgmt→data-plane APIs, SG NodePort range, member Services/EndpointSlices and node↔node NodePort paths, NAT egress |
+| `verify.sh` | fleet connectivity: mgmt→data-plane APIs, SG NodePort range, member Services/EndpointSlices and node↔node NodePort paths, the aws-nlb endpoint tier (TG targets == member pod IPs), NAT egress |
 | `e2e/move.sh` | replace a member onto a 4th data plane (#10): declared swap + operator-driven evacuation |
-| `nlb.sh` | the fleet VIP (ADR-0010/0030): ONE internal NLB for the fleet in dp1's VPC, TCP passthrough, one listener + target group per quorum, targets registered with each member's own NodePort |
-| `e2e/failover.sh` | kill a follower's etcd and measure, through the shared NLB, how long new connections can still hit it (#17's 5000 ms bound) |
+| `lbc.sh` | the per-plane AWS Load Balancer Controller (helm + scoped IRSA) and the control operator's NLB-lifecycle role (#35, ADR-0031) |
+| `nlb.sh` | READ-ONLY fleet-VIP helpers (ADR-0031): `dns`, `status`, `tg`, `wait`. The control operator owns the NLB, target groups and listeners; the planes' LBCs own target membership |
+| `e2e/failover.sh` | kill a follower's etcd and measure, through the shared NLB, how long new connections can still hit it (#17's 5000 ms bound); prints the exposure window for ADR-0029/0031 |
 | `e2e/prober.sh` | in-pod prober for `failover.sh`: sequential fresh-connection PUTs, one line per attempt with the serving member |
 | `registry.sh` | ECR repos, multi-arch operator/VIP images, mirrored `origin-etcd` operand |
-| `deploy.sh` | cert-manager, operators from ECR, data-plane credentials, Dataplane objects |
+| `deploy.sh` | cert-manager, per-plane LBC + IRSA, operators from ECR, data-plane credentials, Dataplane objects |
 | `e2e/*.sh` | selective launch / operate / stop checks of an EtcdCluster on the fleet, plus the shared-NLB multi-quorum suite |
 
-### The fleet VIP (one shared NLB, ADR-0030)
+### The fleet VIP (one shared NLB, operator-owned, ADR-0031)
 
-`launch.sh` creates the fleet NLB **before** the EtcdCluster and declares
-its DNS name as `spec.endpoint.host` (port from the profile,
-`ENDPOINT_PORT`, default 2379; `provider: external`), so the name is a SAN
-on every member serving certificate from first issuance. Changing the
-endpoint later would make the operator re-issue every member certificate.
-The NLB lives in dp1's VPC, is cross-zone, and is tagged (`fleet=eqo`), so
-one load balancer serves every quorum in the fleet.
+The endpoint tier is first-class in the control operator. A quorum
+declares `endpoint.provider: aws-nlb` (with a listener port and **no
+host**); the operator creates/ensures ONE internal fleet NLB in the
+dedicated VIP VPC, one target group and TCP listener per quorum, and
+publishes the consumer URL in `status.endpoint`
+(`https://<nlb-dns>:<port>`) with `EndpointReady=True` once the listener
+has healthy targets. Members advertise `nodeIP:NodePort` in
+`status.endpoints` for the peer path and for the certificates, but the
+NLB's **client** targets are member **pod IPs on 2379**, registered by
+each plane's AWS Load Balancer Controller from the `TargetGroupBinding`
+the operator renders per member (ADR-0031 D2/D3). No harness sync step
+exists: a member move, restart or replacement retargets the NLB from
+EndpointSlices.
 
-Per quorum, `nlb.sh attach <quorum>` creates a target group named
-`<quorum>-tg` (hashed to ≤32 characters when the name is long) and a TCP
-listener on that quorum's `spec.endpoint.port`; `nlb.sh sync <quorum>`
-registers every member from `status.endpoints` **with its own Port** (the
-NodePort the plane's API server assigned — ADR-0030). Since the listener
-port and the target ports differ, health checks use `traffic-port`, not a
-fixed port. Addresses outside dp1's VPC register with
-`AvailabilityZone=all` and are reached over the TGW. Re-run `sync` after
-any member move. `LAUNCH_NLB=0` keeps the old behaviour, using the first
-member's node IP, for runs that must not create AWS resources.
-`nlb.sh detach <quorum>` removes only that quorum's listener and target
-group; `nlb.sh down` fails while any quorum is still attached, so a
-teardown cannot strand another quorum's consumers.
+The NLB lives in the **VIP VPC** (`network.sh create vip`) — a plain VPC
+with private subnets and a TGW attachment, no cluster and no bastion.
+Its only tenant is the NLB, so no data plane's VPC is pinned by the
+endpoint tier and the anchor is failure-domain neutral (ADR-0031 D9).
+Consumer traffic to a dp1 member gains one TGW hop; dp2–dp4 paths are
+unchanged. The extra attachment costs about $36/month.
 
-Health checks are the NLB minimum: TCP, 5 s interval, 2 failures to mark a
-target unhealthy, deregistration delay 0. An NLB never re-routes a
-connection whose target refuses it, so until then a **new** connection can
-reach the dead member and be reset. `failover.sh` measures that exposure.
-It is recorded, not asserted against #17's 5000 ms bound. What is asserted
-is the longest run of consecutive failures a retrying client sees.
+`nlb.sh` is read-only now: `dns` prints the NLB's name, `status <quorum>`
+prints its target table, `tg <quorum>` its target-group ARN, and
+`wait <quorum>` blocks until every target is healthy. AWS state is the
+truth the e2e suites assert against.
 
-`nlb.sh dns` prints the fleet NLB's DNS name; `nlb.sh status <quorum>`
-prints that quorum's targets.
+Health checks are the NLB minimum: TCP, 5 s interval, 2 failures to mark
+a target unhealthy, deregistration delay 0 (ADR-0029 floor). An NLB never
+re-routes a connection whose target refuses it, so until then a **new**
+connection can reach the dead member and be reset. `failover.sh` measures
+that exposure window and prints it for ADR-0029/0031. It is recorded, not
+asserted against #17's 5000 ms bound. What is asserted is the longest run
+of consecutive failures a retrying client sees.
+
+**Production account topology (ADR-0031 D10).** In development everything
+— mgmt included — stays in one account as a convenience. Production puts
+management clusters in a **mgmt account** and the VIP VPC, data-plane
+VPCs and TGW in a dedicated **data-plane account**. The boundary is
+directional and severed: the only cross-account IAM edge is mgmt → DP
+(the control operator assumes a narrow fleet-ELB-owner role with an
+IRSA-pinned trust and an ExternalId); no mgmt role trusts a DP principal.
+`lbc.sh` deploys the single-account (dev) shape today; the assume-role
+flags are the #35 follow-up.
 
 ## Runbook: destroy → apply one data plane
 
@@ -117,10 +130,14 @@ one is launched.
 | `dp2` | 10.22.0.0/16 | `eqo-dp2-vpc`, `eqo-dp2-bastion` |
 | `dp3` | 10.23.0.0/16 | `eqo-dp3-vpc`, `eqo-dp3-bastion` |
 | `dp4` | 10.24.0.0/16 | `eqo-dp4-vpc`, `eqo-dp4-bastion` |
+| `vip` | 10.25.0.0/16 | `eqo-vip-vpc` (no bastion, no cluster — NLB only) |
 
 Every VPC is a /16 inside `FLEET_SUMMARY_CIDR` (10.0.0.0/8), so a single
 summary route per route table reaches the whole fleet over the Transit
 Gateway. `network.sh create` refuses a CIDR already used by another VPC.
+The `vip` VPC is created explicitly (`network.sh create vip`) and is not
+in `AWS_CLUSTERS`, so no cluster is ever built there; it exists only to
+host the fleet NLB (ADR-0031 D9).
 
 Each VPC is `cfn/vpc.yaml` with 3 AZs of /20 public and /20 private
 subnets, NAT gateways off, and the free S3 gateway endpoint. Each bastion
@@ -132,11 +149,14 @@ the VPC's three private route tables.
 
     harness/aws/network.sh create            # all members, idempotent
     harness/aws/network.sh create dp1 dp2    # selected members
+    harness/aws/network.sh create vip        # the cluster-less VIP VPC (NLB only)
     harness/aws/network.sh status            # stacks, bastion state, NAT routes
     harness/aws/network.sh destroy dp4       # bastion stack, then VPC stack
+    harness/aws/network.sh destroy vip       # the VIP VPC stack only
 
     harness/aws/tgw.sh up                    # create the TGW (idempotent)
-    harness/aws/tgw.sh attach fleet          # every member VPC that exists
+    harness/aws/tgw.sh attach fleet          # every fleet VPC that exists
+    harness/aws/tgw.sh attach vip            # the VIP VPC's attachment + routes
     harness/aws/tgw.sh attach dp1 vpc-0abc   # members by name, any VPC by ID
     harness/aws/tgw.sh status                # attachments, routes, TGW table
     harness/aws/tgw.sh detach vpc-0abc       # routes first, then attachment
@@ -164,6 +184,11 @@ subnet per AZ, preferring subnets with no internet-gateway route.
     harness/aws/node-probe.sh dp1 peer-path  # D8: peer RTT/commit vs ADR-0028 baseline
     harness/aws/node-probe.sh dp1 density    # K members on this node: fsync/commit table
     harness/aws/verify.sh                    # connectivity PASS/FAIL checks
+
+    harness/aws/lbc.sh up                    # per-plane AWS Load Balancer Controller + IRSA
+    harness/aws/lbc.sh mgmt-role             # control operator's NLB-lifecycle IRSA role
+    harness/aws/lbc.sh status                # LBC release and role per plane + mgmt role
+    harness/aws/lbc.sh render dp1            # print the helm/eksctl/IAM commands only
 
 ## EKS
 
@@ -232,8 +257,10 @@ drift; members are pod-network pods but advertise the node IP as their
 peer identity, so a node roll is a member replacement on that data plane.
 
 Teardown order: `clusters.sh destroy` (every cluster), then `tgw.sh down`,
-then `network.sh destroy` (a VPC with a TGW attachment, cluster ENIs, or
-load balancers cannot be deleted).
+then `network.sh destroy` and `network.sh destroy vip` (a VPC with a TGW
+attachment, cluster ENIs, or load balancers cannot be deleted). The fleet
+NLB lives in the VIP VPC, so it must be gone — the control operator
+deletes it when its last listener is — before that VPC can be deleted.
 
 Reach a bastion with
 `aws ssm start-session --profile scuppett-dev --region us-east-2 --target <instance>`
@@ -273,8 +300,8 @@ only):
 
 | Script | Proves |
 |---|---|
-| `launch.sh one\|three` | clean-slate create; `QuorumHealthy`; member pods Running on ordinary workers (no control-plane label or toleration), ECR operand by digest, data under `/var/lib/kubelet/etcd-multicluster/…`; member list, endpoint health and status from inside the pods |
-| `operate.sh one\|three` | a client pod on dp4 (no member) with the cluster's client Secret: put/get over the endpoint list, a linearizable read per member, txn, delete, no-cert and plain-HTTP rejection |
+| `launch.sh one\|three` | clean-slate create with `provider: aws-nlb`; `QuorumHealthy`; member pods Running on ordinary workers (no control-plane label or toleration), ECR operand by digest, data under `/var/lib/kubelet/etcd-multicluster/…`; `EndpointReady` and the TG equal to the member pod IPs; member list, endpoint health and status from inside the pods |
+| `operate.sh one\|three` | a client pod on dp4 (no member) with the cluster's client Secret: a put/get through the published `status.endpoint` VIP, then per-member linearizable reads, txn, delete, no-cert and plain-HTTP rejection |
 | `stop.sh one\|three` | delete: pods, Member objects, namespaces and mgmt Secrets/Certificates gone; member data dir removed from the node by the member operator's delete-time cleanup |
 
 A data plane can host members of **many** quorums. Members are
@@ -284,14 +311,16 @@ node cannot collide, and two hubs need no coordination. Placement is
 density-aware: the control operator prefers the least-occupied node and
 caps members per node with `--max-members-per-node` (default 2; the kind
 harness runs uncapped because each plane has one node). `move.sh` builds
-`eqo-move` on dp1–dp3 while any other quorum keeps serving; it detaches
-only its own listener and target group when it finishes.
+`eqo-move` on dp1–dp3 while any other quorum keeps serving; the operator's
+aws-nlb finalizer removes its listener and target group when the
+EtcdCluster is deleted.
 
-`one` is `eqo-one` on dp1; `three` is `eqo-three` on dp1/dp2/dp3. The
-declared client endpoint is a listener on the fleet NLB (`nlb.sh dns`),
-one listener port per quorum. `e2e/multi.sh` (default three quorums)
-proves the coexistence acts end to end. Failure state is written to
-`harness/state/aws-deploy/`.
+`one` is `eqo-one` on dp1; `three` is `eqo-three` on dp1/dp2/dp3. Every
+quorum declares `provider: aws-nlb` and no host: the consumer URL is
+`status.endpoint`, a listener on the operator-owned fleet NLB
+(`nlb.sh dns`), one listener port per quorum. `e2e/multi.sh` (default
+three quorums) proves the coexistence acts end to end. Failure state is
+written to `harness/state/aws-deploy/`.
 
 ## Templates
 
@@ -314,7 +343,11 @@ Per member: one t4g.small ($0.0168/hr) plus its Elastic IPv4 address
 off; enabling SSM + ECR endpoints in `params.env` would add $0.15/hr per
 VPC.
 
-Transit Gateway: $0.05/hr per VPC attachment plus $0.02/GB processed.
+Transit Gateway: $0.05/hr per VPC attachment plus $0.02/GB processed. The
+dedicated VIP VPC is one more attachment (about $36/month); consumer
+traffic to a dp1 member gains one TGW hop, dp2–dp4 paths are unchanged
+(ADR-0031 D9). The fleet NLB itself is about $16/month plus LCU charges
+(ADR-0030 D4).
 
 EKS: $0.10/hr per cluster. Data planes: one i4i.large each ($0.172/hr plus
 the $0.0206/hr Auto Mode fee). mgmt: whatever its built-in pools launch

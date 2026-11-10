@@ -274,8 +274,12 @@ clusters** (hubs). Implications:
   or cross-hub coordination. A member advertises `nodeIP:nodePort`; its
   pinning node still determines the advertised address, so node-IP change
   remains member replacement. The endpoint tier is one shared L4 VIP per
-  fleet (one HAProxy on kind, one internal NLB on AWS) with one
-  listener/frontend per quorum and per-target ports behind it.
+  fleet (one HAProxy on kind; on AWS one internal NLB owned by the control
+  operator, ADR-0031) with one listener/frontend per quorum. On AWS the
+  operator creates each quorum's target group and listener, and renders a
+  `TargetGroupBinding` per member so each plane's AWS Load Balancer
+  Controller registers the member pod IPs on 2379; kind keeps the harness
+  HAProxy and the `external` provider unchanged.
 - **Namespacing:** `Member` resources are namespaced per quorum on
   the member cluster; hub agents project only their own quorums. A hub's
   operator cache is scoped with `--watch-namespace`; per-plane kubeconfig
@@ -315,10 +319,10 @@ bundle must span CA rotations.
 | Layer | Choice |
 |---|---|
 | Load balancing | **Client-side** (etcd clientv3 balancer) across all member endpoints; L4 NLB passthrough per endpoint; cross-zone LB disabled |
-| Endpoint shape | One stable fleet VIP per quorum listener (shared NLB, ADR-0030); members advertise `nodeIP:NodePort`; member replacement retargets the LB/target group, never the apiserver config |
+| Endpoint shape | One stable fleet VIP per quorum listener (shared NLB, ADR-0030/0031); members advertise `nodeIP:NodePort`, while the NLB's client targets are member pod IPs on 2379; member replacement retargets the target group through TargetGroupBindings, never the apiserver config |
 | TLS | etcd client mTLS end-to-end; member serving certs carry the client-facing DNS names as SANs; LB is a dumb TCP pipe |
 | HyperShift wiring | Operator creates/renews the `etcd-client` clientSecret in each hosted-CP namespace; dual-CA bundles during rotation |
-| Scale path | One shared NLB for the fleet (ADR-0030) with one listener port per quorum endpoint, per-target member NodePorts, and `traffic-port` health checks; membership is bounded by ports and resources, not by one NLB per quorum |
+| Scale path | One shared NLB for the fleet (ADR-0030/0031) with one listener port and target group per quorum endpoint, pod-IP targets on 2379 registered by the per-plane LBCs, and `traffic-port` health checks; membership is bounded by ports and resources, not by one NLB per quorum |
 
 **Endpoint cardinality (RESOLVED, from `hostedcluster_types.go`):**
 `UnmanagedEtcdSpec.Endpoint` is a **single string** (`^https://` pattern,
@@ -334,13 +338,16 @@ watch-stream behaviour through the VIP are tracked as work items #25 and
 #17.
 
 **Endpoint placement — durability rule:** the endpoint tier must be at
-least as durable as the data tier it serves. NLBs for a quorum live in
-the **member cluster VPCs (or a dedicated shared-services VPC)** attached
-to the Transit Gateway, NOT per-management-cluster: an NLB in management
+least as durable as the data tier it serves. The fleet NLB lives in a
+**dedicated VIP VPC** attached to the Transit Gateway, whose lifecycle is
+independent of mgmt and of every member (ADR-0031 D9 — this supersedes
+ADR-0010's "member cluster VPCs or a dedicated shared-services VPC"
+wording; the VIP VPC's only tenant is the NLB). It is NOT
+per-management-cluster: an NLB in management
 cluster A serving hosted CPs on management cluster B couples B's data
-path to A's failure. With TGW providing any-to-any reachability, member-
-local NLBs are reachable from every management cluster, never change
-across hosted-CP moves, and are the single retarget point on member
+path to A's failure. With TGW providing any-to-any reachability, the
+fleet NLB is reachable from every management cluster, never changes
+across hosted-CP moves, and is the single retarget point on member
 replacement. Per-management-cluster NLBs are viable only if each
 management cluster fronts the quorums its own hosted CPs consume —
 acceptable, but adds fan-out retargeting and endpoint churn on moves.

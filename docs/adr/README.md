@@ -14,7 +14,7 @@ superseding a decision happens through a new ADR that references it.
 | [0007](0007-network-topology-defaults.md) | Network topology defaults: same-region cloud, VPC peering, overlay only when non-routable | Accepted |
 | [0008](0008-client-exposure-stable-l4-endpoints.md) | Client exposure via stable L4 endpoints and client-side load balancing (HyperShift unmanaged etcd) | Accepted |
 | [0009](0009-fleet-model-multi-quorum-multi-hub.md) | Fleet model: many quorums per member fleet, multiple controlling hubs | Accepted |
-| [0010](0010-single-vip-endpoint-placement.md) | Single quorum VIP endpoint; endpoint tier placed with the members (API-verified cardinality) | Accepted |
+| [0010](0010-single-vip-endpoint-placement.md) | Single quorum VIP endpoint; endpoint tier placed with the members (API-verified cardinality) | Accepted (placement wording superseded in part by [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md), #35) |
 | [0011](0011-backup-restore-architecture.md) | Backup/restore: data plane direct to object store, control plane policy-only | Accepted |
 | [0012](0012-hosted-cp-mobility-repoint.md) | Hosted control plane mobility — repoint, not restore; cert-revocation fencing | Accepted |
 | [0013](0013-mvp-dev-test-harness.md) | MVP dev/test harness — kind×4 on rootless podman, devcontainer-driven | Accepted (superseded in part by [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md), #5) |
@@ -33,8 +33,9 @@ superseding a decision happens through a new ADR that references it.
 | [0026](0026-rename-etcdcluster-and-member-objects.md) | Object and submodule renames — EtcdCluster, Member, control-operator/, member-operator/ | Accepted |
 | [0027](0027-dataplane-resource-and-evacuation-semantics.md) | Dataplane resource and evacuation semantics | Accepted |
 | [0028](0028-latency-spike-result-same-region-three-azs.md) | Latency spike result — same-region three-AZ quorum passes the write SLO on stock etcd tuning | Accepted |
-| [0029](0029-aws-quorum-vip-nlb-failover.md) | AWS quorum VIP — harness-owned NLB and the measured failover exposure | Accepted |
-| [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md) | Multi-quorum data planes — pod-network members, dynamic NodePorts and one shared VIP | Accepted |
+| [0029](0029-aws-quorum-vip-nlb-failover.md) | AWS quorum VIP — harness-owned NLB and the measured failover exposure | Accepted (NLB ownership superseded in part by [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md), #35) |
+| [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md) | Multi-quorum data planes — pod-network members, dynamic NodePorts and one shared VIP | Accepted (client target model superseded in part by [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md), #35) |
+| [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md) | `aws-nlb` operator provider — LBC TargetGroupBindings, dedicated VIP VPC, directional mgmt→data-plane trust | Accepted |
 | [0033](0033-fips-capable-hardened-image-builds.md) | FIPS-capable operator builds on Red Hat Hardened Images | Accepted |
 | [0034](0034-declarative-lifecycle-no-operation-objects.md) | Declarative-only lifecycle — no operation objects | Accepted |
 
