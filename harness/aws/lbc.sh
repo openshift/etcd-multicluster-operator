@@ -197,7 +197,12 @@ plane_policy_json() {
     {
       "Sid": "VpcLookup",
       "Effect": "Allow",
-      "Action": "ec2:DescribeVpcs",
+      "Action": [
+        "ec2:DescribeVpcs",
+        "ec2:DescribeSecurityGroups",
+        "ec2:DescribeInstances",
+        "ec2:DescribeTags"
+      ],
       "Resource": "*"
     }
   ]
