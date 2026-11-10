@@ -228,6 +228,9 @@ assert "dp1 hosts the returned member pod (found $(dp1_pods))" test "$(dp1_pods)
 assert "dp4 hosts no member pod (found $(dp_pods "$SPARE"))" test "$(dp_pods "$SPARE")" -eq 0
 assert "dp4 member namespace is gone" bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$SPARE get namespace $NAME"
 assert "dp4 member data dir is absent" test "$(data_dir_state "$SPARE")" = absent
+# A PVC-backed member's data is a claim, deleted with the member (#13).
+assert "dp4 holds no member data claim" bash -c \
+  "[ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$SPARE get pvc -A -o name 2>/dev/null | grep \"/$NAME-\")\" ]"
 
 # --- teardown -------------------------------------------------------------
 log "tearing down $NAME"
