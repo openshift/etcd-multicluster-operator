@@ -34,6 +34,7 @@ WRITER_PIDS=()
 
 log "results dir: $RESULTS_DIR"
 mkdir -p "$ARTIFACTS_DIR"
+findings() { printf '%s\n' "$*" >> "$FINDINGS"; }
 
 tcp_open() { timeout 2 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
 qport() { kubectl --context "$MGMT" -n "$1" get etcdcluster "$2" -o jsonpath='{.spec.endpoint.port}'; }
