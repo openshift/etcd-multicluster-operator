@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Read-only fleet NLB helpers (#7, #35; ADR-0010/0029/0030/0031). The
 # control operator owns the fleet endpoint tier now: it creates the single
-# internal NLB (in dp1's VPC, cross-zone on), one target group + listener
+# internal NLB (in the dedicated, cluster-less VIP VPC — ADR-0031 D9 —
+# cross-zone on), one target group + listener
 # per quorum, and renders a TargetGroupBinding per member that each data
 # plane's AWS Load Balancer Controller reconciles into registrations of
 # the member pod IPs. Nothing here mutates the fleet; these verbs read AWS

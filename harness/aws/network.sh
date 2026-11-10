@@ -1,28 +1,30 @@
 #!/usr/bin/env bash
-# AWS test fleet network (#7): one VPC + one bastion/NAT instance per
-# fleet member, from the vendored cuppett/aws-cloudformation-examples
-# templates (harness/aws/cfn/). Run on the HOST.
+# AWS test fleet network (#7, #35): one VPC + one bastion/NAT instance per
+# fleet member, plus the cluster-less VIP VPC that hosts the fleet NLB,
+# from the vendored cuppett/aws-cloudformation-examples templates
+# (harness/aws/cfn/). Run on the HOST.
 #
-#   harness/aws/network.sh create  [cluster...]   default: all of AWS_CLUSTERS
-#   harness/aws/network.sh destroy [cluster...]
+#   harness/aws/network.sh create  [vpc...]   default: all of AWS_CLUSTERS
+#   harness/aws/network.sh destroy [vpc...]
 #   harness/aws/network.sh status
 #
-# Each member gets two stacks: <fleet>-<cluster>-vpc (vpc.yaml, NAT
+# Each cluster gets two stacks: <fleet>-<cluster>-vpc (vpc.yaml, NAT
 # gateways off) and <fleet>-<cluster>-bastion (bastion.yaml in NAT-instance
 # mode, adding 0.0.0.0/0 -> instance to the VPC's private route tables).
-# create is idempotent (cloudformation deploy with no-op changesets
-# allowed).
+# The VIP VPC (default name "vip", ADR-0031 D9) gets the VPC stack only —
+# no bastion and no cluster; its only tenant is the fleet NLB. create is
+# idempotent (cloudformation deploy with no-op changesets allowed).
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"
 
-usage() { echo "usage: $0 create|destroy [cluster...] | status" >&2; exit 2; }
+usage() { echo "usage: $0 create|destroy [vpc...] | status" >&2; exit 2; }
 [ $# -ge 1 ] || usage
 cmd="$1"; shift
 
 targets=("$@")
 if [ ${#targets[@]} -eq 0 ]; then targets=("${AWS_CLUSTERS[@]}"); fi
 for c in "${targets[@]}"; do
-  known_cluster "$c" || fail "unknown cluster '$c' (known: ${AWS_CLUSTERS[*]})"
+  known_vpc_target "$c" || fail "unknown VPC '$c' (known: ${FLEET_VPCS[*]})"
 done
 
 # check_cidr_free <cluster> — refuse to create a VPC whose CIDR overlaps a
@@ -64,9 +66,18 @@ create_one() {
       "EnableEcrEndpoints=$VPC_ENABLE_ECR_ENDPOINTS" >/dev/null
 
   vpc_id="$(stack_output "$vs" VpcId)"
+  [ -n "$vpc_id" ] && [ "$vpc_id" != None ] \
+    || fail "$c: VPC stack has no VpcId output"
+  if [ "$c" = "$VIP_VPC_NAME" ]; then
+    # Cluster-less by design: private subnets for the NLB's ENIs, a TGW
+    # attachment (tgw.sh attach vip), and nothing else (ADR-0031 D9).
+    log "$c: ready — $vpc_id, VPC only (no bastion, no cluster; hosts the fleet NLB)"
+    return 0
+  fi
+
   pub_subnet="$(stack_output "$vs" PublicSubnetIds | cut -d, -f1)"
   rtbs="$(private_rtbs "$c")"
-  [ -n "$vpc_id" ] && [ -n "$pub_subnet" ] || fail "$c: VPC stack outputs incomplete"
+  [ -n "$pub_subnet" ] || fail "$c: VPC stack outputs incomplete"
 
   log "$c: deploying $bs (NAT instance for $rtbs)"
   awsx cloudformation deploy --no-fail-on-empty-changeset \
@@ -85,8 +96,13 @@ create_one() {
 
 destroy_one() {
   local c="$1" s
-  # bastion first: it owns the NAT routes in the VPC's route tables
-  for s in "$(bastion_stack "$c")" "$(vpc_stack "$c")"; do
+  local stacks=("$(vpc_stack "$c")")
+  # bastion first: it owns the NAT routes in the VPC's route tables. The
+  # VIP VPC has no bastion stack (ADR-0031 D9).
+  if [ "$c" != "$VIP_VPC_NAME" ]; then
+    stacks=("$(bastion_stack "$c")" "${stacks[@]}")
+  fi
+  for s in "${stacks[@]}"; do
     if [ "$(stack_status "$s")" = NONE ]; then
       log "$c: $s absent"
       continue
@@ -113,8 +129,8 @@ nat_routes_ok() {
 status() {
   local c vs bs vst bst vpc_id inst state nat
   printf '%-5s %-14s %-22s %-16s %-21s %-8s %s\n' \
-    CLUSTER CIDR VPC VPC-STACK BASTION STATE NAT
-  for c in "${AWS_CLUSTERS[@]}"; do
+    VPC CIDR VPC VPC-STACK BASTION STATE NAT
+  for c in "${FLEET_VPCS[@]}"; do
     vs="$(vpc_stack "$c")"; bs="$(bastion_stack "$c")"
     vst="$(stack_status "$vs")"; bst="$(stack_status "$bs")"
     vpc_id="-"; inst="-"; state="-"; nat="-"

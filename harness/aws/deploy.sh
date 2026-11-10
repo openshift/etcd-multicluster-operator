@@ -44,9 +44,10 @@ KCFG="$AWS_STATE_DIR/kubeconfig"
 DEPLOY_DIR="$ROOT/harness/state/aws-deploy"
 mkdir -p "$DEPLOY_DIR"
 MGMT_CTX="$FLEET-mgmt"
-# The fleet NLB lives in dp1's VPC and private subnets (ADR-0010
-# durability rule); the control operator gets that placement as flags.
-NLB_VPC="${NLB_VPC:-dp1}"
+# The fleet NLB lives in the dedicated, cluster-less VIP VPC and its
+# private subnets (ADR-0031 D9); the control operator gets that placement
+# as flags. Override NLB_VPC only for a fleet that predates the VIP VPC.
+NLB_VPC="${NLB_VPC:-vip}"
 NLB_NAME="$FLEET-vip"
 # Every data plane in the fleet (dp4 is the spare for evacuation tests).
 DPS=()
@@ -100,8 +101,8 @@ YAML
 
 # aws_nlb_args_patch <file> — JSON6902 patch adding the aws-nlb provider
 # flags (#35, ADR-0031) to the control operator. The fleet NLB lives in
-# dp1's VPC and private subnets (ADR-0010 durability rule), matching
-# lbc.sh's assumptions.
+# the dedicated VIP VPC and its private subnets (ADR-0031 D9), matching
+# lbc.sh's assumptions; create it with `network.sh create vip`.
 aws_nlb_args_patch() {
   local file="$1" vpc subnets
   vpc="$(stack_output "$(vpc_stack "$NLB_VPC")" VpcId)"
@@ -109,7 +110,7 @@ aws_nlb_args_patch() {
   [ -n "$vpc" ] && [ "$vpc" != None ] \
     || fail "no VpcId output from $(vpc_stack "$NLB_VPC") — run network.sh create $NLB_VPC"
   [ -n "$subnets" ] && [ "$subnets" != None ] \
-    || fail "no PrivateSubnetIds output from $(vpc_stack "$NLB_VPC")"
+    || fail "no PrivateSubnetIds output from $(vpc_stack "$NLB_VPC") — run network.sh create $NLB_VPC"
   cat > "$file" <<YAML
 - op: add
   path: /spec/template/spec/containers/0/args/-
