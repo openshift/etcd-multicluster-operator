@@ -129,20 +129,34 @@ cluster_sg() {
     --query 'cluster.resourcesVpcConfig.clusterSecurityGroupId' --output text
 }
 
-# open_cluster_sg <cluster> — CLUSTER_SG_PORTS from FLEET_SUMMARY_CIDR
+# ensure_sg_rule <cluster> <sg> <from> <to> <description> — one inbound
+# tcp rule from FLEET_SUMMARY_CIDR, idempotent on the exact port range.
+ensure_sg_rule() {
+  local c="$1" sg="$2" from="$3" to="$4" desc="$5" have
+  have="$(awsx ec2 describe-security-group-rules \
+    --filters "Name=group-id,Values=$sg" \
+    --query "length(SecurityGroupRules[?!IsEgress && IpProtocol=='tcp' && FromPort==\`$from\` && ToPort==\`$to\` && CidrIpv4=='$FLEET_SUMMARY_CIDR'])" \
+    --output text)"
+  if [ "$have" != 0 ]; then return 0; fi
+  awsx ec2 authorize-security-group-ingress --group-id "$sg" \
+    --ip-permissions "IpProtocol=tcp,FromPort=$from,ToPort=$to,IpRanges=[{CidrIp=$FLEET_SUMMARY_CIDR,Description=$desc}]" >/dev/null
+  if [ "$from" = "$to" ]; then
+    log "$c: $sg tcp/$from from $FLEET_SUMMARY_CIDR"
+  else
+    log "$c: $sg tcp/$from-$to from $FLEET_SUMMARY_CIDR"
+  fi
+}
+
+# open_cluster_sg <cluster> — fleet-wide ingress the operators and members
+# need: the private API port, and the whole NodePort range for the
+# dynamically assigned per-member client/peer NodePorts (ADR-0030). The
+# pre-#5 per-port client/peer rules are harmless leftovers until the next
+# fleet rebuild.
 open_cluster_sg() {
-  local c="$1" sg port have
+  local c="$1" sg
   sg="$(cluster_sg "$c")"
-  for port in "${CLUSTER_SG_PORTS[@]}"; do
-    have="$(awsx ec2 describe-security-group-rules \
-      --filters "Name=group-id,Values=$sg" \
-      --query "length(SecurityGroupRules[?!IsEgress && IpProtocol=='tcp' && FromPort==\`$port\` && CidrIpv4=='$FLEET_SUMMARY_CIDR'])" \
-      --output text)"
-    if [ "$have" != 0 ]; then continue; fi
-    awsx ec2 authorize-security-group-ingress --group-id "$sg" \
-      --ip-permissions "IpProtocol=tcp,FromPort=$port,ToPort=$port,IpRanges=[{CidrIp=$FLEET_SUMMARY_CIDR,Description=eqo fleet}]" >/dev/null
-    log "$c: $sg tcp/$port from $FLEET_SUMMARY_CIDR"
-  done
+  ensure_sg_rule "$c" "$sg" "$CLUSTER_SG_API_PORT" "$CLUSTER_SG_API_PORT" "eqo fleet API"
+  ensure_sg_rule "$c" "$sg" "$NODEPORT_RANGE_START" "$NODEPORT_RANGE_END" "eqo fleet NodePorts"
 }
 
 # node_access_entry <cluster> — data planes have no built-in pools, so
