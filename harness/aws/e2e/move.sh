@@ -24,7 +24,11 @@ PLANES=(dp1 dp2 dp3)
 SPARE=dp4
 ALL_PLANES=(dp1 dp2 dp3 dp4)
 MOVER=dp1        # leaves in Act A
-ENDPOINT_DP=dp1  # endpoint host declared on the cluster
+# The fleet-shared NLB fronts every quorum; this suite takes its own
+# listener port (sequential from 2379) and detaches only its own listener
+# and target group at teardown (ADR-0030).
+NLB="$(dirname "$0")/../nlb.sh"
+ENDPOINT_PORT="${ENDPOINT_PORT:-2385}"
 
 plane_ready() { # plane_ready <dp>
   [ "$(kc mgmt get dataplane "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
@@ -60,6 +64,11 @@ MOVER_IP="$(node_ip "$MOVER")"
 SPARE_IP="$(node_ip "$SPARE")"
 log "quorum AZs: dp1=$(node_zone dp1) dp2=$(node_zone dp2) dp3=$(node_zone dp3) spare dp4=$(node_zone "$SPARE")"
 
+"$NLB" up >/dev/null
+NLB_DNS="$("$NLB" dns)"
+[ -n "$NLB_DNS" ] || fail "fleet NLB has no DNS name"
+log "endpoint: $NLB_DNS:$ENDPOINT_PORT (shared fleet NLB)"
+
 # --- launch a 3-member quorum on dp1,dp2,dp3 ------------------------------
 dataplanes=""
 for dp in "${PLANES[@]}"; do dataplanes="$dataplanes
@@ -75,12 +84,17 @@ spec:
   image: $OPERAND
   etcdVersion: "$OPERAND_VERSION"
   endpoint:
-    host: $(node_ip "$ENDPOINT_DP")
-    port: 12379
+    host: $NLB_DNS
+    port: $ENDPOINT_PORT
   dataplanes:$dataplanes
 YAML
 wait_for "$NAME healthy on ${PLANES[*]}" 900 healthy_on "${PLANES[@]}"
 assert "launched healthy on ${PLANES[*]}" healthy_on "${PLANES[@]}"
+# Front the quorum with its listener on the fleet NLB and register the
+# members' advertised nodeIP:clientNodePort targets.
+"$NLB" attach "$NAME" >/dev/null
+"$NLB" sync "$NAME" >/dev/null
+"$NLB" wait "$NAME" >/dev/null
 
 # --- client + continuous writer on dp4 (hosts no member yet) --------------
 TMP="$(mktemp -d)"
@@ -153,6 +167,9 @@ log "Act A: spec.dataplanes dp1 -> dp4"
 kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$NAME" --type=merge \
   -p '{"spec":{"dataplanes":[{"name":"dp2"},{"name":"dp3"},{"name":"dp4"}]}}' >/dev/null
 wait_for "$NAME healthy on dp2 dp3 dp4" 900 healthy_on dp2 dp3 dp4
+# Retarget the shared NLB at the members' new advertised ports.
+"$NLB" sync "$NAME" >/dev/null
+"$NLB" wait "$NAME" >/dev/null
 assert "Act A: quorum healthy on dp2,dp3,dp4 at the new generation" healthy_on dp2 dp3 dp4
 z_spare="$(node_zone "$SPARE")"; z_dp2="$(node_zone dp2)"; z_dp3="$(node_zone dp3)"
 assert "Act A: member set still spans three AZs after the move (${z_dp2}, ${z_dp3}, ${z_spare})" \
@@ -168,6 +185,8 @@ assert "Act A: exactly three voters in etcd's member list (got $(voter_count))" 
 log "Act B: deleting Dataplane dp4 (operator-driven evacuation to dp1)"
 kc mgmt delete dataplane "$SPARE" --wait=false >/dev/null
 wait_for "$NAME healthy on dp1 dp2 dp3 after evacuation" 900 healthy_on dp1 dp2 dp3
+"$NLB" sync "$NAME" >/dev/null
+"$NLB" wait "$NAME" >/dev/null
 assert "Act B: evacuated member is back on dp1,dp2,dp3" healthy_on dp1 dp2 dp3
 assert "Act B: dp4 node IP is no longer a member endpoint in etcd's member list" \
   bash -c "! printf '%s\n' \"$(cur_endpoints)\" | grep -q '$SPARE_IP'"
@@ -211,6 +230,8 @@ for dp in "${ALL_PLANES[@]}"; do
   wait_for "namespace $NAME gone on $dp" 300 bash -c "! kc $dp get namespace $NAME"
   wipe_data_dir "$dp"
 done
+# Detach only this quorum's listener/target group; the fleet NLB stays up.
+"$NLB" detach "$NAME" >/dev/null 2>&1 || log "WARN: could not detach $NAME from the NLB"
 
 [ "$E2E_FAILURES" -eq "$finish_ok" ] || true
 finish

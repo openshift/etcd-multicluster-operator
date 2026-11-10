@@ -1,30 +1,31 @@
-# The kind-harness VIP (ADR-0022): an L4 passthrough fronting the quorum
-# members — the local stand-in for an internal NLB with ip targets. A
-# hostNetwork HAProxy pinned to the mgmt node, the only shared node on a
-# single-host harness (the EKS phase moves the VIP into a shared-services
-# VPC to satisfy ADR-0010's durability rule; the kind suite compensates
-# by drilling VIP death). TCP mode with TCP health checks — client mTLS
-# passes straight through (ADR-0003), the VIP never terminates TLS. The
-# port is 22379, not 2379, because the kind node's own kubelet etcd owns
-# 2379/2380 (ADR-0016); production profiles use 2379.
+# The kind-harness VIP (ADR-0022/0030): ONE shared L4 passthrough
+# fronting every quorum's members — the local stand-in for an internal
+# NLB with ip targets and one listener per quorum. A hostNetwork HAProxy
+# pinned to the mgmt node, the only shared node on a single-host harness
+# (the EKS phase moves the VIP into a shared-services VPC to satisfy
+# ADR-0010's durability rule; the kind suite compensates by drilling VIP
+# death). TCP mode with TCP health checks — client mTLS passes straight
+# through (ADR-0003), the VIP never terminates TLS. Listener ports are
+# the quorums' spec.endpoint.port values (22379+; the kind node's own
+# kubelet etcd owns 2379/2380 — ADR-0016).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: cluster1-vip
-  namespace: etcd-multicluster
+  name: __VIP_NAME__
+  namespace: __VIP_NAMESPACE__
   labels:
-    app: cluster1-vip
+    app: __VIP_NAME__
 spec:
   replicas: 1
   strategy:
-    type: Recreate # hostNetwork: two pods would fight over the port
+    type: Recreate # hostNetwork: two pods would fight over the ports
   selector:
     matchLabels:
-      app: cluster1-vip
+      app: __VIP_NAME__
   template:
     metadata:
       labels:
-        app: cluster1-vip
+        app: __VIP_NAME__
     spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
@@ -48,11 +49,12 @@ spec:
               # Watch the mounted config and reload on change — never
               # restart the pod. haproxy -sf hands the listening sockets
               # to the new master while the old one drains, so a retarget
-              # keeps the listener (and its pinned connections) alive.
-              # Master pids are tracked with $! because haproxy's own -p
-              # pidfile is a no-op in foreground (-db) mode; the TERM trap
-              # exists because pid 1 ignores unhandled terminating
-              # signals, which would otherwise hang pod deletion.
+              # keeps every quorum's listener (and its pinned
+              # connections) alive. Master pids are tracked with $!
+              # because haproxy's own -p pidfile is a no-op in foreground
+              # (-db) mode; the TERM trap exists because pid 1 ignores
+              # unhandled terminating signals, which would otherwise hang
+              # pod deletion.
               trap 'kill "$(cat /tmp/haproxy.pid 2>/dev/null)" 2>/dev/null || true; exit 0' TERM INT
               last=""
               while true; do
@@ -78,4 +80,4 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: cluster1-vip-haproxy
+            name: __VIP_CONFIGMAP__

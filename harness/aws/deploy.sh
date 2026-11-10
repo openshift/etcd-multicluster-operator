@@ -150,6 +150,14 @@ operators() {
   dir="$(overlay control-operator control-operator "$IMAGE_CONTROL_OPERATOR")"
   prune_legacy_operators kc mgmt
   kc mgmt apply -k "$dir" >/dev/null
+  # Match the kind harness overlay (harness/kustomize/control-operator):
+  # uncapped member density so the multi-quorum suites can place K members
+  # per plane (#5). The binary default (2) stays the production setting
+  # (ADR-0009/0030). Found at the #5 AWS cue point: awsq2 placement failed
+  # with "all nodes on dp1 at member density cap (2)".
+  kc mgmt -n etcd-multicluster-operator patch deployment \
+    etcd-multicluster-operator-controller-manager --type=json \
+    -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--max-members-per-node=0"}]' >/dev/null
   kc mgmt -n etcd-multicluster-operator rollout status \
     deployment/etcd-multicluster-operator-controller-manager --timeout=300s >/dev/null
   # The validating webhook (ADR-0018) only serves once cert-manager has

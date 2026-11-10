@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
-# Fleet connectivity check (#7). Run on the HOST after clusters.sh create.
+# Fleet connectivity check (#7, ADR-0030). Run on the HOST after
+# clusters.sh create (and, for the member-path checks, after a quorum is
+# launched).
 #
 #   harness/aws/verify.sh
 #
-# Proves the paths the operators need, from inside the clusters:
+# Proves the paths the operators and members need:
+#   0. every cluster security group admits the whole NodePort range
+#      (30000-32767) and the private API port from FLEET_SUMMARY_CIDR —
+#      members advertise per-member NodePorts now, not fixed ports.
 #   1. mgmt -> every data-plane API server — the control operator's path
 #      (ADR-0014): by name (public endpoint via mgmt's NAT instance, on the
-#      allowlist), and by private endpoint IP over the TGW (cluster SG
-#      tcp/443).
-#   2. every data-plane member node -> every other member node on the etcd
-#      client and peer ports (TGW, cluster SG tcp/12379-12380) — the member
-#      pods' path (ADR-0016). The check runs with or without a live quorum:
-#      where a member already owns a port (hostNetwork), a TCP connect is
-#      the assertion and the label says "member listening"; where the port
-#      is free, a hostNetwork socat listener answers a banner instead.
+#      allowlist), and by private endpoint IP over the TGW.
+#   2. every live member's actual advertised ports, read from the
+#      EtcdCluster status: each member's Service publishes exactly the
+#      NodePorts in status.endpoints, kube-proxy has a ready endpoint for
+#      it (the Service has an EndpointSlice), and every other member node
+#      reaches this member's node on BOTH its client and peer NodePorts
+#      over the TGW. With no live quorum these checks are reported as
+#      skipped (nothing to dial), never guessed.
 #   3. member node egress to the internet through its NAT instance (image
 #      pulls without ECR endpoints).
 # Prints PASS/FAIL per check and exits nonzero on any FAIL. Probe pods are
@@ -23,13 +28,14 @@ source "$(dirname "$0")/lib.sh"
 
 KCFG="$AWS_STATE_DIR/kubeconfig"
 NS=eqo-verify
-# Same digest-pinned image as node-probe.sh: has bash, curl, socat, getent.
+# Same digest-pinned image as node-probe.sh: has bash, curl and getent.
 IMAGE="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:fe4dcc438ae642dba935b36ae0dde513a649f323dd5d66c011c2e97eba26fb9c}"
 MGMT=mgmt
 DPS=()
 for c in "${AWS_CLUSTERS[@]}"; do
   if [ -n "${DP_ZONE[$c]:-}" ]; then DPS+=("$c"); fi
 done
+TMP="$(mktemp -d)"
 
 kc() { local c="$1"; shift; kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" "$@"; }
 
@@ -49,6 +55,7 @@ check() { # check <label> <command...> — up to 3 tries; retries are reported
 
 cleanup() {
   local c
+  rm -rf "$TMP"
   for c in "$MGMT" "${DPS[@]}"; do
     kc "$c" delete namespace "$NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   done
@@ -56,7 +63,7 @@ cleanup() {
 trap cleanup EXIT
 
 # run_pod <cluster> <name> <hostNetwork true|false> <node or ""> <script>
-# Starts the pod and waits for Running (listeners) — callers exec into it.
+# Starts a probe pod and waits for Ready; callers exec into it.
 run_pod() {
   local c="$1" name="$2" hostnet="$3" node="$4" script="$5" sel=""
   if [ -n "$node" ]; then sel="nodeName: $node"; fi
@@ -82,45 +89,61 @@ EOF
 }
 
 member_node() { kc "$1" get nodes -l karpenter.sh/nodepool=eqo-member -o jsonpath='{.items[0].metadata.name}'; }
-member_ip()   { kc "$1" get nodes -l karpenter.sh/nodepool=eqo-member -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}'; }
+
+cluster_sg() {
+  awsx eks describe-cluster --name "$FLEET-$1" \
+    --query 'cluster.resourcesVpcConfig.clusterSecurityGroupId' --output text
+}
+
+# sg_has_rule <sg> <from> <to> — an inbound tcp rule for the exact range
+# from FLEET_SUMMARY_CIDR exists
+sg_has_rule() {
+  local sg="$1" from="$2" to="$3"
+  [ "$(awsx ec2 describe-security-group-rules \
+    --filters "Name=group-id,Values=$sg" \
+    --query "length(SecurityGroupRules[?!IsEgress && IpProtocol=='tcp' && FromPort==\`$from\` && ToPort==\`$to\` && CidrIpv4=='$FLEET_SUMMARY_CIDR'])" \
+    --output text)" != 0 ]
+}
+
+# url_ip <https://ip:port> / url_port <https://ip:port>
+url_ip()   { printf '%s' "$1" | sed -nE 's#^https://([^:]+):([0-9]+).*#\1#p'; }
+url_port() { printf '%s' "$1" | sed -nE 's#^https://([^:]+):([0-9]+).*#\2#p'; }
+
+# tcp_from <cluster> <ip> <port> — TCP connect from that cluster's probe pod
+tcp_from() {
+  kc "$1" -n "$NS" exec client -- bash -c "timeout 5 bash -c 'exec 3<>/dev/tcp/$2/$3'"
+}
+
+# member_service_ok <dp> <namespace> <member> <client-port> <peer-port> —
+# the member's Service publishes exactly the advertised NodePorts and uses
+# the pinned-node policy
+member_service_ok() {
+  local dp="$1" ns="$2" m="$3" cport="$4" pport="$5"
+  local got_c got_p policy
+  got_c="$(kc "$dp" -n "$ns" get service "$m" -o jsonpath='{.spec.ports[?(@.name=="client")].nodePort}')"
+  got_p="$(kc "$dp" -n "$ns" get service "$m" -o jsonpath='{.spec.ports[?(@.name=="peer")].nodePort}')"
+  policy="$(kc "$dp" -n "$ns" get service "$m" -o jsonpath='{.spec.externalTrafficPolicy}')"
+  [ "$got_c" = "$cport" ] && [ "$got_p" = "$pport" ] && [ "$policy" = Local ]
+}
+
+# member_endpoints_ok <dp> <namespace> <member> — kube-proxy has a ready
+# endpoint for the member Service (the EndpointSlice carries an address)
+member_endpoints_ok() {
+  local dp="$1" ns="$2" m="$3" ips
+  ips="$(kc "$dp" -n "$ns" get endpointslice -l "kubernetes.io/service-name=$m" \
+    -o jsonpath='{.items[*].endpoints[*].addresses[*]}' 2>/dev/null || true)"
+  [ -n "$ips" ]
+}
 
 require_identity
 
-# --- which data planes a live EtcdCluster places a member on --------------
-# There the etcd member is hostNetwork and already owns 12379/12380 on the
-# node, so the listener leaves those ports alone and the port check is a
-# bare TCP connect rather than a banner exchange.
-declare -A HAS_MEMBER=()
-while read -r dp; do
-  [ -z "$dp" ] || HAS_MEMBER[$dp]=1
-done < <(kc "$MGMT" get etcdclusters -A \
-           -o jsonpath='{range .items[*]}{.status.memberStatuses[*].dataPlane}{"\n"}{end}' 2>/dev/null \
-         | tr ' ' '\n' | sed '/^$/d' | sort -u)
-
-# --- listeners: one hostNetwork pod per data-plane member node -----------
-# socat (in the image) answers one line per connection on a free member
-# port. It must never be the pod's main process: a failed bind would let
-# `wait` return, the container exit, and every later `exec` into it fail.
-# Each socat is started only when the port is free, and the pod then idles.
-declare -A IP=()
-for c in "${DPS[@]}"; do
-  IP[$c]="$(member_ip "$c")"
-  [ -n "${IP[$c]}" ] || { printf 'FAIL  %s: no eqo-member node\n' "$c"; failures=$((failures + 1)); continue; }
-  # shellcheck disable=SC2016 # $p is expanded inside the pod, not on the host
-  run_pod "$c" listen true "$(member_node "$c")" '
-for p in 12379 12380; do
-  if timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/$p" 2>/dev/null; then
-    echo "port $p already in use; leaving it to the member"
-  else
-    socat TCP-LISTEN:$p,reuseaddr,fork SYSTEM:"echo eqo-ok" &
-  fi
-done
-exec sleep infinity'
-  if [ -n "${HAS_MEMBER[$c]:-}" ]; then
-    log "$c: member holds 12379/12380 on the node; listener covers any free port"
-  else
-    log "$c: listener on ${IP[$c]}:12379,12380"
-  fi
+# --- 0. cluster SGs admit the NodePort range and the API port ------------
+for c in "${AWS_CLUSTERS[@]}"; do
+  sg="$(cluster_sg "$c")"
+  check "$c: cluster SG admits tcp/$NODEPORT_RANGE_START-$NODEPORT_RANGE_END from $FLEET_SUMMARY_CIDR" \
+    sg_has_rule "$sg" "$NODEPORT_RANGE_START" "$NODEPORT_RANGE_END"
+  check "$c: cluster SG admits tcp/$CLUSTER_SG_API_PORT from $FLEET_SUMMARY_CIDR" \
+    sg_has_rule "$sg" "$CLUSTER_SG_API_PORT" "$CLUSTER_SG_API_PORT"
 done
 
 # --- 1. mgmt -> data-plane API endpoints -----------------------------------
@@ -139,27 +162,65 @@ for c in "${DPS[@]}"; do
     kc "$MGMT" -n "$NS" exec client -- curl -sk -m 10 -o /dev/null --resolve "$host:443:$pip" "$ep/version"
 done
 
-# --- 2. member node <-> member node on 12379/12380 -------------------------
-for src in "${DPS[@]}"; do
-  for dst in "${DPS[@]}"; do
-    [ "$src" != "$dst" ] || continue
-    for p in 12379 12380; do
-      if [ -n "${HAS_MEMBER[$dst]:-}" ]; then
-        # A member owns the port: a completed TCP connect is the assertion.
-        check "$src -> $dst ${IP[$dst]}:$p (member listening)" \
-          kc "$src" -n "$NS" exec listen -- bash -c "timeout 5 bash -c 'exec 3<>/dev/tcp/${IP[$dst]}/$p'"
-      else
-        check "$src -> $dst ${IP[$dst]}:$p" \
-          kc "$src" -n "$NS" exec listen -- bash -c "timeout 5 bash -c 'exec 3<>/dev/tcp/${IP[$dst]}/$p; head -1 <&3' | grep -q eqo-ok"
-      fi
-    done
-  done
+# --- 2. member paths from the live status.endpoints -----------------------
+# Source probe pods: hostNetwork on each member node, so the source address
+# is the node's (the path a member pod takes).
+declare -A IP=()
+for c in "${DPS[@]}"; do
+  IP[$c]="$(kc "$c" get nodes -l karpenter.sh/nodepool=eqo-member \
+    -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')"
+  node="$(member_node "$c")"
+  if [ -z "${IP[$c]}" ] || [ -z "$node" ]; then
+    printf 'FAIL  %s: no Ready eqo-member node\n' "$c"; failures=$((failures + 1)); continue
+  fi
+  run_pod "$c" client true "$node" 'exec sleep infinity'
 done
+
+# Member rows: namespace, quorum, plane, client URL, peer URL — straight
+# from the operator's status, never a fixed port.
+kc "$MGMT" get etcdclusters -A -o json > "$TMP/etcdclusters.json"
+jq -r '.items[]
+       | .metadata.namespace as $ns
+       | .metadata.name as $q
+       | .status.memberStatuses[]?
+       | [$ns, $q, .dataPlane, .clientEndpoint, .peerEndpoint] | @tsv' \
+  "$TMP/etcdclusters.json" > "$TMP/members.tsv" 2>/dev/null || true
+
+row_count="$(grep -c . "$TMP/members.tsv" || true)"
+if [ "${row_count:-0}" -eq 0 ]; then
+  log "no live member endpoints published; member-path checks skipped (run after launch)"
+else
+  while IFS=$'\t' read -r ns quorum dp client_url peer_url; do
+    [ -n "$dp" ] || continue
+    cport="$(url_port "$client_url")"; pport="$(url_port "$peer_url")"
+    member="$quorum-$dp"
+    # The EtcdCluster name is its namespace on the data planes (e2e/lib.sh);
+    # $ns is the mgmt-side namespace of the EtcdCluster and does not exist
+    # on the member clusters.
+    check "$dp/$quorum: Service $member publishes NodePorts $cport/$pport (Local)" \
+      member_service_ok "$dp" "$quorum" "$member" "$cport" "$pport"
+    check "$dp/$quorum: kube-proxy has a ready endpoint for $member" \
+      member_endpoints_ok "$dp" "$quorum" "$member"
+  done < "$TMP/members.tsv"
+
+  # Node <-> node over the two NodePorts of ONE member: the raft peer path
+  # across VPCs over the TGW, admitted by the NodePort-range SG rule.
+  IFS=$'\t' read -r ns quorum dstdp client_url peer_url < "$TMP/members.tsv"
+  dst_ip="$(url_ip "$client_url")"
+  cport="$(url_port "$client_url")"; pport="$(url_port "$peer_url")"
+  for src in "${DPS[@]}"; do
+    [ "$src" != "$dstdp" ] || continue
+    check "$src -> $dstdp ${dst_ip}:$cport (client NodePort over TGW)" \
+      tcp_from "$src" "$dst_ip" "$cport"
+    check "$src -> $dstdp ${dst_ip}:$pport (peer NodePort over TGW)" \
+      tcp_from "$src" "$dst_ip" "$pport"
+  done
+fi
 
 # --- 3. member node egress via NAT -----------------------------------------
 for c in "${DPS[@]}"; do
   check "$c member node -> internet (NAT)" \
-    kc "$c" -n "$NS" exec listen -- curl -s -m 10 -o /dev/null https://quay.io/v2/
+    kc "$c" -n "$NS" exec client -- curl -s -m 10 -o /dev/null https://quay.io/v2/
 done
 
 if [ "$failures" -gt 0 ]; then fail "$failures check(s) failed"; fi

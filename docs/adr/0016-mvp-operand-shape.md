@@ -1,6 +1,6 @@
 # ADR-0016: MVP operand shape — bare hostNetwork pod, thin etcd image
 
-- **Status:** Accepted — superseded in part by [ADR-0025](0025-origin-etcd-operand-and-explicit-etcdversion.md) (#16): the operand is now the OKD origin-etcd image consumed directly (digest-pinned, `/usr/bin` layout), not a thin wrapper on the upstream image
+- **Status:** Accepted — superseded in part by [ADR-0025](0025-origin-etcd-operand-and-explicit-etcdversion.md) (#16): the operand is now the OKD origin-etcd image consumed directly (digest-pinned, `/usr/bin` layout), not a thin wrapper on the upstream image; and by [ADR-0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md) (#5): member pods are pod-network and advertise API-server-assigned NodePorts, not `hostNetwork` on fixed ports
 - **Date:** 2026-11-07
 
 ## Context

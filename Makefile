@@ -36,7 +36,7 @@ endef
 
 .PHONY: dev-build dev-up dev-exec dev-down verify-env clusters-up clusters-down \
         clusters-status registry-up images deploy vip-up vip-down vip-status \
-        e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy \
+        e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy e2e-multi \
         lint meta-test image-gate e2e clean
 
 dev-build:
@@ -113,6 +113,13 @@ e2e-replace: dev-up
 
 e2e-destroy: dev-up
 	@$(call in-dev) harness/e2e/destroy.sh
+
+# Multi-quorum suite (#5, ADR-0030): K quorums on the shared planes and
+# the shared VIP. Self-contained (creates and removes its own quorums);
+# needs the harness control operator's uncapped density, which the
+# harness overlay sets. Run after (or instead of) the single-quorum chain.
+e2e-multi: dev-up
+	@$(call in-dev) harness/e2e/multi.sh
 
 lint: dev-up
 	@$(call in-dev) harness/lint-pipelines.sh

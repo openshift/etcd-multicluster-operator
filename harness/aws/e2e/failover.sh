@@ -41,7 +41,7 @@ mkdir -p "$OUT"
 [ "$(condition_status QuorumHealthy)" = True ] || fail "$NAME is not healthy — run launch.sh three first"
 VIP_HOST="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o jsonpath='{.spec.endpoint.host}')"
 VIP_PORT="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o jsonpath='{.spec.endpoint.port}')"
-NLB_DNS="$("$NLB" dns "$NAME")"
+NLB_DNS="$("$NLB" dns)"
 assert "spec.endpoint is the quorum's NLB ($VIP_HOST)" test -n "$NLB_DNS" -a "$VIP_HOST" = "$NLB_DNS"
 "$NLB" sync "$NAME" >/dev/null
 "$NLB" wait "$NAME" >/dev/null
@@ -95,13 +95,20 @@ assert "a PUT through the NLB verifies TLS and succeeds" \
 STATUS="$(etcdctl_in dp1 endpoint status --cluster -w json)"
 VICTIM=""
 for dp in dp3 dp2 dp1; do
-  ip="$(dp_node_ip "$dp")"
-  leader="$(echo "$STATUS" | jq -r --arg ep "https://$ip:12379" \
+  # Match etcd's reported endpoint against the member's OWN advertised
+  # client URL (nodeIP:assigned NodePort), never a fixed port.
+  ep="$(member_client_endpoint "$dp")"
+  [ -n "$ep" ] || continue
+  leader="$(echo "$STATUS" | jq -r --arg ep "$ep" \
     '.[] | select(.Endpoint == $ep) | (.Status.leader == .Status.header.member_id)')"
-  if [ "$leader" = false ]; then VICTIM="$dp"; VICTIM_IP="$ip"; break; fi
+  if [ "$leader" = false ]; then
+    VICTIM="$dp"; VICTIM_EP="$ep"
+    VICTIM_IP="$(url_ip "$ep")"; VICTIM_PORT="$(url_port "$ep")"
+    break
+  fi
 done
 [ -n "$VICTIM" ] || fail "no follower found in: $STATUS"
-VICTIM_ID="$(echo "$STATUS" | jq -r --arg ep "https://$VICTIM_IP:12379" \
+VICTIM_ID="$(echo "$STATUS" | jq -r --arg ep "$VICTIM_EP" \
   '.[] | select(.Endpoint == $ep) | .Status.header.member_id')"
 log "victim: $VICTIM ($VICTIM_IP, member $VICTIM_ID, follower)"
 
@@ -111,10 +118,10 @@ kc "$CLIENT_DP" -n "$CLIENT_NS" exec prober -- sh /prober/prober.sh "$VIP" "$DUR
   > "$OUT/attempts.txt" 2>/dev/null &
 PROBER_PID=$!
 
-TG="$(awsx elbv2 describe-target-groups --names "$NAME-12379" --query 'TargetGroups[0].TargetGroupArn' --output text)"
+TG="$("$NLB" tg "$NAME")"
 ( end=$(( $(date +%s) + DUR )); while [ "$(date +%s)" -lt "$end" ]; do
     s="$(awsx elbv2 describe-target-health --target-group-arn "$TG" \
-      --targets "Id=$VICTIM_IP,Port=12379$( [ "$VICTIM" = dp1 ] || echo ',AvailabilityZone=all')" \
+      --targets "Id=$VICTIM_IP,Port=$VICTIM_PORT$( [ "$VICTIM" = dp1 ] || echo ',AvailabilityZone=all')" \
       --query 'TargetHealthDescriptions[0].TargetHealth.State' --output text 2>/dev/null || echo error)"
     echo "$(date +%s%3N) $s"; sleep 1
   done ) > "$OUT/target-health.txt" &
@@ -217,12 +224,11 @@ wait_for "$NAME QuorumHealthy again" 300 bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
 "$NLB" wait "$NAME" >/dev/null
+MEMBERS_JSON="$(etcdctl_in dp1 member list -w json)"
 assert "$VICTIM's member is a voter again (3 voters, no learners)" bash -c "
-  kubectl --kubeconfig '$KCFG' --context $FLEET-dp1 -n $NAME exec $NAME-dp1 -c etcd -- /usr/bin/etcdctl \
-    --endpoints=https://$(dp_node_ip dp1):12379 --cacert=/etc/etcd/tls/ca/ca.crt \
-    --cert=/etc/etcd/tls/server/tls.crt --key=/etc/etcd/tls/server/tls.key member list -w json \
-  | jq -e '(.members | length) == 3 and ([.members[] | select(.isLearner == true)] | length) == 0'"
-assert "every NLB target healthy again" bash -c "! '$NLB' status '$NAME' | awk '{print \$3}' | grep -qv '^healthy\$'"
+  echo '$MEMBERS_JSON' | jq -e '(.members | length) == 3 and ([.members[] | select(.isLearner == true)] | length) == 0'"
+# status columns: id, port, zone, state, reason — state is the fourth.
+assert "every NLB target healthy again" bash -c "! '$NLB' status '$NAME' | awk '{print \$4}' | grep -qv '^healthy\$'"
 
 {
   echo "## NLB failover ($NAME, victim $VICTIM follower, hold ${HOLD_S}s, ${INTERVAL_MS}ms fresh-connection PUTs from $CLIENT_DP)"

@@ -293,12 +293,12 @@ act_vip_death() {
     sleep 1
   done
   log "act D: oracle warmed up ($count writes before the outage)"
-  log "act D: scaling the VIP to zero (the only endpoint gone)"
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" scale "deployment/${QUORUM_NAME}-vip" \
+  log "act D: scaling the shared VIP to zero (every quorum's endpoint gone)"
+  kubectl --context "$MGMT" -n "$VIP_NAMESPACE" scale "deployment/etcd-vip" \
     --replicas=0 >/dev/null
   sleep 15 # hold the endpoint dead
   scale_back_ms="$(date +%s%3N)"
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" scale "deployment/${QUORUM_NAME}-vip" \
+  kubectl --context "$MGMT" -n "$VIP_NAMESPACE" scale "deployment/etcd-vip" \
     --replicas=1 >/dev/null
   wait_for "consumer readyz ok after VIP restore" 60 consumer_readyz "$ADMINS"
   recovery=$(( $(date +%s%3N) - scale_back_ms ))
@@ -333,7 +333,7 @@ assert "EndpointReady=True (VIP reachable)" \
   bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"EndpointReady\")].status}')\" = True ]"
 assert "VIP deployment ready" \
-  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get deployment $QUORUM_NAME-vip \
+  bash -c "[ \"\$(kubectl --context $MGMT -n $VIP_NAMESPACE get deployment $VIP_NAME \
       -o jsonpath='{.status.readyReplicas}')\" = 1 ]"
 
 CERTDIR="$(client_cert_dir)"
@@ -347,7 +347,7 @@ ADMINS="$(consumer_admin_certs)"
   echo "- date: $(date -Is)"
   echo "- quorum: $QUORUM_NAME on [$(current_planes)], image $(kubectl --context "$MGMT" \
   -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.appliedImage}')"
-  echo "- VIP: $(vip_url) — HAProxy L4 passthrough on the mgmt node"
+  echo "- VIP: $(vip_url "$(quorum_endpoint_port 0)") — shared HAProxy L4 passthrough on the mgmt node"
   echo "- consumer: https://$(vip_host):$CONSUMER_PORT — static pod $CONSUMER_NAME, etcd-prefix /registry-quorum17, no kubelet probes"
   echo "- oracle: ConfigMap writes every 100ms with no retry, bookmarked watch, authenticated /readyz at 1Hz"
   echo "- bounds: failures<=3, data_gaps=0, max_unready_ms<5000, max_restart_ms<5000 (plan #17);"
@@ -362,7 +362,7 @@ assert "consumer static pod Running" \
       -o jsonpath='{.status.phase}')\" = Running ]"
 assert "consumer readyz ok (authenticated)" consumer_readyz "$ADMINS"
 assert "TLS through the VIP verifies against the quorum CA (VIP SAN present)" \
-  bash -c "openssl s_client -connect $(vip_host):$VIP_PORT -CAfile '$CERTDIR/ca.crt' \
+  bash -c "openssl s_client -connect $(vip_host):$(quorum_endpoint_port 0) -CAfile '$CERTDIR/ca.crt' \
     -cert '$CERTDIR/tls.crt' -key '$CERTDIR/tls.key' </dev/null 2>/dev/null \
     | grep -q 'Verify return code: 0 (ok)'"
 probes_clean # start every act on fresh creates, not updates of old probes
