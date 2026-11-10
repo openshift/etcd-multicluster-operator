@@ -452,6 +452,14 @@ status() {
 }
 
 require_identity
+# Prerequisites: helm (brew install helm) and eksctl drive up/down; fail
+# fast with the remedy instead of dying mid-deploy. Found at the #35 AWS
+# cue point: deploy.sh all reached lbc.sh on a host without helm and the
+# run ended with "helm: command not found" after the credential phase.
+for bin in helm eksctl; do
+  command -v "$bin" >/dev/null 2>&1 \
+    || fail "$bin is required by this script — install it (brew install $bin) and re-run"
+done
 ACCOUNT_ID="$(awsx sts get-caller-identity --query Account --output text)"
 [ -n "$ACCOUNT_ID" ] || fail "could not resolve the AWS account id"
 mkdir -p "$DOCS_DIR"
