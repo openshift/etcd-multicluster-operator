@@ -43,7 +43,7 @@ endpoint tier and the anchor is failure-domain neutral (ADR-0031 D9).
 Consumer traffic to a dp1 member gains one TGW hop; dp2–dp4 paths are
 unchanged. The extra attachment costs about $36/month.
 
-`nlb.sh` is read-only now: `dns` prints the NLB's name, `status <quorum>`
+`nlb.sh` is read-only now: `dns` prints the NLB's DNS name, `status <quorum>`
 prints its target table, `tg <quorum>` its target-group ARN, and
 `wait <quorum>` blocks until every target is healthy. AWS state is the
 truth the e2e suites assert against.
