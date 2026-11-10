@@ -1,6 +1,6 @@
 # ADR-0016: MVP operand shape — bare hostNetwork pod, thin etcd image
 
-- **Status:** Accepted — superseded in part by [ADR-0025](0025-origin-etcd-operand-and-explicit-etcdversion.md) (#16): the operand is now the OKD origin-etcd image consumed directly (digest-pinned, `/usr/bin` layout), not a thin wrapper on the upstream image; and by [ADR-0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md) (#5): member pods are pod-network and advertise API-server-assigned NodePorts, not `hostNetwork` on fixed ports
+- **Status:** Accepted — superseded in part by [ADR-0025](0025-origin-etcd-operand-and-explicit-etcdversion.md) (#16): the operand is now the OKD origin-etcd image consumed directly (digest-pinned, `/usr/bin` layout), not a thin wrapper on the upstream image; and by [ADR-0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md) (#5): member pods are pod-network and advertise API-server-assigned NodePorts, not `hostNetwork` on fixed ports. Superseded in part by [ADR-0032](0032-dataplane-volume-templates.md) (#13): member data on a hostPath directory is no longer the only backing — a data plane may carry volume claim templates and its members then run on PVCs, while hostPath remains the default when none are set
 - **Date:** 2026-11-07
 
 ## Context

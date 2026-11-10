@@ -20,7 +20,7 @@ superseding a decision happens through a new ADR that references it.
 | [0013](0013-mvp-dev-test-harness.md) | MVP dev/test harness — kind×4 on rootless podman, devcontainer-driven | Accepted (superseded in part by [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md), #5) |
 | [0014](0014-mvp-hub-member-communications.md) | MVP hub→member communications — direct Kubernetes API access | Accepted (superseded in part by [0027](0027-dataplane-resource-and-evacuation-semantics.md), #11) |
 | [0015](0015-cert-manager-hub-pki.md) | cert-manager as the hub PKI mechanism | Accepted |
-| [0016](0016-mvp-operand-shape.md) | MVP operand shape — bare hostNetwork pod, thin etcd image | Accepted (superseded in part by [0025](0025-origin-etcd-operand-and-explicit-etcdversion.md), #16; and by [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md), #5) |
+| [0016](0016-mvp-operand-shape.md) | MVP operand shape — bare hostNetwork pod, thin etcd image | Accepted (superseded in part by [0025](0025-origin-etcd-operand-and-explicit-etcdversion.md), #16; by [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md), #5; and by [0032](0032-dataplane-volume-templates.md), #13) |
 | [0017](0017-mvp-membership-update-model.md) | MVP membership and update model — static bootstrap, restart-in-place updates | Accepted |
 | [0018](0018-reject-etcd-version-downgrades-at-admission.md) | Reject etcd version downgrades at admission | Accepted (amended by [0025](0025-origin-etcd-operand-and-explicit-etcdversion.md)) |
 | [0019](0019-scale-semantics-learner-growth-member-removal.md) | Scale semantics — 1↔3 via learner joins and member removal | Accepted |
@@ -34,8 +34,9 @@ superseding a decision happens through a new ADR that references it.
 | [0027](0027-dataplane-resource-and-evacuation-semantics.md) | Dataplane resource and evacuation semantics | Accepted |
 | [0028](0028-latency-spike-result-same-region-three-azs.md) | Latency spike result — same-region three-AZ quorum passes the write SLO on stock etcd tuning | Accepted |
 | [0029](0029-aws-quorum-vip-nlb-failover.md) | AWS quorum VIP — harness-owned NLB and the measured failover exposure | Accepted (NLB ownership superseded in part by [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md), #35) |
-| [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md) | Multi-quorum data planes — pod-network members, dynamic NodePorts and one shared VIP | Accepted (client target model superseded in part by [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md), #35) |
+| [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md) | Multi-quorum data planes — pod-network members, dynamic NodePorts and one shared VIP | Accepted (client target model superseded in part by [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md), #35; `Local` traffic policy rationale for PVC members by [0032](0032-dataplane-volume-templates.md), #13) |
 | [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md) | `aws-nlb` operator provider — LBC TargetGroupBindings, dedicated VIP VPC, directional mgmt→data-plane trust | Accepted |
+| [0032](0032-dataplane-volume-templates.md) | Dataplane volume claim templates — PVC-backed members, unpinned and Cluster-routed | Accepted |
 | [0033](0033-fips-capable-hardened-image-builds.md) | FIPS-capable operator builds on Red Hat Hardened Images | Accepted |
 | [0034](0034-declarative-lifecycle-no-operation-objects.md) | Declarative-only lifecycle — no operation objects | Accepted |
 
