@@ -183,8 +183,19 @@ vip_assert_frontends() {
   done
 }
 
+# prune_legacy_vip — remove the pre-fleet per-quorum VIP objects (one
+# deployment named <quorum>-vip). A leftover hostNetwork pod would fight
+# the shared listeners for the same ports; the fleet VIP replaces it.
+prune_legacy_vip() {
+  kubectl --context "$MGMT" -n "$VIP_NAMESPACE" delete deployment "${QUORUM_NAME}-vip" \
+    --ignore-not-found >/dev/null 2>&1 || true
+  kubectl --context "$MGMT" -n "$VIP_NAMESPACE" delete configmap "${QUORUM_NAME}-vip-haproxy" \
+    --ignore-not-found >/dev/null 2>&1 || true
+}
+
 vip_up() { # bring up the shared VIP with every live quorum's section
   local quorums sections rendered matched_before=0 old_pid
+  prune_legacy_vip
   quorums="$(current_quorums)"
   sections="$(render_sections "$quorums")"
   rendered="$(render_configmap "$sections")"
