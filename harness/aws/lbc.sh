@@ -157,9 +157,17 @@ JSON
 
 # plane_policy_json <plane> — D6: target-group membership only. The
 # control operator names quorum target groups <quorum>-tg (not
-# fleet-prefixed), so the resource scope carries both <fleet>-* (D6's
-# literal wording, and any fleet-prefixed group) and *-tg (the names the
-# operator actually creates).
+# fleet-prefixed), so the mutation scope carries both <fleet>-* (D6's
+# literal wording, and any fleet-prefixed group) and *-tg/* (the names
+# the operator creates — the trailing /* is REQUIRED: real target-group
+# ARNs end in a random id segment, e.g. targetgroup/eqo-one-tg/84cff..., so
+# a *-tg glob never matched them). Read-only describes are wildcarded in
+# their own statement: the LBC's TargetGroupBinding admission webhook
+# calls DescribeTargetGroups to infer the protocol, and describe-style
+# calls do not evaluate against target-group ARN resources — a scoped
+# statement yields AccessDenied and every TGB create is denied at
+# admission (gate-found at the #35 AWS cue point: zero targets, zero
+# members, MembersReady=False/ProjectionFailed).
 plane_policy_json() {
   cat <<JSON
 {
@@ -169,15 +177,22 @@ plane_policy_json() {
       "Sid": "TargetGroupMembership",
       "Effect": "Allow",
       "Action": [
-        "elasticloadbalancing:DescribeTargetGroups",
-        "elasticloadbalancing:DescribeTargetHealth",
         "elasticloadbalancing:RegisterTargets",
         "elasticloadbalancing:DeregisterTargets"
       ],
       "Resource": [
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/$FLEET-*",
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/*-tg"
+        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/*-tg/*"
       ]
+    },
+    {
+      "Sid": "TargetGroupReadAll",
+      "Effect": "Allow",
+      "Action": [
+        "elasticloadbalancing:DescribeTargetGroups",
+        "elasticloadbalancing:DescribeTargetHealth"
+      ],
+      "Resource": "*"
     },
     {
       "Sid": "VpcLookup",
