@@ -56,12 +56,25 @@ login() {
   log "logged in to $(ecr_registry)"
 }
 
-# cross_dockerfile <dockerfile> <out> — run the builder stage on the build
-# host and cross-compile (the same edit `make docker-buildx` makes), so an
-# arm64 image does not compile Go under emulation.
-cross_dockerfile() {
-  # shellcheck disable=SC2016 # BUILDPLATFORM is a Dockerfile variable
-  sed '0,/^FROM /s//FROM --platform=${BUILDPLATFORM} /' "$1" > "$2"
+# The operator images are cgo builds now (#14, ADR-0033): the Red Hat FIPS
+# builder carries no aarch64 cross toolchain, so the arm64 leg can no longer
+# be cross-compiled from an amd64 builder (the old
+# `--platform=${BUILDPLATFORM}` sed). Each platform builds under emulation,
+# which needs qemu binfmt registered on the build host.
+require_binfmt() { # require_binfmt <platform...>
+  local p
+  for p in "$@"; do
+    case "$p" in
+      linux/amd64) : ;;
+      linux/arm64)
+        if [ ! -f /proc/sys/fs/binfmt_misc/qemu-aarch64 ] ||
+           ! grep -q '^enabled' /proc/sys/fs/binfmt_misc/qemu-aarch64; then
+          fail "arm64 operator builds run under emulation (cgo, #14) but qemu-aarch64 binfmt is not registered — install qemu-user-static and restart systemd-binfmt"
+        fi
+        ;;
+      *) fail "no emulation check for platform $p" ;;
+    esac
+  done
 }
 
 build_one() { # build_one <component>
@@ -78,9 +91,6 @@ build_one() { # build_one <component>
   local dockerfile="$dir/Dockerfile"
   if [ "$c" = vip ]; then
     dockerfile="$dir/Containerfile"
-  else
-    cross_dockerfile "$dir/Dockerfile" "$tmp/Dockerfile.cross"
-    dockerfile="$tmp/Dockerfile.cross"
   fi
 
   # A stale local manifest list would be appended to, not replaced.
@@ -96,8 +106,12 @@ build_one() { # build_one <component>
 build() {
   local comps=("$@") c
   [ ${#comps[@]} -gt 0 ] || comps=("${ECR_COMPONENTS[@]}")
-  # unqualified base names must not stop an unattended build on a prompt
-  export BASE_IMAGE="${BASE_IMAGE:-docker.io/library/golang:1.26}"
+  # Red Hat Hardened Images FIPS builder (#14, ADR-0033) — the same default
+  # the operator Dockerfiles carry. Unqualified base names must not stop an
+  # unattended build on a prompt.
+  export BASE_IMAGE="${BASE_IMAGE:-registry.access.redhat.com/hi/go:1.26-fips-builder}"
+  # shellcheck disable=SC2086 # IMAGE_PLATFORMS is a comma-separated list
+  require_binfmt ${IMAGE_PLATFORMS//,/ }
   for c in "${comps[@]}"; do build_one "$c"; done
 }
 

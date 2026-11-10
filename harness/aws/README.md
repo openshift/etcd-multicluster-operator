@@ -263,9 +263,10 @@ Nodes pull with the node role through the NAT instance.
 API endpoint with the `quorum-control` ServiceAccount token (the kind
 harness's identity, `harness/manifests/dp-rbac.yaml`) in a
 `<dp>-kubeconfig` Secret on mgmt. An exec credential plugin (`aws eks
-get-token`) does not fit the operator today: its image is distroless
-(no aws CLI) and the only credentials available are an IAM user session
-that expires within the hour. A native token provider is the follow-up.
+get-token`) does not fit the operator today: its runtime image carries no
+AWS CLI (Red Hat Hardened Images core-runtime, #14) and the only
+credentials available are an IAM user session that expires within the
+hour. A native token provider is the follow-up.
 
 **Selective tests** (`e2e/`, minutes each, idempotent, Kubernetes objects
 only):
