@@ -34,9 +34,9 @@ superseding a decision happens through a new ADR that references it.
 | [0027](0027-dataplane-resource-and-evacuation-semantics.md) | Dataplane resource and evacuation semantics | Accepted |
 | [0028](0028-latency-spike-result-same-region-three-azs.md) | Latency spike result — same-region three-AZ quorum passes the write SLO on stock etcd tuning | Accepted |
 | [0029](0029-aws-quorum-vip-nlb-failover.md) | AWS quorum VIP — harness-owned NLB and the measured failover exposure | Accepted (NLB ownership superseded in part by [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md), #35) |
-| [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md) | Multi-quorum data planes — pod-network members, dynamic NodePorts and one shared VIP | Accepted (client target model superseded in part by [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md), #35; `Local` traffic policy rationale for PVC members by [0032](0032-dataplane-volume-templates.md), #13) |
+| [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md) | Multi-quorum data planes — pod-network members, dynamic NodePorts and one shared VIP | Accepted (client target model superseded in part by [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md), #35; `Local` traffic policy rationale for member Services by [0032](0032-dataplane-volume-templates.md), #13) |
 | [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md) | `aws-nlb` operator provider — LBC TargetGroupBindings, dedicated VIP VPC, directional mgmt→data-plane trust | Accepted |
-| [0032](0032-dataplane-volume-templates.md) | Dataplane volume claim templates — PVC-backed members, unpinned and Cluster-routed | Accepted |
+| [0032](0032-dataplane-volume-templates.md) | Dataplane volume claim templates — PVC-backed members, unpinned, uniformly Cluster-routed | Accepted |
 | [0033](0033-fips-capable-hardened-image-builds.md) | FIPS-capable operator builds on Red Hat Hardened Images | Accepted |
 | [0034](0034-declarative-lifecycle-no-operation-objects.md) | Declarative-only lifecycle — no operation objects | Accepted |
 

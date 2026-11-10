@@ -1,4 +1,4 @@
-# ADR-0032: Dataplane volume claim templates — PVC-backed members, unpinned and Cluster-routed
+# ADR-0032: Dataplane volume claim templates — PVC-backed members, unpinned, uniformly Cluster-routed
 
 - **Status:** Accepted
 - **Date:** 2026-11-10
@@ -8,12 +8,12 @@
     carry claim templates, and members created there run on PVCs; the
     hostPath default is unchanged for planes that carry none.
   - [ADR-0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md) —
-    for PVC members, its `externalTrafficPolicy: Local` rationale
-    ("preserves the source IP and matches the pinned-node advertise
-    model", ADR-0030 "What the implementation taught" #1) is void: the
-    member is not pinned, so `Local` would take `nodeIP:nodePort` dark on
-    every reschedule. PVC members use `Cluster`; hostPath members keep
-    `Local`. D1/D2, D5–D8 and the certificate-SAN contract stand.
+    its `externalTrafficPolicy: Local` rationale ("preserves the source
+    IP and matches the pinned-node advertise model", ADR-0030 "What the
+    implementation taught" #1) is superseded **for every member Service**:
+    all members, whatever the backing, now use `Cluster` with a
+    peer-listener SAN skip (D6). `Local` is not used anywhere. D1/D2,
+    D5–D8 and the certificate-SAN contract stand.
 
 ## Context
 
@@ -95,20 +95,35 @@ enforces the XOR, and when templates are present `dataDir` is left empty
 and ignored. The discriminator is declarative — spec field presence — so
 the member operator never infers backing from live cluster state.
 
-**D6 — PVC members render unpinned; their Service uses
-`externalTrafficPolicy: Cluster`.** The node pin
-(`kubernetes.io/hostname`) and `Local` traffic policy were two couplings
-to the same node: the pin kept a hostPath member's data local, and
-`Local` made `nodeIP:nodePort` answer only on the hosting node. A PVC
-member's data lives in the claim, so it is rendered with no hostname
-selector and a Cluster-policy Service — the advertisement becomes "any
-live node in the plane" and pod churn (drain, consolidation,
-replacement overlap) self-heals without operator action. The costs are
-accepted: one extra kube-proxy hop and SNAT when routed via a non-hosting
-node (the same class of kube-proxy/conntrack cost ADR-0030 D8 already
-accepts on the peer path; peer mTLS never matched source IPs), and a
-bound PV's zone, not the pod, now drives placement — which the fleet's
-per-plane `DP_ZONE` pin and Karpenter's PV-topology awareness make safe.
+**D6 — Every member Service uses `externalTrafficPolicy: Cluster`, and
+every etcd peer listener skips the client-cert SAN-vs-source check.** The
+traffic policy is uniform across backings (Steve, 2026-11-10): a quorum
+can span data planes with different backings — one hostPath, another
+carrying a volume template — so the peer path must behave identically for
+every member. `Cluster` makes `nodeIP:nodePort` answer from any live node
+in the plane, which an unpinned PVC member requires and a pinned hostPath
+member simply does not need to rely on. The cost is one extra kube-proxy
+hop and SNAT when the endpoint is reached through a non-hosting node.
+
+That SNAT is not cosmetic, and the #13 gate proved it: etcd's peer
+listener matches the peer client certificate's SANs against the
+connection's **source address** (`checkCertSAN`), and no certificate can
+name a masquerade address, so every peer handshake was rejected
+(`tls: "10.244.0.1" does not match any of DNSNames ["dp2-control-plane"]`)
+and no quorum formed. The member operator therefore renders
+`--peer-skip-client-san-verification=true` on every member. Peer
+authentication still requires a certificate from the quorum CA
+(`--peer-client-cert-auth`, ADR-0003); only the source-address name match
+is skipped. `Local`'s source preservation is traded away uniformly rather
+than kept for hostPath members, because a mixed quorum must not have two
+peer-path behaviors.
+
+A PVC member's data lives in the claim, so it is rendered with no
+hostname selector; the advertisement becomes "any live node in the
+plane" and pod churn (drain, consolidation, replacement overlap)
+self-heals without operator action. A bound PV's zone, not the pod, now
+drives placement — which the fleet's per-plane `DP_ZONE` pin and
+Karpenter's PV-topology awareness make safe.
 
 **Bootstrap and certificates do not change.** The control operator still
 selects a node at placement and advertises its IP. For PVC members
@@ -135,11 +150,36 @@ add/remove, no replacement. Failure detection must distinguish
 "reschedule/reattach or re-advertise in progress" from genuine member
 loss and wait out the window before replacing (#24).
 
-**D7 — hostPath members keep the pin and `Local`.** For a hostPath
+**D7 — hostPath members keep the pin.** For a hostPath
 member the pin is data locality, not just advertisement: an initialized
 member rescheduled to another node would boot on an empty directory with
 its wipe annotation saying already-initialized, and fail or join wrong.
-An unschedulable hostPath member is a replacement (#24), as before.
+An unschedulable hostPath member is a replacement (#24), as before. The
+pin is the only backing-dependent render left: the Service traffic policy
+and the peer SAN skip are uniform (D6).
+
+### Credential separation at the peer listener
+
+Every certificate for a quorum is issued by the quorum CA (`<q>-issuer`,
+ADR-0015): each member's serving certificate carries `serverAuth` and
+`clientAuth`; the consumer certificate (`<q>-client`, secret
+`<q>-client-tls`) carries `clientAuth` only and no SANs. With
+`--peer-skip-client-san-verification`, the peer listener still verifies
+the client certificate's chain against the trusted CA and, through Go's
+TLS client-cert handling, the `clientAuth` EKU — and the consumer
+certificate satisfies both. A consumer credential is therefore accepted
+as a peer credential at the TLS layer. Confirmed live on the kind fleet:
+a TLS 1.2 handshake to a member's peer NodePort with the quorum's client
+certificate completes with no alert, while a self-signed `clientAuth`
+certificate is rejected (`unknown ca`) — chain authentication is intact,
+role separation is not. The SAN skip does not widen that:
+`checkCertSAN` already returns nil for a certificate with no SANs, so the
+consumer certificate was accepted before the skip too; the skip only
+removes the accidental source-address pin on member certificates. The
+peer identity boundary is the quorum CA, not the certificate role.
+Separating consumer credentials from peer credentials — per-consumer CAs,
+or a peer listener identity only member certificates satisfy — is a
+requirement for #3; it is not built here.
 
 ### The fsync trade, stated
 
@@ -164,9 +204,9 @@ NVMe (#15).
 + Storage changes follow the existing immutable-field discipline: a
   Dataplane template change affects only new members, so adoption rolls
   member-by-member through replacement with no in-place migration.
-+ The kind harness and any plane without templates are unchanged —
-  hostPath remains the default, and the #7 NVMe latency profile stays
-  available.
++ The kind harness and any plane without templates keep the hostPath
+  default, and the #7 NVMe latency profile stays available; the uniform
+  peer posture (D6) applies to every member, whatever the backing.
 + PVC-backed cleanup is claim deletion, not a privileged hostPath cleaner
   pod: the root/capability requirement leaves the PVC path (#4).
 + The NLB consumer path is untouched and self-healing (pod-IP targets,
@@ -180,6 +220,11 @@ NVMe (#15).
 − Members created before the templates were introduced stay on hostPath
   until replaced — intended rolling adoption, not a migration path.
 − A plane with one node has nowhere to reschedule to. The unpin takes
-  effect during replacement overlap windows — on a single-node plane the
-  Service-policy change is the visible difference — and is the behaviour
-  a multi-node plane requires (#23).
+  effect during replacement overlap windows and is the behaviour a
+  multi-node plane requires (#23).
+− The uniform peer posture changes every member's rendered pod spec (the
+  SAN-skip argument) and Service policy, so `podTemplateHash` changes
+  once on upgrade and live members restart once. Expected and accepted.
+− Consumer and peer credentials share the quorum CA (see "Credential
+  separation at the peer listener"); per-consumer credential separation
+  is required by #3.
