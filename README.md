@@ -9,9 +9,13 @@ the primary operator, member clusters on cloud (zone-aware) and bare metal
 **Status:** working vertical slice — M1–M11 complete. A 3-member mTLS
 etcd quorum forms across kind clusters, rolls images without losing
 writes, scales 1↔3, and replaces members (healthy retirement and
-dead-plane recovery). ADR-0001 through ADR-0021 are accepted; the
-harness chain is `create → update → scale → replace → destroy`, 49
-assertions.
+dead-plane recovery). Data planes are a shared fleet: members are
+pod-network pods whose client/peer NodePorts are allocated by each
+plane's API server, and one shared VIP fronts many quorums (ADR-0030,
+#5). ADR-0001 through ADR-0030 are accepted; the single-quorum harness
+chain is `create → scale → consumer → replace → destroy` (110
+assertions), and `make e2e-multi` proves three quorums coexisting on the
+same planes (85 assertions).
 
 ## Contents
 
@@ -44,6 +48,7 @@ exhaust the default 128 — kind's rootless docs call for the same raise).
     make images         # both operator images, VIP and oracle (the operand is origin-etcd, pulled from quay.io)
     make deploy         # cert-manager on mgmt, dp identities, operators
     make e2e            # create -> scale -> consumer -> replace -> destroy (update deferred to #33)
+    make e2e-multi      # three quorums on the same planes, shared VIP (ADR-0030)
     make clusters-down  # remove clusters, registry, network
 
 The e2e suites prove the MVP gates: a 3-member mTLS quorum forms across

@@ -172,9 +172,9 @@ internal per-member LoadBalancer or node IP; certs carry IP/DNS SANs.
 over the customer WAN (MPLS/dark fiber/VPN); treat links as untrusted — peer
 mTLS covers it. If CIDRs overlap or NAT prevents routing, the Overlay
 Controller builds a WireGuard mesh; its measured latency penalty must fit
-the SLO or the deployment fails qualification. Endpoints: node IPs /
-hostNetwork with IP SANs (pod IPs churn). MTU mismatch check is part of
-qualification.
+the SLO or the deployment fails qualification. Endpoints: per-member
+NodePort Services advertising the node IP, with IP SANs (pod IPs churn;
+ADR-0030). MTU mismatch check is part of qualification.
 
 **Both:** the Connectivity Prober measures the live RTT mesh; the operator
 derives `heartbeat ≈ 0.5–1.5× RTT`, `election ≥ 10× RTT` (floored and
@@ -211,7 +211,7 @@ an assumed topology.
 | Member clusters | 3 ROSA/OCP, same region | 3 OCP on bare metal, 3 DCs |
 | Failure domains | AZs (ZoneAware) | Site/rack labels (Labeled) or Degraded |
 | Inter-member network | VPC peering, private | Customer WAN; WireGuard overlay if non-routable |
-| Member endpoint | Internal LB / node IP | Node IP (hostNetwork) |
+| Member endpoint | Fleet VIP (shared NLB) / member NodePorts | NodePort Services on the member node IP |
 | Backup | S3 | S3-compatible (Noobaa/MinIO) or customer store |
 | Underlay encryption | Optional (VPC Encryption Controls) | Customer VPN if desired |
 | Inbound firewall on members | None (agents dial out) | None (agents dial out) |
@@ -241,7 +241,7 @@ an assumed topology.
 | Correlated site failure (3 "DCs" sharing power/carrier) | High | Qualification questionnaire; Degraded-mode warning when unverifiable |
 | Overlay latency penalty (WireGuard on non-routable WANs) | Medium | Measure in spike; SLO gate; prefer customer routable WAN |
 | Cert rotation breaks quorum | Medium | Staged rotation design + drill in qualification |
-| etcd member URL instability (pod churn) | Medium | Node IP/hostNetwork endpoints + IP SANs |
+| etcd member URL instability (pod churn) | Medium | Pod-network members advertise the pinned node IP via a NodePort Service (ADR-0030) + IP SANs |
 | Operator split-brain (hub unreachable, members healthy) | Low | Quorum is self-sufficient; hub loss pauses management, not service |
 | Upstream etcd witness never lands | Low | None needed — design assumes voters only |
 
@@ -265,10 +265,21 @@ clusters** (hubs). Implications:
 - **Dedicated node class for members:** etcd is fsync-latency-sensitive;
   co-locating many members on one node invites disk contention and
   heartbeat misses. Quorum members run on a dedicated machinepool/node
-  class with an enforced members-per-node limit (1–2), not a
-  recommendation.
+  class with an enforced members-per-node limit (`--max-members-per-node`,
+  default 2, 0 = uncapped), not a recommendation.
+- **Sharing mechanics (ADR-0030):** members are pod-network pods, not
+  `hostNetwork`. Each member's client and peer ports are Kubernetes
+  NodePorts **assigned by the plane's API server** — two hubs on the same
+  plane therefore cannot collide, with no operator-side allocation state
+  or cross-hub coordination. A member advertises `nodeIP:nodePort`; its
+  pinning node still determines the advertised address, so node-IP change
+  remains member replacement. The endpoint tier is one shared L4 VIP per
+  fleet (one HAProxy on kind, one internal NLB on AWS) with one
+  listener/frontend per quorum and per-target ports behind it.
 - **Namespacing:** `Member` resources are namespaced per quorum on
-  the member cluster; hub agents project only their own quorums. PKI
+  the member cluster; hub agents project only their own quorums. A hub's
+  operator cache is scoped with `--watch-namespace`; per-plane kubeconfig
+  Secrets and the fleet-wide endpoint-port scan are read uncached. PKI
   remains per-quorum (§7), so cross-hub trust never arises.
 - **Agent model under multi-hub:** a member cluster may host members owned
   by several hubs. Whether one agent multiplexes several hub connections
@@ -304,10 +315,10 @@ bundle must span CA rotations.
 | Layer | Choice |
 |---|---|
 | Load balancing | **Client-side** (etcd clientv3 balancer) across all member endpoints; L4 NLB passthrough per endpoint; cross-zone LB disabled |
-| Endpoint shape | Stable per-member DNS names backed by NLBs (cloud) or nodeIP:NodePort DNS (on-prem); member replacement retargets the LB, never the apiserver config |
+| Endpoint shape | One stable fleet VIP per quorum listener (shared NLB, ADR-0030); members advertise `nodeIP:NodePort`; member replacement retargets the LB/target group, never the apiserver config |
 | TLS | etcd client mTLS end-to-end; member serving certs carry the client-facing DNS names as SANs; LB is a dumb TCP pipe |
 | HyperShift wiring | Operator creates/renews the `etcd-client` clientSecret in each hosted-CP namespace; dual-CA bundles during rotation |
-| Scale path | v1: dedicated NLBs per member endpoint (isolation, simple). At fleet scale: shared NLB per member cluster with one listener port per member endpoint (endpoints may carry ports), trading isolation for cost/quota |
+| Scale path | One shared NLB for the fleet (ADR-0030) with one listener port per quorum endpoint, per-target member NodePorts, and `traffic-port` health checks; membership is bounded by ports and resources, not by one NLB per quorum |
 
 **Endpoint cardinality (RESOLVED, from `hostedcluster_types.go`):**
 `UnmanagedEtcdSpec.Endpoint` is a **single string** (`^https://` pattern,
@@ -375,6 +386,11 @@ document. Known gaps that shaped the current implementation:
 | M10 | OpenShift API conventions; `make api-lint` at zero findings | 0020 |
 | M11 | One-swap member replacement; dead-retiree ordering; retired-plane janitor | 0021 |
 
-Everything else this document describes — real-cloud qualification,
-consumer validation with a kube-apiserver, multi-tenancy, placement,
+Multi-tenancy on a shared data plane — pod-network members, API-server
+allocated NodePorts, density-aware placement and one shared VIP fronting
+many quorums — is implemented and proven on the kind fleet (ADR-0030,
+#5). The AWS profile's cue-point run is the remaining verification.
+
+Everything else this document describes — real-cloud qualification with
+the new shape, consumer validation with a kube-apiserver, placement,
 backup, observability — is not implemented.

@@ -1,11 +1,12 @@
 # VIP — the kind-harness L4 endpoint
 
 The VIP is the local stand-in for an internal NLB with `ip` targets
-(ADR-0010/0022): one stable address fronting every quorum member, so a
-consumer (kube-apiserver) points at `status.endpoint` and never at
-individual members. On kind it is a `hostNetwork` HAProxy deployment on
-the mgmt node, in TCP mode with TCP health checks; client mTLS passes
-straight through (ADR-0003) — the VIP never terminates TLS.
+(ADR-0010/0022/0030): one stable address for the whole fleet, with one
+listener port per quorum, so a consumer (kube-apiserver) points at
+`status.endpoint` and never at individual members. On kind it is one
+shared `hostNetwork` HAProxy deployment on the mgmt node, in TCP mode
+with TCP health checks; client mTLS passes straight through (ADR-0003) —
+the VIP never terminates TLS.
 
 ## Shape
 
@@ -19,11 +20,17 @@ straight through (ADR-0003) — the VIP never terminates TLS.
   shared node on a single-host harness; the EKS phase moves the VIP into
   a shared-services VPC, and the kind suite compensates by drilling VIP
   death and recovery.
-- The port is 22379, not 2379: the kind node's own kubelet etcd owns
-  2379/2380 on every node (ADR-0016) and the VIP is `hostNetwork`, so it
-  must bind a different port. The member client port stays 12379
-  (ADR-0016). Production profiles use 2379 — `VIP_PORT` in
-  `harness/lib.sh` is the single knob.
+- **One deployment, one section pair per quorum.** `vip.sh` sweeps every
+  live `EtcdCluster` in every namespace and renders a `frontend`/`backend`
+  pair for each: the bind port is that quorum's declared
+  `spec.endpoint.port`. The kind harness allocates sequential ports from
+  `VIP_BASE_PORT=22379` (a quorum at index *i* gets `22379 + 2i`, so
+  neighbouring quorums cannot collide); production profiles use 2379 and
+  up. The base is defined once in `harness/lib.sh`.
+- **Backends are dynamic member endpoints.** Each backend is a member's
+  advertised client URL, `nodeIP:<nodePort>` where the NodePort was
+  assigned by the plane's API server (ADR-0030). The VIP is port-agnostic
+  by construction: it parses host and port from `status.endpoints`.
 - L4 TCP passthrough with `option tcp-check` health checks. A plain TCP
   connect is the same check an NLB performs; a member that answers TCP
   but cannot serve is a known blackhole risk, absorbed by client
@@ -38,27 +45,28 @@ straight through (ADR-0003) — the VIP never terminates TLS.
 - The config lives in a ConfigMap mounted at `/etc/haproxy`; the
   container watches its checksum and reloads with `haproxy -sf` (the new
   master inherits the listening sockets while the old drains), so a
-  retarget never drops the listener. ConfigMap→file propagation is
+  retarget never drops any listener. ConfigMap→file propagation is
   kubelet-bound (up to ~1 minute on kind); the harness-side watch loop
-  (`vip.sh watch`) applies a new ConfigMap within 3s of
+  (`vip.sh watch`) applies a new ConfigMap within 3s of any quorum's
   `status.endpoints` changing.
 
 ## Files
 
 - `Containerfile` — the image (see below).
-- `haproxy.cfg.tpl` — the HAProxy config: `__VIP_PORT__` and
-  `__BACKENDS__` placeholders; the single source of the config.
+- `haproxy.cfg.tpl` — the HAProxy config: an `__SECTIONS__` placeholder
+  where `vip.sh` renders one frontend/backend pair per quorum; the single
+  source of the config.
 - `configmap.yaml.tpl` — ConfigMap wrapper; `vip.sh` injects the
   rendered config as `__HAPROXY_CFG__`.
-- `deployment.yaml` — the hostNetwork deployment pinned to the mgmt
-  node, running the reload loop.
+- `deployment.yaml` — the shared fleet-level `hostNetwork` deployment
+  pinned to the mgmt node, running the reload loop.
 - `vip.sh` — the controller: `up | down | status | apply | watch`.
-  `apply` renders the ConfigMap from live `status.endpoints` (the way a
-  target-group controller retargets an NLB) and skips no-op applies;
-  `watch` runs `apply` every 3s, pidfile-guarded against double starts.
-  Run inside the devcontainer (`make vip-up` / `vip-down` /
-  `vip-status`); `harness/deploy.sh` brings it up and starts the watch
-  loop, `harness/clusters.sh destroy` stops it.
+  `apply` renders ONE ConfigMap from every live quorum's
+  `status.endpoints` (the way a target-group controller retargets an NLB)
+  and skips no-op applies; `watch` runs `apply` every 3s, pidfile-guarded
+  against double starts. Run inside the devcontainer (`make vip-up` /
+  `vip-down` / `vip-status`); `harness/deploy.sh` brings it up and starts
+  the watch loop, `harness/clusters.sh destroy` stops it.
 
 ## Image
 
@@ -71,13 +79,14 @@ every other component image.
 - **HAProxy**: installed with `dnf install -y haproxy` from the public
   UBI9 appstream — `haproxy-2.8.14-3.el9_8.2.x86_64` (official Red Hat
   RPM; needs no entitlement certificates).
-- **User**: `65532` (non-root). Verified as this uid: HAProxy binds
-  `:22379` (unprivileged port), reads the ConfigMap-mounted config
-  (default mount mode 0644), creates its stats socket and pidfile under
-  `/tmp`, and performs graceful `-sf` reloads — old master drains and
-  exits while the new master keeps the listener serving. HAProxy's own
-  `-p` pidfile option is a no-op in foreground (`-db`) mode, so the
-  container loop tracks master pids itself.
+- **User**: `65532` (non-root). Verified as this uid: HAProxy binds the
+  listener ports (unprivileged base 22379 and its per-quorum offsets),
+  reads the ConfigMap-mounted config (default mount mode 0644), creates
+  its stats socket and pidfile under `/tmp`, and performs graceful `-sf`
+  reloads — old master drains and exits while the new master keeps every
+  listener serving. HAProxy's own `-p` pidfile option is a no-op in
+  foreground (`-db`) mode, so the container loop tracks master pids
+  itself.
 
 ### Why not `registry.access.redhat.com/ubi9/haproxy-2.6`
 

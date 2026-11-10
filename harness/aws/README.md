@@ -9,37 +9,49 @@ in **us-east-2**. These scripts run on the **host** with the
 | `network.sh` | one VPC + one bastion/NAT instance per fleet member |
 | `tgw.sh` | the fleet Transit Gateway and each VPC's attachment + routes |
 | `clusters.sh` | one EKS Auto Mode cluster per fleet member |
-| `node-probe.sh` | storage/SELinux/fsync probe of a data-plane node |
-| `verify.sh` | fleet connectivity: mgmt→data-plane APIs, member↔member ports, NAT egress |
+| `node-probe.sh` | storage/SELinux/fsync probe of a data-plane node; `peer-path` and `density` table modes for the #5 measurements (ADR-0030) |
+| `verify.sh` | fleet connectivity: mgmt→data-plane APIs, SG NodePort range, member Services/EndpointSlices and node↔node NodePort paths, NAT egress |
 | `e2e/move.sh` | replace a member onto a 4th data plane (#10): declared swap + operator-driven evacuation |
-| `nlb.sh` | the quorum VIP (ADR-0010): one internal NLB per EtcdCluster in dp1's VPC, TCP passthrough, IP targets synced from `status.endpoints` |
-| `e2e/failover.sh` | kill a follower's etcd and measure, through the NLB, how long new connections can still hit it (#17's 5000 ms bound) |
+| `nlb.sh` | the fleet VIP (ADR-0010/0030): ONE internal NLB for the fleet in dp1's VPC, TCP passthrough, one listener + target group per quorum, targets registered with each member's own NodePort |
+| `e2e/failover.sh` | kill a follower's etcd and measure, through the shared NLB, how long new connections can still hit it (#17's 5000 ms bound) |
 | `e2e/prober.sh` | in-pod prober for `failover.sh`: sequential fresh-connection PUTs, one line per attempt with the serving member |
 | `registry.sh` | ECR repos, multi-arch operator/VIP images, mirrored `origin-etcd` operand |
 | `deploy.sh` | cert-manager, operators from ECR, data-plane credentials, Dataplane objects |
-| `e2e/*.sh` | selective launch / operate / stop checks of an EtcdCluster on the fleet |
+| `e2e/*.sh` | selective launch / operate / stop checks of an EtcdCluster on the fleet, plus the shared-NLB multi-quorum suite |
 
-### The quorum VIP (harness-owned NLB)
+### The fleet VIP (one shared NLB, ADR-0030)
 
-`launch.sh` creates the NLB **before** the EtcdCluster and declares its
-DNS name as `spec.endpoint.host` (port 2379, `provider: external`), so the
-name is a SAN on every member serving certificate from first issuance.
-Changing the endpoint later would make the operator re-issue every member
-certificate. Once the members are up, `nlb.sh sync` registers their client
-endpoints (`status.endpoints`) as IP targets. Addresses outside dp1's VPC
-register with `AvailabilityZone=all` and are reached over the TGW. Re-run
-`sync` after any member move. `LAUNCH_NLB=0` keeps the old behaviour, using
-the first member's node IP, for runs that must not create AWS resources.
+`launch.sh` creates the fleet NLB **before** the EtcdCluster and declares
+its DNS name as `spec.endpoint.host` (port from the profile,
+`ENDPOINT_PORT`, default 2379; `provider: external`), so the name is a SAN
+on every member serving certificate from first issuance. Changing the
+endpoint later would make the operator re-issue every member certificate.
+The NLB lives in dp1's VPC, is cross-zone, and is tagged (`fleet=eqo`), so
+one load balancer serves every quorum in the fleet.
+
+Per quorum, `nlb.sh attach <quorum>` creates a target group named
+`<quorum>-tg` (hashed to ≤32 characters when the name is long) and a TCP
+listener on that quorum's `spec.endpoint.port`; `nlb.sh sync <quorum>`
+registers every member from `status.endpoints` **with its own Port** (the
+NodePort the plane's API server assigned — ADR-0030). Since the listener
+port and the target ports differ, health checks use `traffic-port`, not a
+fixed port. Addresses outside dp1's VPC register with
+`AvailabilityZone=all` and are reached over the TGW. Re-run `sync` after
+any member move. `LAUNCH_NLB=0` keeps the old behaviour, using the first
+member's node IP, for runs that must not create AWS resources.
+`nlb.sh detach <quorum>` removes only that quorum's listener and target
+group; `nlb.sh down` fails while any quorum is still attached, so a
+teardown cannot strand another quorum's consumers.
 
 Health checks are the NLB minimum: TCP, 5 s interval, 2 failures to mark a
-target unhealthy. An NLB never re-routes a connection whose target refuses
-it, so until then a **new** connection can reach the dead member and be
-reset. `failover.sh` measures that exposure. It is recorded, not asserted
-against #17's 5000 ms bound. What is asserted is the longest run of
-consecutive failures a retrying client sees.
+target unhealthy, deregistration delay 0. An NLB never re-routes a
+connection whose target refuses it, so until then a **new** connection can
+reach the dead member and be reset. `failover.sh` measures that exposure.
+It is recorded, not asserted against #17's 5000 ms bound. What is asserted
+is the longest run of consecutive failures a retrying client sees.
 
-`nlb.sh down <name>` deletes the NLB and its target group. `stop.sh` leaves
-them in place so a re-launch reuses the same name.
+`nlb.sh dns` prints the fleet NLB's DNS name; `nlb.sh status <quorum>`
+prints that quorum's targets.
 
 ## Runbook: destroy → apply one data plane
 
@@ -86,12 +98,15 @@ group, the node, and the Dataplane object's uid. **What does not.** The
 cluster ARN, the VPC and its three subnets, the public allowlist, the TGW
 attachment, and the Dataplane's Ready state.
 
-**`verify.sh` and a live quorum.** The port matrix starts a `hostNetwork`
-listener on 12379/12380 on every data plane, and on a plane hosting a
-member those ports are already taken. The listener starts socat only on a
-free port and then idles, and where a member owns the port the check is a
-TCP connect labelled `(member listening)`. It therefore passes 36/36 with
-or without a quorum on the fleet.
+**`verify.sh` and a live quorum.** The SG checks and the mgmt→API checks
+always run. The member path reads every live member's advertised ports
+from `status.endpoints` (never a fixed port): each member Service must
+publish exactly the status NodePorts with `externalTrafficPolicy: Local`,
+kube-proxy must have a ready EndpointSlice, and every other member node
+must reach one member on both its client and peer NodePorts over the TGW.
+With no live quorum those rows are reported as skipped — nothing is
+guessed — so the file is green before a quorum exists and gains rows as
+one is launched.
 
 ## Layout
 
@@ -146,7 +161,9 @@ subnet per AZ, preferring subnets with no internet-gateway route.
     harness/aws/clusters.sh kubeconfig       # rewrite all contexts
     harness/aws/clusters.sh destroy dp4      # member NodePool, then cluster
     harness/aws/node-probe.sh dp1            # data path, SELinux, fsync
-    harness/aws/verify.sh                    # 36 PASS/FAIL connectivity checks
+    harness/aws/node-probe.sh dp1 peer-path  # D8: peer RTT/commit vs ADR-0028 baseline
+    harness/aws/node-probe.sh dp1 density    # K members on this node: fsync/commit table
+    harness/aws/verify.sh                    # connectivity PASS/FAIL checks
 
 ## EKS
 
@@ -168,9 +185,10 @@ Mode roles (`AmazonEKSAutoClusterRole`, `AmazonEKSAutoNodeRole`).
   MEMBER_EXPIRE_AFTER`. No taints or member labels: members run on
   ordinary workers.
 
-Each cluster security group admits `CLUSTER_SG_PORTS` (443 for the private
-API endpoint, 12379/12380 for etcd member client/peer traffic) from
-`FLEET_SUMMARY_CIDR`, so members reach each other over the TGW.
+Each cluster security group admits `CLUSTER_SG_API_PORT` (443 for the
+private API endpoint) and the whole NodePort range
+`30000-32767` from `FLEET_SUMMARY_CIDR`, so members reach each other over
+the TGW on the per-member NodePorts the plane allocator chose (ADR-0030).
 
 **Cross-cluster API access.** An EKS endpoint name resolves to its private
 addresses only inside that cluster's own VPC; from another fleet VPC it
@@ -210,8 +228,8 @@ landed on EBS at 10× the fsync latency). Data under `/var/lib/kubelet`
 counts toward the kubelet's nodefs eviction thresholds.
 
 Auto Mode replaces a node at `expireAfter` (capped at 21 days) and on
-drift; members are hostNetwork with the node IP as peer identity, so a
-node roll is a member replacement on that data plane.
+drift; members are pod-network pods but advertise the node IP as their
+peer identity, so a node roll is a member replacement on that data plane.
 
 Teardown order: `clusters.sh destroy` (every cluster), then `tgw.sh down`,
 then `network.sh destroy` (a VPC with a TGW attachment, cluster ENIs, or
@@ -258,16 +276,21 @@ only):
 | `operate.sh one\|three` | a client pod on dp4 (no member) with the cluster's client Secret: put/get over the endpoint list, a linearizable read per member, txn, delete, no-cert and plain-HTTP rejection |
 | `stop.sh one\|three` | delete: pods, Member objects, namespaces and mgmt Secrets/Certificates gone; member data dir removed from the node by the member operator's delete-time cleanup |
 
-A data plane hosts **one** quorum at a time: members are `hostNetwork` on
-12379/12380, so a second cluster's member on the same plane cannot bind.
-This is the known pre-#5 limit (ADR-0013/0016). #5, multi-tenancy
-coexistence, owns the port/endpoint allocation design that lifts it.
-`move.sh` builds `eqo-move` on dp1–dp3, so stop a live quorum there first
-(`stop.sh` keeps its NLB) and relaunch it afterwards.
+A data plane can host members of **many** quorums. Members are
+pod-network pods whose client and peer NodePorts are assigned by that
+plane's API server (ADR-0030), so a second quorum's member on the same
+node cannot collide, and two hubs need no coordination. Placement is
+density-aware: the control operator prefers the least-occupied node and
+caps members per node with `--max-members-per-node` (default 2; the kind
+harness runs uncapped because each plane has one node). `move.sh` builds
+`eqo-move` on dp1–dp3 while any other quorum keeps serving; it detaches
+only its own listener and target group when it finishes.
 
 `one` is `eqo-one` on dp1; `three` is `eqo-three` on dp1/dp2/dp3. The
-declared client endpoint is dp1's member URL — the fleet has no VIP/NLB
-yet. Failure state is written to `harness/state/aws-deploy/`.
+declared client endpoint is a listener on the fleet NLB (`nlb.sh dns`),
+one listener port per quorum. `e2e/multi.sh` (default three quorums)
+proves the coexistence acts end to end. Failure state is written to
+`harness/state/aws-deploy/`.
 
 ## Templates
 

@@ -1,6 +1,9 @@
 # ADR-0013: MVP dev/test harness — kind×4 on rootless podman, devcontainer-driven
 
-- **Status:** Accepted
+- **Status:** Accepted (superseded in part by
+  [ADR-0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md), #5:
+  members are pod-network pods with API-server-assigned NodePorts, not
+  `hostNetwork` on fixed ports)
 - **Date:** 2026-11-07
 
 ## Context
@@ -31,7 +34,9 @@ registered as submodules of the design repo.
   two names address the same repository.
 - etcd member ports are **12379/12380**, not 2379/2380: every kind
   control-plane node already binds 2379/2380 for kubeadm's own etcd, and
-  member pods are hostNetwork on that same node (ADR-0016).
+  member pods are hostNetwork on that same node (ADR-0016). *Superseded in
+  part by [ADR-0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md):
+  member pods are pod-network and advertise API-server-assigned NodePorts.*
 - Cross-cluster addressing is **node-IP only**: all clusters share the
   default pod subnet and kindnetd does not route pod CIDRs across clusters,
   so pods are never addressed cross-cluster. kind's apiserver serving certs
