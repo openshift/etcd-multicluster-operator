@@ -19,8 +19,10 @@
 # dp4 is the client side of the operation checks: it hosts no member, so
 # its pod reaches the quorum across the Transit Gateway like a consumer.
 # shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/../../lib.sh"
 # shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 set -euo pipefail
 
@@ -42,6 +44,29 @@ DATA_ROOT="$MEMBER_DATA_ROOT"
 NLB_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/nlb.sh"
 
 kc() { local c="$1"; shift; kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" "$@"; }
+
+# STS posture preflight (#18, ADR-0035): every AWS suite runs over the
+# control operator's assumed AWS identity. Fail fast if a static
+# credential sneaks back or a Dataplane leaves the sts profile — a suite
+# must never prove green on the retired ServiceAccount token path.
+sts_preflight() {
+  local dp
+  for dp in "${AWS_CLUSTERS[@]}"; do
+    [ -n "${DP_ZONE[$dp]:-}" ] || continue
+    if kc "$dp" -n "$QUORUM_NAMESPACE" get serviceaccount quorum-control >/dev/null 2>&1; then
+      fail "$dp still carries the static quorum-control ServiceAccount (ADR-0035)"
+    fi
+    if kc mgmt -n "$QUORUM_NAMESPACE" get secret "$dp-kubeconfig" >/dev/null 2>&1; then
+      fail "mgmt still stores the $dp-kubeconfig Secret (ADR-0035)"
+    fi
+    [ "$(kc mgmt get dataplane "$dp" -o jsonpath='{.spec.sts.clusterName}' 2>/dev/null || true)" \
+        = "$FLEET-$dp" ] \
+      || fail "Dataplane $dp is not on the sts profile (ADR-0035)"
+    [ -z "$(kc mgmt get dataplane "$dp" -o jsonpath='{.spec.kubeconfigSecret.name}' 2>/dev/null || true)" ] \
+      || fail "Dataplane $dp still sets kubeconfigSecret (ADR-0035)"
+  done
+}
+sts_preflight
 
 # profile <one|three> — sets NAME and PLANES for the profile
 profile() {

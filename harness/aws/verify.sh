@@ -36,9 +36,21 @@
 #      a member's life).
 #   3. member node egress to the internet through its NAT instance (image
 #      pulls without ECR endpoints).
+#   4. STS data-plane access (#18, ADR-0035): every plane's EKS access
+#      entry maps the fleet dp-admin role to group
+#      etcd-multicluster-control; the role's trust pins the control
+#      operator's SA through the mgmt OIDC provider; the control
+#      ClusterRole/binding exist on every plane; no static identity
+#      remains (no quorum-control SA, no <dp>-kubeconfig Secret, every
+#      Dataplane on spec.sts, the operator carrying --aws-sts-role-arn,
+#      the mgmt role carrying sts-assume-role).
 # Prints PASS/FAIL per check and exits nonzero on any FAIL. Probe pods are
 # deleted on exit.
 # shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
+source "$(dirname "$0")/../lib.sh"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
 
 KCFG="$AWS_STATE_DIR/kubeconfig"
@@ -323,6 +335,100 @@ for c in "${DPS[@]}"; do
   check "$c member node -> internet (NAT)" \
     kc "$c" -n "$NS" exec client -- curl -s -m 10 -o /dev/null https://quay.io/v2/
 done
+
+# --- 4. STS data-plane access (#18, ADR-0035) ------------------------------
+# The control operator reaches each plane as the fleet dp-admin role,
+# mapped by an EKS access entry to the control Kubernetes group; the
+# member-operator repo owns the ClusterRole. Nothing static may exist in
+# AWS for the control path.
+CONTROL_NS=etcd-multicluster-operator
+CONTROL_SA=etcd-multicluster-operator-controller-manager
+MGMT_ROLE="$FLEET-mgmt-control-operator"
+DP_ADMIN_ARN="arn:aws:iam::$(awsx sts get-caller-identity --query Account --output text):role/$DP_ADMIN_ROLE"
+
+# access_entry_ok <dp> — a STANDARD entry maps the dp-admin role to the
+# control group and username
+access_entry_ok() {
+  local c="$1" groups user type
+  groups="$(awsx eks describe-access-entry --cluster-name "$FLEET-$c" \
+    --principal-arn "$DP_ADMIN_ARN" --query 'accessEntry.kubernetesGroups' \
+    --output text 2>/dev/null | tr '\t' ' ' || true)"
+  user="$(awsx eks describe-access-entry --cluster-name "$FLEET-$c" \
+    --principal-arn "$DP_ADMIN_ARN" --query 'accessEntry.username' \
+    --output text 2>/dev/null || true)"
+  type="$(awsx eks describe-access-entry --cluster-name "$FLEET-$c" \
+    --principal-arn "$DP_ADMIN_ARN" --query 'accessEntry.type' \
+    --output text 2>/dev/null || true)"
+  [ "$type" = STANDARD ] && [ "$user" = "$CONTROL_K8S_GROUP" ] \
+    && [[ " $groups " == *" $CONTROL_K8S_GROUP "* ]]
+}
+
+# dp_admin_trust_ok — the dp-admin role trusts the control operator SA
+# through the mgmt OIDC provider (D1's pin), not merely by role name
+dp_admin_trust_ok() {
+  local raw doc
+  raw="$(awsx iam get-role --role-name "$DP_ADMIN_ROLE" \
+    --query 'Role.AssumeRolePolicyDocument' --output text 2>/dev/null || true)"
+  [ -n "$raw" ] || return 1
+  doc="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' \
+    "$raw" 2>/dev/null || true)"
+  [[ "$doc" == *"system:serviceaccount:$CONTROL_NS:$CONTROL_SA"* \
+     && "$doc" == *"oidc-provider"* ]]
+}
+
+# control_rbac_ok <dp> — the member-operator-owned ClusterRole and its
+# group binding are present on the plane
+control_rbac_ok() {
+  kc "$1" get clusterrole "$CONTROL_K8S_GROUP" >/dev/null 2>&1 \
+    && kc "$1" get clusterrolebinding "$CONTROL_K8S_GROUP" >/dev/null 2>&1
+}
+
+# no_static_sa <dp> — the retired static control identity is absent
+no_static_sa() {
+  ! kc "$1" -n "$QUORUM_NAMESPACE" get serviceaccount quorum-control >/dev/null 2>&1
+}
+
+# no_kubeconfig_secret <dp> — mgmt holds no kubeconfig Secret for it
+no_kubeconfig_secret() {
+  ! kc mgmt -n "$QUORUM_NAMESPACE" get secret "$1-kubeconfig" >/dev/null 2>&1
+}
+
+# dataplane_sts_profile <dp> — the Dataplane uses spec.sts and carries no
+# kubeconfigSecret
+dataplane_sts_profile() {
+  local dp="$1"
+  [ "$(kc mgmt get dataplane "$dp" -o jsonpath='{.spec.sts.clusterName}' 2>/dev/null || true)" \
+      = "$FLEET-$dp" ] \
+    && [ -z "$(kc mgmt get dataplane "$dp" -o jsonpath='{.spec.kubeconfigSecret.name}' 2>/dev/null || true)" ]
+}
+
+# mgmt_assume_policy_ok — the mgmt IRSA role may assume the dp-admin role
+mgmt_assume_policy_ok() {
+  awsx iam get-role-policy --role-name "$MGMT_ROLE" \
+    --policy-name sts-assume-role >/dev/null 2>&1
+}
+
+# control_sts_flag_ok — the control operator Deployment carries the ARN
+control_sts_flag_ok() {
+  kc mgmt -n "$CONTROL_NS" get deployment \
+    etcd-multicluster-operator-controller-manager \
+    -o jsonpath='{range .spec.template.spec.containers[0].args[*]}{@}{"\n"}{end}' \
+    2>/dev/null | grep -Fqx -- "--aws-sts-role-arn=$DP_ADMIN_ARN"
+}
+
+for c in "${DPS[@]}"; do
+  check "$c: access entry maps $DP_ADMIN_ROLE to $CONTROL_K8S_GROUP (STANDARD)" \
+    access_entry_ok "$c"
+  check "$c: control ClusterRole + group binding present" control_rbac_ok "$c"
+  check "$c: no static quorum-control ServiceAccount" no_static_sa "$c"
+  check "$c: Dataplane on spec.sts with no kubeconfigSecret" dataplane_sts_profile "$c"
+  check "mgmt: no $c-kubeconfig Secret" no_kubeconfig_secret "$c"
+done
+check "mgmt: $DP_ADMIN_ROLE trust pins the control operator SA via OIDC" \
+  dp_admin_trust_ok
+check "mgmt: $MGMT_ROLE carries the sts-assume-role policy" mgmt_assume_policy_ok
+check "mgmt: control operator Deployment carries --aws-sts-role-arn" \
+  control_sts_flag_ok
 
 if [ "$failures" -gt 0 ]; then fail "$failures check(s) failed"; fi
 log "all fleet connectivity checks passed"
