@@ -302,7 +302,11 @@ apply_control_rbac() {
   local binding="$ROOT/member-operator/config/rbac/control_role_binding.yaml"
   [ -f "$role" ] && [ -f "$binding" ] \
     || fail "member-operator control RBAC missing ($role) — bump the member-operator submodule"
-  kc "$c" apply -f "$role" -f "$binding" >/dev/null
+  if [ "$DRY" = 1 ]; then
+    kc "$c" apply -f "$role" -f "$binding"
+  else
+    kc "$c" apply -f "$role" -f "$binding" >/dev/null
+  fi
 }
 
 up() {
@@ -337,7 +341,7 @@ up() {
   for c in "${PLANES[@]}"; do
     ensure_access_entry "$c" "$arn"
     apply_control_rbac "$c"
-    log "$c: control RBAC ($CONTROL_K8S_GROUP) applied"
+    [ "$DRY" = 1 ] || log "$c: control RBAC ($CONTROL_K8S_GROUP) applied"
   done
 }
 
