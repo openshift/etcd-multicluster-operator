@@ -28,6 +28,7 @@
 # Usage: multi.sh        (QUORUM_COUNT=2|3, BASE_PORT=2379 overrides)
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
 
 NLB="$(dirname "$0")/../nlb.sh"
@@ -112,6 +113,7 @@ create_quorum() { # q port
   # The aws e2e lib's single-quorum helpers (wipe_data_dir et al.) key off
   # the global NAME; set it so the fresh-run wipe path works (found at the
   # #5 AWS cue point: "NAME: unbound variable" rerunning over leftovers).
+  # shellcheck disable=SC2034 # read by the sourced lib's helpers
   NAME="$q"
   for dp in "${PLANES[@]}"; do planes="$planes
     - name: $dp"; done
@@ -131,6 +133,10 @@ kind: EtcdCluster
 metadata:
   name: $q
   namespace: $QUORUM_NAMESPACE
+  labels:
+    # Harness-owned (#18 steer): lets fleet-wide listings ignore foreign
+    # quorums on the shared fleet.
+    harness-quorum: "true"
 spec:
   members: ${#PLANES[@]}
   image: $OPERAND
@@ -258,11 +264,18 @@ assert_writer() {
   assert "[$label] zero data gaps (keys=$keys, writes=$ok)" test "$gaps" -le 0
 }
 
-# nodeports_distinct <plane> — no two members on the plane share a NodePort
+# nodeports_distinct <plane> — no two members OF THIS SUITE's quorums on
+# the plane share a NodePort. Scoped to the suite's own quorums (#18
+# steer): a shared fleet's foreign Members never enter the assertion.
 nodeports_distinct() {
-  local dp="$1" dups
-  dups="$(kc "$dp" get members -A -o jsonpath='{range .items[*]}{.status.clientNodePort}{"\n"}{.status.peerNodePort}{"\n"}{end}' \
-    2>/dev/null | grep -v '^$' | sort | uniq -d || true)"
+  local dp="$1" q ports dups
+  ports=""
+  for q in "${QUORUMS[@]}"; do
+    ports="$ports$(kc "$dp" -n "$q" get members \
+      -o jsonpath='{range .items[*]}{.status.clientNodePort}{"\n"}{.status.peerNodePort}{"\n"}{end}' \
+      2>/dev/null || true)"$'\n'
+  done
+  dups="$(printf '%s\n' "$ports" | grep -v '^$' | sort | uniq -d || true)"
   assert "no NodePort collisions on $dp across quorums (dups: ${dups:-none})" test -z "$dups"
 }
 

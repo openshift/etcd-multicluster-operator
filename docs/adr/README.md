@@ -5,7 +5,7 @@ superseding a decision happens through a new ADR that references it.
 
 | ADR | Title | Status |
 |---|---|---|
-| [0001](0001-hub-and-spoke-outbound-agents.md) | Hub-and-spoke control plane with outbound agents | Accepted |
+| [0001](0001-hub-and-spoke-outbound-agents.md) | Hub-and-spoke control plane with outbound agents | Accepted (superseded for cloud data planes by [0035](0035-sts-assume-role-dataplane-access.md), #18; on-prem transport residual owned by #22) |
 | [0002](0002-failure-domain-placement-abstraction.md) | Failure-domain placement abstraction (ZoneAware / Labeled / Degraded) | Accepted |
 | [0003](0003-mandatory-etcd-mtls-boundary.md) | Mandatory etcd peer and client mTLS as the security boundary | Accepted |
 | [0004](0004-rtt-measured-tuning.md) | RTT-measured, per-deployment tuning | Accepted |
@@ -18,7 +18,7 @@ superseding a decision happens through a new ADR that references it.
 | [0011](0011-backup-restore-architecture.md) | Backup/restore: data plane direct to object store, control plane policy-only | Accepted |
 | [0012](0012-hosted-cp-mobility-repoint.md) | Hosted control plane mobility — repoint, not restore; cert-revocation fencing | Accepted |
 | [0013](0013-mvp-dev-test-harness.md) | MVP dev/test harness — kind×4 on rootless podman, devcontainer-driven | Accepted (superseded in part by [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md), #5) |
-| [0014](0014-mvp-hub-member-communications.md) | MVP hub→member communications — direct Kubernetes API access | Accepted (superseded in part by [0027](0027-dataplane-resource-and-evacuation-semantics.md), #11) |
+| [0014](0014-mvp-hub-member-communications.md) | MVP hub→member communications — direct Kubernetes API access | Accepted (superseded in part by [0027](0027-dataplane-resource-and-evacuation-semantics.md), #11; superseded for AWS data planes by [0035](0035-sts-assume-role-dataplane-access.md), #18) |
 | [0015](0015-cert-manager-hub-pki.md) | cert-manager as the hub PKI mechanism | Accepted |
 | [0016](0016-mvp-operand-shape.md) | MVP operand shape — bare hostNetwork pod, thin etcd image | Accepted (superseded in part by [0025](0025-origin-etcd-operand-and-explicit-etcdversion.md), #16; by [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md), #5; and by [0032](0032-dataplane-volume-templates.md), #13) |
 | [0017](0017-mvp-membership-update-model.md) | MVP membership and update model — static bootstrap, restart-in-place updates | Accepted |
@@ -39,6 +39,7 @@ superseding a decision happens through a new ADR that references it.
 | [0032](0032-dataplane-volume-templates.md) | Dataplane volume claim templates — PVC-backed members, unpinned, uniformly Cluster-routed | Accepted |
 | [0033](0033-fips-capable-hardened-image-builds.md) | FIPS-capable operator builds on Red Hat Hardened Images | Accepted |
 | [0034](0034-declarative-lifecycle-no-operation-objects.md) | Declarative-only lifecycle — no operation objects | Accepted |
+| [0035](0035-sts-assume-role-dataplane-access.md) | STS assume-role data-plane access — EKS access entries, no static service accounts | Accepted |
 
 Use [`0000-template.md`](0000-template.md) for new records.
 

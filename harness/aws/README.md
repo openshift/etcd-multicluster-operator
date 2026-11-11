@@ -13,11 +13,12 @@ in **us-east-2**. These scripts run on the **host** with the
 | `verify.sh` | fleet connectivity: mgmt→data-plane APIs, SG NodePort range, member Services/EndpointSlices and node↔node NodePort paths, member PVCs on `etcd-gp3` (ADR-0032), the aws-nlb endpoint tier (TG targets == member pod IPs), NAT egress |
 | `e2e/move.sh` | replace a member onto a 4th data plane (#10): declared swap + operator-driven evacuation |
 | `lbc.sh` | the per-plane AWS Load Balancer Controller (helm + scoped IRSA) and the control operator's NLB-lifecycle role (#35, ADR-0031) |
+| `sts.sh` | STS data-plane access (#18, ADR-0035): the fleet `<fleet>-dp-admin` role and its directional trust, one EKS access entry per plane mapped to group `etcd-multicluster-control`, the control ClusterRole/binding on every plane, the `sts:AssumeRole` grant on the control operator's mgmt IRSA role, and `decommission-static` for the retired `quorum-control` identity (SA/ClusterRole/binding/token per plane, `<dp>-kubeconfig` on mgmt) |
 | `nlb.sh` | READ-ONLY fleet-VIP helpers (ADR-0031): `dns`, `status`, `tg`, `wait`. The control operator owns the NLB, target groups and listeners; the planes' LBCs own target membership |
 | `e2e/failover.sh` | kill a follower's etcd and measure, through the shared NLB, how long new connections can still hit it (#17's 5000 ms bound); prints the exposure window for ADR-0029/0031 |
 | `e2e/prober.sh` | in-pod prober for `failover.sh`: sequential fresh-connection PUTs, one line per attempt with the serving member |
 | `registry.sh` | ECR repos, multi-arch operator/VIP images, mirrored `origin-etcd` operand |
-| `deploy.sh` | cert-manager, per-plane LBC + IRSA, the `etcd-gp3` StorageClass per plane, operators from ECR, data-plane credentials, Dataplane objects (with the gp3 claim template) |
+| `deploy.sh` | cert-manager, per-plane LBC + IRSA, the `etcd-gp3` StorageClass per plane, operators from ECR, STS data-plane access (`sts.sh`), Dataplane objects (STS auth + the gp3 claim template) |
 | `e2e/*.sh` | selective launch / operate / stop checks of an EtcdCluster on the fleet, plus the shared-NLB multi-quorum suite |
 
 ### The fleet VIP (one shared NLB, operator-owned, ADR-0031)
@@ -91,9 +92,10 @@ TGW attachment survive, so only the cluster-generated identities change.
    stack itself completed at about 11 minutes).
 4. **Re-wire the Kubernetes side**: `harness/aws/deploy.sh rbac &&
    harness/aws/deploy.sh operators && harness/aws/deploy.sh dataplanes`.
-   This recreates `<dp>-kubeconfig` on mgmt from the new public endpoint,
-   rolls the member operator, and waits for `Dataplane dp4 Ready`.
-   Measured: **66s** (16:54:03 → 16:55:09).
+   This recreates dp4's EKS access entry and control RBAC (`sts.sh up`),
+   rolls the member operator, and waits for `Dataplane dp4 Ready` over
+   the STS client. Measured (pre-#18 static-token path): **66s**
+   (16:54:03 → 16:55:09).
 5. **Check the paths**: `harness/aws/verify.sh` — read the caveat below
    first if any EtcdCluster is live.
 
@@ -285,7 +287,7 @@ Reach a bastion with
 ## Images, deploy and selective tests
 
     harness/aws/registry.sh all              # repos, login, multi-arch build + push, operand mirror, digests
-    harness/aws/deploy.sh all                # cert-manager, rbac/kubeconfigs, operators, Dataplanes
+    harness/aws/deploy.sh all                # cert-manager, STS access, operators, Dataplanes
     harness/aws/e2e/run.sh one three         # launch -> operate -> stop, per profile
     harness/aws/e2e/launch.sh three          # or any single step
 
@@ -302,17 +304,28 @@ references are written to `harness/state/aws-images.env`, which
 `deploy.sh` and the e2e scripts read; nothing is baked into manifests.
 Nodes pull with the node role through the NAT instance.
 
-**Credentials.** The control operator reaches each data plane's public
-API endpoint with the `quorum-control` ServiceAccount token (the kind
-harness's identity, `harness/manifests/dp-rbac.yaml`) in a
-`<dp>-kubeconfig` Secret on mgmt. An exec credential plugin (`aws eks
-get-token`) does not fit the operator today: its runtime image carries no
-AWS CLI (Red Hat Hardened Images core-runtime, #14) and the only
-credentials available are an IAM user session that expires within the
-hour. A native token provider is the follow-up.
+**Credentials.** Data-plane access is AWS-native (#18, ADR-0035). The
+control operator's mgmt IRSA role (`lbc.sh mgmt-role`) assumes the fleet
+`<fleet>-dp-admin` role (`sts.sh up`), and an EKS access entry on each
+plane maps that role to the Kubernetes group
+`etcd-multicluster-control`. The member-operator repo owns the matching
+ClusterRole and group binding (`config/rbac/control_role*.yaml`), which
+`sts.sh` applies to every plane. The operator resolves the endpoint and
+CA with `DescribeCluster` and mints a short-lived presigned
+`GetCallerIdentity` bearer token per request, so no ServiceAccount token
+and no `<dp>-kubeconfig` Secret exist on mgmt for the AWS planes. The
+assumed role is the operator's `--aws-sts-role-arn` flag;
+`spec.sts.roleARN` is the optional per-plane override. Every AWS
+Dataplane uses this profile; the kind harness keeps
+`harness/manifests/dp-rbac.yaml`.
 
 **Selective tests** (`e2e/`, minutes each, idempotent, Kubernetes objects
-only):
+only). The AWS fleet is shared, so every quorum the tests create carries
+`harness-quorum: "true"`; fleet-wide listings (`verify.sh`, failure dumps)
+filter on it, and no cleanup ever deletes by list — only the exact
+objects a suite created. `move.sh` refuses the destructive Dataplane
+delete when the spare plane hosts another quorum and falls back to a
+declared move.
 
 | Script | Proves |
 |---|---|

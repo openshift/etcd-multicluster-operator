@@ -3,8 +3,9 @@
 # registry.sh has pushed the images (it writes harness/state/aws-images.env).
 #
 #   harness/aws/deploy.sh cert-manager   cert-manager on mgmt
-#   harness/aws/deploy.sh rbac           quorum-control identity on each data
-#                                        plane + its kubeconfig Secret on mgmt
+#   harness/aws/deploy.sh rbac           STS data-plane access on each plane:
+#                                        dp-admin role, EKS access entries,
+#                                        control RBAC, mgmt assume-role policy
 #   harness/aws/deploy.sh operators      member operators (data planes), the
 #                                        per-plane LBC, and the control
 #                                        operator (mgmt), from ECR
@@ -19,16 +20,12 @@
 # this script (the control operator owns those at reconcile time). Image
 # references come from aws-images.env as digests.
 #
-# Data-plane credentials (interim, #7). The control operator on mgmt reaches
-# each data-plane API through its PUBLIC endpoint (an EKS endpoint name
-# resolves privately only inside its own VPC; the mgmt NAT address is on
-# every cluster's allowlist) with a long-lived ServiceAccount token, the same
-# quorum-control identity as the kind harness (harness/manifests/dp-rbac.yaml).
-# The exec credential plugin (aws eks get-token) was tried first and does not
-# fit today's operator: its runtime image carries no AWS CLI (Red Hat
-# Hardened Images core-runtime, #14) and the only credentials on hand are the
-# operator's own IAM user session, which expires within the hour. A native
-# token provider replaces this ServiceAccount token.
+# Data-plane access is AWS-native (#18, ADR-0035). The control operator's
+# mgmt IRSA role assumes the fleet's data-plane administration role
+# (<fleet>-dp-admin, owned by harness/aws/sts.sh) and reaches each plane's
+# public API endpoint through an EKS access entry mapped to the
+# member-operator repo's control ClusterRole. No static ServiceAccount and
+# no kubeconfig Secret exists on mgmt for the AWS planes.
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
 source "$(dirname "$0")/../lib.sh"
@@ -49,6 +46,9 @@ MGMT_CTX="$FLEET-mgmt"
 # as flags. Override NLB_VPC only for a fleet that predates the VIP VPC.
 NLB_VPC="${NLB_VPC:-vip}"
 NLB_NAME="$FLEET-vip"
+# Resolved once per run; used to compose ARNs at deploy time (no
+# account IDs or role ARNs are baked into manifests).
+ACCOUNT_ID=""
 # Every data plane in the fleet (dp4 is the spare for evacuation tests).
 DPS=()
 for c in "${AWS_CLUSTERS[@]}"; do
@@ -127,6 +127,30 @@ aws_nlb_args_patch() {
 YAML
 }
 
+# account_id — the fleet's AWS account, resolved once per run
+account_id() {
+  if [ -z "$ACCOUNT_ID" ]; then
+    ACCOUNT_ID="$(awsx sts get-caller-identity --query Account --output text)"
+    [ -n "$ACCOUNT_ID" ] || fail "could not resolve the AWS account id"
+  fi
+  printf '%s' "$ACCOUNT_ID"
+}
+
+# aws_sts_args_patch <file> — JSON6902 patch adding the STS assume-role
+# flag (#18, ADR-0035) to the control operator. One fleet dp-admin role
+# serves every Dataplane; spec.sts.roleARN stays an optional per-plane
+# override. The ARN is composed from the live account at deploy time, so
+# nothing is hardcoded.
+aws_sts_args_patch() {
+  local file="$1" arn
+  arn="arn:aws:iam::$(account_id):role/$DP_ADMIN_ROLE"
+  cat > "$file" <<YAML
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --aws-sts-role-arn=$arn
+YAML
+}
+
 cert_manager() {
   if kc mgmt -n cert-manager get deployment cert-manager >/dev/null 2>&1; then
     log "cert-manager already installed"
@@ -141,48 +165,40 @@ cert_manager() {
 }
 
 rbac() {
+  # The mgmt namespace holds the e2e suites' EtcdClusters; per-quorum
+  # namespaces on the data planes are the operator's (project.go
+  # ensureNamespace creates one named after the EtcdCluster), so the
+  # harness no longer pre-creates anything there.
   kc mgmt create namespace "$QUORUM_NAMESPACE" >/dev/null 2>&1 || true
-  local dp
-  for dp in "${DPS[@]}"; do
-    kc "$dp" create namespace "$QUORUM_NAMESPACE" >/dev/null 2>&1 || true
-    kc "$dp" apply -f "$ROOT/harness/manifests/dp-rbac.yaml" >/dev/null
-    wait_for "SA token on $dp" 60 bash -c "
-      [ -n \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $QUORUM_NAMESPACE \
-          get secret quorum-control-token -o jsonpath='{.data.token}')\" ]"
 
-    local token ca server kubeconfig
-    token="$(kc "$dp" -n "$QUORUM_NAMESPACE" get secret quorum-control-token -o jsonpath='{.data.token}' | base64 -d)"
-    # public endpoint + CA straight from EKS (read-only describe)
-    server="$(awsx eks describe-cluster --name "$FLEET-$dp" --query cluster.endpoint --output text)"
-    ca="$(awsx eks describe-cluster --name "$FLEET-$dp" --query cluster.certificateAuthority.data --output text)"
-    [ -n "$token" ] && [ -n "$server" ] && [ -n "$ca" ] || fail "incomplete credentials for $dp"
+  # The mgmt IRSA role must exist before the dp-admin trust names it as
+  # a principal and before the assume-role policy can attach; lbc.sh
+  # also creates and annotates the control-operator ServiceAccount
+  # (ADR-0031 D5). operators() repeats this idempotently so the
+  # `operators` step stays self-sufficient.
+  "$ROOT/harness/aws/lbc.sh" mgmt-role
 
-    kubeconfig="$(mktemp)"
-    cat > "$kubeconfig" <<YAML
-apiVersion: v1
-kind: Config
-clusters:
-- name: $dp
-  cluster:
-    server: $server
-    certificate-authority-data: $ca
-users:
-- name: quorum-control
-  user:
-    token: $token
-contexts:
-- name: $dp
-  context:
-    cluster: $dp
-    user: quorum-control
-current-context: $dp
-YAML
-    kc mgmt -n "$QUORUM_NAMESPACE" create secret generic "${dp}-kubeconfig" \
-      --from-file=kubeconfig="$kubeconfig" --dry-run=client -o yaml \
-      | kc mgmt apply -f - >/dev/null
-    rm -f "$kubeconfig"
-    log "$dp: quorum-control identity + ${dp}-kubeconfig secret on mgmt ($server)"
-  done
+  # AWS-native data-plane access (#18, ADR-0035): one fleet dp-admin
+  # role, one access entry per plane, the control ClusterRole/binding on
+  # every plane, then the assume-role grant on the mgmt IRSA role.
+  "$ROOT/harness/aws/sts.sh" up "${DPS[@]}"
+  "$ROOT/harness/aws/sts.sh" mgmt-policy
+
+  # Conversion is update-in-place: drop the retired static identity
+  # (#7/ADR-0014) now that STS access exists, then restart the operator
+  # so it rebuilds its data-plane clients. A reconcile blip is
+  # acceptable; no further sequencing is needed.
+  "$ROOT/harness/aws/sts.sh" decommission-static "${DPS[@]}"
+  if kc mgmt -n etcd-multicluster-operator get deployment \
+      etcd-multicluster-operator-controller-manager >/dev/null 2>&1; then
+    kc mgmt -n etcd-multicluster-operator rollout restart \
+      deployment/etcd-multicluster-operator-controller-manager >/dev/null
+    kc mgmt -n etcd-multicluster-operator rollout status \
+      deployment/etcd-multicluster-operator-controller-manager --timeout=300s >/dev/null
+    log "control operator restarted for STS data-plane clients"
+  else
+    log "control operator not deployed yet; the operators step starts it with STS auth"
+  fi
 }
 
 operators() {
@@ -210,12 +226,19 @@ operators() {
   done
 
   # The control operator's IRSA role and SA annotation must exist before
-  # its Deployment is applied (ADR-0031 D5).
+  # its Deployment is applied (ADR-0031 D5). rbac() converges the same
+  # role first; both calls are idempotent, and keeping this one leaves
+  # the `operators` step self-sufficient.
   "$ROOT/harness/aws/lbc.sh" mgmt-role
 
   aws_nlb_args_patch "$DEPLOY_DIR/control-operator-aws-nlb-args.yaml"
+  # The STS assume-role flag (#18, ADR-0035) must be on the Deployment
+  # before any Dataplane moves to the sts profile: the operator fails
+  # fast at startup when an sts Dataplane has no resolvable role.
+  aws_sts_args_patch "$DEPLOY_DIR/control-operator-aws-sts-args.yaml"
   dir="$(overlay control-operator control-operator "$IMAGE_CONTROL_OPERATOR" \
-          "$DEPLOY_DIR/control-operator-aws-nlb-args.yaml")"
+          "$DEPLOY_DIR/control-operator-aws-nlb-args.yaml" \
+          "$DEPLOY_DIR/control-operator-aws-sts-args.yaml")"
   prune_legacy_operators kc mgmt
   kc mgmt apply -k "$dir" >/dev/null
   # Match the kind harness overlay (harness/kustomize/control-operator):
@@ -250,12 +273,13 @@ operators() {
 
 dataplanes() {
   # Register the Dataplane objects (ADR-0027) and wait for each to report
-  # Ready: its kubeconfig Secret resolves and its apiserver answers a
-  # placeable node. The harness manifest names dp1..dp4.
+  # Ready through its data-plane client. The shared registry carries the
+  # kind kubeconfig profile; every AWS plane is then overlaid onto the
+  # STS profile (#18, ADR-0035).
   kc mgmt wait --for=condition=Established \
     crd/dataplanes.etcd-multicluster.managed.openshift.io --timeout=60s >/dev/null
   kc mgmt apply -f "$ROOT/harness/manifests/dataplanes.yaml" >/dev/null
-  local dp
+  local dp sts_patch
   for dp in "${DPS[@]}"; do
     # Stamp the gp3 claim template into the plane's Dataplane (#13,
     # ADR-0032). A merge patch, so the shared registry stays
@@ -264,11 +288,23 @@ dataplanes() {
     # backing they were born with (immutable for life).
     kc mgmt patch dataplane "$dp" --type=merge \
       --patch-file "$ROOT/harness/aws/manifests/dataplane-volume-templates.yaml" >/dev/null
+    # Swap the auth profile to STS (#18, ADR-0035). A JSON merge patch:
+    # an explicit null removes the shared registry's kubeconfigSecret (a
+    # struct field strategic merge cannot delete) and sts replaces it in
+    # one atomic update, so the exactly-one-of webhook always sees one
+    # profile. Re-running is a no-op (null on an absent member), and the
+    # next run's registry apply does not re-add a field it did not change
+    # between the registry and its last-applied copy. The assumed role is
+    # the operator's --aws-sts-role-arn, not this spec.
+    sts_patch="$DEPLOY_DIR/dataplane-sts-$dp.yaml"
+    sed "s/__FLEET__/$FLEET/g" \
+      "$ROOT/harness/aws/manifests/dataplane-sts-$dp.yaml.tpl" > "$sts_patch"
+    kc mgmt patch dataplane "$dp" --type=merge --patch-file "$sts_patch" >/dev/null
     wait_for "Dataplane $dp Ready" 180 bash -c "
       [ \"\$(kubectl --kubeconfig '$KCFG' --context $MGMT_CTX get dataplane $dp \
           -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"
   done
-  log "Dataplanes ${DPS[*]} registered and Ready (gp3 volume templates)"
+  log "Dataplanes ${DPS[*]} registered and Ready (STS auth, gp3 volume templates)"
 }
 
 require_identity

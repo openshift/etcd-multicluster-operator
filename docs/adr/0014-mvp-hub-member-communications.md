@@ -1,7 +1,8 @@
 # ADR-0014: MVP hub→member communications — direct Kubernetes API access
 
 - **Status:** Accepted; where the kubeconfig Secret reference lives
-  (inline in the cluster spec) is superseded by ADR-0027
+  (inline in the cluster spec) is superseded by ADR-0027; superseded for
+  AWS data planes by [ADR-0035](0035-sts-assume-role-dataplane-access.md)
 - **Date:** 2026-11-07
 
 ## Context
