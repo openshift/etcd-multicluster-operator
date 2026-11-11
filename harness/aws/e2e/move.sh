@@ -236,14 +236,34 @@ else
 
   # Restore the registry for later suites, with the fleet's gp3 claim
   # template (#13, ADR-0032) and the STS auth profile (#18, ADR-0035).
-  # The shared registry is the kind kubeconfig shape.
-  kc mgmt apply -f "$ROOT/harness/manifests/dataplanes.yaml" >/dev/null
-  kc mgmt patch dataplane "$SPARE" --type=merge \
-    --patch-file "$ROOT/harness/aws/manifests/dataplane-volume-templates.yaml" >/dev/null
-  sed "s/__FLEET__/$FLEET/g" \
-    "$ROOT/harness/aws/manifests/dataplane-sts-$SPARE.yaml.tpl" > "$TMP/dp4-sts.yaml"
-  kc mgmt patch dataplane "$SPARE" --type=merge --patch-file "$TMP/dp4-sts.yaml" >/dev/null
-  wait_for "Dataplane dp4 Ready again" 300 plane_ready "$SPARE"
+  # Only the SPARE needs recreating — the other planes were never touched
+  # by this suite, and re-applying the shared registry (the kind
+  # kubeconfig shape) onto sts-flipped planes trips the exactly-one-of
+  # Dataplane webhook. Recreate the spare directly in the fleet's AWS
+  # shape: sts auth + gp3 claim template.
+  cat > "$TMP/dp-restore.yaml" <<YAML
+apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
+kind: Dataplane
+metadata:
+  name: $SPARE
+  labels:
+    harness-dataplane: $SPARE
+spec:
+  failureDomain: harness-$SPARE
+  volumeClaimTemplates:
+    - name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: $MEMBER_STORAGE_CLASS
+        resources:
+          requests:
+            storage: 8Gi
+  sts:
+    clusterName: $FLEET-$SPARE
+YAML
+  kc mgmt apply -f "$TMP/dp-restore.yaml" >/dev/null
+  wait_for "Dataplane $SPARE Ready again" 300 plane_ready "$SPARE"
   assert "dp4 Dataplane re-registered and Ready" plane_ready "$SPARE"
 fi
 

@@ -181,14 +181,13 @@ rbac() {
   # AWS-native data-plane access (#18, ADR-0035): one fleet dp-admin
   # role, one access entry per plane, the control ClusterRole/binding on
   # every plane, then the assume-role grant on the mgmt IRSA role.
+  # decommission-static deliberately does NOT run here: it belongs after
+  # the dataplanes step flips the Dataplane CRs to spec.sts, so an
+  # aborted deploy never leaves the fleet with neither auth profile.
   "$ROOT/harness/aws/sts.sh" up "${DPS[@]}"
   "$ROOT/harness/aws/sts.sh" mgmt-policy
-
-  # Conversion is update-in-place: drop the retired static identity
-  # (#7/ADR-0014) now that STS access exists, then restart the operator
-  # so it rebuilds its data-plane clients. A reconcile blip is
-  # acceptable; no further sequencing is needed.
-  "$ROOT/harness/aws/sts.sh" decommission-static "${DPS[@]}"
+  # Conversion is update-in-place: restart the standing operator so it
+  # rebuilds its data-plane clients. A reconcile blip is acceptable.
   if kc mgmt -n etcd-multicluster-operator get deployment \
       etcd-multicluster-operator-controller-manager >/dev/null 2>&1; then
     kc mgmt -n etcd-multicluster-operator rollout restart \
@@ -313,6 +312,12 @@ dataplanes() {
           -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"
   done
   log "Dataplanes ${DPS[*]} registered and Ready (STS auth, gp3 volume templates)"
+
+  # The static identity is retired only now, with every Dataplane
+  # reconciling through STS (#18, ADR-0035): running it earlier leaves an
+  # aborted deploy with neither auth profile (observed 2026-11-11, when
+  # the operator errored on dp-kubeconfig Secrets already removed).
+  "$ROOT/harness/aws/sts.sh" decommission-static "${DPS[@]}"
 }
 
 require_identity
