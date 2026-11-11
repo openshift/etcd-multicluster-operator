@@ -1,0 +1,467 @@
+#!/usr/bin/env bash
+# STS assume-role data-plane access (#18, ADR-0035). Run on the HOST.
+#
+# The control operator reaches each EKS data plane with AWS identity, not
+# a static ServiceAccount token: its mgmt IRSA role
+# (eqo-mgmt-control-operator, ADR-0031 D5) assumes one data-plane
+# administration role per fleet (<fleet>-dp-admin), and an EKS access
+# entry on each plane maps that role to the Kubernetes group
+# etcd-multicluster-control. The member-operator repo owns the matching
+# ClusterRole and group binding; this script applies them per plane.
+#
+#   mgmt IRSA role --sts:AssumeRole--> <fleet>-dp-admin
+#     --EKS access entry (STANDARD, group etcd-multicluster-control)-->
+#     ClusterRole etcd-multicluster-control
+#
+# The dp-admin role carries no Kubernetes power of its own: its AWS policy
+# is eks:DescribeCluster on the fleet's clusters only (endpoint + CA
+# discovery). Kubernetes permission comes exclusively from the access
+# entry -> group -> ClusterRole chain (ADR-0035 D2/D3).
+#
+# Verbs:
+#   harness/aws/sts.sh up [plane...]       dp-admin role + trust/policy,
+#                                          one access entry per plane, the
+#                                          control ClusterRole/binding on
+#                                          every plane (default: every data
+#                                          plane)
+#   harness/aws/sts.sh mgmt-policy         inline sts-assume-role policy on
+#                                          the existing control-operator mgmt
+#                                          IRSA role (lbc.sh mgmt-role). Run
+#                                          after that role exists.
+#   harness/aws/sts.sh down [plane...]     delete the access entries and the
+#                                          dp-admin role (the mgmt policy is
+#                                          left in place; render first)
+#   harness/aws/sts.sh status              role, trust pin, access entries,
+#                                          control RBAC and mgmt policy
+#   harness/aws/sts.sh render [plane...]   print the trust/policy documents
+#                                          and commands, changing nothing;
+#                                          works offline (set AWS_ACCOUNT_ID
+#                                          and OIDC_PROVIDER_ARN for exact
+#                                          output)
+#
+# Generated trust/policy documents are written under
+# harness/state/aws/sts/ for audit; they are run state, never checked in.
+# shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
+source "$(dirname "$0")/../lib.sh"     # log, fail
+# shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
+source "$(dirname "$0")/lib.sh"        # awsx, cluster params
+set -euo pipefail
+
+usage() {
+  cat >&2 <<EOF
+usage: $0 up|down|render [plane...]
+       $0 mgmt-policy
+       $0 status
+planes: ${AWS_CLUSTERS[*]} minus mgmt (default: every data plane)
+EOF
+  exit 2
+}
+[ $# -ge 1 ] || usage
+CMD="$1"; shift
+case "$CMD" in
+  up|down|render) ;;
+  mgmt-policy|status) [ $# -eq 0 ] || usage ;;
+  *) usage ;;
+esac
+
+# Default to every data plane, in fleet order.
+PLANES=("$@")
+if [ ${#PLANES[@]} -eq 0 ]; then
+  for c in "${AWS_CLUSTERS[@]}"; do
+    if [ -n "${DP_ZONE[$c]:-}" ]; then PLANES+=("$c"); fi
+  done
+fi
+for plane in "${PLANES[@]}"; do
+  known_cluster "$plane" || fail "unknown cluster '$plane' (known: ${AWS_CLUSTERS[*]})"
+  [ -n "${DP_ZONE[$plane]:-}" ] \
+    || fail "'$plane' is not a data plane — STS access targets the data planes; mgmt keeps its own IRSA role"
+done
+
+KCFG="$AWS_STATE_DIR/kubeconfig"
+DOCS_DIR="$AWS_STATE_DIR/sts"
+CONTROL_NS="etcd-multicluster-operator"
+CONTROL_SA="etcd-multicluster-operator-controller-manager"
+# The control operator's mgmt IRSA role, created by lbc.sh mgmt-role
+# (lbc.sh's mgmt_role_name). This script only adds a policy to it.
+MGMT_ROLE="$FLEET-mgmt-control-operator"
+DP_ADMIN_POLICY="etcd-dataplane-admin"
+MGMT_POLICY="sts-assume-role"
+DRY=0
+ACCOUNT_ID=""
+
+cluster_name()   { echo "$FLEET-$1"; }
+ctx_name()       { echo "$FLEET-$1"; }
+dp_admin_name()  { echo "$DP_ADMIN_ROLE"; }
+mgmt_role_name() { echo "$MGMT_ROLE"; }
+iam_role_arn()   { printf 'arn:aws:iam::%s:role/%s' "$ACCOUNT_ID" "$1"; }
+
+# show <command...> — print a command without running it (render mode)
+show() { printf '+ %s\n' "$*"; }
+
+# run <command...> — execute, or print when rendering
+run() {
+  if [ "$DRY" = 1 ]; then show "$@"; else "$@"; fi
+}
+
+# aws_run <aws args...> — same, but rendering prints the fully pinned CLI
+aws_run() {
+  if [ "$DRY" = 1 ]; then
+    show aws --profile "$AWS_PROFILE" --region "$AWS_REGION" "$@"
+  else
+    awsx "$@"
+  fi
+}
+
+# kc <cluster> <kubectl args...> — kubectl against one fleet cluster
+kc() {
+  local c="$1"; shift
+  if [ "$DRY" = 1 ]; then
+    show kubectl --kubeconfig "$KCFG" --context "$(ctx_name "$c")" "$@"
+  else
+    kubectl --kubeconfig "$KCFG" --context "$(ctx_name "$c")" "$@"
+  fi
+}
+
+# oidc_provider_arn <cluster> — the cluster's IAM OIDC provider ARN.
+# Needs DescribeCluster; render mode stays offline, so an unresolved
+# provider prints a placeholder and OIDC_PROVIDER_ARN can supply it.
+oidc_provider_arn() {
+  local c="$1" issuer id
+  if [ "$DRY" = 1 ] && [ -z "${OIDC_PROVIDER_ARN:-}" ]; then
+    log "render: OIDC provider not resolved offline; set OIDC_PROVIDER_ARN to print the exact trust document"
+    printf '<mgmt-oidc-provider-arn>'
+    return 0
+  fi
+  if [ "$DRY" = 1 ]; then
+    printf '%s' "$OIDC_PROVIDER_ARN"
+    return 0
+  fi
+  issuer="$(awsx eks describe-cluster --name "$(cluster_name "$c")" \
+    --query 'cluster.identity.oidc.issuer' --output text)"
+  [ -n "$issuer" ] && [ "$issuer" != None ] \
+    || fail "$(cluster_name "$c"): no OIDC issuer — is the cluster ACTIVE?"
+  id="${issuer##*/}"
+  printf 'arn:aws:iam::%s:oidc-provider/oidc.eks.%s.amazonaws.com/id/%s' \
+    "$ACCOUNT_ID" "$AWS_REGION" "$id"
+}
+
+# dp_admin_trust_json <sub> <provider-arn> — the dp-admin role's trust
+# document. Two statements, one identity (ADR-0035 D1):
+#   1. the edge the operator actually uses: sts:AssumeRole from the mgmt
+#      IRSA role, whose own trust is pinned to <sub> (lbc.sh);
+#   2. the D10 pin shape: the mgmt OIDC provider with the exact
+#      control-operator subject, so the identity is stated, not implied
+#      by a role name.
+dp_admin_trust_json() {
+  local sub="$1" provider="$2" key mgmt
+  case "$provider" in
+    *oidc-provider/*) key="${provider##*oidc-provider/}" ;;
+    *)                key="<oidc-issuer-key>" ;;
+  esac
+  mgmt="$(iam_role_arn "$(mgmt_role_name)")"
+  cat <<JSON
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ControlOperatorAssumeRole",
+      "Effect": "Allow",
+      "Principal": {"AWS": "$mgmt"},
+      "Action": "sts:AssumeRole"
+    },
+    {
+      "Sid": "ControlOperatorWebIdentityPin",
+      "Effect": "Allow",
+      "Principal": {"Federated": "$provider"},
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "$key:sub": "$sub",
+          "$key:aud": "sts.amazonaws.com"
+        }
+      }
+    }
+  ]
+}
+JSON
+}
+
+# dp_admin_policy_json <plane...> — D2: endpoint/CA discovery only. One
+# policy listing every fleet cluster ARN (single role for the fleet).
+dp_admin_policy_json() {
+  local c sep=""
+  cat <<JSON
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DescribeFleetClusters",
+      "Effect": "Allow",
+      "Action": "eks:DescribeCluster",
+      "Resource": [
+JSON
+  for c in "$@"; do
+    if [ -n "$sep" ]; then printf ',\n'; fi
+    printf '        "arn:aws:eks:%s:%s:cluster/%s"' \
+      "$AWS_REGION" "$ACCOUNT_ID" "$(cluster_name "$c")"
+    sep=1
+  done
+  cat <<JSON
+
+      ]
+    }
+  ]
+}
+JSON
+}
+
+# mgmt_policy_json — sts:AssumeRole on the dp-admin role, attached to the
+# control operator's existing mgmt IRSA role. It does not touch that
+# role's NLB policy (lbc.sh owns nlb-lifecycle).
+mgmt_policy_json() {
+  cat <<JSON
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AssumeDataplaneAdmin",
+      "Effect": "Allow",
+      "Action": "sts:AssumeRole",
+      "Resource": "$(iam_role_arn "$(dp_admin_name)")"
+    }
+  ]
+}
+JSON
+}
+
+# check_json <file> — the generated documents must parse; a broken heredoc
+# would otherwise only fail at AWS.
+check_json() {
+  python3 -m json.tool "$1" >/dev/null || fail "generated JSON is invalid: $1"
+}
+
+# ensure_oidc <cluster> — associate the IAM OIDC provider (eksctl is
+# idempotent; lbc.sh mgmt-role also ensures it, and either may run first)
+ensure_oidc() {
+  run eksctl utils associate-iam-oidc-provider --cluster "$(cluster_name "$1")" \
+    --region "$AWS_REGION" --profile "$AWS_PROFILE" --approve
+}
+
+# ensure_role <role> <trust-file> <policy-name> <policy-file> — converge
+# the role and its inline policy (idempotent put-role-policy), as lbc.sh
+ensure_role() {
+  local role="$1" trust="$2" policy="$3" policy_doc="$4"
+  if [ "$DRY" = 1 ]; then
+    show aws --profile "$AWS_PROFILE" --region "$AWS_REGION" \
+      iam create-role --role-name "$role" \
+      --assume-role-policy-document "file://$trust" \
+      --tags Key=fleet,Value="$FLEET"
+  elif awsx iam get-role --role-name "$role" >/dev/null 2>&1; then
+    log "IAM role $role exists; converging trust + policy"
+    aws_run iam update-assume-role-policy --role-name "$role" \
+      --policy-document "file://$trust"
+  else
+    aws_run iam create-role --role-name "$role" \
+      --assume-role-policy-document "file://$trust" \
+      --tags Key=fleet,Value="$FLEET"
+  fi
+  aws_run iam put-role-policy --role-name "$role" \
+    --policy-name "$policy" --policy-document "file://$policy_doc"
+}
+
+# ensure_access_entry <plane> <role-arn> — STANDARD entry mapping the
+# dp-admin role to the control group. Check-then-create: rerun-safe.
+ensure_access_entry() {
+  local c="$1" arn="$2"
+  if [ "$DRY" = 1 ]; then
+    show aws --profile "$AWS_PROFILE" --region "$AWS_REGION" \
+      eks create-access-entry --cluster-name "$(cluster_name "$c")" \
+      --principal-arn "$arn" --type STANDARD \
+      --username "$CONTROL_K8S_GROUP" \
+      --kubernetes-groups "$CONTROL_K8S_GROUP"
+  elif awsx eks describe-access-entry --cluster-name "$(cluster_name "$c")" \
+      --principal-arn "$arn" >/dev/null 2>&1; then
+    log "$c: access entry for $arn exists"
+  else
+    awsx eks create-access-entry --cluster-name "$(cluster_name "$c")" \
+      --principal-arn "$arn" --type STANDARD \
+      --username "$CONTROL_K8S_GROUP" \
+      --kubernetes-groups "$CONTROL_K8S_GROUP" >/dev/null
+    log "$c: access entry $arn -> group $CONTROL_K8S_GROUP"
+  fi
+}
+
+# apply_control_rbac <plane> — the member-operator repo owns the control
+# ClusterRole and its group binding; apply them to this plane. The
+# submodule must carry the files (member-operator#18).
+apply_control_rbac() {
+  local c="$1"
+  local role="$ROOT/member-operator/config/rbac/control_role.yaml"
+  local binding="$ROOT/member-operator/config/rbac/control_role_binding.yaml"
+  [ -f "$role" ] && [ -f "$binding" ] \
+    || fail "member-operator control RBAC missing ($role) — bump the member-operator submodule"
+  kc "$c" apply -f "$role" -f "$binding" >/dev/null
+}
+
+up() {
+  [ "$DRY" = 1 ] || [ -f "$KCFG" ] \
+    || fail "no fleet kubeconfig at $KCFG — run clusters.sh kubeconfig first"
+  local role trust_doc policy_doc provider sub arn trust_text policy_text c
+  role="$(dp_admin_name)"
+  trust_doc="$DOCS_DIR/dp-admin-trust.json"
+  policy_doc="$DOCS_DIR/dp-admin-describe.json"
+  provider="$(oidc_provider_arn mgmt)"
+  sub="system:serviceaccount:$CONTROL_NS:$CONTROL_SA"
+  arn="$(iam_role_arn "$role")"
+
+  trust_text="$(dp_admin_trust_json "$sub" "$provider")"
+  policy_text="$(dp_admin_policy_json "${PLANES[@]}")"
+
+  if [ "$DRY" = 1 ]; then
+    printf '\n## dp-admin: trust policy (%s)\n%s\n' "$role" "$trust_text"
+    printf '\n## dp-admin: DescribeCluster policy\n%s\n' "$policy_text"
+    printf '\n## dp-admin: commands\n'
+  else
+    printf '%s\n' "$trust_text" > "$trust_doc"
+    printf '%s\n' "$policy_text" > "$policy_doc"
+    check_json "$trust_doc"
+    check_json "$policy_doc"
+  fi
+
+  log "mgmt: OIDC association for the dp-admin trust"
+  ensure_oidc mgmt
+  ensure_role "$role" "$trust_doc" "$DP_ADMIN_POLICY" "$policy_doc"
+
+  for c in "${PLANES[@]}"; do
+    ensure_access_entry "$c" "$arn"
+    apply_control_rbac "$c"
+    log "$c: control RBAC ($CONTROL_K8S_GROUP) applied"
+  done
+}
+
+mgmt_policy() {
+  local doc_text doc arn
+  arn="$(iam_role_arn "$(dp_admin_name)")"
+  doc="$DOCS_DIR/mgmt-$MGMT_POLICY.json"
+  doc_text="$(mgmt_policy_json)"
+
+  if [ "$DRY" = 1 ]; then
+    printf '\n## mgmt: %s inline policy on %s\n%s\n' \
+      "$MGMT_POLICY" "$(mgmt_role_name)" "$doc_text"
+    printf '\n## mgmt: commands\n'
+  else
+    awsx iam get-role --role-name "$(mgmt_role_name)" >/dev/null 2>&1 \
+      || fail "no IAM role $(mgmt_role_name) — run harness/aws/lbc.sh mgmt-role first"
+    printf '%s\n' "$doc_text" > "$doc"
+    check_json "$doc"
+  fi
+  aws_run iam put-role-policy --role-name "$(mgmt_role_name)" \
+    --policy-name "$MGMT_POLICY" --policy-document "file://$doc"
+  [ "$DRY" = 1 ] || log "mgmt: $(mgmt_role_name) may now assume $arn"
+}
+
+# control_rbac_present <plane> — ClusterRole and group binding applied
+control_rbac_present() {
+  kc "$1" get clusterrole "$CONTROL_K8S_GROUP" >/dev/null 2>&1 \
+    && kc "$1" get clusterrolebinding "$CONTROL_K8S_GROUP" >/dev/null 2>&1
+}
+
+# trust_pinned — the live dp-admin trust names the control operator's
+# ServiceAccount subject through the mgmt OIDC provider (D1's pin)
+trust_pinned() {
+  local role="$1" raw doc
+  raw="$(awsx iam get-role --role-name "$role" \
+    --query 'Role.AssumeRolePolicyDocument' --output text 2>/dev/null || true)"
+  [ -n "$raw" ] || return 1
+  doc="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' \
+    "$raw" 2>/dev/null || true)"
+  case "$doc" in
+    *"system:serviceaccount:$CONTROL_NS:$CONTROL_SA"*oidc-provider*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+down() {
+  log "down: deleting access entries and the dp-admin role (render first to inspect)"
+  local arn c role
+  arn="$(iam_role_arn "$(dp_admin_name)")"
+  for c in "${PLANES[@]}"; do
+    if [ "$DRY" = 1 ] || awsx eks describe-access-entry \
+        --cluster-name "$(cluster_name "$c")" --principal-arn "$arn" >/dev/null 2>&1; then
+      aws_run eks delete-access-entry --cluster-name "$(cluster_name "$c")" \
+        --principal-arn "$arn"
+      log "$c: access entry removed"
+    else
+      log "$c: no access entry for $arn"
+    fi
+  done
+  role="$(dp_admin_name)"
+  if [ "$DRY" = 1 ] || awsx iam get-role --role-name "$role" >/dev/null 2>&1; then
+    aws_run iam delete-role-policy --role-name "$role" \
+      --policy-name "$DP_ADMIN_POLICY"
+    aws_run iam delete-role --role-name "$role"
+    log "IAM role $role removed"
+  else
+    log "no IAM role $role"
+  fi
+  log "mgmt $MGMT_POLICY policy left in place (it names $arn; delete it explicitly if the fleet is retired)"
+}
+
+status() {
+  [ -f "$KCFG" ] || fail "no fleet kubeconfig at $KCFG — run clusters.sh kubeconfig first"
+  local role arn entry rbac c ann policy
+  role="$(dp_admin_name)"
+  arn="$(iam_role_arn "$role")"
+  printf '%-5s %-12s %-12s\n' PLANE ACCESS-ENTRY CONTROL-RBAC
+  for c in "${PLANES[@]}"; do
+    if awsx eks describe-access-entry --cluster-name "$(cluster_name "$c")" \
+        --principal-arn "$arn" >/dev/null 2>&1; then entry=present; else entry=missing; fi
+    if control_rbac_present "$c"; then rbac=present; else rbac=missing; fi
+    printf '%-5s %-12s %-12s\n' "$c" "$entry" "$rbac"
+  done
+  if awsx iam get-role --role-name "$role" >/dev/null 2>&1; then
+    if trust_pinned "$role"; then printf '%-5s %s (trust pinned)\n' role "$role"
+    else printf '%-5s %s (trust NOT pinned)\n' role "$role"; fi
+  else
+    printf '%-5s %s (missing)\n' role "$role"
+  fi
+  if awsx iam get-role-policy --role-name "$(mgmt_role_name)" \
+      --policy-name "$MGMT_POLICY" >/dev/null 2>&1; then
+    policy=present
+  else
+    policy=missing
+  fi
+  ann="$(kc mgmt -n "$CONTROL_NS" get serviceaccount "$CONTROL_SA" \
+    -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}' 2>/dev/null || true)"
+  printf '%-5s %-12s %s (SA %s)\n' mgmt "$policy" "$(mgmt_role_name)" "${ann:-unannotated}"
+}
+
+case "$CMD" in
+  render) DRY=1 ;;
+esac
+
+if [ "$DRY" = 1 ]; then
+  ACCOUNT_ID="${AWS_ACCOUNT_ID:-<ACCOUNT_ID>}"
+  log "render: offline (ACCOUNT_ID=$ACCOUNT_ID; set AWS_ACCOUNT_ID/OIDC_PROVIDER_ARN for exact output)"
+else
+  # Prerequisites for the verbs that touch AWS/eksctl; render prints only.
+  for bin in aws eksctl; do
+    command -v "$bin" >/dev/null 2>&1 \
+      || fail "$bin is required by this script — install it (brew install $bin) and re-run"
+  done
+  require_identity
+  ACCOUNT_ID="$(awsx sts get-caller-identity --query Account --output text)"
+  [ -n "$ACCOUNT_ID" ] || fail "could not resolve the AWS account id"
+fi
+mkdir -p "$DOCS_DIR"
+
+case "$CMD" in
+  up)          up ;;
+  down)        down ;;
+  mgmt-policy) mgmt_policy ;;
+  status)      status ;;
+  render)      up; mgmt_policy ;;
+  *)           usage ;;
+esac
