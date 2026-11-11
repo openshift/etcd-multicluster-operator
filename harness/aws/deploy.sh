@@ -180,10 +180,25 @@ rbac() {
 
   # AWS-native data-plane access (#18, ADR-0035): one fleet dp-admin
   # role, one access entry per plane, the control ClusterRole/binding on
-  # every plane, then the assume-role grant on the mgmt IRSA role. No
-  # ServiceAccount token and no kubeconfig Secret.
+  # every plane, then the assume-role grant on the mgmt IRSA role.
   "$ROOT/harness/aws/sts.sh" up "${DPS[@]}"
   "$ROOT/harness/aws/sts.sh" mgmt-policy
+
+  # Conversion is update-in-place: drop the retired static identity
+  # (#7/ADR-0014) now that STS access exists, then restart the operator
+  # so it rebuilds its data-plane clients. A reconcile blip is
+  # acceptable; no further sequencing is needed.
+  "$ROOT/harness/aws/sts.sh" decommission-static "${DPS[@]}"
+  if kc mgmt -n etcd-multicluster-operator get deployment \
+      etcd-multicluster-operator-controller-manager >/dev/null 2>&1; then
+    kc mgmt -n etcd-multicluster-operator rollout restart \
+      deployment/etcd-multicluster-operator-controller-manager >/dev/null
+    kc mgmt -n etcd-multicluster-operator rollout status \
+      deployment/etcd-multicluster-operator-controller-manager --timeout=300s >/dev/null
+    log "control operator restarted for STS data-plane clients"
+  else
+    log "control operator not deployed yet; the operators step starts it with STS auth"
+  fi
 }
 
 operators() {

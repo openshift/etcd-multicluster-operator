@@ -28,6 +28,16 @@
 #                                          the existing control-operator mgmt
 #                                          IRSA role (lbc.sh mgmt-role). Run
 #                                          after that role exists.
+#   harness/aws/sts.sh decommission-static [plane...]
+#                                          remove the retired static control
+#                                          identity: the quorum-control
+#                                          ServiceAccount/ClusterRole/binding
+#                                          and its token Secret per plane, and
+#                                          the <dp>-kubeconfig Secret on mgmt.
+#                                          AUTH PLUMBING ONLY — never the
+#                                          control RBAC, STS resources, or any
+#                                          EtcdCluster/Dataplane/Member. Safe
+#                                          to re-run, and absences are skipped.
 #   harness/aws/sts.sh down [plane...]     delete the access entries and the
 #                                          dp-admin role (the mgmt policy is
 #                                          left in place; render first)
@@ -51,7 +61,7 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<EOF
-usage: $0 up|down|render [plane...]
+usage: $0 up|down|render|decommission-static [plane...]
        $0 mgmt-policy
        $0 status
 planes: ${AWS_CLUSTERS[*]} minus mgmt (default: every data plane)
@@ -61,7 +71,7 @@ EOF
 [ $# -ge 1 ] || usage
 CMD="$1"; shift
 case "$CMD" in
-  up|down|render) ;;
+  up|down|render|decommission-static) ;;
   mgmt-policy|status) [ $# -eq 0 ] || usage ;;
   *) usage ;;
 esac
@@ -83,6 +93,9 @@ KCFG="$AWS_STATE_DIR/kubeconfig"
 DOCS_DIR="$AWS_STATE_DIR/sts"
 CONTROL_NS="etcd-multicluster-operator"
 CONTROL_SA="etcd-multicluster-operator-controller-manager"
+# The retired static control identity (#7/ADR-0014), removed by
+# decommission-static once STS access is in place.
+QUORUM_SA="quorum-control"
 # The control operator's mgmt IRSA role, created by lbc.sh mgmt-role
 # (lbc.sh's mgmt_role_name). This script only adds a policy to it.
 MGMT_ROLE="$FLEET-mgmt-control-operator"
@@ -121,6 +134,25 @@ kc() {
     show kubectl --kubeconfig "$KCFG" --context "$(ctx_name "$c")" "$@"
   else
     kubectl --kubeconfig "$KCFG" --context "$(ctx_name "$c")" "$@"
+  fi
+}
+
+# kc_del <cluster> <namespace|""> <kind> <name> — delete an object when it
+# exists, one log line either way. Never a list or --all delete: only the
+# exact harness-created names are touched, so a shared fleet is safe.
+kc_del() {
+  local c="$1" ns="$2" kind="$3" name="$4"
+  local -a args=(--kubeconfig "$KCFG" --context "$(ctx_name "$c")")
+  [ -z "$ns" ] || args+=(-n "$ns")
+  if [ "$DRY" = 1 ]; then
+    show kubectl "${args[@]}" delete "$kind" "$name" --ignore-not-found
+    return 0
+  fi
+  if kubectl "${args[@]}" get "$kind" "$name" >/dev/null 2>&1; then
+    kubectl "${args[@]}" delete "$kind" "$name" --ignore-not-found >/dev/null
+    log "$c: removed $kind $name${ns:+ (namespace $ns)}"
+  else
+    log "$c: no $kind $name${ns:+ (namespace $ns)}"
   fi
 }
 
@@ -309,6 +341,34 @@ apply_control_rbac() {
   fi
 }
 
+# decommission_static_plane <plane> — remove the retired static control
+# identity from one plane and from mgmt (#18, ADR-0035). AUTH PLUMBING
+# ONLY: never the control ClusterRole/binding, the STS role/entries, or
+# any EtcdCluster/Dataplane/Member. Absent objects are reported, not
+# failed, so this is safe to re-run and on a shared fleet.
+decommission_static_plane() {
+  local c="$1"
+  kc_del "$c" "$QUORUM_NAMESPACE" serviceaccount "$QUORUM_SA"
+  kc_del "$c" ""                   clusterrole "$QUORUM_SA"
+  kc_del "$c" ""                   clusterrolebinding "$QUORUM_SA"
+  kc_del "$c" "$QUORUM_NAMESPACE" secret "quorum-control-token"
+  # On mgmt, the kubeconfig Secret the control operator used for this plane.
+  kc_del mgmt "$QUORUM_NAMESPACE" secret "$c-kubeconfig"
+}
+
+decommission_static() {
+  [ "$DRY" = 1 ] || [ -f "$KCFG" ] \
+    || fail "no fleet kubeconfig at $KCFG — run clusters.sh kubeconfig first"
+  if [ "$DRY" = 1 ]; then
+    printf '\n## decommission: static control identity (ADR-0014 -> ADR-0035)\n'
+  fi
+  local c
+  for c in "${PLANES[@]}"; do
+    decommission_static_plane "$c"
+  done
+  [ "$DRY" = 1 ] || log "static control identity removed (${PLANES[*]})"
+}
+
 up() {
   [ "$DRY" = 1 ] || [ -f "$KCFG" ] \
     || fail "no fleet kubeconfig at $KCFG — run clusters.sh kubeconfig first"
@@ -462,10 +522,11 @@ fi
 mkdir -p "$DOCS_DIR"
 
 case "$CMD" in
-  up)          up ;;
-  down)        down ;;
-  mgmt-policy) mgmt_policy ;;
-  status)      status ;;
-  render)      up; mgmt_policy ;;
-  *)           usage ;;
+  up)                  up ;;
+  down)                down ;;
+  mgmt-policy)         mgmt_policy ;;
+  decommission-static) decommission_static ;;
+  status)              status ;;
+  render)              up; mgmt_policy; decommission_static ;;
+  *)                   usage ;;
 esac
