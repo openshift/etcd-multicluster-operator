@@ -21,7 +21,9 @@
 #      backing from the projected Member spec: Local for hostPath members
 #      (pinned advertise model), Cluster for PVC members (unpinned,
 #      ADR-0032). With no live quorum these checks are reported as
-#      skipped (nothing to dial), never guessed.
+#      skipped (nothing to dial), never guessed. Checks are scoped to
+#      harness-owned quorums (label harness-quorum=true); foreign
+#      quorums on the shared fleet are reported and ignored.
 #   2b. the operator-owned endpoint tier (ADR-0031): every live aws-nlb
 #      quorum's status.endpoint is the fleet NLB on its declared port,
 #      and its target group holds exactly the member pod IPs on :2379 —
@@ -264,8 +266,18 @@ for c in "${DPS[@]}"; do
 done
 
 # Member rows: namespace, quorum, plane, client URL, peer URL — straight
-# from the operator's status, never a fixed port.
-kc "$MGMT" get etcdclusters -A -o json > "$TMP/etcdclusters.json"
+# from the operator's status, never a fixed port. The fleet is shared
+# (#18 steer): only harness-created quorums (label harness-quorum=true)
+# are this harness's to check. Foreign quorums are reported and ignored,
+# never failed on.
+kc "$MGMT" get etcdclusters -A -o json > "$TMP/etcdclusters-all.json"
+jq '{items: [.items[] | select(.metadata.labels["harness-quorum"] == "true")]}' \
+  "$TMP/etcdclusters-all.json" > "$TMP/etcdclusters.json"
+foreign_quorums="$(jq '[.items[] | select(.metadata.labels["harness-quorum"] != "true")] | length' \
+  "$TMP/etcdclusters-all.json")"
+if [ "${foreign_quorums:-0}" -gt 0 ]; then
+  log "$foreign_quorums EtcdCluster(s) not harness-owned, ignored (harness-quorum != true)"
+fi
 jq -r '.items[]
        | .metadata.namespace as $ns
        | .metadata.name as $q

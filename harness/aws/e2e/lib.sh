@@ -40,6 +40,11 @@ OPERAND_VERSION="$ETCD_VERSION_V3"
 CLIENT_DP=dp4
 # shellcheck disable=SC2034
 CLIENT_NS=eqo-e2e-client
+# Ownership label (#18 steer: the AWS fleet is shared). Every quorum the
+# harness creates carries it; fleet-wide listings in verify.sh and the
+# suites filter on it so foreign EtcdClusters are never checked, and
+# cleanup always names the exact objects a suite created.
+HARNESS_QUORUM_LABEL="harness-quorum=true"
 DATA_ROOT="$MEMBER_DATA_ROOT"
 NLB_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/nlb.sh"
 
@@ -101,7 +106,9 @@ dump_state() {
   local out="$ROOT/harness/state/aws-deploy/failure-${NAME:-e2e}.txt" c
   {
     echo "### mgmt ###"
-    kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster -o yaml 2>&1 || true
+    # Harness-owned quorums only (#18 steer): foreign quorums on the
+    # shared fleet are not this suite's state to collect.
+    kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster -l "$HARNESS_QUORUM_LABEL" -o yaml 2>&1 || true
     kc mgmt -n etcd-multicluster-operator logs deploy/etcd-multicluster-operator-controller-manager --tail=80 2>&1 || true
     for c in "${PLANES[@]:-dp1}"; do
       echo "### $c ###"

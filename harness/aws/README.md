@@ -13,7 +13,7 @@ in **us-east-2**. These scripts run on the **host** with the
 | `verify.sh` | fleet connectivity: mgmt→data-plane APIs, SG NodePort range, member Services/EndpointSlices and node↔node NodePort paths, member PVCs on `etcd-gp3` (ADR-0032), the aws-nlb endpoint tier (TG targets == member pod IPs), NAT egress |
 | `e2e/move.sh` | replace a member onto a 4th data plane (#10): declared swap + operator-driven evacuation |
 | `lbc.sh` | the per-plane AWS Load Balancer Controller (helm + scoped IRSA) and the control operator's NLB-lifecycle role (#35, ADR-0031) |
-| `sts.sh` | STS data-plane access (#18, ADR-0035): the fleet `<fleet>-dp-admin` role and its directional trust, one EKS access entry per plane mapped to group `etcd-multicluster-control`, the control ClusterRole/binding on every plane, and the `sts:AssumeRole` grant on the control operator's mgmt IRSA role |
+| `sts.sh` | STS data-plane access (#18, ADR-0035): the fleet `<fleet>-dp-admin` role and its directional trust, one EKS access entry per plane mapped to group `etcd-multicluster-control`, the control ClusterRole/binding on every plane, the `sts:AssumeRole` grant on the control operator's mgmt IRSA role, and `decommission-static` for the retired `quorum-control` identity (SA/ClusterRole/binding/token per plane, `<dp>-kubeconfig` on mgmt) |
 | `nlb.sh` | READ-ONLY fleet-VIP helpers (ADR-0031): `dns`, `status`, `tg`, `wait`. The control operator owns the NLB, target groups and listeners; the planes' LBCs own target membership |
 | `e2e/failover.sh` | kill a follower's etcd and measure, through the shared NLB, how long new connections can still hit it (#17's 5000 ms bound); prints the exposure window for ADR-0029/0031 |
 | `e2e/prober.sh` | in-pod prober for `failover.sh`: sequential fresh-connection PUTs, one line per attempt with the serving member |
@@ -320,7 +320,12 @@ Dataplane uses this profile; the kind harness keeps
 `harness/manifests/dp-rbac.yaml`.
 
 **Selective tests** (`e2e/`, minutes each, idempotent, Kubernetes objects
-only):
+only). The AWS fleet is shared, so every quorum the tests create carries
+`harness-quorum: "true"`; fleet-wide listings (`verify.sh`, failure dumps)
+filter on it, and no cleanup ever deletes by list — only the exact
+objects a suite created. `move.sh` refuses the destructive Dataplane
+delete when the spare plane hosts another quorum and falls back to a
+declared move.
 
 | Script | Proves |
 |---|---|

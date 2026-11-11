@@ -4,6 +4,7 @@
 # cluster is healthy (#7). Usage: launch.sh one|three
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
 profile "${1:-}"
 
@@ -43,6 +44,10 @@ kind: EtcdCluster
 metadata:
   name: $NAME
   namespace: $QUORUM_NAMESPACE
+  labels:
+    # Harness-owned (#18 steer): lets fleet-wide listings ignore foreign
+    # quorums on the shared fleet.
+    harness-quorum: "true"
 spec:
   members: ${#PLANES[@]}
   image: $OPERAND

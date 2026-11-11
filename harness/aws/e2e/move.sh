@@ -10,13 +10,17 @@
 #   Act A (declared move): swap dp1 out and dp4 in on spec.dataplanes.
 #   Act B (operator-driven evacuation): delete dp4's Dataplane object; the
 #     control operator adds the now-free dp1 back and removes the dp4
-#     member, holding the finalizer until it is gone.
+#     member, holding the finalizer until it is gone. On a shared fleet
+#     (#18 steer) that delete would evacuate foreign members too, so when
+#     dp4 hosts another quorum Act B declares dp4 -> dp1 instead and
+#     leaves the shared Dataplane in place.
 # A continuous writer runs across both acts: no write failures, no lost
 # writes. AWS is untouched — Kubernetes objects only.
 #
 # Usage: move.sh        (run launch-independent; it builds its own cluster)
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
 
 NAME=eqo-move
@@ -79,6 +83,10 @@ kind: EtcdCluster
 metadata:
   name: $NAME
   namespace: $QUORUM_NAMESPACE
+  labels:
+    # Harness-owned (#18 steer): lets fleet-wide listings ignore foreign
+    # quorums on the shared fleet.
+    harness-quorum: "true"
 spec:
   members: ${#PLANES[@]}
   image: $OPERAND
@@ -185,27 +193,59 @@ assert "Act A: dp1 node IP ($MOVER_IP) is no longer a member endpoint" dp1_gone_
 assert "Act A: exactly three voters in etcd's member list (got $(voter_count))" \
   test "$(voter_count)" -eq 3
 
-# --- Act B: delete dp4's Dataplane; operator evacuates onto the free dp1 --
-log "Act B: deleting Dataplane dp4 (operator-driven evacuation to dp1)"
-kc mgmt delete dataplane "$SPARE" --wait=false >/dev/null
-wait_for "$NAME healthy on dp1 dp2 dp3 after evacuation" 900 healthy_on dp1 dp2 dp3
-wait_endpoint_ready 900
-"$NLB" wait "$NAME" >/dev/null
-assert "Act B: evacuated member is back on dp1,dp2,dp3" healthy_on dp1 dp2 dp3
-assert "Act B: TG targets are the member pod IPs on :2379 after evacuation" tg_tracks_pods "$NAME"
-assert "Act B: dp4 node IP is no longer a member endpoint in etcd's member list" \
-  bash -c "! printf '%s\n' \"$(cur_endpoints)\" | grep -q '$SPARE_IP'"
-dp_gone() { ! kc mgmt get dataplane "$1" >/dev/null 2>&1; }
-wait_for "Dataplane dp4 gone after the finalizer" 300 dp_gone "$SPARE"
-assert "Act B: dp4 Dataplane object released and gone" dp_gone "$SPARE"
+# --- Act B: operator-driven evacuation -----------------------------------
+# Deleting the spare Dataplane evacuates EVERY member on the plane,
+# including foreign quorums' members on a shared fleet (#18 steer). Take
+# the destructive path only when dp4 hosts no quorum but this suite's
+# own; otherwise move the member back by declaration, which exercises
+# the same replacement machinery without touching the shared Dataplane.
+spare_other_quorums() {
+  kc "$SPARE" get members -A -o json 2>/dev/null \
+    | jq -r --arg q "$NAME" '.items[]
+        | select(.metadata.namespace != $q) | .metadata.namespace' \
+    | sort -u
+}
+others="$(spare_other_quorums)"
+if [ -n "$others" ]; then
+  log "Act B: dp4 hosts other quorums (${others//$'\n'/ }) — shared fleet; declaring dp4 -> dp1 instead of deleting the Dataplane"
+  kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$NAME" --type=merge \
+    -p '{"spec":{"dataplanes":[{"name":"dp1"},{"name":"dp2"},{"name":"dp3"}]}}' >/dev/null
+  wait_for "$NAME healthy on dp1 dp2 dp3" 900 healthy_on dp1 dp2 dp3
+  wait_endpoint_ready 900
+  "$NLB" wait "$NAME" >/dev/null
+  wait_for "namespace $NAME gone on $SPARE" 300 bash -c \
+    "! kubectl --kubeconfig '$KCFG' --context $FLEET-$SPARE get namespace $NAME 2>/dev/null"
+  assert "Act B (shared): member returned to dp1,dp2,dp3" healthy_on dp1 dp2 dp3
+  assert "Act B (shared): TG targets are the member pod IPs on :2379" tg_tracks_pods "$NAME"
+  assert "Act B (shared): dp4 node IP is no longer a member endpoint in etcd's member list" \
+    bash -c "! printf '%s\n' \"$(cur_endpoints)\" | grep -q '$SPARE_IP'"
+  assert "Act B (shared): dp4 Dataplane left in place" kc mgmt get dataplane "$SPARE"
+else
+  log "Act B: deleting Dataplane dp4 (operator-driven evacuation to dp1)"
+  kc mgmt delete dataplane "$SPARE" --wait=false >/dev/null
+  wait_for "$NAME healthy on dp1 dp2 dp3 after evacuation" 900 healthy_on dp1 dp2 dp3
+  wait_endpoint_ready 900
+  "$NLB" wait "$NAME" >/dev/null
+  assert "Act B: evacuated member is back on dp1,dp2,dp3" healthy_on dp1 dp2 dp3
+  assert "Act B: TG targets are the member pod IPs on :2379 after evacuation" tg_tracks_pods "$NAME"
+  assert "Act B: dp4 node IP is no longer a member endpoint in etcd's member list" \
+    bash -c "! printf '%s\n' \"$(cur_endpoints)\" | grep -q '$SPARE_IP'"
+  dp_gone() { ! kc mgmt get dataplane "$1" >/dev/null 2>&1; }
+  wait_for "Dataplane dp4 gone after the finalizer" 300 dp_gone "$SPARE"
+  assert "Act B: dp4 Dataplane object released and gone" dp_gone "$SPARE"
 
-# restore the registry for later suites, with the fleet's gp3 claim
-# template (#13, ADR-0032) — the shared registry is template-free for kind
-kc mgmt apply -f "$ROOT/harness/manifests/dataplanes.yaml" >/dev/null
-kc mgmt patch dataplane "$SPARE" --type=merge \
-  --patch-file "$ROOT/harness/aws/manifests/dataplane-volume-templates.yaml" >/dev/null
-wait_for "Dataplane dp4 Ready again" 300 plane_ready "$SPARE"
-assert "dp4 Dataplane re-registered and Ready" plane_ready "$SPARE"
+  # Restore the registry for later suites, with the fleet's gp3 claim
+  # template (#13, ADR-0032) and the STS auth profile (#18, ADR-0035).
+  # The shared registry is the kind kubeconfig shape.
+  kc mgmt apply -f "$ROOT/harness/manifests/dataplanes.yaml" >/dev/null
+  kc mgmt patch dataplane "$SPARE" --type=merge \
+    --patch-file "$ROOT/harness/aws/manifests/dataplane-volume-templates.yaml" >/dev/null
+  sed "s/__FLEET__/$FLEET/g" \
+    "$ROOT/harness/aws/manifests/dataplane-sts-$SPARE.yaml.tpl" > "$TMP/dp4-sts.yaml"
+  kc mgmt patch dataplane "$SPARE" --type=merge --patch-file "$TMP/dp4-sts.yaml" >/dev/null
+  wait_for "Dataplane dp4 Ready again" 300 plane_ready "$SPARE"
+  assert "dp4 Dataplane re-registered and Ready" plane_ready "$SPARE"
+fi
 
 # --- writer verdict -------------------------------------------------------
 kc "$SPARE" -n "$CLIENT_NS" exec etcd-client -- pkill -f /tmp/writer.sh >/dev/null 2>&1 || true
