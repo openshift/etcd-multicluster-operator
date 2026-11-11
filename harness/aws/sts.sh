@@ -317,11 +317,27 @@ ensure_access_entry() {
       --principal-arn "$arn" >/dev/null 2>&1; then
     log "$c: access entry for $arn exists"
   else
-    awsx eks create-access-entry --cluster-name "$(cluster_name "$c")" \
-      --principal-arn "$arn" --type STANDARD \
-      --username "$CONTROL_K8S_GROUP" \
-      --kubernetes-groups "$CONTROL_K8S_GROUP" >/dev/null
-    log "$c: access entry $arn -> group $CONTROL_K8S_GROUP"
+    # A freshly created IAM role is not immediately visible to EKS access
+    # entry validation (InvalidParameterException: invalid principal) —
+    # IAM eventual consistency. Retry briefly before failing (#18 rollout,
+    # observed 2026-11-11: first attempt <1s after role creation failed,
+    # immediate manual retry succeeded).
+    local attempt out
+    for attempt in 1 2 3 4 5; do
+      if out="$(awsx eks create-access-entry --cluster-name "$(cluster_name "$c")" \
+        --principal-arn "$arn" --type STANDARD \
+        --username "$CONTROL_K8S_GROUP" \
+        --kubernetes-groups "$CONTROL_K8S_GROUP" 2>&1)"; then
+        log "$c: access entry $arn -> group $CONTROL_K8S_GROUP"
+        return 0
+      fi
+      case "$out" in
+        *InvalidParameterException*) sleep $((attempt * 5)) ;;
+        *) printf '%s\n' "$out" >&2; return 1 ;;
+      esac
+    done
+    printf '%s\n' "$out" >&2
+    return 1
   fi
 }
 
