@@ -193,9 +193,17 @@ rbac() {
       etcd-multicluster-operator-controller-manager >/dev/null 2>&1; then
     kc mgmt -n etcd-multicluster-operator rollout restart \
       deployment/etcd-multicluster-operator-controller-manager >/dev/null
-    kc mgmt -n etcd-multicluster-operator rollout status \
-      deployment/etcd-multicluster-operator-controller-manager --timeout=300s >/dev/null
-    log "control operator restarted for STS data-plane clients"
+    # Best-effort only: if the standing Deployment is unhealthy (e.g. an
+    # args patch applied over a stale image — the 2026-11-11 #18 rollout),
+    # waiting here deadlocks the deploy BEFORE the operators step that
+    # fixes the image. Log and continue; operators() re-apply + rollout
+    # status is the authoritative gate.
+    if kc mgmt -n etcd-multicluster-operator rollout status \
+        deployment/etcd-multicluster-operator-controller-manager --timeout=120s >/dev/null 2>&1; then
+      log "control operator restarted for STS data-plane clients"
+    else
+      log "control operator restart pending (unhealthy) — the operators step redeploys it"
+    fi
   else
     log "control operator not deployed yet; the operators step starts it with STS auth"
   fi
