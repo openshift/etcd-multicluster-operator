@@ -51,8 +51,21 @@ principal (the edge the operator actually uses) and the mgmt OIDC
 provider with the exact `system:serviceaccount:etcd-multicluster-operator:etcd-multicluster-operator-controller-manager`
 subject as an `sts:AssumeRoleWithWebIdentity` pin. Both statements name
 the same identity. No role on the data-plane side ever trusts a
-management principal in reverse (ADR-0031 D10). `Dataplane.spec.sts.roleARN`
-is per plane, so the production account split is a spec change, not a
+management principal in reverse (ADR-0031 D10).
+
+The role is **operator configuration, not a required Dataplane field**.
+The `--aws-sts-role-arn` flag (a full role ARN) is the default role for
+every `sts` Dataplane the instance reconciles: one control host per
+region and environment level owns one known role for all its planes.
+`Dataplane.spec.sts.roleARN` is an **optional per-plane override** — the
+escape hatch for multiple hubs, because Dataplanes are cluster-scoped
+and every operator instance on the management cluster watches them; a
+flag configures one instance, while a spec field is shared by all of
+them. This mirrors ADR-0031 D10's `--aws-nlb-assume-role-arn`. The
+operator fails fast at startup when an `sts` Dataplane has neither a
+per-plane `roleARN` nor the flag, exactly as it does for a missing
+region (`--aws-region`). The production account split is therefore a
+deployment parameter first and a per-plane override second, never a
 second architecture.
 
 **D2 — The dp-admin role carries no Kubernetes power of its own.** Its
@@ -70,10 +83,13 @@ control operator does on a data plane — Members, TargetGroupBindings,
 namespaces, nodes, cleaner pods and PKI Secrets — and no more.
 
 **D4 — `Dataplane.spec` gains a mutable auth union.** `kubeconfigSecret`
-(kind/dev) XOR `sts {clusterName, roleARN, region?}`. The validating
-webhook enforces exactly-one-of and non-empty STS fields. Auth fields are
-mutable: switching transport rebuilds the data-plane client only; members
-are untouched.
+(kind/dev) XOR `sts {clusterName, roleARN?, region?}`. `clusterName` is
+required; `roleARN` and `region` are optional and fall back to the
+operator's `--aws-sts-role-arn` and `--aws-region` flags (D1, D5). The
+validating webhook enforces exactly-one-of and rejects a set-but-empty
+field; the CRD requires at least one auth member. Auth fields are
+mutable: switching transport rebuilds the data-plane client only;
+members are untouched.
 
 **D5 — The operator owns endpoint discovery and client construction.**
 For an `sts` Dataplane the control operator assumes the role, calls
@@ -93,9 +109,11 @@ profile and `harness/manifests/dp-rbac.yaml`; the shared Dataplane
 registry stays the kind shape and the AWS fleet overlays `spec.sts` on
 top, the same way ADR-0032 overlays volume templates.
 
-**D8 — Multi-hub scales by role, not by code.** Each controlling hub gets
-its own dp-admin role and access entry per data plane; nothing in the
-design assumes a single hub (ADR-0009).
+**D8 — Multi-hub scales by role, not by code.** Each controlling hub is
+configured with its own `--aws-sts-role-arn` and gets its own dp-admin
+role and access entry per data plane; nothing in the design assumes a
+single hub (ADR-0009). A hub that needs a different role for one plane
+sets `spec.sts.roleARN` on that Dataplane (D1).
 
 ## Consequences
 
@@ -107,8 +125,9 @@ design assumes a single hub (ADR-0009).
   and nothing else, while Kubernetes RBAC is one audited ClusterRole.
 + Endpoint and CA changes self-heal from `DescribeCluster`; there is no
   kubeconfig artifact to regenerate by hand.
-+ The dev fleet keeps one account, but the per-plane `roleARN` makes the
-  split-account production topology a deployment parameter.
++ The dev fleet keeps one account; the operator flag and the optional
+  per-plane `roleARN` make the split-account production topology a
+  deployment parameter.
 − The design assumes AWS-side identity. A non-EKS or NAT'd on-prem data
   plane still needs a transport; that residual is owned by #22.
 − The operator now depends on `eks:DescribeCluster`, and access-entry
