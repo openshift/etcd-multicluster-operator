@@ -12,7 +12,7 @@ writes, scales 1↔3, and replaces members (healthy retirement and
 dead-plane recovery). Data planes are a shared fleet: members are
 pod-network pods whose client/peer NodePorts are allocated by each
 plane's API server, and one shared VIP fronts many quorums (ADR-0030,
-#5). ADR-0001 through ADR-0032 are accepted; the single-quorum harness
+#5). ADR-0001 through ADR-0035 are accepted; the single-quorum harness
 chain is `create → scale → consumer → replace → destroy` (110
 assertions), `make e2e-multi` proves three quorums coexisting on the
 same planes (86 assertions), and `make e2e-pvc` proves a quorum on real
