@@ -228,9 +228,13 @@ act_dead_member() {
   sleep 5 # the dead window: the consumer must keep serving on the survivors
   # The restart is asynchronous (kubelet restart + status sync), so poll
   # for it rather than sampling once — the kill itself is already proven
-  # by pkill's exit status above.
+  # by pkill's exit status above. pkill sends SIGTERM, and etcd stops
+  # gracefully: a LEADER serving long-lived watches (the consumer's
+  # apiserver holds them) takes about 40s to exit, measured on kind with one
+  # watch on the leader, so the budget must outlast that or the assertion
+  # depends on which member happened to be chosen.
   restarts_after="$restarts_before"
-  for _ in $(seq 1 15); do
+  for _ in $(seq 1 90); do
     restarts_after="$(kubectl --context "$(kctx "$dead")" -n "$QUORUM_NAME" get pod "$QUORUM_NAME-$dead" \
       -o jsonpath='{.status.containerStatuses[0].restartCount}' 2>/dev/null || echo 0)"
     [ "${restarts_after:-0}" -gt "${restarts_before:-1}" ] && break
