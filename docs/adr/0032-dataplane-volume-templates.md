@@ -143,6 +143,10 @@ selects a node at placement and advertises its IP. For PVC members
 pod's node: the certificate SANs and `status.endpoints` keep their
 `nodeIP:NodePort` meaning (ADR-0030), and the member may run on a
 different node in the plane.
+*(Superseded by [ADR-0036](0036-etcdcluster-failure-domain-policy.md) D10 and
+D16: the control operator no longer selects a node; the address and the node it
+belongs to are adopted from the scheduled pod and carried together as
+`Member.spec.advertisement`.)*
 
 **The consumer path is unaffected.** With `provider: aws-nlb` the NLB
 targets are member **pod IPs on 2379**, registered by each plane's Load

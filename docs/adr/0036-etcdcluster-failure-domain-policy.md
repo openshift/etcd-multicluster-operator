@@ -2,7 +2,9 @@
 
 - **Status:** Accepted; amended 2026-11-12 (D10–D15: the address is adopted
   from the scheduled pod, members re-advertise on a move, the peer SAN check is
-  restored, the density cap is retired — D5 and D8 below are superseded by them)
+  restored, the density cap is retired — D5 and D8 below are superseded by them;
+  D16: the adopted node and address are one grouped field,
+  `Member.spec.advertisement`)
 - **Date:** 2026-11-11
 - **Supersedes in part:**
   - [ADR-0002](0002-failure-domain-placement-abstraction.md) — its cloud
@@ -37,8 +39,8 @@ that is declared, never checked and falls back silently is a false
 guarantee.
 
 The members are reachable through **two** nodes, not one: the node the pod
-runs on, and the **advertisement anchor** (`Member.spec.nodeName` /
-`advertisedAddress`), because peers and clients dial `anchorIP:NodePort`
+runs on, and the **advertisement anchor** (the flat `Member.spec.nodeName` /
+`advertisedAddress` of the time; since D16, `Member.spec.advertisement`), because peers and clients dial `anchorIP:NodePort`
 and kube-proxy forwards to the pod (ADR-0030, ADR-0032). A zone guarantee
 must therefore cover both.
 
@@ -197,7 +199,9 @@ together — all-or-nothing, idempotent — and given one static initial cluster
 (ADR-0017). A joiner of a running quorum is adopted by the learner flow, which
 waits for the pod and registers the learner under the **adopted** peer URL
 before the member is given its bootstrap list. Member admission requires
-`nodeName` and `advertisedAddress` to be set together (CEL).
+`nodeName` and `advertisedAddress` to be set together (CEL). *(D16 regroups the
+two fields as `spec.advertisement {address, nodeName}`; the CEL pairing became
+plain required properties.)*
 
 *The bootstrap mechanism.* The pod exists before its flags are known and a
 re-advertise must not change the pod's shape, so etcd's address-bearing flags
@@ -303,6 +307,42 @@ quorum-loss scenario that re-advertise cannot repair: with two members down no
 quorum can commit the peer-URL change. The operator reports it and waits; it
 does not guess. Coordinating node disruption across planes and giving members a
 stable identity that survives a node's IP (DNS) are tracked as #24 and #40.
+
+**D16 — The adopted node and address are one field, `Member.spec.advertisement`
+(Chunk 8).** The two flat spec fields `nodeName` and `advertisedAddress` are
+replaced by one grouped field, an API-shape change with no behavior change:
+
+```yaml
+spec:
+  advertisement:          # the control operator's AGREED advertisement
+    address: 10.22.79.219 # IP the quorum agreed to; the cert SAN covers it; the etcd peer URL uses it
+    nodeName: i-096d...   # the node that address belongs to (hostPath pin, cleanup placement)
+status:
+  nodeName: i-096d...     # unchanged: the member operator's OBSERVATION of the scheduled pod
+  nodeIP: 10.22.79.219    # unchanged
+```
+
+*Why the grouping.* `status.nodeName`/`nodeIP` are the member operator's
+**observation** of where the pod landed. `spec.advertisement` is the control
+operator's **decision**, written only *after* the serving certificate covers the
+address *and* etcd's member list carries the peer URL (`MemberAdd` at join,
+`MemberUpdate` at re-advertise). They differ exactly when a pod is pending
+adoption or has moved, and that difference is what gates etcd's start (the gate
+of D10 waits until `advertisement.address` equals the pod's node IP). The
+Kubernetes precedent is `pod.spec.nodeName` (a binding decided by another
+controller) against `pod.status.hostIP` (an observation). The flat names read
+like observations; the grouped name says what the field is.
+
+*Shape.* `advertisement` is optional: absent means not yet adopted — the pod
+exists, unpinned, and etcd waits. When present, `address` (at most 45
+characters) and `nodeName` (at most 253) are both required and non-empty, which
+replaces D10's CEL pairing rule. kube-api-linter chose the Go shape: a value
+struct with `omitzero` (the zero value is not a valid advertisement, so a
+pointer is not needed under the `WhenRequired` preference). The control
+operator may replace the whole advertisement (re-advertise, D11) and never
+blanks it once set (`mergeMemberSpec`). `EtcdCluster.status.memberStatuses[].advertisedAddress`
+is the control operator's own status and is unchanged. There is no conversion
+shim: the API is v1alpha1 and the fleets are re-created from a clean slate.
 
 ## Consequences
 

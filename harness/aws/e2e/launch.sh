@@ -117,11 +117,11 @@ for dp in "${PLANES[@]}"; do
       [ -n '$zone' ] &&
       [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
           -o jsonpath='{.spec.nodeSelector.topology\\.kubernetes\\.io/zone}')\" = '$zone' ]"
-    assert "$dp: advertised node $(member_spec "$dp" nodeName) is the pod's node, in the member's zone" bash -c "
-      [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get node $(member_spec "$dp" nodeName) \
+    assert "$dp: advertised node $(member_spec "$dp" advertisement.nodeName) is the pod's node, in the member's zone" bash -c "
+      [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get node $(member_spec "$dp" advertisement.nodeName) \
           -o jsonpath='{.metadata.labels.topology\\.kubernetes\\.io/zone}')\" = '$zone' ]"
   fi
-  assert "$dp: advertisedAddress == the pod's node IP ($(member_spec "$dp" advertisedAddress))" member_address_ok "$dp"
+  assert "$dp: advertisement.address == the pod's node IP ($(member_spec "$dp" advertisement.address))" member_address_ok "$dp"
   assert "$dp: Service $pod is Local and no pod flag skips the peer SAN check" member_posture_ok "$dp"
   assert "$dp: pod has no control-plane toleration" bash -c "
     ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \

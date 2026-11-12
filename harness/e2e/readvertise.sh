@@ -40,8 +40,8 @@ CERTDIR="$(client_cert_dir)"
 assert_placement "before the node restarts"
 
 # --- baseline ---------------------------------------------------------------
-OLD_IP="$(kubectl --context "$VCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o jsonpath='{.spec.advertisedAddress}')"
-OLD_NODE_NAME="$(kubectl --context "$VCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o jsonpath='{.spec.nodeName}')"
+OLD_IP="$(kubectl --context "$VCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o jsonpath='{.spec.advertisement.address}')"
+OLD_NODE_NAME="$(kubectl --context "$VCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o jsonpath='{.spec.advertisement.nodeName}')"
 MEMBER_UID="$(kubectl --context "$VCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o jsonpath='{.metadata.uid}')"
 PEER_PORT="$(kubectl --context "$VCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o jsonpath='{.status.peerNodePort}')"
 OLD_ETCD_ID="$(member_json | jq -r --arg n "$MEMBER" '.members[] | select(.name == $n) | .ID')"
@@ -101,8 +101,8 @@ wait_for "$VICTIM apiserver back (new address)" 300 kubectl --context "$VCTX" ge
 "$(dirname "$0")/../deploy.sh" rbac >/dev/null 2>&1
 
 # --- the member re-advertises ------------------------------------------------
-wait_for "$MEMBER re-adopted $NEW_IP (spec.advertisedAddress)" "$REJOIN_BUDGET_S" bash -c "
-  [ \"\$(kubectl --context $VCTX -n $QUORUM_NAME get member $MEMBER -o jsonpath='{.spec.advertisedAddress}')\" = '$NEW_IP' ]"
+wait_for "$MEMBER re-adopted $NEW_IP (spec.advertisement.address)" "$REJOIN_BUDGET_S" bash -c "
+  [ \"\$(kubectl --context $VCTX -n $QUORUM_NAME get member $MEMBER -o jsonpath='{.spec.advertisement.address}')\" = '$NEW_IP' ]"
 wait_for "$MEMBER pod Running and Ready on the new address" "$REJOIN_BUDGET_S" bash -c "
   [ \"\$(kubectl --context $VCTX -n $QUORUM_NAME get member $MEMBER \
       -o jsonpath='{.status.conditions[?(@.type==\"PodRunning\")].status}')\" = True ]"
@@ -116,7 +116,7 @@ assert_placement "after the re-advertise"
 assert "$MEMBER advertises the node's new IP $NEW_IP (spec, status and pod agree)" \
   member_address_ok "$VICTIM" "$QUORUM_NAME" "$MEMBER"
 assert "the node kept its name ($OLD_NODE_NAME): this is a move of the address, not of the member" \
-  bash -c "[ \"\$(kubectl --context $VCTX -n $QUORUM_NAME get member $MEMBER -o jsonpath='{.spec.nodeName}')\" = '$OLD_NODE_NAME' ]"
+  bash -c "[ \"\$(kubectl --context $VCTX -n $QUORUM_NAME get member $MEMBER -o jsonpath='{.spec.advertisement.nodeName}')\" = '$OLD_NODE_NAME' ]"
 assert "the Member is the same object (not replaced)" \
   bash -c "[ \"\$(kubectl --context $VCTX -n $QUORUM_NAME get member $MEMBER -o jsonpath='{.metadata.uid}')\" = '$MEMBER_UID' ]"
 assert "EtcdCluster spec.dataplanes untouched ($PLANES_BEFORE)" \

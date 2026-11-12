@@ -141,15 +141,15 @@ rm -rf /data/fsync-probe
 
 # members_json [node-only] — one compact object per Member that has an
 # assigned client NodePort: {ns,name,pod,addr,node,client,peer}. The
-# advertised address is the node IP (MemberSpec.advertisedAddress).
+# advertised address is the node IP (MemberSpec.advertisement.address).
 members_json() {
   kc get members -A -o json 2>/dev/null | jq -c --arg node "$node" --argjson only "${1:-0}" '
     .items[]
     | select(.status.clientNodePort > 0 and .status.peerNodePort > 0)
-    | select($only == 0 or .spec.nodeName == $node)
+    | select($only == 0 or .spec.advertisement.nodeName == $node)
     | {ns: .metadata.namespace, name: .metadata.name,
        pod: (.status.podName // .metadata.name),
-       addr: .spec.advertisedAddress, node: .spec.nodeName,
+       addr: .spec.advertisement.address, node: .spec.advertisement.nodeName,
        client: .status.clientNodePort, peer: .status.peerNodePort}' 2>/dev/null || true
 }
 

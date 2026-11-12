@@ -20,8 +20,9 @@
 #      over the TGW. Every member Service must be externalTrafficPolicy
 #      Local and no member pod may carry the peer SAN-verification skip
 #      (ADR-0036: the check is ON); every member advertises its pod's own
-#      node IP (Member.spec.advertisedAddress == the pod's status.hostIP ==
-#      Member.status.nodeIP, spec.nodeName == the pod's node). With no live
+#      node IP (Member.spec.advertisement.address == the pod's status.hostIP ==
+#      Member.status.nodeIP, spec.advertisement.nodeName == the pod's node).
+#      With no live
 #      quorum these checks are reported as
 #      skipped (nothing to dial), never guessed. Checks are scoped to
 #      harness-owned quorums (label harness-quorum=true); foreign
@@ -176,11 +177,11 @@ member_service_ok() {
 
 # member_address_ok <dp> <namespace> <member> — the member advertises the IP
 # of the node its pod runs on (ADR-0036 I3): spec address, status node IP and
-# the pod's own hostIP agree, and spec.nodeName is the pod's node.
+# the pod's own hostIP agree, and spec.advertisement.nodeName is the pod's node.
 member_address_ok() {
   local dp="$1" ns="$2" m="$3" addr node stip podip podnode
-  addr="$(kc "$dp" -n "$ns" get member "$m" -o jsonpath='{.spec.advertisedAddress}')"
-  node="$(kc "$dp" -n "$ns" get member "$m" -o jsonpath='{.spec.nodeName}')"
+  addr="$(kc "$dp" -n "$ns" get member "$m" -o jsonpath='{.spec.advertisement.address}')"
+  node="$(kc "$dp" -n "$ns" get member "$m" -o jsonpath='{.spec.advertisement.nodeName}')"
   stip="$(kc "$dp" -n "$ns" get member "$m" -o jsonpath='{.status.nodeIP}')"
   podip="$(kc "$dp" -n "$ns" get pod "$m" -o jsonpath='{.status.hostIP}')"
   podnode="$(kc "$dp" -n "$ns" get pod "$m" -o jsonpath='{.spec.nodeName}')"

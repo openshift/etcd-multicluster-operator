@@ -63,7 +63,7 @@ healthy_on() { # healthy_on <plane...> — QuorumHealthy at the current generati
 # zone come from the member itself, never from the plane's first node:
 # advertised_ip is its advertised address (its pod's node IP, adopted after
 # scheduling), member_zone the zone of the node its pod runs on.
-advertised_ip() { member_spec "$1" advertisedAddress "$NAME"; }
+advertised_ip() { member_spec "$1" advertisement.address "$NAME"; }
 member_zone() { node_zone_of "$1" "$(member_pod_node "$1" "$NAME")"; }
 
 # --- preflight ------------------------------------------------------------

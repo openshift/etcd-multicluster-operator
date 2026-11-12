@@ -52,12 +52,12 @@ assert "3 member pods Running/Ready on their nodes" bash -c "
   [ \"\$(kubectl --context $(kctx dp3) -n $QUORUM_NAME get pod $QUORUM_NAME-dp3 -o jsonpath='{.status.phase}')\" = Running ]"
 # The pod was scheduled before any address existed, so its first incarnation
 # carries no node selector: the node it landed on was adopted (create-time
-# assertion above: spec.nodeName/advertisedAddress == the pod's node and IP).
+# assertion above: spec.advertisement.nodeName/address == the pod's node and IP).
 # A hostPath member's pods created after adoption are required-pinned to it.
 assert "dp1 member pod is pod-network and bound to dp1-control-plane (the node its address was adopted from)" \
   bash -c "[ \"\$(kubectl --context $(kctx dp1) -n $QUORUM_NAME get pod $QUORUM_NAME-dp1 -o jsonpath='{.spec.hostNetwork}')\" != true ] &&
            [ \"\$(kubectl --context $(kctx dp1) -n $QUORUM_NAME get pod $QUORUM_NAME-dp1 -o jsonpath='{.spec.nodeName}')\" = dp1-control-plane ] &&
-           [ \"\$(kubectl --context $(kctx dp1) -n $QUORUM_NAME get member $QUORUM_NAME-dp1 -o jsonpath='{.spec.nodeName}')\" = dp1-control-plane ]"
+           [ \"\$(kubectl --context $(kctx dp1) -n $QUORUM_NAME get member $QUORUM_NAME-dp1 -o jsonpath='{.spec.advertisement.nodeName}')\" = dp1-control-plane ]"
 assert "no member pod carries the peer SAN-verification skip and every member Service is Local" \
   addresses_ok "$QUORUM_NAMESPACE" "$QUORUM_NAME"
 

@@ -220,7 +220,8 @@ node_zone_of() {
 }
 
 # member_spec <dp> <field> [quorum] — one Member.spec field of the member
-# projected on that plane (zone, nodeName, advertisedAddress)
+# projected on that plane (zone, advertisement.nodeName, advertisement.address;
+# the field is a jsonpath below .spec)
 member_spec() {
   kc "$1" -n "${3:-$NAME}" get member "${3:-$NAME}-$1" -o jsonpath="{.spec.$2}"
 }
@@ -233,12 +234,13 @@ member_planes() {
 
 # member_address_ok <dp> [quorum] — the address-after-scheduling invariant
 # (ADR-0036 I3): the member advertises the IP of the node its pod runs on.
-# Member.spec.advertisedAddress, Member.status.nodeIP and the pod's own
-# status.hostIP are one address, and Member.spec.nodeName is the pod's node.
+# Member.spec.advertisement.address, Member.status.nodeIP and the pod's own
+# status.hostIP are one address, and Member.spec.advertisement.nodeName is the
+# pod's node.
 member_address_ok() {
   local dp="$1" q="${2:-$NAME}" addr node stip podip podnode
-  addr="$(member_spec "$dp" advertisedAddress "$q")"
-  node="$(member_spec "$dp" nodeName "$q")"
+  addr="$(member_spec "$dp" advertisement.address "$q")"
+  node="$(member_spec "$dp" advertisement.nodeName "$q")"
   stip="$(kc "$dp" -n "$q" get member "$q-$dp" -o jsonpath='{.status.nodeIP}')"
   podip="$(kc "$dp" -n "$q" get pod "$q-$dp" -o jsonpath='{.status.hostIP}')"
   podnode="$(member_pod_node "$dp" "$q")"
@@ -260,7 +262,7 @@ member_posture_ok() {
 # cluster actually runs, not as the control operator claims:
 #   cluster     one member per distinct Dataplane;
 #   clusterZone that, and for EVERY member the assigned Member.spec.zone,
-#               the zone of its ADVERTISED node (Member.spec.nodeName, whose
+#               the zone of its ADVERTISED node (Member.spec.advertisement.nodeName, whose
 #               IP is the advertised address) and the zone of the node its
 #               POD runs on are one zone — pairwise distinct across members —
 #               and memberStatuses[].zone reports the same (ADR-0036 I6).
@@ -301,7 +303,7 @@ placement_ok() {
   for dp in $planes; do
     zone="$(member_spec "$dp" zone "$q")"
     [ -n "$zone" ] || return 1
-    anchor_zone="$(node_zone_of "$dp" "$(member_spec "$dp" nodeName "$q")")"
+    anchor_zone="$(node_zone_of "$dp" "$(member_spec "$dp" advertisement.nodeName "$q")")"
     pod_zone="$(node_zone_of "$dp" "$(member_pod_node "$dp" "$q")")"
     status_zone="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
       -o jsonpath="{.status.memberStatuses[?(@.dataPlane==\"$dp\")].zone}")"

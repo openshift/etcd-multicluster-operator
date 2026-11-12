@@ -361,12 +361,12 @@ move, evacuation and failover, rather than trusting the operator's own
 verdict. `cluster`: one member per distinct Dataplane and
 `PlacementVerified=True/DistinctPlanes` for the current generation.
 `clusterZone` additionally, for every member, the assigned
-`Member.spec.zone`, the zone of its advertised node (`spec.nodeName`, whose
+`Member.spec.zone`, the zone of its advertised node (`spec.advertisement.nodeName`, whose
 IP is advertised), the zone of its pod's node and `memberStatuses[].zone`
 are one zone, pairwise distinct across members, with
 `PlacementVerified=True/DistinctZones`. Under EITHER policy the same helper
 asserts the address-after-scheduling invariants (ADR-0036): every member's
-`advertisedAddress` equals its pod's node IP (and `status.nodeIP`), every
+`spec.advertisement.address` equals its pod's node IP (and `status.nodeIP`), every
 member Service is `externalTrafficPolicy: Local`, and no member pod carries
 a peer SAN-verification skip — the check is on, so a quorum that only forms
 with it off is a defect to report, not a configuration. The policy is

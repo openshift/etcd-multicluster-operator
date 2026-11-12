@@ -157,7 +157,7 @@ MEMBER="$NAME-$VICTIM"
 [ -n "$(kc mgmt get dataplane "$VICTIM" -o jsonpath='{.spec.volumeClaimTemplates[*].name}')" ] \
   || fail "precondition: $VICTIM carries no data claim template, so its member is hostPath (a node loss is a replacement, not a re-advertise)"
 OLD_NODE="$(member_pod_node "$VICTIM")"
-OLD_IP="$(member_spec "$VICTIM" advertisedAddress)"
+OLD_IP="$(member_spec "$VICTIM" advertisement.address)"
 OLD_ZONE="$(node_zone_of "$VICTIM" "$OLD_NODE")"
 POLICY_ZONE="$(member_spec "$VICTIM" zone)"
 MEMBER_UID="$(kc "$VICTIM" -n "$NAME" get member "$MEMBER" -o jsonpath='{.metadata.uid}')"
@@ -178,10 +178,10 @@ log "victim $MEMBER: node $OLD_NODE ($OLD_IP, $OLD_ZONE), volume $PV, etcd ID $O
 kc "$VICTIM" delete nodeclaim "$NODECLAIM" --wait=false >/dev/null
 log "deleted NodeClaim $NODECLAIM; waiting for the replacement node and the re-advertise"
 
-new_address() { [ -n "$(member_spec "$VICTIM" advertisedAddress)" ] && [ "$(member_spec "$VICTIM" advertisedAddress)" != "$OLD_IP" ]; }
-wait_for "$MEMBER adopted a new address (spec.advertisedAddress != $OLD_IP)" "$REJOIN_BUDGET_S" new_address
+new_address() { [ -n "$(member_spec "$VICTIM" advertisement.address)" ] && [ "$(member_spec "$VICTIM" advertisement.address)" != "$OLD_IP" ]; }
+wait_for "$MEMBER adopted a new address (spec.advertisement.address != $OLD_IP)" "$REJOIN_BUDGET_S" new_address
 wait_for "$NAME QuorumHealthy=True after the re-advertise" "$REJOIN_BUDGET_S" healthy
-NEW_IP="$(member_spec "$VICTIM" advertisedAddress)"
+NEW_IP="$(member_spec "$VICTIM" advertisement.address)"
 NEW_NODE="$(member_pod_node "$VICTIM")"
 wait_endpoint_ready 600
 "$NLB" wait "$NAME" >/dev/null
@@ -189,7 +189,7 @@ wait_endpoint_ready 600
 # --- assertions ------------------------------------------------------------------------
 assert "the member runs on a new node ($OLD_NODE -> $NEW_NODE)" test "$NEW_NODE" != "$OLD_NODE"
 assert "the address moved ($OLD_IP -> $NEW_IP)" test "$NEW_IP" != "$OLD_IP"
-assert "advertisedAddress == the pod's new node IP ($NEW_IP)" member_address_ok "$VICTIM"
+assert "advertisement.address == the pod's new node IP ($NEW_IP)" member_address_ok "$VICTIM"
 assert "Service is Local and no pod flag skips the peer SAN check" member_posture_ok "$VICTIM"
 assert "the replacement node is in the SAME zone ($OLD_ZONE)" test "$(node_zone_of "$VICTIM" "$NEW_NODE")" = "$OLD_ZONE"
 assert "Member.spec.zone is unchanged ($POLICY_ZONE)" test "$(member_spec "$VICTIM" zone)" = "$POLICY_ZONE"

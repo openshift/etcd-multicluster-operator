@@ -68,13 +68,13 @@ placement_ok() {
 # etcd pod carries the peer SAN-verification skip (the check is ON).
 
 # member_address_ok <plane> <namespace> <member> — exit 0 iff the Member's
-# spec address and node are the pod's own node IP and name, and its status
+# spec.advertisement address and node are the pod's own node IP and name, and its status
 # reports the same.
 member_address_ok() {
   local ctx addr node podip podnode stip
   ctx="$(kctx "$1")"
-  addr="$(kubectl --context "$ctx" -n "$2" get member "$3" -o jsonpath='{.spec.advertisedAddress}')"
-  node="$(kubectl --context "$ctx" -n "$2" get member "$3" -o jsonpath='{.spec.nodeName}')"
+  addr="$(kubectl --context "$ctx" -n "$2" get member "$3" -o jsonpath='{.spec.advertisement.address}')"
+  node="$(kubectl --context "$ctx" -n "$2" get member "$3" -o jsonpath='{.spec.advertisement.nodeName}')"
   stip="$(kubectl --context "$ctx" -n "$2" get member "$3" -o jsonpath='{.status.nodeIP}')"
   podip="$(kubectl --context "$ctx" -n "$2" get pod "$3" -o jsonpath='{.status.hostIP}')"
   podnode="$(kubectl --context "$ctx" -n "$2" get pod "$3" -o jsonpath='{.spec.nodeName}')"
