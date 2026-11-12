@@ -344,9 +344,38 @@ declared move.
 
 | Script | Proves |
 |---|---|
-| `launch.sh one\|three` | clean-slate create with `provider: aws-nlb`; `QuorumHealthy`; member pods Running on ordinary workers (no control-plane label or toleration), ECR operand by digest, data under `/var/lib/kubelet/etcd-multicluster/…`; `EndpointReady` and the TG equal to the member pod IPs; member list, endpoint health and status from inside the pods |
+| `launch.sh one\|three [cluster\|clusterZone]` | clean-slate create with `provider: aws-nlb` and the chosen `failureDomain` (default `cluster`; or `FAILURE_DOMAIN` in the environment); `QuorumHealthy`; the failure-domain policy validated (below); member pods Running on ordinary workers (no control-plane label or toleration), ECR operand by digest; `EndpointReady` and the TG equal to the member pod IPs; member list, endpoint health and status from inside the pods |
 | `operate.sh one\|three` | a client pod on dp4 (no member) with the cluster's client Secret: a put/get through the published `status.endpoint` VIP, then per-member linearizable reads, txn, delete, no-cert and plain-HTTP rejection |
 | `stop.sh one\|three` | delete: pods, Member objects, namespaces and mgmt Secrets/Certificates gone; member data dir removed from the node by the member operator's delete-time cleanup |
+
+**Failure-domain policy (#8, ADR-0036).** Every suite that creates a
+quorum (`launch.sh`, `move.sh`, `multi.sh`) states
+`spec.failureDomain` explicitly — `cluster` (distinct Dataplanes) or
+`clusterZone` (distinct zones too) — and validates it with
+`assert_placement` (`e2e/lib.sh`) at launch and after every replacement,
+move, evacuation and failover, rather than trusting the operator's own
+verdict. `cluster`: one member per distinct Dataplane and
+`PlacementVerified=True/DistinctPlanes` for the current generation.
+`clusterZone` additionally, for every member, the assigned
+`Member.spec.zone`, the zone of its anchor node (`spec.nodeName`, whose IP
+is advertised), the zone of its pod's node and `memberStatuses[].zone` are
+one zone, pairwise distinct across members, with
+`PlacementVerified=True/DistinctZones`. The policy is immutable, so run the
+chain once per policy:
+
+    harness/aws/e2e/run.sh one three                           # failureDomain cluster
+    FAILURE_DOMAIN=clusterZone harness/aws/e2e/run.sh three    # failureDomain clusterZone
+    FAILURE_DOMAIN=clusterZone harness/aws/e2e/move.sh         # evacuation under clusterZone
+    FAILURE_DOMAIN=clusterZone harness/aws/e2e/multi.sh
+
+The `NoZoneCompatibleSpare` blocked evacuation cannot be produced on this
+fleet (every plane registers all three zones), so it is covered by the
+control operator's unit and envtest specs only. `verify.sh` carries the
+standing plumbing assertions: the dp-admin role allows
+`ec2:DescribeSubnets`, every Dataplane has the three hydrated zones
+(`use2-az1..3`), the dynamic pool has no zone requirement while each zone
+has a pinned anchor pool and a Ready anchor node, and live harness quorums
+report `PlacementVerified=True`.
 
 A data plane can host members of **many** quorums. Members are
 pod-network pods whose client and peer NodePorts are assigned by that

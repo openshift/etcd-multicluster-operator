@@ -191,13 +191,106 @@ tg_tracks_pods() {
   [ -n "$have" ] && [ "$have" = "$want" ]
 }
 
-# dp_node_ip <dp> — internal IP of the data plane's (single) worker
-dp_node_ip() {
-  kc "$1" get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}'
-}
-
 # member_pod <dp> — the member pod name on a data plane
 member_pod() { echo "$NAME-$1"; }
+
+# --- failure-domain policy (#8, ADR-0036) ----------------------------------
+# EtcdCluster.spec.failureDomain is cluster or clusterZone. The control
+# operator must satisfy it at every launch and replacement; the suites
+# validate that explicitly (assert_placement) after each of those points
+# instead of trusting it. The suites create BOTH policies: pass the policy
+# to launch.sh / move.sh / multi.sh as FAILURE_DOMAIN, default cluster.
+
+# policy_arg <value> — validate a failure-domain policy name
+policy_arg() {
+  case "$1" in
+    cluster|clusterZone) printf '%s\n' "$1" ;;
+    *) echo "failureDomain must be cluster or clusterZone (got '$1')" >&2; exit 2 ;;
+  esac
+}
+
+# member_pod_node <dp> [quorum] — the node the member's pod runs on
+member_pod_node() {
+  kc "$1" -n "${2:-$NAME}" get pod "${2:-$NAME}-$1" -o jsonpath='{.spec.nodeName}'
+}
+
+# node_zone_of <dp> <node> — the node's topology.kubernetes.io/zone label
+node_zone_of() {
+  kc "$1" get node "$2" -o jsonpath='{.metadata.labels.topology\.kubernetes\.io/zone}'
+}
+
+# member_spec <dp> <field> [quorum] — one Member.spec field of the member
+# projected on that plane (zone, nodeName, advertisedAddress)
+member_spec() {
+  kc "$1" -n "${3:-$NAME}" get member "${3:-$NAME}-$1" -o jsonpath="{.spec.$2}"
+}
+
+# member_planes <quorum> — the member planes in status, one per line
+member_planes() {
+  kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$1" \
+    -o jsonpath='{range .status.memberStatuses[*]}{.dataPlane}{"\n"}{end}'
+}
+
+# placement_ok <quorum> — exit 0 iff the quorum satisfies its policy as the
+# cluster actually runs, not as the control operator claims:
+#   cluster     one member per distinct Dataplane;
+#   clusterZone that, and for EVERY member the assigned Member.spec.zone,
+#               the zone of its ANCHOR node (Member.spec.nodeName, whose IP
+#               is the advertised address) and the zone of the node its POD
+#               runs on are one zone — pairwise distinct across members —
+#               and memberStatuses[].zone reports the same.
+# The operator's own verdict must agree: PlacementVerified=True for the
+# CURRENT generation (reason DistinctPlanes / DistinctZones), so a verdict
+# from before a replacement is never accepted. Sets PLACEMENT_REPORT to a
+# one-line summary (plane=zone ...) for logs.
+placement_ok() {
+  local q="${1:-$NAME}" policy members planes dp n gen cgen cstatus creason
+  local zone anchor_zone pod_zone status_zone zones="" want_reason
+  PLACEMENT_REPORT=""
+  policy="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" -o jsonpath='{.spec.failureDomain}')"
+  policy="${policy:-cluster}"
+  members="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" -o jsonpath='{.spec.members}')"
+  planes="$(member_planes "$q")"
+  n="$(printf '%s\n' "$planes" | grep -c . || true)"
+  [ "$n" -eq "$members" ] || return 1
+  [ "$(printf '%s\n' "$planes" | sort -u | wc -l)" -eq "$members" ] || return 1
+
+  gen="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" -o jsonpath='{.metadata.generation}')"
+  cgen="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
+    -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].observedGeneration}')"
+  cstatus="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
+    -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].status}')"
+  creason="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
+    -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].reason}')"
+  want_reason=DistinctPlanes
+  [ "$policy" = clusterZone ] && want_reason=DistinctZones
+  [ "$cgen" = "$gen" ] && [ "$cstatus" = True ] && [ "$creason" = "$want_reason" ] || return 1
+
+  [ "$policy" = clusterZone ] || { PLACEMENT_REPORT="${planes//$'\n'/ } (cluster)"; return 0; }
+  for dp in $planes; do
+    zone="$(member_spec "$dp" zone "$q")"
+    [ -n "$zone" ] || return 1
+    anchor_zone="$(node_zone_of "$dp" "$(member_spec "$dp" nodeName "$q")")"
+    pod_zone="$(node_zone_of "$dp" "$(member_pod_node "$dp" "$q")")"
+    status_zone="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
+      -o jsonpath="{.status.memberStatuses[?(@.dataPlane==\"$dp\")].zone}")"
+    [ "$anchor_zone" = "$zone" ] && [ "$pod_zone" = "$zone" ] && [ "$status_zone" = "$zone" ] || return 1
+    zones+="$zone"$'\n'
+    PLACEMENT_REPORT+="$dp=$zone "
+  done
+  [ "$(printf '%s' "$zones" | sort -u | wc -l)" -eq "$members" ]
+}
+
+# assert_placement <label> [quorum] — wait for the policy to hold (the
+# verdict follows the projection, so it lags a replacement), then assert
+# it. Run at launch and after every replacement or evacuation.
+assert_placement() {
+  local label="$1" q="${2:-$NAME}" policy
+  policy="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" -o jsonpath='{.spec.failureDomain}')"
+  wait_for "$label: $q satisfies failureDomain ${policy:-cluster}" 600 placement_ok "$q"
+  placement_ok "$q" || true
+  assert "$label: $q satisfies failureDomain ${policy:-cluster} (${PLACEMENT_REPORT:-?})" placement_ok "$q"
+}
 
 # url_ip <https://ip:port> / url_port <https://ip:port>
 url_ip()   { printf '%s' "$1" | sed -nE 's#^https://([^:]+):([0-9]+).*#\1#p'; }

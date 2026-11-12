@@ -10,6 +10,9 @@ profile "${1:-}"
 
 [ "$(condition_status QuorumHealthy)" = True ] || fail "$NAME is not healthy — run launch.sh $1 first"
 N="${#PLANES[@]}"
+# Whatever policy launch.sh created the cluster under (cluster, or
+# clusterZone), it must still hold before the consumer checks run.
+assert_placement "before operation"
 ENDPOINTS="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o jsonpath='{.status.endpoints[*]}')"
 EPS="${ENDPOINTS// /,}"
 # The consumer URL is the one a kube-apiserver would be wired to: the

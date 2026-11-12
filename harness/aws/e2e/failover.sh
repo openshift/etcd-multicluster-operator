@@ -117,7 +117,13 @@ VICTIM_ID="$(echo "$STATUS" | jq -r --arg ep "$VICTIM_EP" \
 VICTIM_POD_IP="$(member_pod_ips "$NAME" "$VICTIM" | tr ' ' '\n' | head -1 || true)"
 [ -n "$VICTIM_POD_IP" ] || fail "no pod IP in $NAME-$VICTIM's EndpointSlice"
 VICTIM_PORT=2379
-log "victim: $VICTIM ($VICTIM_POD_IP:$VICTIM_PORT, member $VICTIM_ID, follower)"
+# The killer must run on the node the victim's pod runs on (hostPID, to
+# reach etcd). A plane has several nodes now — one anchor per zone plus
+# surge — so it is pinned, never left to the scheduler.
+VICTIM_NODE="$(member_pod_node "$VICTIM")"
+[ -n "$VICTIM_NODE" ] || fail "no node for $NAME-$VICTIM's pod"
+log "victim: $VICTIM ($VICTIM_POD_IP:$VICTIM_PORT on node $VICTIM_NODE, member $VICTIM_ID, follower)"
+assert_placement "before the failure"
 
 # --- run: prober + target-health poller + killer --------------------------------
 DUR=$(( BASELINE_S + HOLD_S + TAIL_S ))
@@ -143,6 +149,7 @@ apiVersion: v1
 kind: Pod
 metadata: {name: eqo-failover-killer, namespace: default}
 spec:
+  nodeName: $VICTIM_NODE
   restartPolicy: Never
   hostPID: true
   terminationGracePeriodSeconds: 0
@@ -238,6 +245,9 @@ wait_endpoint_ready 300
 MEMBERS_JSON="$(etcdctl_in dp1 member list -w json)"
 assert "$VICTIM's member is a voter again (3 voters, no learners)" bash -c "
   echo '$MEMBERS_JSON' | jq -e '(.members | length) == 3 and ([.members[] | select(.isLearner == true)] | length) == 0'"
+# The restarted member must be back in its own zone: same assigned zone,
+# anchor and pod in it, still distinct from the survivors'.
+assert_placement "after $VICTIM's member restarted"
 # status columns: id, port, zone, state, reason — state is the fourth.
 assert "every NLB target healthy again" bash -c "! '$NLB' status '$NAME' | awk '{print \$4}' | grep -qv '^healthy\$'"
 

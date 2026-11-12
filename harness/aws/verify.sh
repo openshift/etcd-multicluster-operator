@@ -46,6 +46,12 @@
 #      remains (no quorum-control SA, no <dp>-kubeconfig Secret, every
 #      Dataplane on spec.sts, the operator carrying --aws-sts-role-arn,
 #      the mgmt role carrying sts-assume-role).
+#   5. failure-domain policy plumbing (#8, ADR-0036): the dp-admin role
+#      allows ec2:DescribeSubnets; every Dataplane carries the three
+#      hydrated zones (use2-az1..3) of its VPC; the dynamic member pool has
+#      no zone requirement while each zone has one pinned static anchor
+#      pool and a Ready anchor node; every live harness quorum reports
+#      PlacementVerified=True.
 # Prints PASS/FAIL per check and exits nonzero on any FAIL. Probe pods are
 # deleted on exit.
 # shellcheck source-path=SCRIPTDIR
@@ -441,6 +447,99 @@ check "mgmt: $DP_ADMIN_ROLE trust pins the control operator SA via OIDC" \
 check "mgmt: $MGMT_ROLE carries the sts-assume-role policy" mgmt_assume_policy_ok
 check "mgmt: control operator Deployment carries --aws-sts-role-arn" \
   control_sts_flag_ok
+
+# --- 5. failure-domain policy plumbing (#8, ADR-0036) ----------------------
+# Zones are observed, not declared: the dp-admin role may resolve each
+# plane's subnets to zones, every sts Dataplane carries the three hydrated
+# zones its VPC registers, and every plane keeps the member capacity the
+# control operator places into — an anchor node in each zone (the
+# advertised address must share the member's zone) plus an unpinned
+# dynamic pool.
+
+# The inline policy sts.sh attaches to the dp-admin role (its DP_ADMIN_POLICY).
+DP_ADMIN_POLICY_NAME="etcd-dataplane-admin"
+
+# dp_admin_describe_subnets_ok — the dp-admin inline policy allows
+# ec2:DescribeSubnets alongside eks:DescribeCluster
+dp_admin_describe_subnets_ok() {
+  local actions
+  actions="$(awsx iam get-role-policy --role-name "$DP_ADMIN_ROLE" \
+    --policy-name "$DP_ADMIN_POLICY_NAME" \
+    --query 'PolicyDocument.Statement[].Action' --output text 2>/dev/null || true)"
+  [[ " $actions " == *" ec2:DescribeSubnets "* && " $actions " == *" eks:DescribeCluster "* ]]
+}
+
+# dataplane_zones_ok <dp> — status.zones holds exactly the VPC's three
+# zones, by physical id use2-az1..3, each with a name and a subnet
+dataplane_zones_ok() {
+  local dp="$1" ids names bare
+  ids="$(kc "$MGMT" get dataplane "$dp" -o jsonpath='{.status.zones[*].id}' 2>/dev/null || true)"
+  names="$(kc "$MGMT" get dataplane "$dp" -o jsonpath='{.status.zones[*].name}' 2>/dev/null || true)"
+  bare="$(kc "$MGMT" get dataplane "$dp" -o json 2>/dev/null \
+    | jq '[.status.zones[]? | select((.name // "") == "" or ((.subnets // []) | length) == 0)] | length' || true)"
+  [ "$ids" = "use2-az1 use2-az2 use2-az3" ] && [ "$(printf '%s\n' "${names// /$'\n'}" | wc -l)" -eq 3 ] \
+    && [ "${bare:-1}" -eq 0 ]
+}
+
+# member_pools_ok <dp> — the dynamic member pool carries no zone
+# requirement; there is one static anchor pool (replicas 1) per hydrated
+# zone, each pinned to exactly that zone, and no other zone requirement
+# anywhere on the member pools
+member_pools_ok() {
+  local dp="$1" zone pool pinned
+  [ "$(kc "$dp" get nodepool "$MEMBER_DYNAMIC_POOL" -o json 2>/dev/null \
+      | jq '[.spec.template.spec.requirements[]? | select(.key == "topology.kubernetes.io/zone")] | length' || true)" = 0 ] \
+    || return 1
+  [ -z "$(kc "$dp" get nodepool "$MEMBER_DYNAMIC_POOL" -o jsonpath='{.spec.replicas}' 2>/dev/null || true)" ] || return 1
+  for zone in $(kc "$MGMT" get dataplane "$dp" -o jsonpath='{.status.zones[*].name}'); do
+    pool="$MEMBER_ANCHOR_POOL_PREFIX-${zone: -1}"
+    [ "$(kc "$dp" get nodepool "$pool" -o jsonpath='{.spec.replicas}' 2>/dev/null || true)" = 1 ] || return 1
+    pinned="$(kc "$dp" get nodepool "$pool" -o json 2>/dev/null \
+      | jq -r '[.spec.template.spec.requirements[]? | select(.key == "topology.kubernetes.io/zone") | .values[]] | join(",")' || true)"
+    [ "$pinned" = "$zone" ] || return 1
+  done
+}
+
+# anchors_ready_ok <dp> — a Ready anchor node exists in every hydrated zone
+anchors_ready_ok() {
+  local dp="$1" zone n ready
+  for zone in $(kc "$MGMT" get dataplane "$dp" -o jsonpath='{.status.zones[*].name}'); do
+    ready=""
+    for n in $(kc "$dp" get nodes -l "$MEMBER_ANCHOR_LABEL=true,topology.kubernetes.io/zone=$zone" \
+        -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+      if [ "$(kc "$dp" get node "$n" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ]; then
+        ready="$n"; break
+      fi
+    done
+    [ -n "$ready" ] || return 1
+  done
+}
+
+check "mgmt: $DP_ADMIN_ROLE policy allows ec2:DescribeSubnets and eks:DescribeCluster" \
+  dp_admin_describe_subnets_ok
+for c in "${DPS[@]}"; do
+  check "$c: Dataplane status.zones hydrated (use2-az1, use2-az2, use2-az3 with names and subnets)" \
+    dataplane_zones_ok "$c"
+  check "$c: dynamic pool $MEMBER_DYNAMIC_POOL has no zone requirement; one pinned anchor pool per zone" \
+    member_pools_ok "$c"
+  check "$c: a Ready $MEMBER_ANCHOR_LABEL node in every zone" anchors_ready_ok "$c"
+done
+
+# Live harness quorums report their placement: PlacementVerified=True for
+# the current generation, whichever policy they were created under.
+placement_verified_ok() { # placement_verified_ok <namespace> <name>
+  local gen cgen status
+  gen="$(kc "$MGMT" -n "$1" get etcdcluster "$2" -o jsonpath='{.metadata.generation}')"
+  cgen="$(kc "$MGMT" -n "$1" get etcdcluster "$2" \
+    -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].observedGeneration}')"
+  status="$(kc "$MGMT" -n "$1" get etcdcluster "$2" \
+    -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].status}')"
+  [ "$cgen" = "$gen" ] && [ "$status" = True ]
+}
+while IFS=$'\t' read -r ns quorum; do
+  [ -n "$quorum" ] || continue
+  check "$ns/$quorum: PlacementVerified=True (current generation)" placement_verified_ok "$ns" "$quorum"
+done < <(jq -r '.items[] | [.metadata.namespace, .metadata.name] | @tsv' "$TMP/etcdclusters.json" 2>/dev/null || true)
 
 if [ "$failures" -gt 0 ]; then fail "$failures check(s) failed"; fi
 log "all fleet connectivity checks passed"
