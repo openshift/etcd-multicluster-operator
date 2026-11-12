@@ -219,6 +219,7 @@ done
 # The quorum itself serves from those claims (mTLS, as create.sh proves
 # for the hostPath default).
 MEMBERS="$(etcd_client "$CERTDIR" "$ENDPOINTS" member list -w json)"
+assert_placement "PVC launch"
 assert "member list has exactly 3 voters" \
   bash -c "[ \"\$(echo '$MEMBERS' | jq '.members | length')\" = 3 ] &&
            [ \"\$(echo '$MEMBERS' | jq '[.members[] | select(.isLearner)] | length')\" = 0 ]"
@@ -301,6 +302,7 @@ assert "retired member's claim $RETIRED_CLAIM is gone with its member" \
 
 LIVE_EP="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
 VOTERS="$(etcd_client "$CERTDIR" "$LIVE_EP" member list -w json)"
+assert_placement "after the PVC replacement onto $REPLACEMENT"
 assert "replacement joined as voter on $REPLACEMENT, retiree $RETIREE gone" \
   bash -c "echo '$VOTERS' | jq -e '(.members | length) == 3 and ([.members[].name] | contains([\"$NEW_MEMBER\"])) and ([.members[].name | contains(\"$QUORUM_NAME-$RETIREE\")] | any) | not' >/dev/null"
 assert "no learners remain" \
