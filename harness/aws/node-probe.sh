@@ -66,8 +66,8 @@ trap cleanup EXIT
 # A previous run's namespace may still be terminating; wait it out.
 kc wait --for=delete "namespace/$NS" --timeout=180s >/dev/null 2>&1 || true
 
-node="$(kc get nodes -l karpenter.sh/nodepool=eqo-member -o jsonpath='{.items[0].metadata.name}')"
-[ -n "$node" ] || fail "$c: no eqo-member node yet (clusters.sh status)"
+node="$(kc get nodes -l "karpenter.sh/nodepool=$MEMBER_ANCHOR_POOL" -o jsonpath='{.items[0].metadata.name}')"
+[ -n "$node" ] || fail "$c: no $MEMBER_ANCHOR_POOL node yet (clusters.sh status)"
 log "$c: probing node $node ($(kc get node "$node" -o jsonpath='{.metadata.labels.node\.kubernetes\.io/instance-type} {.metadata.labels.topology\.kubernetes\.io/zone}'))"
 
 ensure_ns() {

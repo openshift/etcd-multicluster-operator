@@ -52,7 +52,7 @@ ACCOUNT_ID=""
 # Every data plane in the fleet (dp4 is the spare for evacuation tests).
 DPS=()
 for c in "${AWS_CLUSTERS[@]}"; do
-  if [ -n "${DP_ZONE[$c]:-}" ]; then DPS+=("$c"); fi
+  if is_data_plane "$c"; then DPS+=("$c"); fi
 done
 
 # kc <member> <kubectl args...> — kubectl against one fleet cluster

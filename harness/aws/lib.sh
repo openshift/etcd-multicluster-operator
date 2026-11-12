@@ -43,6 +43,16 @@ known_cluster() {
   return 1
 }
 
+# is_data_plane <name> — exit 0 iff <name> is a fleet data plane (#8:
+# replaces the retired per-plane DP_ZONE map as the data-plane predicate)
+is_data_plane() {
+  local c
+  for c in "${DATA_PLANES[@]}"; do
+    if [ "$c" = "$1" ]; then return 0; fi
+  done
+  return 1
+}
+
 # known_vpc_target <name> — a fleet VPC name: a cluster or the VIP VPC
 known_vpc_target() {
   known_cluster "$1" && return 0

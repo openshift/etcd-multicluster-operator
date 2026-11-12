@@ -14,8 +14,9 @@
 #     ClusterRole etcd-multicluster-control
 #
 # The dp-admin role carries no Kubernetes power of its own: its AWS policy
-# is eks:DescribeCluster on the fleet's clusters only (endpoint + CA
-# discovery). Kubernetes permission comes exclusively from the access
+# is eks:DescribeCluster on the fleet's clusters (endpoint + CA, and the
+# registered subnets) plus ec2:DescribeSubnets (subnet -> zone, #8).
+# Kubernetes permission comes exclusively from the access
 # entry -> group -> ClusterRole chain (ADR-0035 D2/D3).
 #
 # Verbs:
@@ -80,12 +81,12 @@ esac
 PLANES=("$@")
 if [ ${#PLANES[@]} -eq 0 ]; then
   for c in "${AWS_CLUSTERS[@]}"; do
-    if [ -n "${DP_ZONE[$c]:-}" ]; then PLANES+=("$c"); fi
+    if is_data_plane "$c"; then PLANES+=("$c"); fi
   done
 fi
 for plane in "${PLANES[@]}"; do
   known_cluster "$plane" || fail "unknown cluster '$plane' (known: ${AWS_CLUSTERS[*]})"
-  [ -n "${DP_ZONE[$plane]:-}" ] \
+  is_data_plane "$plane" \
     || fail "'$plane' is not a data plane — STS access targets the data planes; mgmt keeps its own IRSA role"
 done
 
@@ -220,8 +221,12 @@ dp_admin_trust_json() {
 JSON
 }
 
-# dp_admin_policy_json <plane...> — D2: endpoint/CA discovery only. One
-# policy listing every fleet cluster ARN (single role for the fleet).
+# dp_admin_policy_json <plane...> — D2: endpoint/CA discovery, plus (#8,
+# ADR-0036) ec2:DescribeSubnets so the control operator can resolve each
+# plane's registered subnets (DescribeCluster resourcesVpcConfig) to their
+# availability zones and hydrate Dataplane.status.zones. One policy listing
+# every fleet cluster ARN (single role for the fleet). EC2 Describe* calls
+# support no resource-level scoping, so that statement is Resource "*".
 dp_admin_policy_json() {
   local c sep=""
   cat <<JSON
@@ -243,6 +248,12 @@ JSON
   cat <<JSON
 
       ]
+    },
+    {
+      "Sid": "DescribePlaneSubnets",
+      "Effect": "Allow",
+      "Action": "ec2:DescribeSubnets",
+      "Resource": "*"
     }
   ]
 }

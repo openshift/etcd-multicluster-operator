@@ -207,13 +207,24 @@ Mode roles (`AmazonEKSAutoClusterRole`, `AmazonEKSAutoNodeRole`).
 - **mgmt** runs Auto Mode's built-in `general-purpose` and `system` node
   pools.
 - **dp1–dp4** run no built-in pools. Each gets the `eqo-member` NodeClass
-  (node role, the VPC's private subnets, the cluster security group), an
-  EC2 access entry for the node role with `AmazonEKSAutoNodePolicy`, and
-  one static NodePool `eqo-member`: `replicas: 1`,
-  `MEMBER_INSTANCE_TYPE` (i4i.large, local NVMe), on-demand, pinned to
-  `DP_ZONE` (dp1/dp2/dp3 in distinct AZs), `expireAfter:
-  MEMBER_EXPIRE_AFTER`. No taints or member labels: members run on
-  ordinary workers.
+  (node role, all three of the VPC's private subnets, the cluster security
+  group), an EC2 access entry for the node role with
+  `AmazonEKSAutoNodePolicy`, and two NodePools with **no zone pin** (#8,
+  ADR-0036), both `MEMBER_INSTANCE_TYPE` (i4i.large, local NVMe) on-demand
+  with `expireAfter: MEMBER_EXPIRE_AFTER`:
+  - `eqo-member-anchor` — static, `replicas: 1`: the always-present node
+    the control operator resolves a member's advertised address from;
+  - `eqo-member` — dynamic (limit `MEMBER_DYNAMIC_MAX_NODES`): launches a
+    node in whichever zone a zone-constrained member pod needs, and
+    consolidates away when empty.
+
+  Which zone a member lands in is the control operator's decision under
+  `EtcdCluster.spec.failureDomain: clusterZone`; the fleet only makes every
+  zone reachable. Static pools cannot drop `spec.replicas` in place, so the
+  anchor and dynamic shapes are separate pools; `clusters.sh member-pools`
+  converges an existing plane (deleting the retired zone-pinned static
+  `eqo-member` first). No taints or member labels: members run on ordinary
+  workers.
 
 Each cluster security group admits `CLUSTER_SG_API_PORT` (443 for the
 private API endpoint) and the whole NodePort range

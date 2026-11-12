@@ -6,19 +6,23 @@
 #   harness/aws/clusters.sh render  [cluster...]   print eksctl configs
 #   harness/aws/clusters.sh kubeconfig             (re)write all contexts
 #   harness/aws/clusters.sh status
+#   harness/aws/clusters.sh member-pools [plane...]  converge the member
+#                                    NodeClass + NodePools in place (#8)
 #
 # Each cluster is <fleet>-<cluster> in that member's VPC (network.sh), on
 # its three private subnets, private + allowlisted public API endpoint,
 # access entries only (no aws-auth). mgmt gets Auto Mode's built-in node
-# pools; each data plane gets the eqo-member NodeClass and one static
-# NodePool (replicas: 1, MEMBER_INSTANCE_TYPE, on-demand, DP_ZONE). The
-# NodePool carries no taints or member labels: members run on ordinary
-# workers. Kubeconfig contexts (<fleet>-<cluster>) go to
+# pools; each data plane gets the eqo-member NodeClass (all three private
+# subnets) and two NodePools with no zone pin (#8, ADR-0036): the static
+# anchor pool (replicas: 1) and the dynamic member pool, both
+# MEMBER_INSTANCE_TYPE on-demand. The pools carry no taints or member
+# labels: members run on ordinary workers. Kubeconfig contexts
+# (<fleet>-<cluster>) go to
 # harness/state/aws/kubeconfig, separate from the kind harness.
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"
 
-usage() { echo "usage: $0 create|destroy|render [cluster...] | kubeconfig | status" >&2; exit 2; }
+usage() { echo "usage: $0 create|destroy|render|member-pools [cluster...] | kubeconfig | status" >&2; exit 2; }
 [ $# -ge 1 ] || usage
 cmd="$1"; shift
 
@@ -33,7 +37,7 @@ ACCOUNT_ID=""
 
 cluster_name() { echo "$FLEET-$1"; }
 kctx()         { echo "$FLEET-$1"; }
-is_dp()        { [ -n "${DP_ZONE[$1]:-}" ]; }
+is_dp()        { is_data_plane "$1"; }
 
 eks_status() {
   awsx eks describe-cluster --name "$(cluster_name "$1")" \
@@ -181,14 +185,32 @@ node_access_entry() {
   log "$c: node access entry for $EKS_NODE_ROLE"
 }
 
-# apply_member_pool <cluster> — NodeClass + one static NodePool in DP_ZONE
+# apply_member_pool <cluster> — the eqo-member NodeClass plus the two
+# member NodePools, none zone-pinned (#8, ADR-0036). Zone placement is the
+# control operator's job under EtcdCluster.spec.failureDomain=clusterZone:
+# it constrains each member pod to a zone, and only a DYNAMIC pool launches
+# a node for a pending pod — a static pool keeps a fixed count regardless
+# of pod demand. The static anchor keeps one node always present, because
+# the control operator resolves a member's advertised node IP from a Ready
+# node before the member is projected.
+#
+# spec.replicas cannot be removed from a static NodePool, so a plane still
+# carrying the retired shape (eqo-member static and zone-pinned) has that
+# pool deleted before the new pair is applied. Its node drains; member pods
+# with bound zonal volumes reschedule onto the dynamic pool in their
+# volume's zone (Karpenter folds bound-PV topology into launches).
 apply_member_pool() {
-  local c="$1" zone sg subnet_terms sub
-  zone="${DP_ZONE[$c]}"; sg="$(cluster_sg "$c")"
+  local c="$1" sg subnet_terms sub replicas
+  sg="$(cluster_sg "$c")"
   subnet_terms=""
   for sub in $(stack_output "$(vpc_stack "$c")" PrivateSubnetIds | tr ',' ' '); do
     subnet_terms+="    - id: $sub"$'\n'
   done
+  replicas="$(kc "$c" get nodepool "$MEMBER_DYNAMIC_POOL" -o jsonpath='{.spec.replicas}' 2>/dev/null || true)"
+  if [ -n "$replicas" ]; then
+    log "$c: retiring static zone-pinned NodePool $MEMBER_DYNAMIC_POOL (replicas=$replicas) for the dynamic shape"
+    kc "$c" delete nodepool "$MEMBER_DYNAMIC_POOL" --wait=true --timeout=10m >/dev/null
+  fi
   kc "$c" apply -f - >/dev/null <<EOF
 apiVersion: eks.amazonaws.com/v1
 kind: NodeClass
@@ -203,7 +225,7 @@ $subnet_terms  securityGroupSelectorTerms:
 apiVersion: karpenter.sh/v1
 kind: NodePool
 metadata:
-  name: eqo-member
+  name: $MEMBER_ANCHOR_POOL
 spec:
   replicas: 1
   limits:
@@ -216,9 +238,31 @@ spec:
         name: eqo-member
       expireAfter: $MEMBER_EXPIRE_AFTER
       requirements:
-        - key: topology.kubernetes.io/zone
+        - key: node.kubernetes.io/instance-type
           operator: In
-          values: ["$zone"]
+          values: ["$MEMBER_INSTANCE_TYPE"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand"]
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: $MEMBER_DYNAMIC_POOL
+spec:
+  limits:
+    nodes: $MEMBER_DYNAMIC_MAX_NODES
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 5m
+  template:
+    spec:
+      nodeClassRef:
+        group: eks.amazonaws.com
+        kind: NodeClass
+        name: eqo-member
+      expireAfter: $MEMBER_EXPIRE_AFTER
+      requirements:
         - key: node.kubernetes.io/instance-type
           operator: In
           values: ["$MEMBER_INSTANCE_TYPE"]
@@ -226,7 +270,23 @@ spec:
           operator: In
           values: ["on-demand"]
 EOF
-  log "$c: NodeClass + NodePool eqo-member ($MEMBER_INSTANCE_TYPE, $zone, replicas 1)"
+  log "$c: NodeClass eqo-member + NodePools $MEMBER_ANCHOR_POOL (static, 1) and $MEMBER_DYNAMIC_POOL (dynamic, <=$MEMBER_DYNAMIC_MAX_NODES), no zone pin"
+}
+
+# wait_anchor <cluster> — the anchor pool has a Ready node (10m budget)
+wait_anchor() {
+  local c="$1" n _
+  for _ in $(seq 1 60); do
+    for n in $(kc "$c" get nodes -l "karpenter.sh/nodepool=$MEMBER_ANCHOR_POOL" \
+        -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+      if [ "$(kc "$c" get node "$n" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ]; then
+        log "$c: anchor node $n Ready ($(kc "$c" get node "$n" -o jsonpath='{.metadata.labels.topology\.kubernetes\.io/zone}'))"
+        return 0
+      fi
+    done
+    sleep 10
+  done
+  fail "$c: no Ready $MEMBER_ANCHOR_POOL node after 10m"
 }
 
 write_kubeconfig() {
@@ -263,8 +323,9 @@ destroy_one() {
   if [ "$(eks_status "$c")" = NONE ]; then log "$c: no cluster"; return 0; fi
   # Static NodePools keep their node; delete pools first so Auto Mode
   # terminates instances before the cluster goes.
-  if is_dp "$c" && kc "$c" get nodepool eqo-member >/dev/null 2>&1; then
-    kc "$c" delete nodepool eqo-member --wait=true --timeout=10m || true
+  if is_dp "$c"; then
+    kc "$c" delete nodepool "$MEMBER_ANCHOR_POOL" "$MEMBER_DYNAMIC_POOL" \
+      --ignore-not-found --wait=true --timeout=10m || true
   fi
   eksctl delete cluster --name "$(cluster_name "$c")" --region "$AWS_REGION" \
     --profile "$AWS_PROFILE" --wait
@@ -299,5 +360,9 @@ case "$cmd" in
               log "contexts written to $EKS_KUBECONFIG" ;;
   status)     status ;;
   render)     for c in "${targets[@]}"; do render_eksctl "$c"; echo ---; done ;;
+  member-pools)
+              for c in "${targets[@]}"; do
+                if is_dp "$c"; then apply_member_pool "$c"; wait_anchor "$c"; fi
+              done ;;
   *) usage ;;
 esac

@@ -6,9 +6,9 @@
 # a member placed after the rollout can bind its data claim.
 #
 # WaitForFirstConsumer is required, not cosmetic: the PV must be created
-# in the zone of the node the pod actually lands on (the fleet pins each
-# plane's member NodePool to DP_ZONE), and Karpenter folds a bound PV's
-# topology into later node launches. allowedTopologies keeps the class on
+# in the zone of the node the pod actually lands on (under clusterZone the
+# control operator constrains each member pod to a zone, #8), and Karpenter
+# folds a bound PV's topology into later node launches. allowedTopologies keeps the class on
 # Auto Mode-managed nodes, which is the only compute the fleet has.
 apiVersion: storage.k8s.io/v1
 kind: StorageClass

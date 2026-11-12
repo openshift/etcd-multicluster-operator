@@ -57,7 +57,7 @@ kc() { local c="$1"; shift; kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" "
 sts_preflight() {
   local dp
   for dp in "${AWS_CLUSTERS[@]}"; do
-    [ -n "${DP_ZONE[$dp]:-}" ] || continue
+    is_data_plane "$dp" || continue
     if kc "$dp" -n "$QUORUM_NAMESPACE" get serviceaccount quorum-control >/dev/null 2>&1; then
       fail "$dp still carries the static quorum-control ServiceAccount (ADR-0035)"
     fi
@@ -176,7 +176,7 @@ member_pod_ips() {
 expected_tg_targets() {
   local q="$1" dp ip
   for dp in "${AWS_CLUSTERS[@]}"; do
-    [ -n "${DP_ZONE[$dp]:-}" ] || continue
+    is_data_plane "$dp" || continue
     for ip in $(member_pod_ips "$q" "$dp"); do printf '%s:2379\n' "$ip"; done
   done | sort -u
 }
