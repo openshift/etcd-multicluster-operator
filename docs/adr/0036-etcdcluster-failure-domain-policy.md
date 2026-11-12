@@ -221,6 +221,15 @@ adoption, and hashing them would delete every pod at its first adoption and at
 every re-advertise. The readiness probe dials the client NodePort on
 `$NODE_IP`, since the pod no longer carries the address.
 
+*The join wipe survives a node reboot.* A joiner's stale-data wipe is an init
+container, and a node reboot recreates the pod sandbox and re-runs the init
+containers of the *same* pod, so the pod annotation alone (fixed at creation)
+would wipe an initialised member on every reboot — latent since #16 and found
+by the kind re-advertise act. The wipe therefore also requires the data dir not
+to carry this Member's UID (`.member-uid`, handed over by a pod annotation);
+every run, wipe or keep, leaves the marker, and a member that predates it keeps
+its data and is marked by its first later pod.
+
 After adoption a **hostPath** member is *required*-pinned to its node (its data
 is there); a **PVC-backed** member only *prefers* it — a preferred node
 affinity, never a required pin — so a recreated pod avoids a gratuitous move
@@ -258,7 +267,11 @@ peer's node with its source intact. The CA chain and `--peer-client-cert-auth`
 keep authenticating peers as before; the source-address name match is simply
 back on. A quorum that cannot form, replace, move and re-advertise with the
 check on, on kind or AWS, is a defect to report with the handshake error and
-the observed source address — not a reason to reinstate the skip.
+the observed source address — not a reason to reinstate the skip. *Verified on
+kind (2026-11-12):* the full clean-slate chain — create, scale, re-advertise,
+consumer, replace, destroy, multi, pvc — ran 341 assertions with 0 failures,
+every member Service `Local` and no pod carrying the skip flag; no handshake
+was rejected. AWS verification is the supervisor's cue point.
 
 **D13 — The density cap is retired (consequence of D10).** `--max-members-per-node`
 cannot be enforced without selecting nodes and is removed from the control
