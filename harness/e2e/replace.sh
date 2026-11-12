@@ -166,7 +166,9 @@ podman start "${DEAD}-control-plane" >/dev/null
 # Rewrite the kubeconfig first (local only), then wait for the
 # apiserver at its new address, and only then refresh the Secrets on
 # mgmt (deploy.sh rbac contacts the apiserver).
-"$(dirname "$0")/../clusters.sh" create >/dev/null 2>&1
+# (retried: right after podman start the node may not have its new address
+# yet, and a single immediate attempt aborted the suite)
+wait_for "$DEAD kubeconfig rewritten" 120 "$(dirname "$0")/../clusters.sh" create
 wait_for "$DEAD apiserver back (new address)" 300 \
   kubectl --context "$(kctx "$DEAD")" get --raw /readyz
 "$(dirname "$0")/../deploy.sh" rbac >/dev/null 2>&1
