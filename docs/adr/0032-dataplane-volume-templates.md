@@ -124,6 +124,9 @@ plane" and pod churn (drain, consolidation, replacement overlap)
 self-heals without operator action. A bound PV's zone, not the pod, now
 drives placement — which the fleet's per-plane `DP_ZONE` pin and
 Karpenter's PV-topology awareness make safe.
+*(The per-plane `DP_ZONE` pin was retired by [ADR-0036](0036-etcdcluster-failure-domain-policy.md), #8:
+under `clusterZone` the control operator constrains each member pod to a zone
+and anchors it in that zone.)*
 
 **Bootstrap and certificates do not change.** The control operator still
 selects a node at placement and advertises its IP. For PVC members

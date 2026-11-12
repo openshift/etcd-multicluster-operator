@@ -2,6 +2,11 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-05
+- **Superseded in part by:** [ADR-0036](0036-etcdcluster-failure-domain-policy.md)
+  (#8) — the cloud ZoneAware mode: zones are observed from the cloud
+  account, assigned by the control operator and verified from the running
+  pods, under `EtcdCluster.spec.failureDomain: clusterZone`. The on-prem
+  Labeled and Degraded modes remain open, owned by #22.
 
 ## Context
 
