@@ -466,7 +466,9 @@ dp_admin_describe_subnets_ok() {
   actions="$(awsx iam get-role-policy --role-name "$DP_ADMIN_ROLE" \
     --policy-name "$DP_ADMIN_POLICY_NAME" \
     --query 'PolicyDocument.Statement[].Action' --output text 2>/dev/null || true)"
-  [[ " $actions " == *" ec2:DescribeSubnets "* && " $actions " == *" eks:DescribeCluster "* ]]
+  # --output text separates list items with tabs; normalize all whitespace.
+  actions=" $(printf '%s' "$actions" | tr -s '[:space:]' ' ') "
+  [[ "$actions" == *" ec2:DescribeSubnets "* && "$actions" == *" eks:DescribeCluster "* ]]
 }
 
 # dataplane_zones_ok <dp> — status.zones holds exactly the VPC's three
