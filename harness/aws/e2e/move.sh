@@ -4,9 +4,10 @@
 # (Dataplane finalizer + evacuation) and ADR-0021 (add-then-remove).
 #
 # Shape: members=3 on dp1,dp2,dp3. dp4 is the 4th data plane, the spare.
-# Every plane registers all three AZs and keeps an anchor node in each, so
-# the zone a member lands in is the control operator's decision (#8,
-# ADR-0036), not a property of the plane. The failure-domain policy is
+# Every plane registers all three AZs and keeps no node warm, so the zone a
+# member lands in is the control operator's decision (#8, ADR-0036), not a
+# property of the plane, and a swapped-in member's node is launched by
+# Karpenter for its pending pod (budgets here allow for it). The failure-domain policy is
 # FAILURE_DOMAIN (cluster by default, or clusterZone); under clusterZone
 # the swap onto dp4 must give the new member a zone unused by the
 # survivors, and every step is validated (assert_placement).
@@ -58,10 +59,10 @@ healthy_on() { # healthy_on <plane...> — QuorumHealthy at the current generati
         -o jsonpath='{.status.memberStatuses[*].dataPlane}' | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ $//')" = "$expected" ]
 }
 
-# A plane runs several nodes (one anchor per zone plus surge), so a
-# member's address and zone come from the member itself, never from the
-# plane's first node: advertised_ip is its advertised address (the anchor
-# node's IP), member_zone the zone of the node its pod runs on.
+# A plane runs whatever nodes Karpenter launched, so a member's address and
+# zone come from the member itself, never from the plane's first node:
+# advertised_ip is its advertised address (its pod's node IP, adopted after
+# scheduling), member_zone the zone of the node its pod runs on.
 advertised_ip() { member_spec "$1" advertisedAddress "$NAME"; }
 member_zone() { node_zone_of "$1" "$(member_pod_node "$1" "$NAME")"; }
 
@@ -104,7 +105,7 @@ spec:
     port: $ENDPOINT_PORT
   dataplanes:$dataplanes
 YAML
-wait_for "$NAME healthy on ${PLANES[*]}" 900 healthy_on "${PLANES[@]}"
+wait_for "$NAME healthy on ${PLANES[*]}" "$((5 * NODE_LAUNCH_S))" healthy_on "${PLANES[@]}"
 assert "launched healthy on ${PLANES[*]}" healthy_on "${PLANES[@]}"
 assert_placement "launch"
 # The members' advertised addresses, read while they exist: the mover's
@@ -148,7 +149,8 @@ spec:
   - name: certs
     secret: {secretName: client-tls}
 YAML
-kc "$SPARE" -n "$CLIENT_NS" wait --for=condition=Ready pod/etcd-client --timeout=300s >/dev/null
+# dp4 keeps no warm node: the pending client pod makes Karpenter launch one.
+kc "$SPARE" -n "$CLIENT_NS" wait --for=condition=Ready pod/etcd-client --timeout="$((2 * NODE_LAUNCH_S))s" >/dev/null
 
 EPS="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o jsonpath='{.status.endpoints[*]}')"
 EP_CSV="${EPS// /,}"
@@ -189,7 +191,7 @@ has_member_ip(){ member_urls | grep -q "$1"; }
 log "Act A: spec.dataplanes dp1 -> dp4"
 kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$NAME" --type=merge \
   -p '{"spec":{"dataplanes":[{"name":"dp2"},{"name":"dp3"},{"name":"dp4"}]}}' >/dev/null
-wait_for "$NAME healthy on dp2 dp3 dp4" 900 healthy_on dp2 dp3 dp4
+wait_for "$NAME healthy on dp2 dp3 dp4" "$((5 * NODE_LAUNCH_S))" healthy_on dp2 dp3 dp4
 # Target membership follows the member pods: the LBC deregisters the dp1
 # pod and registers the dp4 pod, and EndpointReady reflects both.
 wait_endpoint_ready 900
@@ -201,9 +203,11 @@ z_spare="$(member_zone "$SPARE")"; z_dp2="$(member_zone dp2)"; z_dp3="$(member_z
 log "Act A zones: dp2=$z_dp2 dp3=$z_dp3 dp4=$z_spare"
 # The policy is validated after the swap, whichever it is: the new member
 # on dp4 must satisfy it. Under clusterZone that includes a zone unused by
-# the survivors, anchored and run in that zone; under cluster only distinct
-# planes are promised, so the zone spread is not asserted.
+# the survivors, advertised and run in that zone; under cluster only distinct
+# planes are promised, so the zone spread is not asserted. Either way the new
+# member advertises its pod's node IP with the SAN check on.
 assert_placement "Act A (after the move to $SPARE)"
+assert "Act A: the member on $SPARE advertises its pod's node IP ($SPARE_IP)" member_address_ok "$SPARE" "$NAME"
 if [ "$FAILURE_DOMAIN" = clusterZone ]; then
   assert "Act A: member set spans three distinct AZs after the move (${z_dp2}, ${z_dp3}, ${z_spare})" \
     test "$(printf '%s\n' "$z_dp2" "$z_dp3" "$z_spare" | sort -u | wc -l)" -eq 3

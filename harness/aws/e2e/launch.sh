@@ -8,8 +8,12 @@
 # callers are unchanged. The policy is immutable, so each launch deletes and
 # recreates the profile's cluster; run the suite chain once per policy.
 # Under clusterZone the launch is validated zone by zone: each member's
-# assigned zone, its anchor node's zone and its pod's zone are one zone,
-# distinct across members (assert_placement in lib.sh).
+# assigned zone, its advertised node's zone and its pod's zone are one zone,
+# distinct across members (assert_placement in lib.sh). Under either policy
+# every member must advertise the IP of the node its pod runs on, its Service
+# must be Local and no pod may carry the peer SAN skip (ADR-0036): the
+# address is adopted after the pod is scheduled, and with no node kept warm a
+# launch includes up to one Karpenter node launch per member.
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
@@ -68,10 +72,12 @@ spec:
   dataplanes:$dataplanes
 YAML
 
-# A clusterZone member is placed in a zone where its plane has a Ready
-# anchor node (every plane keeps one per zone), so no dynamic node launch
-# is expected; the budget below still leaves room for one (~1-2 min each).
-wait_for "QuorumHealthy=True" 900 bash -c "
+# Every member pod is created pending: each plane launches its node on
+# demand (about NODE_LAUNCH_S, in parallel across planes), then the pod is
+# scheduled, its address adopted, a certificate issued and etcd started —
+# and a hostPath/PVC pod also waits for the kubelet to project the
+# bootstrap file. The budget leaves room for a slow launch and a retry.
+wait_for "QuorumHealthy=True" "$((5 * NODE_LAUNCH_S))" bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
 log "healthy $(( $(date +%s) - START ))s after apply"
@@ -90,8 +96,8 @@ assert "spec.failureDomain is $FAILURE_DOMAIN as declared" bash -c "
 assert_placement "launch"
 for dp in "${PLANES[@]}"; do
   pod="$(member_pod "$dp")"
-  # Planes run several nodes now (one anchor per zone plus surge): the
-  # member's own node, not the plane's first one.
+  # A plane runs whatever nodes Karpenter launched: the member's own node,
+  # not the plane's first one.
   node="$(member_pod_node "$dp")"
   assert "$dp: Member $pod exists" kc "$dp" -n "$NAME" get member "$pod"
   assert "$dp: pod $pod Running and Ready" bash -c "
@@ -111,10 +117,12 @@ for dp in "${PLANES[@]}"; do
       [ -n '$zone' ] &&
       [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
           -o jsonpath='{.spec.nodeSelector.topology\\.kubernetes\\.io/zone}')\" = '$zone' ]"
-    assert "$dp: anchor node $(member_spec "$dp" nodeName) is labelled as a member anchor" bash -c "
+    assert "$dp: advertised node $(member_spec "$dp" nodeName) is the pod's node, in the member's zone" bash -c "
       [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get node $(member_spec "$dp" nodeName) \
-          -o jsonpath='{.metadata.labels.${MEMBER_ANCHOR_LABEL//./\\.}}')\" = true ]"
+          -o jsonpath='{.metadata.labels.topology\\.kubernetes\\.io/zone}')\" = '$zone' ]"
   fi
+  assert "$dp: advertisedAddress == the pod's node IP ($(member_spec "$dp" advertisedAddress))" member_address_ok "$dp"
+  assert "$dp: Service $pod is Local and no pod flag skips the peer SAN check" member_posture_ok "$dp"
   assert "$dp: pod has no control-plane toleration" bash -c "
     ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
         -o jsonpath='{.spec.tolerations[*].key}' | grep -q control-plane"

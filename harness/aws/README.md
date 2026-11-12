@@ -12,6 +12,7 @@ in **us-east-2**. These scripts run on the **host** with the
 | `node-probe.sh` | storage/SELinux/fsync probe of a data-plane node; `peer-path` and `density` table modes for the #5 measurements (ADR-0030) |
 | `verify.sh` | fleet connectivity: mgmt→data-plane APIs, SG NodePort range, member Services/EndpointSlices and node↔node NodePort paths, member PVCs on `etcd-gp3` (ADR-0032), the aws-nlb endpoint tier (TG targets == member pod IPs), NAT egress |
 | `e2e/move.sh` | replace a member onto a 4th data plane (#10): declared swap + operator-driven evacuation |
+| `e2e/readvertise.sh` | delete the NodeClaim hosting a PVC member (#8, ADR-0036): the member re-advertises on its replacement node's new IP in the same zone, the SAN check on, zero data loss |
 | `lbc.sh` | the per-plane AWS Load Balancer Controller (helm + scoped IRSA) and the control operator's NLB-lifecycle role (#35, ADR-0031) |
 | `sts.sh` | STS data-plane access (#18, ADR-0035): the fleet `<fleet>-dp-admin` role and its directional trust, one EKS access entry per plane mapped to group `etcd-multicluster-control`, the control ClusterRole/binding on every plane, the `sts:AssumeRole` grant on the control operator's mgmt IRSA role, and `decommission-static` for the retired `quorum-control` identity (SA/ClusterRole/binding/token per plane, `<dp>-kubeconfig` on mgmt) |
 | `nlb.sh` | READ-ONLY fleet-VIP helpers (ADR-0031): `dns`, `status`, `tg`, `wait`. The control operator owns the NLB, target groups and listeners; the planes' LBCs own target membership |
@@ -209,26 +210,29 @@ Mode roles (`AmazonEKSAutoClusterRole`, `AmazonEKSAutoNodeRole`).
 - **dp1–dp4** run no built-in pools. Each gets the `eqo-member` NodeClass
   (node role, all three of the VPC's private subnets, the cluster security
   group), an EC2 access entry for the node role with
-  `AmazonEKSAutoNodePolicy`, and these member NodePools (#8, ADR-0036), all
-  `MEMBER_INSTANCE_TYPE` (i4i.large, local NVMe) on-demand with
-  `expireAfter: MEMBER_EXPIRE_AFTER`:
-  - `eqo-member-anchor-a|b|c`: one static pool per zone, `replicas: 1`,
-    zone-pinned, nodes labelled `eqo.harness/member-anchor=true`. Under
-    `failureDomain: clusterZone` the control operator advertises a member
-    through a node in the member's OWN zone; an anchor in another zone would
-    make the member die with that zone. So every plane keeps a Ready anchor
-    in each zone.
-  - `eqo-member`: dynamic and unpinned (limit `MEMBER_DYNAMIC_MAX_NODES`).
-    It adds surge nodes for pods that do not fit an anchor, and consolidates
-    away when empty.
+  `AmazonEKSAutoNodePolicy`, and ONE member NodePool, `eqo-member` (#8,
+  ADR-0036): dynamic and unpinned — no zone requirement, all three subnets,
+  no `spec.replicas` — `MEMBER_INSTANCE_TYPE` (i4i.large, local NVMe)
+  on-demand, `expireAfter: MEMBER_EXPIRE_AFTER`, limit
+  `MEMBER_DYNAMIC_MAX_NODES` (an operator+LBC node plus one node per member
+  of the busiest suite, with headroom), consolidating away when empty
+  (`WhenEmpty`). It also hosts the plane's operator and Load Balancer
+  Controller pods.
 
-  Which zone a member lands in is the control operator's decision; the
-  fleet only makes every zone available. Static pools cannot drop
-  `spec.replicas` in place, so `clusters.sh member-pools` converges an
-  existing plane: it deletes superseded static pools (the old zone-pinned
-  static `eqo-member`, the interim single `eqo-member-anchor`) before
-  applying the new set. Members run on ordinary workers: there are no taints,
-  and the anchor label is for harness node selection only.
+  **No node is kept warm.** A plane can sit at zero nodes: a pending member
+  pod makes Karpenter launch a node, in the pod's zone when the member
+  carries one (a bound EBS volume keeps its replacements there). The control
+  operator never selects a node: it assigns the zone, the pod is scheduled,
+  and the member's advertised address is the IP of whatever node the pod
+  lands on, adopted afterwards (ADR-0036 D10) — so there is no anchor pool,
+  no anchor label and no node count to maintain. Suites budget about
+  `NODE_LAUNCH_S` (3 min) per node launch. Static pools launch no demand
+  nodes and cannot drop `spec.replicas` in place, so `clusters.sh
+  member-pools` converges an existing plane: it deletes every superseded
+  static pool (the old zone-pinned static `eqo-member`, `eqo-member-anchor`,
+  `eqo-member-anchor-a|b|c`) before applying the dynamic one; their nodes
+  drain, and member pods reschedule and re-advertise on their new nodes'
+  IPs. Members run on ordinary workers: there are no taints.
 
 Each cluster security group admits `CLUSTER_SG_API_PORT` (443 for the
 private API endpoint) and the whole NodePort range
@@ -357,36 +361,54 @@ move, evacuation and failover, rather than trusting the operator's own
 verdict. `cluster`: one member per distinct Dataplane and
 `PlacementVerified=True/DistinctPlanes` for the current generation.
 `clusterZone` additionally, for every member, the assigned
-`Member.spec.zone`, the zone of its anchor node (`spec.nodeName`, whose IP
-is advertised), the zone of its pod's node and `memberStatuses[].zone` are
-one zone, pairwise distinct across members, with
-`PlacementVerified=True/DistinctZones`. The policy is immutable, so run the
-chain once per policy:
+`Member.spec.zone`, the zone of its advertised node (`spec.nodeName`, whose
+IP is advertised), the zone of its pod's node and `memberStatuses[].zone`
+are one zone, pairwise distinct across members, with
+`PlacementVerified=True/DistinctZones`. Under EITHER policy the same helper
+asserts the address-after-scheduling invariants (ADR-0036): every member's
+`advertisedAddress` equals its pod's node IP (and `status.nodeIP`), every
+member Service is `externalTrafficPolicy: Local`, and no member pod carries
+a peer SAN-verification skip — the check is on, so a quorum that only forms
+with it off is a defect to report, not a configuration. The policy is
+immutable, so run the chain once per policy:
 
     harness/aws/e2e/run.sh one three                           # failureDomain cluster
     FAILURE_DOMAIN=clusterZone harness/aws/e2e/run.sh three    # failureDomain clusterZone
     FAILURE_DOMAIN=clusterZone harness/aws/e2e/move.sh         # evacuation under clusterZone
     FAILURE_DOMAIN=clusterZone harness/aws/e2e/multi.sh
+    FAILURE_DOMAIN=clusterZone harness/aws/e2e/readvertise.sh  # node loss -> re-advertise
+
+`readvertise.sh` builds its own three-member quorum (PVC-backed, on the
+fleet's gp3 claim), deletes the NodeClaim hosting one member's pod, and
+asserts the member re-advertises on its replacement node's new IP in the
+SAME zone without being replaced: same Member, same etcd member ID, same
+volume, the peer URL updated in etcd's own member list, the certificate
+re-issued, the SAN check on, and zero data loss under a continuous writer
+(write failures across the member's outage are recorded and bounded, not
+zero). Re-advertise needs a healthy quorum (`MemberUpdate`): one member of
+three at a time (ADR-0036 D15).
 
 The `NoZoneCompatibleSpare` blocked evacuation cannot be produced on this
 fleet (every plane registers all three zones), so it is covered by the
 control operator's unit and envtest specs only. `verify.sh` carries the
-standing plumbing assertions: the dp-admin role allows
-`ec2:DescribeSubnets`, every Dataplane has the three hydrated zones
-(`use2-az1..3`), the dynamic pool has no zone requirement while each zone
-has a pinned anchor pool and a Ready anchor node, and live harness quorums
-report `PlacementVerified=True`.
+standing assertions: the dp-admin role allows `ec2:DescribeSubnets`, every
+Dataplane has the three hydrated zones (`use2-az1..3`), every plane runs
+exactly one member NodePool — dynamic, no replicas, no zone requirement —
+with no static or anchor pool and no anchor-labelled node, the control
+operator carries no `--max-members-per-node` flag, every live harness
+member advertises its pod's node IP behind a Local Service with the SAN
+check on, and live harness quorums report `PlacementVerified=True`.
 
 A data plane can host members of **many** quorums. Members are
 pod-network pods whose client and peer NodePorts are assigned by that
 plane's API server (ADR-0030), so a second quorum's member on the same
-node cannot collide, and two hubs need no coordination. Placement is
-density-aware: the control operator prefers the least-occupied node and
-caps members per node with `--max-members-per-node` (default 2; the kind
-harness runs uncapped because each plane has one node). `move.sh` builds
-`eqo-move` on dp1–dp3 while any other quorum keeps serving; the operator's
-aws-nlb finalizer removes its listener and target group when the
-EtcdCluster is deleted.
+node cannot collide, and two hubs need no coordination. The control
+operator selects no node and enforces no per-node cap (the former
+`--max-members-per-node` is retired, ADR-0036 D13): each member pod only
+carries a soft anti-affinity that prefers a node hosting no other member.
+`move.sh` builds `eqo-move` on dp1–dp3 while any other quorum keeps
+serving; the operator's aws-nlb finalizer removes its listener and target
+group when the EtcdCluster is deleted.
 
 `one` is `eqo-one` on dp1; `three` is `eqo-three` on dp1/dp2/dp3. Every
 quorum declares `provider: aws-nlb` and no host: the consumer URL is

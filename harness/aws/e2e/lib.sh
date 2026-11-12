@@ -231,14 +231,42 @@ member_planes() {
     -o jsonpath='{range .status.memberStatuses[*]}{.dataPlane}{"\n"}{end}'
 }
 
+# member_address_ok <dp> [quorum] — the address-after-scheduling invariant
+# (ADR-0036 I3): the member advertises the IP of the node its pod runs on.
+# Member.spec.advertisedAddress, Member.status.nodeIP and the pod's own
+# status.hostIP are one address, and Member.spec.nodeName is the pod's node.
+member_address_ok() {
+  local dp="$1" q="${2:-$NAME}" addr node stip podip podnode
+  addr="$(member_spec "$dp" advertisedAddress "$q")"
+  node="$(member_spec "$dp" nodeName "$q")"
+  stip="$(kc "$dp" -n "$q" get member "$q-$dp" -o jsonpath='{.status.nodeIP}')"
+  podip="$(kc "$dp" -n "$q" get pod "$q-$dp" -o jsonpath='{.status.hostIP}')"
+  podnode="$(member_pod_node "$dp" "$q")"
+  [ -n "$addr" ] && [ "$addr" = "$podip" ] && [ "$addr" = "$stip" ] && [ -n "$node" ] && [ "$node" = "$podnode" ]
+}
+
+# member_posture_ok <dp> [quorum] — the peer SAN check is ON (ADR-0036 I5):
+# the member Service is externalTrafficPolicy Local and no etcd pod carries a
+# peer SAN-verification skip flag. A cloud quorum that only forms with the
+# skip is a defect, never a configuration.
+member_posture_ok() {
+  local dp="$1" q="${2:-$NAME}"
+  [ "$(kc "$dp" -n "$q" get service "$q-$dp" -o jsonpath='{.spec.externalTrafficPolicy}')" = Local ] &&
+    kc "$dp" -n "$q" get pod "$q-$dp" -o json | jq -e \
+      '[.spec.containers[]? | ((.args // []) + (.command // []))[] | select(contains("skip-client-san"))] | length == 0' >/dev/null
+}
+
 # placement_ok <quorum> — exit 0 iff the quorum satisfies its policy as the
 # cluster actually runs, not as the control operator claims:
 #   cluster     one member per distinct Dataplane;
 #   clusterZone that, and for EVERY member the assigned Member.spec.zone,
-#               the zone of its ANCHOR node (Member.spec.nodeName, whose IP
-#               is the advertised address) and the zone of the node its POD
-#               runs on are one zone — pairwise distinct across members —
-#               and memberStatuses[].zone reports the same.
+#               the zone of its ADVERTISED node (Member.spec.nodeName, whose
+#               IP is the advertised address) and the zone of the node its
+#               POD runs on are one zone — pairwise distinct across members —
+#               and memberStatuses[].zone reports the same (ADR-0036 I6).
+# Under either policy EVERY member advertises its pod's node IP and keeps the
+# Local / SAN-check-on posture (I3, I5): checked here so it holds at launch
+# and after every replacement, evacuation and re-advertise.
 # The operator's own verdict must agree: PlacementVerified=True for the
 # CURRENT generation (reason DistinctPlanes / DistinctZones), so a verdict
 # from before a replacement is never accepted. Sets PLACEMENT_REPORT to a
@@ -265,6 +293,9 @@ placement_ok() {
   want_reason=DistinctPlanes
   [ "$policy" = clusterZone ] && want_reason=DistinctZones
   [ "$cgen" = "$gen" ] && [ "$cstatus" = True ] && [ "$creason" = "$want_reason" ] || return 1
+  for dp in $planes; do
+    member_address_ok "$dp" "$q" && member_posture_ok "$dp" "$q" || return 1
+  done
 
   [ "$policy" = clusterZone ] || { PLACEMENT_REPORT="${planes//$'\n'/ } (cluster)"; return 0; }
   for dp in $planes; do
@@ -287,7 +318,9 @@ placement_ok() {
 assert_placement() {
   local label="$1" q="${2:-$NAME}" policy
   policy="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" -o jsonpath='{.spec.failureDomain}')"
-  wait_for "$label: $q satisfies failureDomain ${policy:-cluster}" 600 placement_ok "$q"
+  # Three planes can each need a Karpenter node launch (about NODE_LAUNCH_S
+  # apiece, in parallel) before their pods are scheduled and adopted.
+  wait_for "$label: $q satisfies failureDomain ${policy:-cluster}" "$((4 * NODE_LAUNCH_S))" placement_ok "$q"
   placement_ok "$q" || true
   assert "$label: $q satisfies failureDomain ${policy:-cluster} (${PLACEMENT_REPORT:-?})" placement_ok "$q"
 }

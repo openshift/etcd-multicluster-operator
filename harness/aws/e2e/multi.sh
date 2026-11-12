@@ -27,9 +27,11 @@
 #
 # Every quorum is created with FAILURE_DOMAIN (cluster by default, or
 # clusterZone; #8, ADR-0036) and validated after creation and after each
-# replacement, move and failover (assert_placement). Quorums on the same
-# planes are zoned independently: each decides its zones from its own
-# members.
+# replacement, move and failover (assert_placement), which also asserts that
+# every member advertises its pod's node IP with the Local / SAN-check-on
+# posture (ADR-0036). Quorums on the same planes are zoned independently:
+# each decides its zones from its own members. The dynamic member pool
+# (MEMBER_DYNAMIC_MAX_NODES) is sized for K quorums per plane.
 #
 # Usage: multi.sh        (QUORUM_COUNT=2|3, BASE_PORT=2379 overrides,
 #                         FAILURE_DOMAIN=cluster|clusterZone)
@@ -155,7 +157,9 @@ spec:
     port: $port
   dataplanes:$planes
 YAML
-  wait_healthy "$q" 900
+  # Each member pod is scheduled pending: the plane launches a node on demand
+  # (about NODE_LAUNCH_S, in parallel across planes) before the quorum forms.
+  wait_healthy "$q" "$((5 * NODE_LAUNCH_S))"
   # EndpointReady gates on the listener plus every target of the quorum's
   # target group being healthy (ADR-0031 D1); the LBC owns the targets.
   wait_endpoint_ready 600 "$q"
@@ -212,7 +216,9 @@ $mounts
   volumes:
 $volumes
 YAML
-  wait_for "client pod Ready on $SPARE" 300 \
+  # dp4 keeps no warm node (ADR-0036): the pending client pod makes Karpenter
+  # launch one.
+  wait_for "client pod Ready on $SPARE" "$((2 * NODE_LAUNCH_S))" \
     kc "$SPARE" -n "$WRITER_NS" wait --for=condition=Ready pod/etcd-client --timeout=5s
 }
 
@@ -388,7 +394,8 @@ act_failover() {
   done
   [ -n "$victim" ] || fail "act 4: no victim member for $q"
   # The killer shares the victim pod's node (hostPID reaches its etcd); a
-  # plane has several nodes, so it is pinned, never left to the scheduler.
+  # plane runs whatever nodes Karpenter launched, so it is pinned, never left
+  # to the scheduler.
   victim_node="$(member_pod_node "$victim" "$q")"
   [ -n "$victim_node" ] || fail "act 4: no node for $q-$victim's pod"
   log "act 4: holding $q-$victim's etcd down for 20s on $victim_node (the other quorums keep serving)"

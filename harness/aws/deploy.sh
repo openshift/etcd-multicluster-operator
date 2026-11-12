@@ -248,14 +248,22 @@ operators() {
           "$DEPLOY_DIR/control-operator-aws-sts-args.yaml")"
   prune_legacy_operators kc mgmt
   kc mgmt apply -k "$dir" >/dev/null
-  # Match the kind harness overlay (harness/kustomize/control-operator):
-  # uncapped member density so the multi-quorum suites can place K members
-  # per plane (#5). The binary default (2) stays the production setting
-  # (ADR-0009/0030). Found at the #5 AWS cue point: awsq2 placement failed
-  # with "all nodes on dp1 at member density cap (2)".
-  kc mgmt -n etcd-multicluster-operator patch deployment \
-    etcd-multicluster-operator-controller-manager --type=json \
-    -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--max-members-per-node=0"}]' >/dev/null
+  # No --max-members-per-node patch: the per-node density cap is retired —
+  # the control operator selects no node, ADR-0036 D13 — and the flag no
+  # longer exists, so a live Deployment that still carries it from an earlier
+  # deploy would crash-loop the new image on an unknown flag. That earlier
+  # patch was applied outside kustomize, so re-applying the overlay does not
+  # remove it: drop it explicitly (a no-op once gone).
+  local density_idx
+  density_idx="$(kc mgmt -n etcd-multicluster-operator get deployment \
+    etcd-multicluster-operator-controller-manager -o json \
+    | jq -r '.spec.template.spec.containers[0].args | index("--max-members-per-node=0") // empty' || true)"
+  if [ -n "$density_idx" ]; then
+    kc mgmt -n etcd-multicluster-operator patch deployment \
+      etcd-multicluster-operator-controller-manager --type=json \
+      -p="[{\"op\":\"remove\",\"path\":\"/spec/template/spec/containers/0/args/$density_idx\"}]" >/dev/null
+    log "dropped the retired --max-members-per-node=0 flag from the control operator"
+  fi
   kc mgmt -n etcd-multicluster-operator rollout status \
     deployment/etcd-multicluster-operator-controller-manager --timeout=300s >/dev/null
   # The validating webhook (ADR-0018) only serves once cert-manager has
