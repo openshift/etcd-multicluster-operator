@@ -2,7 +2,9 @@
 # cluster1; dp4 is the spare that evacuation and replacement land on.
 # Applied by harness/deploy.sh (the dataplanes step), after the control
 # operator has installed the CRD. The kubeconfig Secrets named here are
-# provisioned by the rbac step. Each plane is its own failure domain.
+# provisioned by the rbac step. Zones are observed into status.zones on
+# STS planes; kind planes report none, so the kind suites exercise
+# failureDomain: cluster only (#8, ADR-0036).
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: Dataplane
 metadata:
@@ -10,7 +12,6 @@ metadata:
   labels:
     harness-dataplane: dp1
 spec:
-  failureDomain: harness-dp1
   kubeconfigSecret:
     name: dp1-kubeconfig
     namespace: etcd-multicluster
@@ -22,7 +23,6 @@ metadata:
   labels:
     harness-dataplane: dp2
 spec:
-  failureDomain: harness-dp2
   kubeconfigSecret:
     name: dp2-kubeconfig
     namespace: etcd-multicluster
@@ -34,7 +34,6 @@ metadata:
   labels:
     harness-dataplane: dp3
 spec:
-  failureDomain: harness-dp3
   kubeconfigSecret:
     name: dp3-kubeconfig
     namespace: etcd-multicluster
@@ -46,7 +45,6 @@ metadata:
   labels:
     harness-dataplane: dp4
 spec:
-  failureDomain: harness-dp4
   kubeconfigSecret:
     name: dp4-kubeconfig
     namespace: etcd-multicluster

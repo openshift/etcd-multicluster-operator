@@ -102,6 +102,7 @@ spec:
   members: 3
   image: ${ETCD_IMAGE_V1}
   etcdVersion: "${ETCD_VERSION_V1}"
+  failureDomain: cluster
   endpoint:
     host: $(vip_host)
     port: $port
@@ -239,6 +240,7 @@ act_create() {
   for i in "${!QUORUMS[@]}"; do
     q="${QUORUMS[$i]}"
     port="$(quorum_endpoint_port "$i")"
+    assert_placement "launch" "$QUORUM_NAMESPACE" "$q"
     assert "$q declared endpoint port $port" \
       bash -c "[ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$q' \
           -o jsonpath='{.spec.endpoint.port}')\" = '$port' ]"
@@ -299,6 +301,7 @@ act_isolation() {
   wait_for "q1 projection gone from retired dp2" 420 \
     bash -c "! kubectl --context $(kctx dp2) get namespace q1 2>/dev/null"
   assert "q1 replacement joined on dp4" planes_are "$QUORUM_NAMESPACE" q1 dp1 dp4 dp3
+  assert_placement "after q1's replacement" "$QUORUM_NAMESPACE" q1
 
   log "act 2: deleting q1 while q2/q3 keep serving"
   delete_quorum "$QUORUM_NAMESPACE" q1
@@ -475,6 +478,7 @@ act_two_hubs() {
     -p '{"spec":{"dataplanes":[{"name":"dp1"},{"name":"dp2"},{"name":"dp4"}]}}' >/dev/null
   wait_planes "$HUB2_NS" "$HUB2_QUORUM" 900 dp1 dp2 dp4
   assert "hq replacement joined on dp4" planes_are "$HUB2_NS" "$HUB2_QUORUM" dp1 dp2 dp4
+  assert_placement "after hq's replacement" "$HUB2_NS" "$HUB2_QUORUM"
 
   stop_writer q2-two-hubs
   assert_no_gaps "q2 during hub2 member replace" clean \

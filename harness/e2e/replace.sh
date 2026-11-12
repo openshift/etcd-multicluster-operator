@@ -75,6 +75,7 @@ patch_data_planes "${NEW_SET[@]}"
 
 wait_healthy_planes 600 "${NEW_SET[@]}"
 
+assert_placement "after retiring $RETIREE onto $REPLACEMENT"
 ACT1_JSON="$(voters_json)"
 assert "replacement joined as voter on $REPLACEMENT, retiree $RETIREE gone" \
   bash -c "echo '$ACT1_JSON' | jq -e '(.members | length) == 3 and ([.members[].name] | contains([\"cluster1-$REPLACEMENT\"])) and ([.members[].name | contains(\"cluster1-$RETIREE\")] | any) | not' >/dev/null"
@@ -134,6 +135,7 @@ patch_data_planes "${REVIVED_SET[@]}"
 
 wait_healthy_planes 600 "${REVIVED_SET[@]}"
 
+assert_placement "after replacing dead plane $DEAD"
 ACT2_JSON="$(voters_json)"
 assert "dead member $DEAD replaced by $RETIREE, 3 voters" \
   bash -c "echo '$ACT2_JSON' | jq -e '(.members | length) == 3 and ([.members[].name] | contains([\"cluster1-$RETIREE\"])) and ([.members[].name | contains(\"cluster1-$DEAD\")] | any) | not' >/dev/null"
@@ -237,6 +239,7 @@ evacuation_asserts() {
   local label="$1" since="$2" evacuee="$3" spare="$4"; shift 4
   local voters
   wait_healthy_set 900 "$@"
+  assert_placement "$label"
   voters="$(live_voters_json)"
   assert "$label: member on $spare joined as voter, $evacuee's member is gone, 3 voters" \
     bash -c "echo '$voters' | jq -e '(.members | length) == 3 and ([.members[].name] | contains([\"cluster1-$spare\"])) and ([.members[].name | contains(\"cluster1-$evacuee\")] | any | not)' >/dev/null"

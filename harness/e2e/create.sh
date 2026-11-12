@@ -28,6 +28,10 @@ wait_for "QuorumHealthy=True" 300 bash -c "
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
 
 # --- assertions -----------------------------------------------------------
+assert_placement "launch"
+assert "spec.failureDomain is stated explicitly as cluster" \
+  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.spec.failureDomain}')\" = cluster ]"
 CERTDIR="$(client_cert_dir)"
 ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
 EP1="${ENDPOINTS%% *}" # per-member ports are assigned dynamically now

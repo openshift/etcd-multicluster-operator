@@ -27,6 +27,51 @@ finish() { # finish — exit nonzero if any assertion failed, dump artifacts
   log "all assertions passed"
 }
 
+# --- failure-domain policy validation (#8, ADR-0036) -----------------------
+# The control operator must satisfy spec.failureDomain at every launch and
+# replacement, and the suites validate that explicitly at each of those
+# points rather than trusting it. Kind planes are kubeconfig-profile: they
+# report no zones, so kind exercises (and can only create) policy cluster —
+# each member on a distinct Dataplane. The zone half of the check lives in
+# the AWS suites' own lib.
+
+# placement_ok <namespace> <name> — exit 0 iff the EtcdCluster declares
+# failureDomain cluster, runs one member per distinct Dataplane (the
+# memberStatuses planes), and the control operator reports
+# PlacementVerified=True/DistinctPlanes for the CURRENT generation (a
+# verdict from before a replacement is not accepted).
+placement_ok() {
+  local ns="$1" name="$2" ctx policy planes uniq members gen cond_gen status reason
+  ctx="$(kctx mgmt)"
+  policy="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" -o jsonpath='{.spec.failureDomain}')"
+  [ "$policy" = cluster ] || return 1
+  planes="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" \
+    -o jsonpath='{.status.memberStatuses[*].dataPlane}')"
+  members="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" -o jsonpath='{.spec.members}')"
+  uniq="$(printf '%s\n' $planes | sort -u | wc -l)"
+  [ "$uniq" -eq "$members" ] || return 1
+  [ "$(printf '%s\n' $planes | wc -l)" -eq "$members" ] || return 1
+  gen="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" -o jsonpath='{.metadata.generation}')"
+  cond_gen="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" \
+    -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].observedGeneration}')"
+  status="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" \
+    -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].status}')"
+  reason="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" \
+    -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].reason}')"
+  [ "$cond_gen" = "$gen" ] && [ "$status" = True ] && [ "$reason" = DistinctPlanes ]
+}
+
+# assert_placement <label> [namespace] [name] — wait (the verdict follows
+# the member projection, so it lags a replacement) and assert the policy
+# holds. Defaults to the suite's quorum.
+assert_placement() {
+  local label="$1" ns="${2:-$QUORUM_NAMESPACE}" name="${3:-$QUORUM_NAME}"
+  wait_for "$label: $ns/$name placement verified (failureDomain cluster, distinct planes)" 180 \
+    placement_ok "$ns" "$name"
+  assert "$label: $ns/$name members on distinct Dataplanes, PlacementVerified=True" \
+    placement_ok "$ns" "$name"
+}
+
 # wait_namespaces_gone — after deleting the EtcdCluster, its finalizer
 # removes the per-quorum namespace from every data plane; recreation
 # must wait out that (asynchronous) termination or projection races it.
