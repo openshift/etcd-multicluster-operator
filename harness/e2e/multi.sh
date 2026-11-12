@@ -16,9 +16,11 @@
 #   5. density probe: K=3 members per kind node on dp1-dp3; WAL-shaped
 #      fsync latency and commit percentiles are recorded as smoke numbers
 #      (no bounds — the measured cloud version is Chunk 4)
-# Run inside the devcontainer after 'make deploy'. The fleet control
-# operator must run with --max-members-per-node=0 (the harness overlay
-# sets it) because kind has one node per plane.
+# Run inside the devcontainer after 'make deploy'. Members of different
+# quorums share each plane's single kind node: the control operator selects
+# no node (ADR-0036), so the only spread is the soft pod anti-affinity,
+# which kind's one node cannot honour — by design, the density probe
+# measures the cost.
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -413,7 +415,6 @@ spec:
             - --health-probe-bind-address=:8082
             - --metrics-bind-address=0
             - --webhook-port=-1
-            - --max-members-per-node=0
             - --watch-namespace=$HUB2_NS
           env:
             - name: ENABLE_WEBHOOKS

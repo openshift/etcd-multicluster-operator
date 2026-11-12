@@ -61,15 +61,70 @@ placement_ok() {
   [ "$cond_gen" = "$gen" ] && [ "$status" = True ] && [ "$reason" = DistinctPlanes ]
 }
 
+# --- address == node IP (#8 rework, ADR-0036) -------------------------------
+# A member advertises the IP of the node its pod runs on: the control
+# operator adopts the address from the scheduled pod and re-adopts it when
+# the pod moves. Every member Service is externalTrafficPolicy Local and no
+# etcd pod carries the peer SAN-verification skip (the check is ON).
+
+# member_address_ok <plane> <namespace> <member> — exit 0 iff the Member's
+# spec address and node are the pod's own node IP and name, and its status
+# reports the same.
+member_address_ok() {
+  local ctx addr node podip podnode stip
+  ctx="$(kctx "$1")"
+  addr="$(kubectl --context "$ctx" -n "$2" get member "$3" -o jsonpath='{.spec.advertisedAddress}')"
+  node="$(kubectl --context "$ctx" -n "$2" get member "$3" -o jsonpath='{.spec.nodeName}')"
+  stip="$(kubectl --context "$ctx" -n "$2" get member "$3" -o jsonpath='{.status.nodeIP}')"
+  podip="$(kubectl --context "$ctx" -n "$2" get pod "$3" -o jsonpath='{.status.hostIP}')"
+  podnode="$(kubectl --context "$ctx" -n "$2" get pod "$3" -o jsonpath='{.spec.nodeName}')"
+  [ -n "$addr" ] && [ "$addr" = "$podip" ] && [ "$addr" = "$stip" ] &&
+    [ -n "$node" ] && [ "$node" = "$podnode" ]
+}
+
+# member_posture_ok <plane> <namespace> <member> — Service Local and no
+# peer SAN-skip flag in the member pod.
+member_posture_ok() {
+  local ctx
+  ctx="$(kctx "$1")"
+  [ "$(kubectl --context "$ctx" -n "$2" get service "$3" -o jsonpath='{.spec.externalTrafficPolicy}')" = Local ] &&
+    kubectl --context "$ctx" -n "$2" get pod "$3" -o json | jq -e \
+      '[.spec.containers[]? | ((.args // []) + (.command // []))[] | select(contains("skip-client-san"))] | length == 0' >/dev/null
+}
+
+# members_of <namespace> <name> — "<plane> <member>" per line, from status.
+members_of() {
+  kubectl --context "$(kctx mgmt)" -n "$1" get etcdcluster "$2" \
+    -o jsonpath='{range .status.memberStatuses[*]}{.dataPlane}{" "}{.name}{"\n"}{end}'
+}
+
+# addresses_ok <namespace> <name> — every member of the cluster advertises
+# its pod's node IP and keeps the Local/SAN-check-on posture. A quorum's
+# members live in a namespace named after the quorum on each plane.
+addresses_ok() {
+  local plane member n=0
+  while read -r plane member; do
+    [ -n "$member" ] || continue
+    member_address_ok "$plane" "$2" "$member" || return 1
+    member_posture_ok "$plane" "$2" "$member" || return 1
+    n=$((n + 1))
+  done < <(members_of "$1" "$2")
+  [ "$n" -gt 0 ]
+}
+
 # assert_placement <label> [namespace] [name] — wait (the verdict follows
 # the member projection, so it lags a replacement) and assert the policy
-# holds. Defaults to the suite's quorum.
+# holds, and that every member advertises its pod's node IP. Defaults to
+# the suite's quorum.
 assert_placement() {
   local label="$1" ns="${2:-$QUORUM_NAMESPACE}" name="${3:-$QUORUM_NAME}"
   wait_for "$label: $ns/$name placement verified (failureDomain cluster, distinct planes)" 180 \
     placement_ok "$ns" "$name"
   assert "$label: $ns/$name members on distinct Dataplanes, PlacementVerified=True" \
     placement_ok "$ns" "$name"
+  wait_for "$label: $ns/$name members advertise their pods' node IPs" 180 addresses_ok "$ns" "$name"
+  assert "$label: $ns/$name every member advertises its pod's node IP, Service Local, peer SAN check on" \
+    addresses_ok "$ns" "$name"
 }
 
 # wait_namespaces_gone — after deleting the EtcdCluster, its finalizer
