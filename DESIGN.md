@@ -265,15 +265,17 @@ clusters** (hubs). Implications:
 - **Dedicated node class for members:** etcd is fsync-latency-sensitive;
   co-locating many members on one node invites disk contention and
   heartbeat misses. Quorum members run on a dedicated machinepool/node
-  class with an enforced members-per-node limit (`--max-members-per-node`,
-  default 2, 0 = uncapped), not a recommendation.
+  class and spread by a soft pod anti-affinity (the former hard
+  `--max-members-per-node` cap is retired: the control operator does not
+  select nodes, ADR-0036).
 - **Sharing mechanics (ADR-0030):** members are pod-network pods, not
   `hostNetwork`. Each member's client and peer ports are Kubernetes
   NodePorts **assigned by the plane's API server** — two hubs on the same
   plane therefore cannot collide, with no operator-side allocation state
-  or cross-hub coordination. A member advertises `nodeIP:nodePort`; its
-  pinning node still determines the advertised address, so node-IP change
-  remains member replacement. The endpoint tier is one shared L4 VIP per
+  or cross-hub coordination. A member advertises `nodeIP:nodePort`; the node
+  its pod was scheduled to determines the advertised address, adopted by the
+  control operator after scheduling, and a change of that node IP is
+  re-advertised in place (ADR-0036), not replaced. The endpoint tier is one shared L4 VIP per
   fleet (one HAProxy on kind; on AWS one internal NLB owned by the control
   operator, ADR-0031) with one listener/frontend per quorum. On AWS the
   operator creates each quorum's target group and listener, and renders a

@@ -24,12 +24,11 @@
 #
 # density: the same histograms for every member on THIS probe node, plus a
 #   raw WAL-shaped fsync under the current load, labelled with K (members
-#   on the node) and the control operator's --max-members-per-node. Run it
-#   once at K=1, again at K=2 and K=3 as quorums are added on the worker.
-#   Getting K>1 needs the density cap lifted for the probe run:
-#   --max-members-per-node=0 on the control operator (the kind harness
-#   patch already does this). Nothing is created or changed here; this is
-#   a read-only table.
+#   on the node). The control operator selects no node and enforces no cap
+#   (ADR-0036); members are spread by a soft pod anti-affinity only, so K
+#   follows wherever Karpenter and the scheduler put the quorums. Run it
+#   once at K=1, again at K=2 and K=3 as quorums are added on the plane.
+#   Nothing is created or changed here; this is a read-only table.
 #
 # storage output decides the member data path and pod security context.
 # Probe pods are deleted on exit. Neither measurement mode asserts.
@@ -66,8 +65,15 @@ trap cleanup EXIT
 # A previous run's namespace may still be terminating; wait it out.
 kc wait --for=delete "namespace/$NS" --timeout=180s >/dev/null 2>&1 || true
 
-node="$(kc get nodes -l karpenter.sh/nodepool=eqo-member -o jsonpath='{.items[0].metadata.name}')"
-[ -n "$node" ] || fail "$c: no eqo-member node yet (clusters.sh status)"
+# The probe runs on a node hosting a member pod (the node the member data and
+# the member's own NVMe are on). A plane keeps no warm node (ADR-0036), so
+# with no member there fall back to any node that exists, and otherwise stop:
+# launch a quorum (or any pod) first.
+node="$(kc get pods -A -l app.kubernetes.io/name=etcd-member -o jsonpath='{.items[0].spec.nodeName}' 2>/dev/null || true)"
+if [ -z "$node" ]; then
+  node="$(kc get nodes -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+fi
+[ -n "$node" ] || fail "$c: no node on the plane (it scales from zero; launch a quorum first, clusters.sh status)"
 log "$c: probing node $node ($(kc get node "$node" -o jsonpath='{.metadata.labels.node\.kubernetes\.io/instance-type} {.metadata.labels.topology\.kubernetes\.io/zone}'))"
 
 ensure_ns() {
@@ -135,15 +141,15 @@ rm -rf /data/fsync-probe
 
 # members_json [node-only] — one compact object per Member that has an
 # assigned client NodePort: {ns,name,pod,addr,node,client,peer}. The
-# advertised address is the node IP (MemberSpec.advertisedAddress).
+# advertised address is the node IP (MemberSpec.advertisement.address).
 members_json() {
   kc get members -A -o json 2>/dev/null | jq -c --arg node "$node" --argjson only "${1:-0}" '
     .items[]
     | select(.status.clientNodePort > 0 and .status.peerNodePort > 0)
-    | select($only == 0 or .spec.nodeName == $node)
+    | select($only == 0 or .spec.advertisement.nodeName == $node)
     | {ns: .metadata.namespace, name: .metadata.name,
        pod: (.status.podName // .metadata.name),
-       addr: .spec.advertisedAddress, node: .spec.nodeName,
+       addr: .spec.advertisement.address, node: .spec.advertisement.nodeName,
        client: .status.clientNodePort, peer: .status.peerNodePort}' 2>/dev/null || true
 }
 
@@ -290,7 +296,7 @@ mode_peer_path() {
 }
 
 mode_density() {
-  local tmp f count k cap label
+  local tmp f count k label
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064 # captured paths are plain directories
   trap "rm -rf '$tmp'; cleanup" EXIT
@@ -298,13 +304,8 @@ mode_density() {
   while IFS= read -r m; do [ -n "$m" ] && count=$((count + 1)); done < <(members_json 1)
   k="$count"
 
-  cap="$(kubectl --kubeconfig "$KCFG" --context "$FLEET-mgmt" \
-          -n etcd-multicluster-operator get deploy etcd-multicluster-operator-controller-manager \
-          -o jsonpath='{range .spec.template.spec.containers[0].args[*]}{@}{"\n"}{end}' 2>/dev/null \
-        | sed -nE 's/^--max-members-per-node=(.*)$/\1/p' | head -1 || true)"
-
-  echo "== density: K=$k member(s) on $node (uncapped is K>=3: --max-members-per-node=0)"
-  log "control operator --max-members-per-node=${cap:-not observed (default 2)}; table is read-only, K follows the quorums actually placed here"
+  echo "== density: K=$k member(s) on $node (soft anti-affinity only; no per-node cap, ADR-0036)"
+  log "table is read-only; K follows the quorums actually placed here"
   if [ "$k" -eq 0 ]; then
     log "no live members on $node; the raw fsync below is the empty-node reference"
   fi

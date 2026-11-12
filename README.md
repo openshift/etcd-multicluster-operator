@@ -66,8 +66,8 @@ quorum keeps serving, with the join-first ordering proven from events
 created (`destroy`). `make e2e-pvc` proves the PVC-backed path instead of
 the hostPath default (#13, ADR-0032): it patches the Dataplanes with a
 claim template on kind's local-path provisioner, asserts every member's
-Bound claim, provisioned PV, mount, unpinned pod and Cluster traffic
-policy plus the projected template, replaces a member to prove
+Bound claim, provisioned PV, mount, unpinned pod and Local traffic
+policy (peer SAN check on) plus the projected template, replaces a member to prove
 create-time stamping, and asserts the claims are deleted with their
 members. `make dev-exec` opens a shell in the devcontainer;
 suite artifacts land in `e2e-artifacts/` on failure.

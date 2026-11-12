@@ -66,12 +66,12 @@ esac
 PLANES=("$@")
 if [ ${#PLANES[@]} -eq 0 ]; then
   for c in "${AWS_CLUSTERS[@]}"; do
-    if [ -n "${DP_ZONE[$c]:-}" ]; then PLANES+=("$c"); fi
+    if is_data_plane "$c"; then PLANES+=("$c"); fi
   done
 fi
 for plane in "${PLANES[@]}"; do
   known_cluster "$plane" || fail "unknown cluster '$plane' (known: ${AWS_CLUSTERS[*]})"
-  [ -n "${DP_ZONE[$plane]:-}" ] \
+  is_data_plane "$plane" \
     || fail "'$plane' is not a data plane — LBC runs on the data planes; mgmt gets only the control-operator role"
 done
 

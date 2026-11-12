@@ -7,6 +7,15 @@
   **client** path (targets are now member pod IPs on 2379, registered by
   the planes' Load Balancer Controllers). D1/D2, D3, D5–D8, the peer
   path, the certificate-SAN contract and `status.endpoints` stand (#35)
+- **Superseded in part:** [ADR-0036](0036-etcdcluster-failure-domain-policy.md)
+  (#8 rework, D10/D13) — D6's density-aware `selectNode` and hard
+  `--max-members-per-node` cap: the control operator no longer selects nodes
+  (the address is adopted from the scheduled pod), so the cap is retired and a
+  soft pod anti-affinity spreads members instead. The `externalTrafficPolicy:
+  Local` rationale (see "What the implementation taught" #1), superseded for a
+  time by ADR-0032 D6, is restored (ADR-0036 D12). Taught items #2 and #3 (the
+  withheld `initialCluster`) now describe a shell Member whose pod already
+  exists and waits at its gate (ADR-0036 D10).
 - **Supersedes in part:** [ADR-0013](0013-mvp-dev-test-harness.md) and
   [ADR-0016](0016-mvp-operand-shape.md) — their `hostNetwork` member pods
   and fixed client/peer ports 12379/12380
@@ -54,7 +63,7 @@ tier becomes one shared VIP per fleet with one listener per quorum.
 | D3 | **One shared HAProxy on kind.** A single `hostNetwork` HAProxy deployment on the mgmt node holds one `frontend`/`backend` section pair per quorum. The bind port is the quorum's declared `spec.endpoint.port`, sequential from the kind base 22379. | One process for the whole harness, and it emulates the shared-NLB AWS shape (one load balancer, many listeners). The image's reload-not-restart behaviour is preserved: `haproxy -sf` hands the listening sockets to the new master. |
 | D4 | **One shared NLB on AWS.** One internal NLB per fleet in a member VPC (ADR-0010's durability rule), one target group and listener per quorum. The listener port is `spec.endpoint.port`; each target is registered with its own `Port` parsed from `status.endpoints`; health checks use `traffic-port`. | Steve's explicit call: many ports from one VIP/NLB minimise infrastructure and cost (an NLB is roughly $16/month plus LCU charges, and the per-account NLB quota stops scaling). The per-member NodePorts are unrelated to the listener port, so `traffic-port` health checks are mandatory. |
 | D5 | **Security groups admit the NodePort range.** One rule `tcp/30000-32767` between member nodes (and from the NLB) replaces the per-port rules. | Covers every dynamically assigned port permanently. Fleet-internal CIDR only. The pre-#5 per-port rules are harmless leftovers until the next fleet rebuild. |
-| D6 | **Density-aware placement.** `selectNode` prefers the least-occupied Ready schedulable node and is sticky to the current node while it is Ready. A hard cap per node is the control-operator flag `--max-members-per-node` (default 2; 0 = uncapped). | etcd is fsync-latency-sensitive: pod networking removed the port constraint, not the disk-contention constraint. The cap is a correctness setting in production. kind has one node per plane, so the kind harness runs uncapped and measures the noisy-neighbour cost explicitly (see Consequences). |
+| D6 | **Density-aware placement.** *(Superseded by ADR-0036 D13: no node selection, no cap; soft pod anti-affinity.)* `selectNode` prefers the least-occupied Ready schedulable node and is sticky to the current node while it is Ready. A hard cap per node is the control-operator flag `--max-members-per-node` (default 2; 0 = uncapped). | etcd is fsync-latency-sensitive: pod networking removed the port constraint, not the disk-contention constraint. The cap is a correctness setting in production. kind has one node per plane, so the kind harness runs uncapped and measures the noisy-neighbour cost explicitly (see Consequences). |
 | D7 | **Endpoint-port uniqueness is enforced at reconcile.** Two `EtcdCluster`s sharing `spec.endpoint.host` may not share `spec.endpoint.port`; the newer one gets `EndpointReady=False` with reason `PortConflict`. | There is no validating webhook for this relationship; a reconcile-time condition follows the existing condition pattern and is envtest-provable. The scan must be fleet-wide, so it uses an uncached read. |
 | D8 | **The raft peer path traverses kube-proxy and conntrack**: member → `nodeIP:peerNodePort` → DNAT → peer pod. | Accepted with Option B on 2026-11-09. ADR-0028 measured the direct-path baseline; `harness/aws/node-probe.sh peer-path` re-measures peer RTT, WAL fsync and backend commit through the NodePort path and publishes the delta next to that baseline. In-kernel DNAT is microseconds. The replace, move and failover suites exercise conntrack during member churn. |
 

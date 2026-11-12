@@ -50,7 +50,7 @@ endef
 
 .PHONY: dev-build dev-up dev-exec dev-down verify-env clusters-up clusters-down \
         clusters-status registry-up images deploy vip-up vip-down vip-status \
-        e2e-create e2e-update e2e-scale e2e-consumer e2e-replace e2e-destroy e2e-multi e2e-pvc \
+        e2e-create e2e-update e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-destroy e2e-multi e2e-pvc \
         lint meta-test image-gate e2e clean
 
 dev-build:
@@ -119,6 +119,12 @@ e2e-update: dev-up
 e2e-scale: dev-up
 	@$(call in-dev) harness/e2e/scale.sh
 
+# Re-advertise suite (#8, ADR-0036): restarts a member plane's node so it
+# returns with a new IP and asserts the member re-advertises on it without
+# replacement, the peer SAN check on. Needs the 3-member quorum scale leaves.
+e2e-readvertise: dev-up
+	@$(call in-dev) harness/e2e/readvertise.sh
+
 e2e-consumer: dev-up
 	@$(call in-dev) harness/e2e/consumer.sh
 
@@ -165,7 +171,7 @@ fips-check: dev-up
 # digest (tag repointed upstream 2026-11-09) runs etcd 3.6.16, not the
 # pinned 3.6.13, so the ladder no longer has a real middle rung. The
 # target still exists for running it by hand.
-e2e: lint meta-test image-gate fips-check e2e-create e2e-scale e2e-consumer e2e-replace e2e-destroy
+e2e: lint meta-test image-gate fips-check e2e-create e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-destroy
 	@echo "e2e: all suites green"
 
 clean: clusters-down dev-down

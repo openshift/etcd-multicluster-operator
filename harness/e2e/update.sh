@@ -64,6 +64,7 @@ assert "no lost writes: last acknowledged counter durable (got '$FINAL', >= '${L
   test "$FINAL" -ge "${LAST:-0}"
 
 AFTER_IDS="$(etcd_client "$CERTDIR" "$ENDPOINTS" member list -w json | jq -r '.members[].id' | sort | tr '\n' ',')"
+assert_placement "after the rolling updates"
 assert "membership unchanged by the rolls" test "$BEFORE_IDS" = "$AFTER_IDS"
 
 VERSIONS="$(etcd_client "$CERTDIR" "$ENDPOINTS" endpoint status --cluster -w json)"

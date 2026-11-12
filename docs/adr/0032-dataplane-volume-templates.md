@@ -1,4 +1,4 @@
-# ADR-0032: Dataplane volume claim templates — PVC-backed members, unpinned, uniformly Cluster-routed
+# ADR-0032: Dataplane volume claim templates — PVC-backed members, unpinned, uniformly Cluster-routed (D6 superseded by ADR-0036)
 
 - **Status:** Accepted
 - **Date:** 2026-11-10
@@ -14,6 +14,13 @@
     all members, whatever the backing, now use `Cluster` with a
     peer-listener SAN skip (D6). `Local` is not used anywhere. D1/D2,
     D5–D8 and the certificate-SAN contract stand.
+    **Superseded in part by [ADR-0036](0036-etcdcluster-failure-domain-policy.md)
+    (#8 rework, D10–D12): D6 is reversed — every member Service is `Local`
+    again and the peer SAN skip is removed, because the advertised address is
+    now always the pod's own node IP and a move re-advertises. The "advertisement
+    becomes any live node" and "the control operator still selects a node at
+    placement" statements in D3/D4 are superseded likewise: the address is
+    adopted from the scheduled pod.**
 
 ## Context
 
@@ -96,7 +103,9 @@ and ignored. The discriminator is declarative — spec field presence — so
 the member operator never infers backing from live cluster state.
 
 **D6 — Every member Service uses `externalTrafficPolicy: Cluster`, and
-every etcd peer listener skips the client-cert SAN-vs-source check.** The
+every etcd peer listener skips the client-cert SAN-vs-source check.**
+*(Superseded by [ADR-0036](0036-etcdcluster-failure-domain-policy.md) D12,
+#8: `Local`, no skip.)* The
 traffic policy is uniform across backings (Steve, 2026-11-10): a quorum
 can span data planes with different backings — one hostPath, another
 carrying a volume template — so the peer path must behave identically for
@@ -124,6 +133,9 @@ plane" and pod churn (drain, consolidation, replacement overlap)
 self-heals without operator action. A bound PV's zone, not the pod, now
 drives placement — which the fleet's per-plane `DP_ZONE` pin and
 Karpenter's PV-topology awareness make safe.
+*(The per-plane `DP_ZONE` pin was retired by [ADR-0036](0036-etcdcluster-failure-domain-policy.md), #8:
+under `clusterZone` the control operator constrains each member pod to a zone
+and anchors it in that zone.)*
 
 **Bootstrap and certificates do not change.** The control operator still
 selects a node at placement and advertises its IP. For PVC members
@@ -131,6 +143,10 @@ selects a node at placement and advertises its IP. For PVC members
 pod's node: the certificate SANs and `status.endpoints` keep their
 `nodeIP:NodePort` meaning (ADR-0030), and the member may run on a
 different node in the plane.
+*(Superseded by [ADR-0036](0036-etcdcluster-failure-domain-policy.md) D10 and
+D16: the control operator no longer selects a node; the address and the node it
+belongs to are adopted from the scheduled pod and carried together as
+`Member.spec.advertisement`.)*
 
 **The consumer path is unaffected.** With `provider: aws-nlb` the NLB
 targets are member **pod IPs on 2379**, registered by each plane's Load

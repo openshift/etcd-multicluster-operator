@@ -20,6 +20,11 @@ spec:
   endpoint:
     host: __VIP_HOST__
     port: __VIP_PORT__
+  # The placement policy is stated, not defaulted (#8, ADR-0036): kind
+  # planes report no zones, so only cluster (distinct Dataplanes) is
+  # creatable here; the suites validate it at launch and after every
+  # replacement (assert_placement in harness/e2e/lib.sh).
+  failureDomain: cluster
   # Dataplanes are referenced by name (ADR-0027); harness/manifests/
   # dataplanes.yaml registers them and carries the kubeconfig wiring.
   dataplanes:

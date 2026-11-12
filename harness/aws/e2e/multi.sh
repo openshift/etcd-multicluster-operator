@@ -25,11 +25,21 @@
 # The harness never creates, syncs or detaches AWS resources (ADR-0031):
 # nlb.sh is read-only here and AWS state is the truth the assertions read.
 #
-# Usage: multi.sh        (QUORUM_COUNT=2|3, BASE_PORT=2379 overrides)
+# Every quorum is created with FAILURE_DOMAIN (cluster by default, or
+# clusterZone; #8, ADR-0036) and validated after creation and after each
+# replacement, move and failover (assert_placement), which also asserts that
+# every member advertises its pod's node IP with the Local / SAN-check-on
+# posture (ADR-0036). Quorums on the same planes are zoned independently:
+# each decides its zones from its own members. The dynamic member pool
+# (MEMBER_DYNAMIC_MAX_NODES) is sized for K quorums per plane.
+#
+# Usage: multi.sh        (QUORUM_COUNT=2|3, BASE_PORT=2379 overrides,
+#                         FAILURE_DOMAIN=cluster|clusterZone)
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
+FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-cluster}")"
 
 NLB="$(dirname "$0")/../nlb.sh"
 QUORUM_COUNT="${QUORUM_COUNT:-3}"
@@ -141,12 +151,15 @@ spec:
   members: ${#PLANES[@]}
   image: $OPERAND
   etcdVersion: "$OPERAND_VERSION"
+  failureDomain: $FAILURE_DOMAIN
   endpoint:
     provider: aws-nlb
     port: $port
   dataplanes:$planes
 YAML
-  wait_healthy "$q" 900
+  # Each member pod is scheduled pending: the plane launches a node on demand
+  # (about NODE_LAUNCH_S, in parallel across planes) before the quorum forms.
+  wait_healthy "$q" "$((5 * NODE_LAUNCH_S))"
   # EndpointReady gates on the listener plus every target of the quorum's
   # target group being healthy (ADR-0031 D1); the LBC owns the targets.
   wait_endpoint_ready 600 "$q"
@@ -203,7 +216,9 @@ $mounts
   volumes:
 $volumes
 YAML
-  wait_for "client pod Ready on $SPARE" 300 \
+  # dp4 keeps no warm node (ADR-0036): the pending client pod makes Karpenter
+  # launch one.
+  wait_for "client pod Ready on $SPARE" "$((2 * NODE_LAUNCH_S))" \
     kc "$SPARE" -n "$WRITER_NS" wait --for=condition=Ready pod/etcd-client --timeout=5s
 }
 
@@ -302,6 +317,7 @@ act_create() {
       [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $q \
           -o jsonpath='{.status.memberStatuses[*].dataPlane}' | wc -w)\" = 3 ]"
     assert "$q TG targets are its member pod IPs on :2379" tg_tracks_pods "$q"
+    assert_placement "launch ($FAILURE_DOMAIN)" "$q"
   done
   for dp in "${PLANES[@]}"; do nodeports_distinct "$dp"; done
   assert "the NLB fronts $QUORUM_COUNT listeners (got $(listener_count))" \
@@ -326,6 +342,7 @@ act_isolation() {
   "$NLB" wait "${QUORUMS[0]}" >/dev/null
   assert "${QUORUMS[0]} TG targets follow the member pods after the replace" \
     tg_tracks_pods "${QUORUMS[0]}"
+  assert_placement "after ${QUORUMS[0]}'s replacement onto dp4" "${QUORUMS[0]}"
   for i in $(seq 1 $((QUORUM_COUNT - 1))); do
     q="${QUORUMS[$i]}"
     stop_writer "$q"
@@ -350,6 +367,7 @@ act_move() {
   wait_endpoint_ready 900 "$q"
   "$NLB" wait "$q" >/dev/null
   assert "act 3: TG targets equal the member pod IPs on :2379 for $q" tg_tracks_pods "$q"
+  assert_placement "after $q's move onto $SPARE" "$q"
   assert "act 3: $q still publishes three member endpoints" \
     test "$(endpoints_of "$q" | wc -w)" -eq 3
   assert "act 3: $q healthy on dp1,dp4,dp3" bash -c "
@@ -375,13 +393,19 @@ act_failover() {
     [ -n "$ep" ] && { victim="$dp"; break; }
   done
   [ -n "$victim" ] || fail "act 4: no victim member for $q"
-  log "act 4: holding $q-$victim's etcd down for 20s (the other quorums keep serving)"
+  # The killer shares the victim pod's node (hostPID reaches its etcd); a
+  # plane runs whatever nodes Karpenter launched, so it is pinned, never left
+  # to the scheduler.
+  victim_node="$(member_pod_node "$victim" "$q")"
+  [ -n "$victim_node" ] || fail "act 4: no node for $q-$victim's pod"
+  log "act 4: holding $q-$victim's etcd down for 20s on $victim_node (the other quorums keep serving)"
   kc "$victim" -n default delete pod eqo-multi-killer --ignore-not-found --wait >/dev/null 2>&1 || true
   kc "$victim" apply -f - >/dev/null <<YAML
 apiVersion: v1
 kind: Pod
 metadata: {name: eqo-multi-killer, namespace: default}
 spec:
+  nodeName: $victim_node
   restartPolicy: Never
   hostPID: true
   terminationGracePeriodSeconds: 0
@@ -408,6 +432,7 @@ YAML
   assert "act 4: $q recovered with 3 voters" bash -c "
     [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $q \
         -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+  assert_placement "after $q's failover" "$q"
 }
 
 log "AWS multi-quorum suite: K=$QUORUM_COUNT on ${PLANES[*]} through $FLEET-vip"

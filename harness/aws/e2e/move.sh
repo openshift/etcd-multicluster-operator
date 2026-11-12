@@ -3,9 +3,16 @@
 # (#10), with no operator code change: the capability is ADR-0027
 # (Dataplane finalizer + evacuation) and ADR-0021 (add-then-remove).
 #
-# Shape: members=3 on dp1,dp2,dp3 (us-east-2a/2b/2c). dp4 is the 4th data
-# plane and, because it sits in us-east-2a like dp1, it is the one spare
-# that keeps the quorum on three AZs.
+# Shape: members=3 on dp1,dp2,dp3. dp4 is the 4th data plane, the spare.
+# Every plane registers all three AZs and keeps no node warm, so the zone a
+# member lands in is the control operator's decision (#8, ADR-0036), not a
+# property of the plane, and a swapped-in member's node is launched by
+# Karpenter for its pending pod (budgets here allow for it). The failure-domain policy is
+# FAILURE_DOMAIN (cluster by default, or clusterZone); under clusterZone
+# the swap onto dp4 must give the new member a zone unused by the
+# survivors, and every step is validated (assert_placement).
+# The NoZoneCompatibleSpare blocked path cannot be produced on this fleet
+# (every plane offers every zone): it is covered by unit and envtest specs.
 #
 #   Act A (declared move): swap dp1 out and dp4 in on spec.dataplanes.
 #   Act B (operator-driven evacuation): delete dp4's Dataplane object; the
@@ -28,6 +35,7 @@ PLANES=(dp1 dp2 dp3)
 SPARE=dp4
 ALL_PLANES=(dp1 dp2 dp3 dp4)
 MOVER=dp1        # leaves in Act A
+FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-cluster}")"
 # The fleet NLB fronts every quorum and the control operator owns it
 # (ADR-0031): this suite declares provider aws-nlb, takes its own listener
 # port (sequential from 2379), and never creates, syncs or detaches AWS
@@ -51,8 +59,12 @@ healthy_on() { # healthy_on <plane...> — QuorumHealthy at the current generati
         -o jsonpath='{.status.memberStatuses[*].dataPlane}' | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ $//')" = "$expected" ]
 }
 
-node_ip() { kc "$1" get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}'; }
-node_zone() { kc "$1" get nodes -o jsonpath='{.items[0].metadata.labels.topology\.kubernetes\.io/zone}'; }
+# A plane runs whatever nodes Karpenter launched, so a member's address and
+# zone come from the member itself, never from the plane's first node:
+# advertised_ip is its advertised address (its pod's node IP, adopted after
+# scheduling), member_zone the zone of the node its pod runs on.
+advertised_ip() { member_spec "$1" advertisement.address "$NAME"; }
+member_zone() { node_zone_of "$1" "$(member_pod_node "$1" "$NAME")"; }
 
 # --- preflight ------------------------------------------------------------
 for dp in "${ALL_PLANES[@]}"; do
@@ -67,11 +79,7 @@ for dp in "${ALL_PLANES[@]}"; do
   wipe_data_dir "$dp"
 done
 
-MOVER_IP="$(node_ip "$MOVER")"
-SPARE_IP="$(node_ip "$SPARE")"
-log "quorum AZs: dp1=$(node_zone dp1) dp2=$(node_zone dp2) dp3=$(node_zone dp3) spare dp4=$(node_zone "$SPARE")"
-
-log "endpoint: provider aws-nlb, listener port $ENDPOINT_PORT (shared fleet NLB)"
+log "endpoint: provider aws-nlb, listener port $ENDPOINT_PORT (shared fleet NLB); failureDomain $FAILURE_DOMAIN"
 
 # --- launch a 3-member quorum on dp1,dp2,dp3 ------------------------------
 dataplanes=""
@@ -91,13 +99,19 @@ spec:
   members: ${#PLANES[@]}
   image: $OPERAND
   etcdVersion: "$OPERAND_VERSION"
+  failureDomain: $FAILURE_DOMAIN
   endpoint:
     provider: aws-nlb
     port: $ENDPOINT_PORT
   dataplanes:$dataplanes
 YAML
-wait_for "$NAME healthy on ${PLANES[*]}" 900 healthy_on "${PLANES[@]}"
+wait_for "$NAME healthy on ${PLANES[*]}" "$((5 * NODE_LAUNCH_S))" healthy_on "${PLANES[@]}"
 assert "launched healthy on ${PLANES[*]}" healthy_on "${PLANES[@]}"
+assert_placement "launch"
+# The members' advertised addresses, read while they exist: the mover's
+# leaves with its member in Act A, the spare's joins in Act A.
+MOVER_IP="$(advertised_ip "$MOVER")"
+log "quorum AZs: dp1=$(member_zone dp1) dp2=$(member_zone dp2) dp3=$(member_zone dp3)"
 # The operator's listener and the LBC-maintained target membership are
 # ready when EndpointReady reports listener + target health (ADR-0031 D1).
 wait_endpoint_ready 600
@@ -135,7 +149,8 @@ spec:
   - name: certs
     secret: {secretName: client-tls}
 YAML
-kc "$SPARE" -n "$CLIENT_NS" wait --for=condition=Ready pod/etcd-client --timeout=300s >/dev/null
+# dp4 keeps no warm node: the pending client pod makes Karpenter launch one.
+kc "$SPARE" -n "$CLIENT_NS" wait --for=condition=Ready pod/etcd-client --timeout="$((2 * NODE_LAUNCH_S))s" >/dev/null
 
 EPS="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o jsonpath='{.status.endpoints[*]}')"
 EP_CSV="${EPS// /,}"
@@ -176,16 +191,27 @@ has_member_ip(){ member_urls | grep -q "$1"; }
 log "Act A: spec.dataplanes dp1 -> dp4"
 kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$NAME" --type=merge \
   -p '{"spec":{"dataplanes":[{"name":"dp2"},{"name":"dp3"},{"name":"dp4"}]}}' >/dev/null
-wait_for "$NAME healthy on dp2 dp3 dp4" 900 healthy_on dp2 dp3 dp4
+wait_for "$NAME healthy on dp2 dp3 dp4" "$((5 * NODE_LAUNCH_S))" healthy_on dp2 dp3 dp4
 # Target membership follows the member pods: the LBC deregisters the dp1
 # pod and registers the dp4 pod, and EndpointReady reflects both.
 wait_endpoint_ready 900
 "$NLB" wait "$NAME" >/dev/null
 assert "Act A: quorum healthy on dp2,dp3,dp4 at the new generation" healthy_on dp2 dp3 dp4
 assert "Act A: TG targets are the new member pod IPs on :2379" tg_tracks_pods "$NAME"
-z_spare="$(node_zone "$SPARE")"; z_dp2="$(node_zone dp2)"; z_dp3="$(node_zone dp3)"
-assert "Act A: member set still spans three AZs after the move (${z_dp2}, ${z_dp3}, ${z_spare})" \
-  test "$(printf '%s\n' "$z_dp2" "$z_dp3" "$z_spare" | sort -u | wc -l)" -eq 3
+SPARE_IP="$(advertised_ip "$SPARE")"
+z_spare="$(member_zone "$SPARE")"; z_dp2="$(member_zone dp2)"; z_dp3="$(member_zone dp3)"
+log "Act A zones: dp2=$z_dp2 dp3=$z_dp3 dp4=$z_spare"
+# The policy is validated after the swap, whichever it is: the new member
+# on dp4 must satisfy it. Under clusterZone that includes a zone unused by
+# the survivors, advertised and run in that zone; under cluster only distinct
+# planes are promised, so the zone spread is not asserted. Either way the new
+# member advertises its pod's node IP with the SAN check on.
+assert_placement "Act A (after the move to $SPARE)"
+assert "Act A: the member on $SPARE advertises its pod's node IP ($SPARE_IP)" member_address_ok "$SPARE" "$NAME"
+if [ "$FAILURE_DOMAIN" = clusterZone ]; then
+  assert "Act A: member set spans three distinct AZs after the move (${z_dp2}, ${z_dp3}, ${z_spare})" \
+    test "$(printf '%s\n' "$z_dp2" "$z_dp3" "$z_spare" | sort -u | wc -l)" -eq 3
+fi
 assert "Act A: dp4 node IP ($SPARE_IP) is a member endpoint in etcd's own member list" \
   has_member_ip "$SPARE_IP"
 dp1_gone_from_endpoints() { ! printf '%s\n' "$(cur_endpoints)" | grep -q "$MOVER_IP"; }
@@ -216,6 +242,7 @@ if [ -n "$others" ]; then
   wait_for "namespace $NAME gone on $SPARE" 300 bash -c \
     "! kubectl --kubeconfig '$KCFG' --context $FLEET-$SPARE get namespace $NAME 2>/dev/null"
   assert "Act B (shared): member returned to dp1,dp2,dp3" healthy_on dp1 dp2 dp3
+  assert_placement "Act B (shared, member returned to dp1)"
   assert "Act B (shared): TG targets are the member pod IPs on :2379" tg_tracks_pods "$NAME"
   assert "Act B (shared): dp4 node IP is no longer a member endpoint in etcd's member list" \
     bash -c "! printf '%s\n' \"$(cur_endpoints)\" | grep -q '$SPARE_IP'"
@@ -227,6 +254,9 @@ else
   wait_endpoint_ready 900
   "$NLB" wait "$NAME" >/dev/null
   assert "Act B: evacuated member is back on dp1,dp2,dp3" healthy_on dp1 dp2 dp3
+  # The evacuation went through the operator's own spare selection and
+  # placement: the replacement member must satisfy the policy too.
+  assert_placement "Act B (after evacuating $SPARE)"
   assert "Act B: TG targets are the member pod IPs on :2379 after evacuation" tg_tracks_pods "$NAME"
   assert "Act B: dp4 node IP is no longer a member endpoint in etcd's member list" \
     bash -c "! printf '%s\n' \"$(cur_endpoints)\" | grep -q '$SPARE_IP'"
@@ -249,7 +279,6 @@ metadata:
   labels:
     harness-dataplane: $SPARE
 spec:
-  failureDomain: harness-$SPARE
   volumeClaimTemplates:
     - name: data
       spec:

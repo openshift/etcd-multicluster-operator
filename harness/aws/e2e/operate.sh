@@ -10,6 +10,9 @@ profile "${1:-}"
 
 [ "$(condition_status QuorumHealthy)" = True ] || fail "$NAME is not healthy — run launch.sh $1 first"
 N="${#PLANES[@]}"
+# Whatever policy launch.sh created the cluster under (cluster, or
+# clusterZone), it must still hold before the consumer checks run.
+assert_placement "before operation"
 ENDPOINTS="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o jsonpath='{.status.endpoints[*]}')"
 EPS="${ENDPOINTS// /,}"
 # The consumer URL is the one a kube-apiserver would be wired to: the
@@ -53,7 +56,9 @@ spec:
   - name: certs
     secret: {secretName: client-tls}
 YAML
-wait_for "client pod Ready on $CLIENT_DP" 300 \
+# dp4 keeps no warm node (ADR-0036): the pending client pod makes Karpenter
+# launch one, so the wait includes a node launch.
+wait_for "client pod Ready on $CLIENT_DP" "$((2 * NODE_LAUNCH_S))" \
   kc "$CLIENT_DP" -n "$CLIENT_NS" wait --for=condition=Ready pod/etcd-client --timeout=5s
 
 # cl <endpoints> <etcdctl args...> — etcdctl in the client pod, client mTLS

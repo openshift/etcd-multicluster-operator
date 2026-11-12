@@ -27,6 +27,106 @@ finish() { # finish — exit nonzero if any assertion failed, dump artifacts
   log "all assertions passed"
 }
 
+# --- failure-domain policy validation (#8, ADR-0036) -----------------------
+# The control operator must satisfy spec.failureDomain at every launch and
+# replacement, and the suites validate that explicitly at each of those
+# points rather than trusting it. Kind planes are kubeconfig-profile: they
+# report no zones, so kind exercises (and can only create) policy cluster —
+# each member on a distinct Dataplane. The zone half of the check lives in
+# the AWS suites' own lib.
+
+# placement_ok <namespace> <name> — exit 0 iff the EtcdCluster declares
+# failureDomain cluster, runs one member per distinct Dataplane (the
+# memberStatuses planes), and the control operator reports
+# PlacementVerified=True/DistinctPlanes for the CURRENT generation (a
+# verdict from before a replacement is not accepted).
+placement_ok() {
+  local ns="$1" name="$2" ctx policy planes uniq members gen cond_gen status reason
+  ctx="$(kctx mgmt)"
+  policy="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" -o jsonpath='{.spec.failureDomain}')"
+  [ "$policy" = cluster ] || return 1
+  planes="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" \
+    -o jsonpath='{.status.memberStatuses[*].dataPlane}')"
+  members="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" -o jsonpath='{.spec.members}')"
+  uniq="$(printf '%s\n' $planes | sort -u | wc -l)"
+  [ "$uniq" -eq "$members" ] || return 1
+  [ "$(printf '%s\n' $planes | wc -l)" -eq "$members" ] || return 1
+  gen="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" -o jsonpath='{.metadata.generation}')"
+  cond_gen="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" \
+    -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].observedGeneration}')"
+  status="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" \
+    -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].status}')"
+  reason="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" \
+    -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].reason}')"
+  [ "$cond_gen" = "$gen" ] && [ "$status" = True ] && [ "$reason" = DistinctPlanes ]
+}
+
+# --- address == node IP (#8 rework, ADR-0036) -------------------------------
+# A member advertises the IP of the node its pod runs on: the control
+# operator adopts the address from the scheduled pod and re-adopts it when
+# the pod moves. Every member Service is externalTrafficPolicy Local and no
+# etcd pod carries the peer SAN-verification skip (the check is ON).
+
+# member_address_ok <plane> <namespace> <member> — exit 0 iff the Member's
+# spec.advertisement address and node are the pod's own node IP and name, and its status
+# reports the same.
+member_address_ok() {
+  local ctx addr node podip podnode stip
+  ctx="$(kctx "$1")"
+  addr="$(kubectl --context "$ctx" -n "$2" get member "$3" -o jsonpath='{.spec.advertisement.address}')"
+  node="$(kubectl --context "$ctx" -n "$2" get member "$3" -o jsonpath='{.spec.advertisement.nodeName}')"
+  stip="$(kubectl --context "$ctx" -n "$2" get member "$3" -o jsonpath='{.status.nodeIP}')"
+  podip="$(kubectl --context "$ctx" -n "$2" get pod "$3" -o jsonpath='{.status.hostIP}')"
+  podnode="$(kubectl --context "$ctx" -n "$2" get pod "$3" -o jsonpath='{.spec.nodeName}')"
+  [ -n "$addr" ] && [ "$addr" = "$podip" ] && [ "$addr" = "$stip" ] &&
+    [ -n "$node" ] && [ "$node" = "$podnode" ]
+}
+
+# member_posture_ok <plane> <namespace> <member> — Service Local and no
+# peer SAN-skip flag in the member pod.
+member_posture_ok() {
+  local ctx
+  ctx="$(kctx "$1")"
+  [ "$(kubectl --context "$ctx" -n "$2" get service "$3" -o jsonpath='{.spec.externalTrafficPolicy}')" = Local ] &&
+    kubectl --context "$ctx" -n "$2" get pod "$3" -o json | jq -e \
+      '[.spec.containers[]? | ((.args // []) + (.command // []))[] | select(contains("skip-client-san"))] | length == 0' >/dev/null
+}
+
+# members_of <namespace> <name> — "<plane> <member>" per line, from status.
+members_of() {
+  kubectl --context "$(kctx mgmt)" -n "$1" get etcdcluster "$2" \
+    -o jsonpath='{range .status.memberStatuses[*]}{.dataPlane}{" "}{.name}{"\n"}{end}'
+}
+
+# addresses_ok <namespace> <name> — every member of the cluster advertises
+# its pod's node IP and keeps the Local/SAN-check-on posture. A quorum's
+# members live in a namespace named after the quorum on each plane.
+addresses_ok() {
+  local plane member n=0
+  while read -r plane member; do
+    [ -n "$member" ] || continue
+    member_address_ok "$plane" "$2" "$member" || return 1
+    member_posture_ok "$plane" "$2" "$member" || return 1
+    n=$((n + 1))
+  done < <(members_of "$1" "$2")
+  [ "$n" -gt 0 ]
+}
+
+# assert_placement <label> [namespace] [name] — wait (the verdict follows
+# the member projection, so it lags a replacement) and assert the policy
+# holds, and that every member advertises its pod's node IP. Defaults to
+# the suite's quorum.
+assert_placement() {
+  local label="$1" ns="${2:-$QUORUM_NAMESPACE}" name="${3:-$QUORUM_NAME}"
+  wait_for "$label: $ns/$name placement verified (failureDomain cluster, distinct planes)" 180 \
+    placement_ok "$ns" "$name"
+  assert "$label: $ns/$name members on distinct Dataplanes, PlacementVerified=True" \
+    placement_ok "$ns" "$name"
+  wait_for "$label: $ns/$name members advertise their pods' node IPs" 180 addresses_ok "$ns" "$name"
+  assert "$label: $ns/$name every member advertises its pod's node IP, Service Local, peer SAN check on" \
+    addresses_ok "$ns" "$name"
+}
+
 # wait_namespaces_gone — after deleting the EtcdCluster, its finalizer
 # removes the per-quorum namespace from every data plane; recreation
 # must wait out that (asynchronous) termination or projection races it.

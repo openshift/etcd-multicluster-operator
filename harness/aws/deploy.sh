@@ -52,7 +52,7 @@ ACCOUNT_ID=""
 # Every data plane in the fleet (dp4 is the spare for evacuation tests).
 DPS=()
 for c in "${AWS_CLUSTERS[@]}"; do
-  if [ -n "${DP_ZONE[$c]:-}" ]; then DPS+=("$c"); fi
+  if is_data_plane "$c"; then DPS+=("$c"); fi
 done
 
 # kc <member> <kubectl args...> — kubectl against one fleet cluster
@@ -248,14 +248,22 @@ operators() {
           "$DEPLOY_DIR/control-operator-aws-sts-args.yaml")"
   prune_legacy_operators kc mgmt
   kc mgmt apply -k "$dir" >/dev/null
-  # Match the kind harness overlay (harness/kustomize/control-operator):
-  # uncapped member density so the multi-quorum suites can place K members
-  # per plane (#5). The binary default (2) stays the production setting
-  # (ADR-0009/0030). Found at the #5 AWS cue point: awsq2 placement failed
-  # with "all nodes on dp1 at member density cap (2)".
-  kc mgmt -n etcd-multicluster-operator patch deployment \
-    etcd-multicluster-operator-controller-manager --type=json \
-    -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--max-members-per-node=0"}]' >/dev/null
+  # No --max-members-per-node patch: the per-node density cap is retired —
+  # the control operator selects no node, ADR-0036 D13 — and the flag no
+  # longer exists, so a live Deployment that still carries it from an earlier
+  # deploy would crash-loop the new image on an unknown flag. That earlier
+  # patch was applied outside kustomize, so re-applying the overlay does not
+  # remove it: drop it explicitly (a no-op once gone).
+  local density_idx
+  density_idx="$(kc mgmt -n etcd-multicluster-operator get deployment \
+    etcd-multicluster-operator-controller-manager -o json \
+    | jq -r '.spec.template.spec.containers[0].args | index("--max-members-per-node=0") // empty' || true)"
+  if [ -n "$density_idx" ]; then
+    kc mgmt -n etcd-multicluster-operator patch deployment \
+      etcd-multicluster-operator-controller-manager --type=json \
+      -p="[{\"op\":\"remove\",\"path\":\"/spec/template/spec/containers/0/args/$density_idx\"}]" >/dev/null
+    log "dropped the retired --max-members-per-node=0 flag from the control operator"
+  fi
   kc mgmt -n etcd-multicluster-operator rollout status \
     deployment/etcd-multicluster-operator-controller-manager --timeout=300s >/dev/null
   # The validating webhook (ADR-0018) only serves once cert-manager has
@@ -285,9 +293,18 @@ dataplanes() {
   # STS profile (#18, ADR-0035).
   kc mgmt wait --for=condition=Established \
     crd/dataplanes.etcd-multicluster.managed.openshift.io --timeout=60s >/dev/null
-  kc mgmt apply -f "$ROOT/harness/manifests/dataplanes.yaml" >/dev/null
   local dp sts_patch
   for dp in "${DPS[@]}"; do
+    # The shared registry is the KIND shape (kubeconfigSecret). Apply it
+    # only to create a plane that does not exist yet. On an existing,
+    # sts-flipped plane, a registry change (here, #8 dropping failureDomain)
+    # makes kubectl's three-way patch re-add kubeconfigSecret next to sts,
+    # and the exactly-one-of webhook rejects it (observed in the #8 rollout).
+    # Existing planes are converged by the merge patches below.
+    if ! kc mgmt get dataplane "$dp" >/dev/null 2>&1; then
+      kc mgmt apply -f "$ROOT/harness/manifests/dataplanes.yaml" \
+        -l "harness-dataplane=$dp" >/dev/null
+    fi
     # Stamp the gp3 claim template into the plane's Dataplane (#13,
     # ADR-0032). A merge patch, so the shared registry stays
     # template-free for kind and re-running is a no-op; members created
@@ -300,9 +317,9 @@ dataplanes() {
     # struct field strategic merge cannot delete) and sts replaces it in
     # one atomic update, so the exactly-one-of webhook always sees one
     # profile. Re-running is a no-op (null on an absent member), and the
-    # next run's registry apply does not re-add a field it did not change
-    # between the registry and its last-applied copy. The assumed role is
-    # the operator's --aws-sts-role-arn, not this spec.
+    # registry is applied only to create a missing plane, so a re-run never
+    # re-adds the field. The assumed role is the operator's
+    # --aws-sts-role-arn, not this spec.
     sts_patch="$DEPLOY_DIR/dataplane-sts-$dp.yaml"
     sed "s/__FLEET__/$FLEET/g" \
       "$ROOT/harness/aws/manifests/dataplane-sts-$dp.yaml.tpl" > "$sts_patch"

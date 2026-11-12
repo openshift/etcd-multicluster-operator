@@ -57,7 +57,7 @@ kc() { local c="$1"; shift; kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" "
 sts_preflight() {
   local dp
   for dp in "${AWS_CLUSTERS[@]}"; do
-    [ -n "${DP_ZONE[$dp]:-}" ] || continue
+    is_data_plane "$dp" || continue
     if kc "$dp" -n "$QUORUM_NAMESPACE" get serviceaccount quorum-control >/dev/null 2>&1; then
       fail "$dp still carries the static quorum-control ServiceAccount (ADR-0035)"
     fi
@@ -176,7 +176,7 @@ member_pod_ips() {
 expected_tg_targets() {
   local q="$1" dp ip
   for dp in "${AWS_CLUSTERS[@]}"; do
-    [ -n "${DP_ZONE[$dp]:-}" ] || continue
+    is_data_plane "$dp" || continue
     for ip in $(member_pod_ips "$q" "$dp"); do printf '%s:2379\n' "$ip"; done
   done | sort -u
 }
@@ -191,13 +191,141 @@ tg_tracks_pods() {
   [ -n "$have" ] && [ "$have" = "$want" ]
 }
 
-# dp_node_ip <dp> — internal IP of the data plane's (single) worker
-dp_node_ip() {
-  kc "$1" get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}'
-}
-
 # member_pod <dp> — the member pod name on a data plane
 member_pod() { echo "$NAME-$1"; }
+
+# --- failure-domain policy (#8, ADR-0036) ----------------------------------
+# EtcdCluster.spec.failureDomain is cluster or clusterZone. The control
+# operator must satisfy it at every launch and replacement; the suites
+# validate that explicitly (assert_placement) after each of those points
+# instead of trusting it. The suites create BOTH policies: pass the policy
+# to launch.sh / move.sh / multi.sh as FAILURE_DOMAIN, default cluster.
+
+# policy_arg <value> — validate a failure-domain policy name
+policy_arg() {
+  case "$1" in
+    cluster|clusterZone) printf '%s\n' "$1" ;;
+    *) echo "failureDomain must be cluster or clusterZone (got '$1')" >&2; exit 2 ;;
+  esac
+}
+
+# member_pod_node <dp> [quorum] — the node the member's pod runs on
+member_pod_node() {
+  kc "$1" -n "${2:-$NAME}" get pod "${2:-$NAME}-$1" -o jsonpath='{.spec.nodeName}'
+}
+
+# node_zone_of <dp> <node> — the node's topology.kubernetes.io/zone label
+node_zone_of() {
+  kc "$1" get node "$2" -o jsonpath='{.metadata.labels.topology\.kubernetes\.io/zone}'
+}
+
+# member_spec <dp> <field> [quorum] — one Member.spec field of the member
+# projected on that plane (zone, advertisement.nodeName, advertisement.address;
+# the field is a jsonpath below .spec)
+member_spec() {
+  kc "$1" -n "${3:-$NAME}" get member "${3:-$NAME}-$1" -o jsonpath="{.spec.$2}"
+}
+
+# member_planes <quorum> — the member planes in status, one per line
+member_planes() {
+  kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$1" \
+    -o jsonpath='{range .status.memberStatuses[*]}{.dataPlane}{"\n"}{end}'
+}
+
+# member_address_ok <dp> [quorum] — the address-after-scheduling invariant
+# (ADR-0036 I3): the member advertises the IP of the node its pod runs on.
+# Member.spec.advertisement.address, Member.status.nodeIP and the pod's own
+# status.hostIP are one address, and Member.spec.advertisement.nodeName is the
+# pod's node.
+member_address_ok() {
+  local dp="$1" q="${2:-$NAME}" addr node stip podip podnode
+  addr="$(member_spec "$dp" advertisement.address "$q")"
+  node="$(member_spec "$dp" advertisement.nodeName "$q")"
+  stip="$(kc "$dp" -n "$q" get member "$q-$dp" -o jsonpath='{.status.nodeIP}')"
+  podip="$(kc "$dp" -n "$q" get pod "$q-$dp" -o jsonpath='{.status.hostIP}')"
+  podnode="$(member_pod_node "$dp" "$q")"
+  [ -n "$addr" ] && [ "$addr" = "$podip" ] && [ "$addr" = "$stip" ] && [ -n "$node" ] && [ "$node" = "$podnode" ]
+}
+
+# member_posture_ok <dp> [quorum] — the peer SAN check is ON (ADR-0036 I5):
+# the member Service is externalTrafficPolicy Local and no etcd pod carries a
+# peer SAN-verification skip flag. A cloud quorum that only forms with the
+# skip is a defect, never a configuration.
+member_posture_ok() {
+  local dp="$1" q="${2:-$NAME}"
+  [ "$(kc "$dp" -n "$q" get service "$q-$dp" -o jsonpath='{.spec.externalTrafficPolicy}')" = Local ] &&
+    kc "$dp" -n "$q" get pod "$q-$dp" -o json | jq -e \
+      '[.spec.containers[]? | ((.args // []) + (.command // []))[] | select(contains("skip-client-san"))] | length == 0' >/dev/null
+}
+
+# placement_ok <quorum> — exit 0 iff the quorum satisfies its policy as the
+# cluster actually runs, not as the control operator claims:
+#   cluster     one member per distinct Dataplane;
+#   clusterZone that, and for EVERY member the assigned Member.spec.zone,
+#               the zone of its ADVERTISED node (Member.spec.advertisement.nodeName, whose
+#               IP is the advertised address) and the zone of the node its
+#               POD runs on are one zone — pairwise distinct across members —
+#               and memberStatuses[].zone reports the same (ADR-0036 I6).
+# Under either policy EVERY member advertises its pod's node IP and keeps the
+# Local / SAN-check-on posture (I3, I5): checked here so it holds at launch
+# and after every replacement, evacuation and re-advertise.
+# The operator's own verdict must agree: PlacementVerified=True for the
+# CURRENT generation (reason DistinctPlanes / DistinctZones), so a verdict
+# from before a replacement is never accepted. Sets PLACEMENT_REPORT to a
+# one-line summary (plane=zone ...) for logs.
+placement_ok() {
+  local q="${1:-$NAME}" policy members planes dp n gen cgen cstatus creason
+  local zone anchor_zone pod_zone status_zone zones="" want_reason
+  PLACEMENT_REPORT=""
+  policy="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" -o jsonpath='{.spec.failureDomain}')"
+  policy="${policy:-cluster}"
+  members="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" -o jsonpath='{.spec.members}')"
+  planes="$(member_planes "$q")"
+  n="$(printf '%s\n' "$planes" | grep -c . || true)"
+  [ "$n" -eq "$members" ] || return 1
+  [ "$(printf '%s\n' "$planes" | sort -u | wc -l)" -eq "$members" ] || return 1
+
+  gen="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" -o jsonpath='{.metadata.generation}')"
+  cgen="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
+    -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].observedGeneration}')"
+  cstatus="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
+    -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].status}')"
+  creason="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
+    -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].reason}')"
+  want_reason=DistinctPlanes
+  [ "$policy" = clusterZone ] && want_reason=DistinctZones
+  [ "$cgen" = "$gen" ] && [ "$cstatus" = True ] && [ "$creason" = "$want_reason" ] || return 1
+  for dp in $planes; do
+    member_address_ok "$dp" "$q" && member_posture_ok "$dp" "$q" || return 1
+  done
+
+  [ "$policy" = clusterZone ] || { PLACEMENT_REPORT="${planes//$'\n'/ } (cluster)"; return 0; }
+  for dp in $planes; do
+    zone="$(member_spec "$dp" zone "$q")"
+    [ -n "$zone" ] || return 1
+    anchor_zone="$(node_zone_of "$dp" "$(member_spec "$dp" advertisement.nodeName "$q")")"
+    pod_zone="$(node_zone_of "$dp" "$(member_pod_node "$dp" "$q")")"
+    status_zone="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
+      -o jsonpath="{.status.memberStatuses[?(@.dataPlane==\"$dp\")].zone}")"
+    [ "$anchor_zone" = "$zone" ] && [ "$pod_zone" = "$zone" ] && [ "$status_zone" = "$zone" ] || return 1
+    zones+="$zone"$'\n'
+    PLACEMENT_REPORT+="$dp=$zone "
+  done
+  [ "$(printf '%s' "$zones" | sort -u | wc -l)" -eq "$members" ]
+}
+
+# assert_placement <label> [quorum] — wait for the policy to hold (the
+# verdict follows the projection, so it lags a replacement), then assert
+# it. Run at launch and after every replacement or evacuation.
+assert_placement() {
+  local label="$1" q="${2:-$NAME}" policy
+  policy="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" -o jsonpath='{.spec.failureDomain}')"
+  # Three planes can each need a Karpenter node launch (about NODE_LAUNCH_S
+  # apiece, in parallel) before their pods are scheduled and adopted.
+  wait_for "$label: $q satisfies failureDomain ${policy:-cluster}" "$((4 * NODE_LAUNCH_S))" placement_ok "$q"
+  placement_ok "$q" || true
+  assert "$label: $q satisfies failureDomain ${policy:-cluster} (${PLACEMENT_REPORT:-?})" placement_ok "$q"
+}
 
 # url_ip <https://ip:port> / url_port <https://ip:port>
 url_ip()   { printf '%s' "$1" | sed -nE 's#^https://([^:]+):([0-9]+).*#\1#p'; }

@@ -124,8 +124,12 @@ dataplanes() { # dataplanes [dp...] — register the named planes (default: all)
   kubectl --context "$MGMT_CTX" wait --for=condition=Established \
     crd/dataplanes.etcd-multicluster.managed.openshift.io --timeout=60s >/dev/null
   for dp in "${planes[@]}"; do
-    kubectl --context "$MGMT_CTX" apply -f "$ROOT/harness/manifests/dataplanes.yaml" \
-      -l "harness-dataplane=$dp" >/dev/null
+    # The Dataplane webhook answers only once the freshly restarted
+    # operator pod is reachable through the Service; a call in the first
+    # seconds can hit the apiserver's 10s webhook timeout (seen on every
+    # clean-slate deploy in the #8 run), so admission is retried.
+    wait_for "Dataplane $dp admitted" 120 kubectl --context "$MGMT_CTX" apply \
+      -f "$ROOT/harness/manifests/dataplanes.yaml" -l "harness-dataplane=$dp"
     wait_for "Dataplane $dp Ready" 120 bash -c "
       [ \"\$(kubectl --context $MGMT_CTX get dataplane $dp \
           -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"

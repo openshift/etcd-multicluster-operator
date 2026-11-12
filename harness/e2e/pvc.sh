@@ -5,7 +5,7 @@
 # provisioner in the harness) instead of relying on the hostPath default,
 # so the kind registry stays template-free outside this run. It proves
 # every member is PVC-backed end to end — Bound claim, provisioned PV,
-# pod mount, unpinned pod, Cluster traffic policy, and the projected
+# pod mount, unpinned pod, Local traffic policy, and the projected
 # Member carrying the template with an empty dataDir — then exercises one
 # replace act to prove create-time stamping on a member that did not
 # exist when the quorum formed, and asserts the claims are deleted with
@@ -107,8 +107,8 @@ pod_is_unpinned() { # <dp> <pod> — PVC members carry no hostname nodeSelector
     '(.spec.nodeSelector // {}) | has("kubernetes.io/hostname") | not' >/dev/null
 }
 
-service_cluster_policy() { # <dp> <service> — advertisement is "any live node"
-  [ "$(dpk "$1" get service "$2" -o jsonpath='{.spec.externalTrafficPolicy}' 2>/dev/null || true)" = Cluster ]
+service_local_policy() { # <dp> <service> — the address is the pod's own node IP (ADR-0036)
+  [ "$(dpk "$1" get service "$2" -o jsonpath='{.spec.externalTrafficPolicy}' 2>/dev/null || true)" = Local ]
 }
 
 member_stamped_with_template() { # <dp> <member> — projection carried the template, dataDir empty
@@ -119,10 +119,10 @@ member_stamped_with_template() { # <dp> <member> — projection carried the temp
     and (.spec.dataDir // "") == ""' >/dev/null
 }
 
-peer_san_skip_rendered() { # <dp> <member> — the uniform peer SAN skip (ADR-0032 D6)
+peer_san_check_on() { # <dp> <member> — no peer SAN skip flag anywhere in the pod (ADR-0036)
   dpk "$1" get pod "$2" -o json | jq -e \
-    'any(.spec.containers[]? | select(.name == "etcd") | .args[]?;
-         . == "--peer-skip-client-san-verification=true")' >/dev/null
+    '[.spec.containers[]? | select(.name == "etcd") | ((.args // []) + (.command // []))[]
+      | select(contains("skip-client-san"))] | length == 0' >/dev/null
 }
 
 dataplane_stamped() { # <dp> — the Dataplane carries the suite's data template
@@ -208,10 +208,12 @@ for dp in dp1 dp2 dp3; do
   assert "member pod $member mounts $claim at $DATA_PATH" pod_mounts_claim "$dp" "$member" "$claim"
   assert "member pod $member carries no hostPath volume" pod_uses_no_hostpath "$dp" "$member"
   assert "member pod $member carries no hostname nodeSelector" pod_is_unpinned "$dp" "$member"
-  assert "member Service $member uses externalTrafficPolicy Cluster" \
-    service_cluster_policy "$dp" "$member"
-  assert "member pod $member renders the peer SAN-skip flag" \
-    peer_san_skip_rendered "$dp" "$member"
+  assert "member Service $member uses externalTrafficPolicy Local" \
+    service_local_policy "$dp" "$member"
+  assert "member pod $member has the peer SAN check on (no skip flag)" \
+    peer_san_check_on "$dp" "$member"
+  assert "member $member advertises its pod's node IP" \
+    member_address_ok "$dp" "$QUORUM_NAME" "$member"
   assert "projected Member $member carries the data template with an empty dataDir" \
     member_stamped_with_template "$dp" "$member"
 done
@@ -219,6 +221,7 @@ done
 # The quorum itself serves from those claims (mTLS, as create.sh proves
 # for the hostPath default).
 MEMBERS="$(etcd_client "$CERTDIR" "$ENDPOINTS" member list -w json)"
+assert_placement "PVC launch"
 assert "member list has exactly 3 voters" \
   bash -c "[ \"\$(echo '$MEMBERS' | jq '.members | length')\" = 3 ] &&
            [ \"\$(echo '$MEMBERS' | jq '[.members[] | select(.isLearner)] | length')\" = 0 ]"
@@ -285,10 +288,12 @@ assert "replacement pod $NEW_MEMBER carries no hostPath volume" \
   pod_uses_no_hostpath "$REPLACEMENT" "$NEW_MEMBER"
 assert "replacement pod $NEW_MEMBER carries no hostname nodeSelector" \
   pod_is_unpinned "$REPLACEMENT" "$NEW_MEMBER"
-assert "replacement Service $NEW_MEMBER uses externalTrafficPolicy Cluster" \
-  service_cluster_policy "$REPLACEMENT" "$NEW_MEMBER"
-assert "replacement pod $NEW_MEMBER renders the peer SAN-skip flag" \
-  peer_san_skip_rendered "$REPLACEMENT" "$NEW_MEMBER"
+assert "replacement Service $NEW_MEMBER uses externalTrafficPolicy Local" \
+  service_local_policy "$REPLACEMENT" "$NEW_MEMBER"
+assert "replacement pod $NEW_MEMBER has the peer SAN check on (no skip flag)" \
+  peer_san_check_on "$REPLACEMENT" "$NEW_MEMBER"
+assert "replacement member $NEW_MEMBER advertises its pod's node IP" \
+  member_address_ok "$REPLACEMENT" "$QUORUM_NAME" "$NEW_MEMBER"
 assert "projected replacement Member $NEW_MEMBER carries the data template with an empty dataDir" \
   member_stamped_with_template "$REPLACEMENT" "$NEW_MEMBER"
 
@@ -301,6 +306,7 @@ assert "retired member's claim $RETIRED_CLAIM is gone with its member" \
 
 LIVE_EP="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
 VOTERS="$(etcd_client "$CERTDIR" "$LIVE_EP" member list -w json)"
+assert_placement "after the PVC replacement onto $REPLACEMENT"
 assert "replacement joined as voter on $REPLACEMENT, retiree $RETIREE gone" \
   bash -c "echo '$VOTERS' | jq -e '(.members | length) == 3 and ([.members[].name] | contains([\"$NEW_MEMBER\"])) and ([.members[].name | contains(\"$QUORUM_NAME-$RETIREE\")] | any) | not' >/dev/null"
 assert "no learners remain" \

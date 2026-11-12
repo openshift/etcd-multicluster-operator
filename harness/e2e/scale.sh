@@ -33,6 +33,7 @@ spec:
   members: 1
   image: ${ETCD_IMAGE_V1}
   etcdVersion: "${ETCD_VERSION_V1}"
+  failureDomain: cluster
   endpoint:
     host: $(vip_host)
     port: $(quorum_endpoint_port 0)
@@ -43,6 +44,8 @@ EOF
 wait_for "single-member quorum healthy" 300 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+
+assert_placement "single-member launch"
 
 CERTDIR="$(client_cert_dir)"
 ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
@@ -74,6 +77,7 @@ wait_for "grown quorum healthy on 3 members" 600 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.memberStatuses[*].health}')\" = 'Healthy Healthy Healthy' ]"
 
+assert_placement "after growth"
 GROW_JSON="$(members_json)"
 assert "grown to exactly 3 voters, no learners" \
   bash -c "echo '$GROW_JSON' | jq -e '(.members | length) == 3 and ([.members[] | select(.isLearner == true)] | length) == 0' >/dev/null"
@@ -91,6 +95,7 @@ wait_for "shrunk quorum healthy on 1 member" 600 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = dp1 ]"
 
+assert_placement "after shrink"
 SHRINK_JSON="$(members_json)"
 assert "shrunk to exactly 1 voter (the survivor, cluster1-dp1)" \
   bash -c "echo '$SHRINK_JSON' | jq -e '(.members | length) == 1 and .members[0].name == \"cluster1-dp1\" and ([.members[] | select(.isLearner == true)] | length) == 0' >/dev/null"
@@ -132,6 +137,7 @@ wait_for "flipped-back quorum healthy on 1 member" 600 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = dp1 ]"
 
+assert_placement "after flip-back"
 FLIP_JSON="$(members_json)"
 assert "flip-back converged to exactly 1 voter" \
   bash -c "echo '$FLIP_JSON' | jq -e '(.members | length) == 1 and .members[0].name == \"cluster1-dp1\"' >/dev/null"
@@ -155,6 +161,7 @@ wait_for "rejoined quorum healthy on 3 members" 600 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.memberStatuses[*].health}')\" = 'Healthy Healthy Healthy' ]"
 
+assert_placement "after rejoin"
 REJOIN_JSON="$(members_json)"
 assert "rejoined to exactly 3 voters, no learners" \
   bash -c "echo '$REJOIN_JSON' | jq -e '(.members | length) == 3 and ([.members[] | select(.isLearner == true)] | length) == 0' >/dev/null"

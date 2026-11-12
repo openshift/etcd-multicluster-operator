@@ -6,7 +6,7 @@ superseding a decision happens through a new ADR that references it.
 | ADR | Title | Status |
 |---|---|---|
 | [0001](0001-hub-and-spoke-outbound-agents.md) | Hub-and-spoke control plane with outbound agents | Accepted (superseded for cloud data planes by [0035](0035-sts-assume-role-dataplane-access.md), #18; on-prem transport residual owned by #22) |
-| [0002](0002-failure-domain-placement-abstraction.md) | Failure-domain placement abstraction (ZoneAware / Labeled / Degraded) | Accepted |
+| [0002](0002-failure-domain-placement-abstraction.md) | Failure-domain placement abstraction (ZoneAware / Labeled / Degraded) | Accepted (cloud ZoneAware scope superseded in part by [0036](0036-etcdcluster-failure-domain-policy.md), #8; on-prem modes remain open, #22) |
 | [0003](0003-mandatory-etcd-mtls-boundary.md) | Mandatory etcd peer and client mTLS as the security boundary | Accepted |
 | [0004](0004-rtt-measured-tuning.md) | RTT-measured, per-deployment tuning | Accepted |
 | [0005](0005-learner-only-membership.md) | Learner-only membership mutations; no automated quorum-loss recovery | Accepted |
@@ -31,15 +31,16 @@ superseding a decision happens through a new ADR that references it.
 | [0024](0024-repo-renames-and-api-group-move.md) | Repository renames and API group move — etcd-multicluster | Accepted (superseded in part by [0026](0026-rename-etcdcluster-and-member-objects.md), #28) |
 | [0025](0025-origin-etcd-operand-and-explicit-etcdversion.md) | OKD origin-etcd operand and explicit spec.etcdVersion | Accepted |
 | [0026](0026-rename-etcdcluster-and-member-objects.md) | Object and submodule renames — EtcdCluster, Member, control-operator/, member-operator/ | Accepted |
-| [0027](0027-dataplane-resource-and-evacuation-semantics.md) | Dataplane resource and evacuation semantics | Accepted |
+| [0027](0027-dataplane-resource-and-evacuation-semantics.md) | Dataplane resource and evacuation semantics | Accepted (declared `failureDomain` and soft spare preference superseded by [0036](0036-etcdcluster-failure-domain-policy.md), #8) |
 | [0028](0028-latency-spike-result-same-region-three-azs.md) | Latency spike result — same-region three-AZ quorum passes the write SLO on stock etcd tuning | Accepted |
 | [0029](0029-aws-quorum-vip-nlb-failover.md) | AWS quorum VIP — harness-owned NLB and the measured failover exposure | Accepted (NLB ownership superseded in part by [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md), #35) |
-| [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md) | Multi-quorum data planes — pod-network members, dynamic NodePorts and one shared VIP | Accepted (client target model superseded in part by [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md), #35; `Local` traffic policy rationale for member Services by [0032](0032-dataplane-volume-templates.md), #13) |
+| [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md) | Multi-quorum data planes — pod-network members, dynamic NodePorts and one shared VIP | Accepted (client target model superseded in part by [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md), #35; `Local` traffic policy rationale for member Services by [0032](0032-dataplane-volume-templates.md), #13 — restored by [0036](0036-etcdcluster-failure-domain-policy.md), #8; density-aware `selectNode` and the per-node cap superseded by [0036](0036-etcdcluster-failure-domain-policy.md) D13, #8) |
 | [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md) | `aws-nlb` operator provider — LBC TargetGroupBindings, dedicated VIP VPC, directional mgmt→data-plane trust | Accepted |
-| [0032](0032-dataplane-volume-templates.md) | Dataplane volume claim templates — PVC-backed members, unpinned, uniformly Cluster-routed | Accepted |
+| [0032](0032-dataplane-volume-templates.md) | Dataplane volume claim templates — PVC-backed members, unpinned, uniformly Cluster-routed | Accepted (D6 `Cluster` policy and peer SAN skip superseded by [0036](0036-etcdcluster-failure-domain-policy.md), #8: `Local`, SAN check on) |
 | [0033](0033-fips-capable-hardened-image-builds.md) | FIPS-capable operator builds on Red Hat Hardened Images | Accepted |
 | [0034](0034-declarative-lifecycle-no-operation-objects.md) | Declarative-only lifecycle — no operation objects | Accepted |
 | [0035](0035-sts-assume-role-dataplane-access.md) | STS assume-role data-plane access — EKS access entries, no static service accounts | Accepted |
+| [0036](0036-etcdcluster-failure-domain-policy.md) | EtcdCluster failure-domain policy — `cluster` / `clusterZone`, observed zones, enforced placement; address adopted from the scheduled pod, re-advertise on move | Accepted (amended 2026-11-12: D5/D8 superseded by D10–D15) |
 
 Use [`0000-template.md`](0000-template.md) for new records.
 

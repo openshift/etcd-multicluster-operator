@@ -1,12 +1,25 @@
 #!/usr/bin/env bash
 # AWS fleet e2e: launch — create an EtcdCluster from a clean slate and
 # assert its members come up Running on ordinary workers and the etcd
-# cluster is healthy (#7). Usage: launch.sh one|three
+# cluster is healthy (#7). Usage: launch.sh one|three [cluster|clusterZone]
+#
+# The failure-domain policy (#8, ADR-0036) is the optional second argument,
+# or FAILURE_DOMAIN in the environment; the default is cluster, so existing
+# callers are unchanged. The policy is immutable, so each launch deletes and
+# recreates the profile's cluster; run the suite chain once per policy.
+# Under clusterZone the launch is validated zone by zone: each member's
+# assigned zone, its advertised node's zone and its pod's zone are one zone,
+# distinct across members (assert_placement in lib.sh). Under either policy
+# every member must advertise the IP of the node its pod runs on, its Service
+# must be Local and no pod may carry the peer SAN skip (ADR-0036): the
+# address is adopted after the pod is scheduled, and with no node kept warm a
+# launch includes up to one Karpenter node launch per member.
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
 profile "${1:-}"
+FAILURE_DOMAIN="$(policy_arg "${2:-${FAILURE_DOMAIN:-cluster}}")"
 
 assert "all data planes registered Ready" bash -c "
   for dp in dp1 dp2 dp3 dp4; do
@@ -36,7 +49,7 @@ dataplanes=""
 for dp in "${PLANES[@]}"; do dataplanes="$dataplanes
     - name: $dp"; done
 
-log "creating EtcdCluster $NAME (${#PLANES[@]} member(s): ${PLANES[*]})"
+log "creating EtcdCluster $NAME (${#PLANES[@]} member(s): ${PLANES[*]}; failureDomain $FAILURE_DOMAIN)"
 START="$(date +%s)"
 kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<YAML
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
@@ -52,13 +65,19 @@ spec:
   members: ${#PLANES[@]}
   image: $OPERAND
   etcdVersion: "$OPERAND_VERSION"
+  failureDomain: $FAILURE_DOMAIN
   endpoint:
     provider: aws-nlb
     port: $ENDPOINT_PORT
   dataplanes:$dataplanes
 YAML
 
-wait_for "QuorumHealthy=True" 900 bash -c "
+# Every member pod is created pending: each plane launches its node on
+# demand (about NODE_LAUNCH_S, in parallel across planes), then the pod is
+# scheduled, its address adopted, a certificate issued and etcd started —
+# and a hostPath/PVC pod also waits for the kubelet to project the
+# bootstrap file. The budget leaves room for a slow launch and a retry.
+wait_for "QuorumHealthy=True" "$((5 * NODE_LAUNCH_S))" bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
 log "healthy $(( $(date +%s) - START ))s after apply"
@@ -71,9 +90,15 @@ log "endpoint $(status_endpoint) healthy $(( $(date +%s) - START ))s after apply
 
 # --- assertions -----------------------------------------------------------
 N="${#PLANES[@]}"
+assert "spec.failureDomain is $FAILURE_DOMAIN as declared" bash -c "
+  [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
+      -o jsonpath='{.spec.failureDomain}')\" = '$FAILURE_DOMAIN' ]"
+assert_placement "launch"
 for dp in "${PLANES[@]}"; do
   pod="$(member_pod "$dp")"
-  node="$(kc "$dp" get nodes -o jsonpath='{.items[0].metadata.name}')"
+  # A plane runs whatever nodes Karpenter launched: the member's own node,
+  # not the plane's first one.
+  node="$(member_pod_node "$dp")"
   assert "$dp: Member $pod exists" kc "$dp" -n "$NAME" get member "$pod"
   assert "$dp: pod $pod Running and Ready" bash -c "
     [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
@@ -86,6 +111,18 @@ for dp in "${PLANES[@]}"; do
   assert "$dp: node is an ordinary worker (no control-plane label)" bash -c "
     [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get node $node \
         -o jsonpath='{.metadata.labels.node-role\\.kubernetes\\.io/control-plane}')\" ]"
+  if [ "$FAILURE_DOMAIN" = clusterZone ]; then
+    zone="$(member_spec "$dp" zone)"
+    assert "$dp: Member.spec.zone is set ($zone) and the pod's zone nodeSelector matches it" bash -c "
+      [ -n '$zone' ] &&
+      [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
+          -o jsonpath='{.spec.nodeSelector.topology\\.kubernetes\\.io/zone}')\" = '$zone' ]"
+    assert "$dp: advertised node $(member_spec "$dp" advertisement.nodeName) is the pod's node, in the member's zone" bash -c "
+      [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get node $(member_spec "$dp" advertisement.nodeName) \
+          -o jsonpath='{.metadata.labels.topology\\.kubernetes\\.io/zone}')\" = '$zone' ]"
+  fi
+  assert "$dp: advertisement.address == the pod's node IP ($(member_spec "$dp" advertisement.address))" member_address_ok "$dp"
+  assert "$dp: Service $pod is Local and no pod flag skips the peer SAN check" member_posture_ok "$dp"
   assert "$dp: pod has no control-plane toleration" bash -c "
     ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
         -o jsonpath='{.spec.tolerations[*].key}' | grep -q control-plane"

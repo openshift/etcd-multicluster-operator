@@ -17,10 +17,13 @@
 #      NodePorts in status.endpoints, kube-proxy has a ready endpoint for
 #      it (the Service has an EndpointSlice), and every other member node
 #      reaches this member's node on BOTH its client and peer NodePorts
-#      over the TGW. The Service policy is checked against the member's
-#      backing from the projected Member spec: Local for hostPath members
-#      (pinned advertise model), Cluster for PVC members (unpinned,
-#      ADR-0032). With no live quorum these checks are reported as
+#      over the TGW. Every member Service must be externalTrafficPolicy
+#      Local and no member pod may carry the peer SAN-verification skip
+#      (ADR-0036: the check is ON); every member advertises its pod's own
+#      node IP (Member.spec.advertisement.address == the pod's status.hostIP ==
+#      Member.status.nodeIP, spec.advertisement.nodeName == the pod's node).
+#      With no live
+#      quorum these checks are reported as
 #      skipped (nothing to dial), never guessed. Checks are scoped to
 #      harness-owned quorums (label harness-quorum=true); foreign
 #      quorums on the shared fleet are reported and ignored.
@@ -46,6 +49,15 @@
 #      remains (no quorum-control SA, no <dp>-kubeconfig Secret, every
 #      Dataplane on spec.sts, the operator carrying --aws-sts-role-arn,
 #      the mgmt role carrying sts-assume-role).
+#   5. failure-domain policy plumbing (#8, ADR-0036): the dp-admin role
+#      allows ec2:DescribeSubnets; every Dataplane carries the three
+#      hydrated zones (use2-az1..3) of its VPC; every plane runs exactly
+#      one member NodePool, dynamic (no replicas) with no zone requirement,
+#      and no static or anchor pool or anchor-labelled node remains; the
+#      control operator no longer carries the retired
+#      --max-members-per-node flag; every live harness quorum reports
+#      PlacementVerified=True. No node count is asserted anywhere: planes
+#      scale from zero.
 # Prints PASS/FAIL per check and exits nonzero on any FAIL. Probe pods are
 # deleted on exit.
 # shellcheck source-path=SCRIPTDIR
@@ -62,7 +74,7 @@ IMAGE="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:fe4dcc438ae642dba935b
 MGMT=mgmt
 DPS=()
 for c in "${AWS_CLUSTERS[@]}"; do
-  if [ -n "${DP_ZONE[$c]:-}" ]; then DPS+=("$c"); fi
+  if is_data_plane "$c"; then DPS+=("$c"); fi
 done
 TMP="$(mktemp -d)"
 
@@ -114,10 +126,18 @@ spec:
     command: ["/bin/bash", "-c", $(printf '%s' "$script" | jq -Rs .)]
     securityContext: {runAsUser: 0}
 EOF
-  kc "$c" -n "$NS" wait --for=condition=Ready "pod/$name" --timeout=300s >/dev/null
+  # A plane keeps no warm node (ADR-0036): an unpinned probe pod on an empty
+  # plane makes Karpenter launch one, so the wait includes a node launch.
+  kc "$c" -n "$NS" wait --for=condition=Ready "pod/$name" --timeout="$((2 * NODE_LAUNCH_S))s" >/dev/null
 }
 
-member_node() { kc "$1" get nodes -l karpenter.sh/nodepool=eqo-member -o jsonpath='{.items[0].metadata.name}'; }
+# member_node <dp> — a node hosting a member pod on the plane ("" when the
+# plane hosts none): the probe source for the member-path checks, so the
+# source address is a member node's, as a member pod's would be.
+member_node() {
+  kc "$1" get pods -A -l app.kubernetes.io/name=etcd-member \
+    -o jsonpath='{.items[0].spec.nodeName}' 2>/dev/null || true
+}
 
 cluster_sg() {
   awsx eks describe-cluster --name "$FLEET-$1" \
@@ -145,7 +165,7 @@ tcp_from() {
 
 # member_service_ok <dp> <namespace> <member> <client-port> <peer-port>
 # <policy> — the member's Service publishes exactly the advertised
-# NodePorts and uses the policy its backing requires (ADR-0032)
+# NodePorts and uses the given policy (Local for every member, ADR-0036)
 member_service_ok() {
   local dp="$1" ns="$2" m="$3" cport="$4" pport="$5" want="$6"
   local got_c got_p policy
@@ -153,6 +173,26 @@ member_service_ok() {
   got_p="$(kc "$dp" -n "$ns" get service "$m" -o jsonpath='{.spec.ports[?(@.name=="peer")].nodePort}')"
   policy="$(kc "$dp" -n "$ns" get service "$m" -o jsonpath='{.spec.externalTrafficPolicy}')"
   [ "$got_c" = "$cport" ] && [ "$got_p" = "$pport" ] && [ "$policy" = "$want" ]
+}
+
+# member_address_ok <dp> <namespace> <member> — the member advertises the IP
+# of the node its pod runs on (ADR-0036 I3): spec address, status node IP and
+# the pod's own hostIP agree, and spec.advertisement.nodeName is the pod's node.
+member_address_ok() {
+  local dp="$1" ns="$2" m="$3" addr node stip podip podnode
+  addr="$(kc "$dp" -n "$ns" get member "$m" -o jsonpath='{.spec.advertisement.address}')"
+  node="$(kc "$dp" -n "$ns" get member "$m" -o jsonpath='{.spec.advertisement.nodeName}')"
+  stip="$(kc "$dp" -n "$ns" get member "$m" -o jsonpath='{.status.nodeIP}')"
+  podip="$(kc "$dp" -n "$ns" get pod "$m" -o jsonpath='{.status.hostIP}')"
+  podnode="$(kc "$dp" -n "$ns" get pod "$m" -o jsonpath='{.spec.nodeName}')"
+  [ -n "$addr" ] && [ "$addr" = "$podip" ] && [ "$addr" = "$stip" ] && [ -n "$node" ] && [ "$node" = "$podnode" ]
+}
+
+# member_san_check_on <dp> <namespace> <member> — no container of the member
+# pod carries a peer SAN-verification skip flag (ADR-0036 I5)
+member_san_check_on() {
+  kc "$1" -n "$2" get pod "$3" -o json | jq -e \
+    '[.spec.containers[]? | ((.args // []) + (.command // []))[] | select(contains("skip-client-san"))] | length == 0' >/dev/null
 }
 
 # member_pvc_ok <dp> <namespace> <member> — the member's data claim
@@ -254,15 +294,10 @@ done
 # --- 2. member paths from the live status.endpoints -----------------------
 # Source probe pods: hostNetwork on each member node, so the source address
 # is the node's (the path a member pod takes).
-declare -A IP=()
 for c in "${DPS[@]}"; do
-  IP[$c]="$(kc "$c" get nodes -l karpenter.sh/nodepool=eqo-member \
-    -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')"
-  node="$(member_node "$c")"
-  if [ -z "${IP[$c]}" ] || [ -z "$node" ]; then
-    printf 'FAIL  %s: no Ready eqo-member node\n' "$c"; failures=$((failures + 1)); continue
-  fi
-  run_pod "$c" client true "$node" 'exec sleep infinity'
+  # A node hosting a member pod when the plane has one; otherwise the probe
+  # pod is unpinned and the plane launches a node for it.
+  run_pod "$c" client true "$(member_node "$c")" 'exec sleep infinity'
 done
 
 # Member rows: namespace, quorum, plane, client URL, peer URL — straight
@@ -296,11 +331,15 @@ else
     # The EtcdCluster name is its namespace on the data planes (e2e/lib.sh);
     # $ns is the mgmt-side namespace of the EtcdCluster and does not exist
     # on the member clusters.
-    # Uniform peer posture (ADR-0032 D6): every member Service is
-    # Cluster-policy, whatever the backing.
-    policy="Cluster"
+    # Uniform peer posture (ADR-0036 D12): every member Service is Local,
+    # whatever the backing, and the peer SAN check is on.
+    policy="Local"
     check "$dp/$quorum: Service $member publishes NodePorts $cport/$pport ($policy)" \
       member_service_ok "$dp" "$quorum" "$member" "$cport" "$pport" "$policy"
+    check "$dp/$quorum: member $member advertises its pod's node IP ($(url_ip "$client_url"))" \
+      member_address_ok "$dp" "$quorum" "$member"
+    check "$dp/$quorum: no pod flag skips the peer SAN check on $member" \
+      member_san_check_on "$dp" "$quorum" "$member"
     check "$dp/$quorum: kube-proxy has a ready endpoint for $member" \
       member_endpoints_ok "$dp" "$quorum" "$member"
     check "$dp/$quorum: PVC $member-data Bound on $MEMBER_STORAGE_CLASS (Filesystem)" \
@@ -441,6 +480,88 @@ check "mgmt: $DP_ADMIN_ROLE trust pins the control operator SA via OIDC" \
 check "mgmt: $MGMT_ROLE carries the sts-assume-role policy" mgmt_assume_policy_ok
 check "mgmt: control operator Deployment carries --aws-sts-role-arn" \
   control_sts_flag_ok
+
+# --- 5. failure-domain policy plumbing (#8, ADR-0036) ----------------------
+# Zones are observed, not declared: the dp-admin role may resolve each
+# plane's subnets to zones, every sts Dataplane carries the three hydrated
+# zones its VPC registers, and every plane's member capacity is one dynamic
+# unpinned pool that launches nodes on demand (ADR-0036).
+
+# The inline policy sts.sh attaches to the dp-admin role (its DP_ADMIN_POLICY).
+DP_ADMIN_POLICY_NAME="etcd-dataplane-admin"
+
+# dp_admin_describe_subnets_ok — the dp-admin inline policy allows
+# ec2:DescribeSubnets alongside eks:DescribeCluster
+dp_admin_describe_subnets_ok() {
+  local actions
+  actions="$(awsx iam get-role-policy --role-name "$DP_ADMIN_ROLE" \
+    --policy-name "$DP_ADMIN_POLICY_NAME" \
+    --query 'PolicyDocument.Statement[].Action' --output text 2>/dev/null || true)"
+  # --output text separates list items with tabs; normalize all whitespace.
+  actions=" $(printf '%s' "$actions" | tr -s '[:space:]' ' ') "
+  [[ "$actions" == *" ec2:DescribeSubnets "* && "$actions" == *" eks:DescribeCluster "* ]]
+}
+
+# dataplane_zones_ok <dp> — status.zones holds exactly the VPC's three
+# zones, by physical id use2-az1..3, each with a name and a subnet
+dataplane_zones_ok() {
+  local dp="$1" ids names bare
+  ids="$(kc "$MGMT" get dataplane "$dp" -o jsonpath='{.status.zones[*].id}' 2>/dev/null || true)"
+  names="$(kc "$MGMT" get dataplane "$dp" -o jsonpath='{.status.zones[*].name}' 2>/dev/null || true)"
+  bare="$(kc "$MGMT" get dataplane "$dp" -o json 2>/dev/null \
+    | jq '[.status.zones[]? | select((.name // "") == "" or ((.subnets // []) | length) == 0)] | length' || true)"
+  [ "$ids" = "use2-az1 use2-az2 use2-az3" ] && [ "$(printf '%s\n' "${names// /$'\n'}" | wc -l)" -eq 3 ] \
+    && [ "${bare:-1}" -eq 0 ]
+}
+
+# member_pools_ok <dp> — the plane runs exactly ONE member NodePool, the
+# dynamic one: no spec.replicas, no zone requirement. No static pool of any
+# earlier shape (the zone-pinned static eqo-member, eqo-member-anchor*)
+# remains, and no node still carries the retired anchor label (ADR-0036 D14).
+member_pools_ok() {
+  local dp="$1" pools
+  pools="$(kc "$dp" get nodepools -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)"
+  [ "$pools" = "$MEMBER_DYNAMIC_POOL" ] || return 1
+  [ -z "$(kc "$dp" get nodepool "$MEMBER_DYNAMIC_POOL" -o jsonpath='{.spec.replicas}' 2>/dev/null || true)" ] || return 1
+  [ "$(kc "$dp" get nodepool "$MEMBER_DYNAMIC_POOL" -o json 2>/dev/null \
+      | jq '[.spec.template.spec.requirements[]? | select(.key == "topology.kubernetes.io/zone")] | length' || true)" = 0 ] \
+    || return 1
+  [ -z "$(kc "$dp" get nodes -l eqo.harness/member-anchor -o name 2>/dev/null || true)" ]
+}
+
+# control_no_density_flag_ok — the control operator no longer carries the
+# retired --max-members-per-node flag (the binary rejects it)
+control_no_density_flag_ok() {
+  ! kc "$MGMT" -n "$CONTROL_NS" get deployment etcd-multicluster-operator-controller-manager \
+    -o jsonpath='{range .spec.template.spec.containers[0].args[*]}{@}{"\n"}{end}' 2>/dev/null \
+    | grep -q -- '--max-members-per-node'
+}
+
+check "mgmt: $DP_ADMIN_ROLE policy allows ec2:DescribeSubnets and eks:DescribeCluster" \
+  dp_admin_describe_subnets_ok
+for c in "${DPS[@]}"; do
+  check "$c: Dataplane status.zones hydrated (use2-az1, use2-az2, use2-az3 with names and subnets)" \
+    dataplane_zones_ok "$c"
+  check "$c: one member NodePool ($MEMBER_DYNAMIC_POOL), dynamic, no zone requirement; no static or anchor pool, no anchor-labelled node" \
+    member_pools_ok "$c"
+done
+check "mgmt: control operator carries no --max-members-per-node flag" control_no_density_flag_ok
+
+# Live harness quorums report their placement: PlacementVerified=True for
+# the current generation, whichever policy they were created under.
+placement_verified_ok() { # placement_verified_ok <namespace> <name>
+  local gen cgen status
+  gen="$(kc "$MGMT" -n "$1" get etcdcluster "$2" -o jsonpath='{.metadata.generation}')"
+  cgen="$(kc "$MGMT" -n "$1" get etcdcluster "$2" \
+    -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].observedGeneration}')"
+  status="$(kc "$MGMT" -n "$1" get etcdcluster "$2" \
+    -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].status}')"
+  [ "$cgen" = "$gen" ] && [ "$status" = True ]
+}
+while IFS=$'\t' read -r ns quorum; do
+  [ -n "$quorum" ] || continue
+  check "$ns/$quorum: PlacementVerified=True (current generation)" placement_verified_ok "$ns" "$quorum"
+done < <(jq -r '.items[] | [.metadata.namespace, .metadata.name] | @tsv' "$TMP/etcdclusters.json" 2>/dev/null || true)
 
 if [ "$failures" -gt 0 ]; then fail "$failures check(s) failed"; fi
 log "all fleet connectivity checks passed"

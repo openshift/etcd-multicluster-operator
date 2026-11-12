@@ -37,6 +37,9 @@ used everywhere — kind, resource, Go types, field names.
   `kubeconfig`) locates the credential. The Secret now sits in a
   platform-owned namespace instead of the cluster's.
 - `spec.failureDomain` (optional) names the plane's failure domain.
+  *Removed by [ADR-0036](0036-etcdcluster-failure-domain-policy.md) (#8):
+  zones are observed into `status.zones`, and the failure-domain policy is
+  `EtcdCluster.spec.failureDomain`.*
 - `status.conditions` reports `Ready` (the kubeconfig resolves and the
   plane answers with a control-plane node), `Evacuating` and
   `EvacuationBlocked`; `status.activeClusters` lists the `EtcdCluster`s
