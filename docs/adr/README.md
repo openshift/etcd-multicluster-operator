@@ -34,13 +34,13 @@ superseding a decision happens through a new ADR that references it.
 | [0027](0027-dataplane-resource-and-evacuation-semantics.md) | Dataplane resource and evacuation semantics | Accepted (declared `failureDomain` and soft spare preference superseded by [0036](0036-etcdcluster-failure-domain-policy.md), #8) |
 | [0028](0028-latency-spike-result-same-region-three-azs.md) | Latency spike result — same-region three-AZ quorum passes the write SLO on stock etcd tuning | Accepted |
 | [0029](0029-aws-quorum-vip-nlb-failover.md) | AWS quorum VIP — harness-owned NLB and the measured failover exposure | Accepted (NLB ownership superseded in part by [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md), #35) |
-| [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md) | Multi-quorum data planes — pod-network members, dynamic NodePorts and one shared VIP | Accepted (client target model superseded in part by [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md), #35; `Local` traffic policy rationale for member Services by [0032](0032-dataplane-volume-templates.md), #13) |
+| [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md) | Multi-quorum data planes — pod-network members, dynamic NodePorts and one shared VIP | Accepted (client target model superseded in part by [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md), #35; `Local` traffic policy rationale for member Services by [0032](0032-dataplane-volume-templates.md), #13 — restored by [0036](0036-etcdcluster-failure-domain-policy.md), #8; density-aware `selectNode` and the per-node cap superseded by [0036](0036-etcdcluster-failure-domain-policy.md) D13, #8) |
 | [0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md) | `aws-nlb` operator provider — LBC TargetGroupBindings, dedicated VIP VPC, directional mgmt→data-plane trust | Accepted |
-| [0032](0032-dataplane-volume-templates.md) | Dataplane volume claim templates — PVC-backed members, unpinned, uniformly Cluster-routed | Accepted |
+| [0032](0032-dataplane-volume-templates.md) | Dataplane volume claim templates — PVC-backed members, unpinned, uniformly Cluster-routed | Accepted (D6 `Cluster` policy and peer SAN skip superseded by [0036](0036-etcdcluster-failure-domain-policy.md), #8: `Local`, SAN check on) |
 | [0033](0033-fips-capable-hardened-image-builds.md) | FIPS-capable operator builds on Red Hat Hardened Images | Accepted |
 | [0034](0034-declarative-lifecycle-no-operation-objects.md) | Declarative-only lifecycle — no operation objects | Accepted |
 | [0035](0035-sts-assume-role-dataplane-access.md) | STS assume-role data-plane access — EKS access entries, no static service accounts | Accepted |
-| [0036](0036-etcdcluster-failure-domain-policy.md) | EtcdCluster failure-domain policy — `cluster` / `clusterZone`, observed zones, enforced placement | Accepted |
+| [0036](0036-etcdcluster-failure-domain-policy.md) | EtcdCluster failure-domain policy — `cluster` / `clusterZone`, observed zones, enforced placement; address adopted from the scheduled pod, re-advertise on move | Accepted (amended 2026-11-12: D5/D8 superseded by D10–D15) |
 
 Use [`0000-template.md`](0000-template.md) for new records.
 
