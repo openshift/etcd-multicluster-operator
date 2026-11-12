@@ -117,7 +117,7 @@ EOF
   kc "$c" -n "$NS" wait --for=condition=Ready "pod/$name" --timeout=300s >/dev/null
 }
 
-member_node() { kc "$1" get nodes -l karpenter.sh/nodepool=$MEMBER_ANCHOR_POOL -o jsonpath='{.items[0].metadata.name}'; }
+member_node() { kc "$1" get nodes -l "$MEMBER_ANCHOR_LABEL=true" -o jsonpath='{.items[0].metadata.name}'; }
 
 cluster_sg() {
   awsx eks describe-cluster --name "$FLEET-$1" \
@@ -256,11 +256,11 @@ done
 # is the node's (the path a member pod takes).
 declare -A IP=()
 for c in "${DPS[@]}"; do
-  IP[$c]="$(kc "$c" get nodes -l karpenter.sh/nodepool=$MEMBER_ANCHOR_POOL \
+  IP[$c]="$(kc "$c" get nodes -l "$MEMBER_ANCHOR_LABEL=true" \
     -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')"
   node="$(member_node "$c")"
   if [ -z "${IP[$c]}" ] || [ -z "$node" ]; then
-    printf 'FAIL  %s: no Ready %s node\n' "$c" "$MEMBER_ANCHOR_POOL"; failures=$((failures + 1)); continue
+    printf 'FAIL  %s: no Ready %s node\n' "$c" "$MEMBER_ANCHOR_LABEL"; failures=$((failures + 1)); continue
   fi
   run_pod "$c" client true "$node" 'exec sleep infinity'
 done

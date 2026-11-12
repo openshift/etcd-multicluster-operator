@@ -209,22 +209,26 @@ Mode roles (`AmazonEKSAutoClusterRole`, `AmazonEKSAutoNodeRole`).
 - **dp1–dp4** run no built-in pools. Each gets the `eqo-member` NodeClass
   (node role, all three of the VPC's private subnets, the cluster security
   group), an EC2 access entry for the node role with
-  `AmazonEKSAutoNodePolicy`, and two NodePools with **no zone pin** (#8,
-  ADR-0036), both `MEMBER_INSTANCE_TYPE` (i4i.large, local NVMe) on-demand
-  with `expireAfter: MEMBER_EXPIRE_AFTER`:
-  - `eqo-member-anchor` — static, `replicas: 1`: the always-present node
-    the control operator resolves a member's advertised address from;
-  - `eqo-member` — dynamic (limit `MEMBER_DYNAMIC_MAX_NODES`): launches a
-    node in whichever zone a zone-constrained member pod needs, and
-    consolidates away when empty.
+  `AmazonEKSAutoNodePolicy`, and these member NodePools (#8, ADR-0036), all
+  `MEMBER_INSTANCE_TYPE` (i4i.large, local NVMe) on-demand with
+  `expireAfter: MEMBER_EXPIRE_AFTER`:
+  - `eqo-member-anchor-a|b|c`: one static pool per zone, `replicas: 1`,
+    zone-pinned, nodes labelled `eqo.harness/member-anchor=true`. Under
+    `failureDomain: clusterZone` the control operator advertises a member
+    through a node in the member's OWN zone; an anchor in another zone would
+    make the member die with that zone. So every plane keeps a Ready anchor
+    in each zone.
+  - `eqo-member`: dynamic and unpinned (limit `MEMBER_DYNAMIC_MAX_NODES`).
+    It adds surge nodes for pods that do not fit an anchor, and consolidates
+    away when empty.
 
-  Which zone a member lands in is the control operator's decision under
-  `EtcdCluster.spec.failureDomain: clusterZone`; the fleet only makes every
-  zone reachable. Static pools cannot drop `spec.replicas` in place, so the
-  anchor and dynamic shapes are separate pools; `clusters.sh member-pools`
-  converges an existing plane (deleting the retired zone-pinned static
-  `eqo-member` first). No taints or member labels: members run on ordinary
-  workers.
+  Which zone a member lands in is the control operator's decision; the
+  fleet only makes every zone available. Static pools cannot drop
+  `spec.replicas` in place, so `clusters.sh member-pools` converges an
+  existing plane: it deletes superseded static pools (the old zone-pinned
+  static `eqo-member`, the interim single `eqo-member-anchor`) before
+  applying the new set. Members run on ordinary workers: there are no taints,
+  and the anchor label is for harness node selection only.
 
 Each cluster security group admits `CLUSTER_SG_API_PORT` (443 for the
 private API endpoint) and the whole NodePort range
