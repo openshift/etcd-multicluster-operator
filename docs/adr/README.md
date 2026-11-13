@@ -41,6 +41,7 @@ superseding a decision happens through a new ADR that references it.
 | [0034](0034-declarative-lifecycle-no-operation-objects.md) | Declarative-only lifecycle — no operation objects | Accepted |
 | [0035](0035-sts-assume-role-dataplane-access.md) | STS assume-role data-plane access — EKS access entries, no static service accounts | Accepted |
 | [0036](0036-etcdcluster-failure-domain-policy.md) | EtcdCluster failure-domain policy — `cluster` / `clusterZone`, observed zones, enforced placement; address adopted from the scheduled pod, re-advertise on move | Accepted (amended 2026-11-12: D5/D8 superseded by D10–D15) |
+| [0037](0037-dataplane-admission-webhook.md) | Data-plane admission webhook for Member CRs — plane-enforced projection shape, identity/storage immutability and advertisement grammar; self-managed serving certificates, leaf-only rotation | Accepted |
 
 Use [`0000-template.md`](0000-template.md) for new records.
 
