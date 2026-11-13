@@ -929,8 +929,22 @@ teardown() {
         --policy-document "file://$ROSA_STATE/dp-admin-trust.json" >/dev/null \
       && log "dp-admin trust: PoC statement removed"
   fi
-  awsx iam delete-role --role-name "$ROSA_CONTROL_ROLE" >/dev/null 2>&1 \
-    && log "IAM role $ROSA_CONTROL_ROLE deleted" || log "IAM role $ROSA_CONTROL_ROLE already gone"
+  # Inline policies must be detached before the role can be deleted (a bare
+  # delete-role on a role with policies fails, and the failure must not be
+  # swallowed into "already gone").
+  local pol
+  for pol in $(awsx iam list-role-policies --role-name "$ROSA_CONTROL_ROLE" \
+      --query PolicyNames --output text 2>/dev/null); do
+    awsx iam delete-role-policy --role-name "$ROSA_CONTROL_ROLE" \
+      --policy-name "$pol" >/dev/null 2>&1 || true
+  done
+  if awsx iam delete-role --role-name "$ROSA_CONTROL_ROLE" >/dev/null 2>&1; then
+    log "IAM role $ROSA_CONTROL_ROLE deleted"
+  elif ! awsx iam get-role --role-name "$ROSA_CONTROL_ROLE" >/dev/null 2>&1; then
+    log "IAM role $ROSA_CONTROL_ROLE already gone"
+  else
+    log "WARN: IAM role $ROSA_CONTROL_ROLE could not be deleted — remove by hand"
+  fi
 
   log "teardown done (residue check: rc get ns -l $POC_LABEL=true should be empty)"
 }

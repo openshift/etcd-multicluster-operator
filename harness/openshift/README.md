@@ -72,4 +72,49 @@ and EKS profiles are unchanged by construction. Verified by:
 
 ## Results
 
-(filled in after the runs)
+**Verify battery: 25 passed, 0 failed** (`rosa.sh verify`, 2026-11-12).
+
+- **Part A** — `Dataplane/rosa` Ready on mgmt (kubeconfigSecret profile);
+  `EtcdCluster/rosa-one` all conditions True (PKIReady Issued, MembersReady,
+  PlacementVerified DistinctPlanes, EndpointReady VIPReachable,
+  QuorumHealthy Healthy); member pod Running on an amd64 worker under the
+  default **restricted-v2** SCC (no custom SCC, no anyuid), data on a
+  Bound `gp3-csi` 8Gi PVC, no hostPath volume, `spec.advertisement`
+  adopted (10.0.82.252 / ip-10-0-82-252), Service `externalTrafficPolicy:
+  Local`; consumer `etcdctl endpoint health` from an mgmt pod through the
+  VIP: `is healthy ... 11.8ms`.
+- **Part B** — control-operator Running on ROSA (FIPS build, web identity
+  to `eqo-rosa-control`); `Dataplane/dp1-4` Ready on ROSA through the
+  **sts profile**; `EtcdCluster/rosa-b-three` (dp1-3) all conditions True
+  (EndpointReady TargetsHealthy) with a Bound `etcd-gp3` PVC per member;
+  the PoC NLB `eqo-rosa-vip` exists separately from the fleet `eqo-vip`;
+  consumer `etcdctl endpoint health --cluster` from a ROSA pod through
+  the NLB: all three members healthy (10.5–14.1ms).
+
+**Timeline note:** part A went green in one pass after four harness-only
+fixes (see the commit message for the list); part B's quorum was recreated
+once because the first ROSA-side Dataplane CRs omitted the gp3
+volumeClaimTemplates (members landed hostPath-backed — a harness omission,
+not a product gap; the fleet's mgmt-side Dataplanes carry the templates).
+
+### Kind / EKS regression
+
+- **Diff discipline:** `git diff origin/main` is empty except
+  `harness/openshift/` (4 files, 1176 insertions); no existing harness
+  file, manifest, Makefile target or operator source is modified, and the
+  submodule pointers are main's. The kind and EKS profiles cannot see this
+  branch's changes by construction.
+- **kind:** `make DEV_NAME=eqo-dev e2e` on this branch (2026-11-12):
+  **all suites green, exit 0** — the gate's own terminal line
+  (`e2e: all suites green`); the saved output tail alone carries 154 PASS /
+  0 FAIL assertion lines and the target is fail-fast.
+- **EKS:** `e2e/launch.sh one` → `verify.sh` → `stop.sh one` on the fleet
+  from this branch (operators unchanged, images `control 2fe040d5` /
+  `member 36f6343f`), 2026-11-12: **25/0, 70 PASS/0 FAIL, 10/0** — 105
+  assertions, zero failures.
+- **Teardown verified from the live APIs:** no `eqo.io/rosa-poc` namespaces,
+  CRDs, Dataplane `rosa`, `rosa-kubeconfig` secret or EtcdClusters left;
+  `eqo-rosa-vip` NLB gone; SG rules and `publicAccessCidrs` entries
+  reverted; `eqo-rosa-control` role deleted; the appended `eqo-dp-admin`
+  trust statement removed; the arm64 node uncordoned; no orphan
+  `available` EBS volumes tagged for PVCs.
