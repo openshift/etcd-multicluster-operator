@@ -229,6 +229,16 @@ operators() {
     kc "$dp" -n etcd-multicluster-member-operator rollout status \
       deployment/etcd-multicluster-member-operator-controller-manager --timeout=300s >/dev/null
     assert_single_operator etcd-multicluster-member-operator kc "$dp"
+    # The member webhook (#41, ADR-0037) fails closed: until the freshly
+    # rolled operator has patched its CA into the configuration, every
+    # Member write in scope is rejected. Wait for the bundle before the
+    # control operator can project a Member here (the kind deploy has the
+    # same wait).
+    wait_for "member webhook CA injected on $dp" 180 bash -c "
+      [ -n \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp \
+          get validatingwebhookconfiguration \
+          etcd-multicluster-member-operator-validating-webhook-configuration \
+          -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null)\" ]"
     log "member operator ready on $dp"
   done
 
