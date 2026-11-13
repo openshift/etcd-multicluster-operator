@@ -86,6 +86,15 @@ operators() {
       deployment/etcd-multicluster-member-operator-controller-manager >/dev/null
     kubectl --context "$ctx" -n etcd-multicluster-member-operator rollout status \
       deployment/etcd-multicluster-member-operator-controller-manager --timeout=180s >/dev/null
+    # The member webhook (ADR-0037) fails closed: until the freshly
+    # restarted operator has patched the CA into its configuration, every
+    # Member write in scope is rejected. Wait for the bundle before
+    # anything can project a Member (same shape as the control-side
+    # cert-manager wait below).
+    wait_for "member webhook CA injected on $dp" 120 bash -c "
+      [ -n \"\$(kubectl --context $ctx get validatingwebhookconfiguration \
+          etcd-multicluster-member-operator-validating-webhook-configuration \
+          -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null)\" ]"
   done
   for dp in "${DATA_PLANES[@]}"; do
     assert_single_operator etcd-multicluster-member-operator kubectl --context "$(kctx "$dp")"
