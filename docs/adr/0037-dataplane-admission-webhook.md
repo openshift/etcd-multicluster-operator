@@ -116,7 +116,8 @@ in-scope Member write until the operator patches the bundle. The harness
 applies the member overlay, waits for the Deployment rollout, then waits
 for a non-empty `caBundle` — the same wait shape as the control-side
 cert-manager wait — before anything can project a Member
-(harness/deploy.sh). The control-side wait is unchanged.
+(`harness/deploy.sh` on kind, `harness/aws/deploy.sh` per plane on the
+AWS fleet). The control-side wait is unchanged.
 
 ## Consequences
 
