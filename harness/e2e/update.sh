@@ -368,7 +368,7 @@ free_plane() {
 for d in "$ETCD_IMAGE_V0_DIGEST" "$ETCD_IMAGE_V1_DIGEST"; do
   curl -sf -o /dev/null \
     -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json' \
-    "http://$REGISTRY_PUSH_HOST/v2/etcd-operand-respin/manifests/$d" \
+    "http://$(registry_api):5000/v2/etcd-operand-respin/manifests/$d" \
     || fail "respin $d not published — run 'make images' first (harness/registry.sh respin)"
 done
 log "respin references published in the local registry"

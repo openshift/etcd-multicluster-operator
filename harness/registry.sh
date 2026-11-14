@@ -78,8 +78,14 @@ down() {
 respin() {
   command -v skopeo >/dev/null 2>&1 \
     || fail "skopeo not found — rebuild the devcontainer first (make dev-down dev-up)"
+  # skopeo runs inside the devcontainer, where REGISTRY_PUSH_HOST (the
+  # host loopback) does not route — reach the registry over the kind
+  # network instead (lib.sh registry_api, #42).
+  local reg_ip
+  reg_ip="$(registry_api)"
+  [ -n "$reg_ip" ] || fail "registry $REGISTRY_NAME has no kind-network IP — run 'harness/registry.sh up' first"
   local repo d digest tag
-  repo="$REGISTRY_PUSH_HOST/${ETCD_RESPIN_REPO#*/}"
+  repo="$reg_ip:5000/${ETCD_RESPIN_REPO#*/}"
   for d in "$ETCD_IMAGE_V0_DIGEST" "$ETCD_IMAGE_V1_DIGEST"; do
     if skopeo inspect --raw --tls-verify=false "docker://$repo@$d" >/dev/null 2>&1; then
       log "respin $d already published"

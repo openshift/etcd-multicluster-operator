@@ -17,6 +17,17 @@ REGISTRY_NAME="kind-registry"
 REGISTRY_PUSH_HOST="localhost:5001"     # build/push path (service-side loopback)
 REGISTRY_PULL_HOST="kind-registry:5000" # image-reference path (node-side name)
 
+# registry_api — the registry's HTTP API as seen from INSIDE the
+# devcontainer, where the suites and skopeo run (#42). The published host
+# loopback (REGISTRY_PUSH_HOST) does not route there: `podman push` works
+# from the container only because it goes through the host podman socket.
+# Direct HTTP (skopeo copy/inspect, curl) must reach the registry the way
+# the nodes do — over the kind network, where the registry listens on
+# 5000 (5001 is the host-side published port only).
+registry_api() {
+  podman inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$REGISTRY_NAME"
+}
+
 QUORUM_NAME="cluster1"
 QUORUM_NAMESPACE="etcd-multicluster"        # operators + kubeconfig secrets on mgmt
 
