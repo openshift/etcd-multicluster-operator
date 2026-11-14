@@ -146,7 +146,7 @@ act_rolling_update() {
   esac
   from_version="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
     -o jsonpath='{.spec.etcdVersion}')"
-  before_ids="$(voters_json | jq -r '.members[].id' | sort | tr '\n' ',')"
+  before_ids="$(voters_json | jq -r '.members[].ID' | sort | tr '\n' ',')"
   oracle_start A-rolling-update
   log "act A: patching spec.image -> ${target##*@} / etcdVersion -> $target_version"
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" \
@@ -162,7 +162,7 @@ act_rolling_update() {
   findings ""
   findings "## act A — rolling update (etcd $from_version -> $target_version)"
   assert_oracle A-rolling-update churn
-  after_ids="$(voters_json | jq -r '.members[].id' | sort | tr '\n' ',')"
+  after_ids="$(voters_json | jq -r '.members[].ID' | sort | tr '\n' ',')"
   assert "[A] membership unchanged by the roll" test "$before_ids" = "$after_ids"
   probes_clean
 }

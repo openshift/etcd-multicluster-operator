@@ -111,7 +111,7 @@ suffixes_flipped() {
 }
 
 voters_json() { etcd_client "$CERTDIR" "$(current_endpoints)" member list -w json; }
-member_ids()  { voters_json | jq -r '.members[].id' | sort | tr '\n' ','; }
+member_ids()  { voters_json | jq -r '.members[].ID' | sort | tr '\n' ','; }
 
 # cert_dir_for <quorum> — client cert material for any harness quorum
 # (the lib's client_cert_dir is fixed to cluster1).
@@ -643,7 +643,7 @@ R1_PLANE="$(q_field "$R1" '{.status.placement.current[0].name}')"
 R1_MEMBER="$(q_field "$R1" '{.status.placement.current[0].member}')"
 R1_CERT="$(cert_dir_for "$R1")"
 R1_EPS="$(q_field "$R1" '{.status.endpoints[*]}')"
-R1_BEFORE_ID="$(etcd_client "$R1_CERT" "$R1_EPS" member list -w json | jq -r '.members[0].id')"
+R1_BEFORE_ID="$(etcd_client "$R1_CERT" "$R1_EPS" member list -w json | jq -r '.members[0].ID')"
 assert "[R1] witness quorum runs the bottom rung" \
   test "$(q_field "$R1" '{.status.appliedImage}')" = "$ETCD_IMAGE_V0"
 
@@ -660,7 +660,7 @@ wait_for "$R1 healthy after the replacement" 300 bash -c "
 stop_reason_poller
 R1_AFTER_MEMBER="$(q_field "$R1" '{.status.placement.current[0].member}')"
 R1_AFTER_PLANE="$(q_field "$R1" '{.status.placement.current[0].name}')"
-R1_AFTER_ID="$(etcd_client "$R1_CERT" "$(q_field "$R1" '{.status.endpoints[*]}')" member list -w json | jq -r '.members[0].id')"
+R1_AFTER_ID="$(etcd_client "$R1_CERT" "$(q_field "$R1" '{.status.endpoints[*]}')" member list -w json | jq -r '.members[0].ID')"
 assert "[R1] member ID changed (conservative verdict: replace, not in-place)" \
   test -n "$R1_AFTER_ID" -a "$R1_BEFORE_ID" != "$R1_AFTER_ID"
 assert "[R1] Updating/Replacing observed in flight (never InPlaceRolling)" \
