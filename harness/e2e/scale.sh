@@ -23,7 +23,7 @@ fi
 # exist. The wipe is a no-op when there is nothing to remove.
 clean_member_data "$QUORUM_NAME"
 
-log "creating $QUORUM_NAME with a single member on dp1"
+log "creating $QUORUM_NAME with a single member (placement is control's, ADR-0039)"
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<EOF
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
@@ -38,8 +38,6 @@ spec:
   endpoint:
     host: $(vip_host)
     port: $(quorum_endpoint_port 0)
-  dataplanes:
-    - name: dp1
 EOF
 
 wait_for "single-member quorum healthy" 300 bash -c "

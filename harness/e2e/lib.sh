@@ -37,20 +37,19 @@ finish() { # finish — exit nonzero if any assertion failed, dump artifacts
 
 # placement_ok <namespace> <name> — exit 0 iff the EtcdCluster declares
 # failureDomain cluster, runs one member per distinct Dataplane (the
-# memberStatuses planes), and the control operator reports
-# PlacementVerified=True/DistinctPlanes for the CURRENT generation (a
-# verdict from before a replacement is not accepted).
+# status.placement.current planes, #42 ADR-0039), and the control
+# operator reports PlacementVerified=True/DistinctPlanes for the CURRENT
+# generation (a verdict from before a replacement is not accepted).
 placement_ok() {
   local ns="$1" name="$2" ctx policy planes uniq members gen cond_gen status reason
   ctx="$(kctx mgmt)"
   policy="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" -o jsonpath='{.spec.failureDomain}')"
   [ "$policy" = cluster ] || return 1
-  planes="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" \
-    -o jsonpath='{.status.memberStatuses[*].dataPlane}')"
+  planes="$(placement_planes "$ns" "$name")"
   members="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" -o jsonpath='{.spec.members}')"
   uniq="$(printf '%s\n' $planes | sort -u | wc -l)"
   [ "$uniq" -eq "$members" ] || return 1
-  [ "$(printf '%s\n' $planes | wc -l)" -eq "$members" ] || return 1
+  [ "$(printf '%s\n' $planes | grep -c .)" -eq "$members" ] || return 1
   gen="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" -o jsonpath='{.metadata.generation}')"
   cond_gen="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" \
     -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].observedGeneration}')"
@@ -59,6 +58,50 @@ placement_ok() {
   reason="$(kubectl --context "$ctx" -n "$ns" get etcdcluster "$name" \
     -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].reason}')"
   [ "$cond_gen" = "$gen" ] && [ "$status" = True ] && [ "$reason" = DistinctPlanes ]
+}
+
+# --- control-owned placement (#42, ADR-0039) --------------------------------
+# The EtcdCluster spec names no plane: the control operator selects the
+# planes and reports them in status.placement.current (settled members)
+# and .target (what it is converging on). Every suite reads placement
+# from these, never from a spec list.
+
+# placement_planes <namespace> <name> — the Dataplanes hosting the
+# quorum's settled members, one per word.
+placement_planes() {
+  kubectl --context "$(kctx mgmt)" -n "$1" get etcdcluster "$2" \
+    -o jsonpath='{.status.placement.current[*].name}'
+}
+
+# placement_members <namespace> <name> — "<plane> <member>" per settled
+# member, from status.placement.current. The member name carries the
+# -a/-b suffix (ND11) and is authoritative for the projected Member, its
+# pod, its certificate and its claim.
+placement_members() {
+  kubectl --context "$(kctx mgmt)" -n "$1" get etcdcluster "$2" \
+    -o jsonpath='{range .status.placement.current[*]}{.name}{" "}{.member}{"\n"}{end}'
+}
+
+# placement_target_planes <namespace> <name> — the planes the control
+# operator is converging on, one per word.
+placement_target_planes() {
+  kubectl --context "$(kctx mgmt)" -n "$1" get etcdcluster "$2" \
+    -o jsonpath='{.status.placement.target[*].name}'
+}
+
+# sorted_csv <words> — a set's canonical form: sorted, comma-joined.
+sorted_csv() { printf '%s\n' "$@" | sort | paste -sd, -; }
+
+# placement_settled <namespace> <name> — exit 0 iff current counts
+# spec.members and target equals current set-wise (ADR-0039's stability
+# rule: a settled quorum's target is its current).
+placement_settled() {
+  local ns="$1" name="$2" want cur tgt
+  want="$(kubectl --context "$(kctx mgmt)" -n "$ns" get etcdcluster "$name" -o jsonpath='{.spec.members}')"
+  cur="$(placement_planes "$ns" "$name")"
+  [ "$(printf '%s\n' $cur | grep -c .)" = "$want" ] || return 1
+  tgt="$(placement_target_planes "$ns" "$name")"
+  [ "$(sorted_csv $cur)" = "$(sorted_csv $tgt)" ]
 }
 
 # --- address == node IP (#8 rework, ADR-0036) -------------------------------

@@ -81,10 +81,10 @@ done
 
 log "endpoint: provider aws-nlb, listener port $ENDPOINT_PORT (shared fleet NLB); failureDomain $FAILURE_DOMAIN"
 
-# --- launch a 3-member quorum on dp1,dp2,dp3 ------------------------------
-dataplanes=""
-for dp in "${PLANES[@]}"; do dataplanes="$dataplanes
-    - name: $dp"; done
+# --- launch a 3-member quorum (placement control-selected) -----------------
+# No planes are named: placement is the control operator's (#42,
+# ADR-0039); the founding set is the first eligible planes in name order
+# — dp1,dp2,dp3 on this fleet, which PLANES records as the expected set.
 kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<YAML
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
@@ -104,7 +104,6 @@ spec:
   endpoint:
     provider: aws-nlb
     port: $ENDPOINT_PORT
-  dataplanes:$dataplanes
 YAML
 wait_for "$NAME healthy on ${PLANES[*]}" "$((5 * NODE_LAUNCH_S))" healthy_on "${PLANES[@]}"
 assert "launched healthy on ${PLANES[*]}" healthy_on "${PLANES[@]}"

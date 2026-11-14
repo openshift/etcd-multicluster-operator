@@ -28,9 +28,7 @@ spec:
   # creatable here; the suites validate it at launch and after every
   # replacement (assert_placement in harness/e2e/lib.sh).
   failureDomain: cluster
-  # Dataplanes are referenced by name (ADR-0027); harness/manifests/
-  # dataplanes.yaml registers them and carries the kubeconfig wiring.
-  dataplanes:
-    - name: dp1
-    - name: dp2
-    - name: dp3
+  # No planes are named: placement is the control operator's, selected
+  # from the Ready Dataplanes and reported in status.placement.current
+  # (#42, ADR-0039). harness/manifests/dataplanes.yaml registers the
+  # fleet's planes; this spec says how many members, not where they run.

@@ -42,50 +42,56 @@ assert "spec.endpoint.port follows the suite's quorum index ($EXPECTED_PORT)" \
   bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.spec.endpoint.port}')\" = '$EXPECTED_PORT' ]"
 
-for dp in dp1 dp2 dp3; do
-  assert "Member $QUORUM_NAME-$dp exists on $dp" \
-    kubectl --context "$(kctx "$dp")" -n "$QUORUM_NAME" get member "$QUORUM_NAME-$dp"
-done
-assert "3 member pods Running/Ready on their nodes" bash -c "
-  [ \"\$(kubectl --context $(kctx dp1) -n $QUORUM_NAME get pod $QUORUM_NAME-dp1 -o jsonpath='{.status.phase}')\" = Running ] &&
-  [ \"\$(kubectl --context $(kctx dp2) -n $QUORUM_NAME get pod $QUORUM_NAME-dp2 -o jsonpath='{.status.phase}')\" = Running ] &&
-  [ \"\$(kubectl --context $(kctx dp3) -n $QUORUM_NAME get pod $QUORUM_NAME-dp3 -o jsonpath='{.status.phase}')\" = Running ]"
-# The pod was scheduled before any address existed, so its first incarnation
-# carries no node selector: the node it landed on was adopted (create-time
-# assertion above: spec.advertisement.nodeName/address == the pod's node and IP).
-# A hostPath member's pods created after adoption are required-pinned to it.
-assert "dp1 member pod is pod-network and bound to dp1-control-plane (the node its address was adopted from)" \
-  bash -c "[ \"\$(kubectl --context $(kctx dp1) -n $QUORUM_NAME get pod $QUORUM_NAME-dp1 -o jsonpath='{.spec.hostNetwork}')\" != true ] &&
-           [ \"\$(kubectl --context $(kctx dp1) -n $QUORUM_NAME get pod $QUORUM_NAME-dp1 -o jsonpath='{.spec.nodeName}')\" = dp1-control-plane ] &&
-           [ \"\$(kubectl --context $(kctx dp1) -n $QUORUM_NAME get member $QUORUM_NAME-dp1 -o jsonpath='{.spec.advertisement.nodeName}')\" = dp1-control-plane ]"
+# Placement is the control operator's (#42, ADR-0039): the spec named no
+# plane, so the launch set is read from status.placement.current — it
+# must count spec.members and equal target set-wise (a settled quorum),
+# with one member per distinct plane (assert_placement, below, proves the
+# policy verdict). The member names carry the -a suffix (ND11): a
+# member's name is not derived from its plane.
+assert "placement current counts spec.members and equals target (settled)" \
+  placement_settled "$QUORUM_NAMESPACE" "$QUORUM_NAME"
+PLACEMENT="$(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")"
+assert "placement selected 3 members on distinct planes (got: $(placement_planes "$QUORUM_NAMESPACE" "$QUORUM_NAME"))" \
+  test "$(printf '%s\n' "$PLACEMENT" | grep -c .)" = 3
+while read -r plane member; do
+  [ -n "$member" ] || continue
+  assert "Member $member exists on $plane" \
+    kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get member "$member"
+  # The pod was scheduled before any address existed, so its first
+  # incarnation carries no node selector: the node it landed on was
+  # adopted (spec.advertisement.nodeName/address == the pod's node and
+  # IP). A hostPath member's pods created after adoption are
+  # required-pinned to it.
+  assert "$plane member pod $member is pod-network, Running and bound to the node its address was adopted from" \
+    bash -c "[ \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get pod $member -o jsonpath='{.status.phase}')\" = Running ] &&
+             [ \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get pod $member -o jsonpath='{.spec.hostNetwork}')\" != true ] &&
+             [ \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get pod $member -o jsonpath='{.spec.nodeName}')\" \
+               = \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get member $member -o jsonpath='{.spec.advertisement.nodeName}')\" ]"
+  # The member's reachable port is the NodePort the plane's API server
+  # assigned to its Service, published in Member status and
+  # EtcdCluster status.endpoints — not a fixed literal.
+  MEMBER_CLIENT_NODEPORT="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get member "$member" \
+    -o jsonpath='{.status.clientNodePort}')"
+  MEMBER_PEER_NODEPORT="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get member "$member" \
+    -o jsonpath='{.status.peerNodePort}')"
+  assert "$plane Service $member assigned NodePorts ($MEMBER_CLIENT_NODEPORT/$MEMBER_PEER_NODEPORT)" bash -c "
+    [ -n '$MEMBER_CLIENT_NODEPORT' ] && [ -n '$MEMBER_PEER_NODEPORT' ] &&
+    [ \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get service $member \
+        -o jsonpath='{.spec.ports[?(@.name==\"client\")].nodePort}')\" = '$MEMBER_CLIENT_NODEPORT' ] &&
+    [ \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get service $member \
+        -o jsonpath='{.spec.ports[?(@.name==\"peer\")].nodePort}')\" = '$MEMBER_PEER_NODEPORT' ]"
+  assert "status.endpoints carries $member's assigned client NodePort ($MEMBER_CLIENT_NODEPORT)" \
+    bash -c "printf '%s\n' $ENDPOINTS | grep -q ':${MEMBER_CLIENT_NODEPORT}\$'"
+  # Members run the digest-pinned OKD origin-etcd image directly, straight
+  # from the ladder in lib.sh — no local operand build (#16). The template
+  # creates at the ladder's bottom rung V0 (#42, ADR-0038); the update
+  # suite rolls up from here.
+  assert "member pod $member on $plane runs the digest-pinned origin-etcd image" \
+    bash -c "[ \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get pod $member \
+        -o jsonpath='{.spec.containers[?(@.name==\"etcd\")].image}')\" = '$ETCD_IMAGE_V0' ]"
+done <<< "$PLACEMENT"
 assert "no member pod carries the peer SAN-verification skip and every member Service is Local" \
   addresses_ok "$QUORUM_NAMESPACE" "$QUORUM_NAME"
-
-# The member's reachable port is the NodePort the plane's API server
-# assigned to its Service, published in Member status and
-# EtcdCluster status.endpoints — not a fixed literal.
-DP1_CLIENT_NODEPORT="$(kubectl --context "$(kctx dp1)" -n "$QUORUM_NAME" get member "$QUORUM_NAME-dp1" \
-  -o jsonpath='{.status.clientNodePort}')"
-DP1_PEER_NODEPORT="$(kubectl --context "$(kctx dp1)" -n "$QUORUM_NAME" get member "$QUORUM_NAME-dp1" \
-  -o jsonpath='{.status.peerNodePort}')"
-assert "dp1 Service assigned NodePorts ($DP1_CLIENT_NODEPORT/$DP1_PEER_NODEPORT)" bash -c "
-  [ -n '$DP1_CLIENT_NODEPORT' ] && [ -n '$DP1_PEER_NODEPORT' ] &&
-  [ \"\$(kubectl --context $(kctx dp1) -n $QUORUM_NAME get service $QUORUM_NAME-dp1 \
-      -o jsonpath='{.spec.ports[?(@.name==\"client\")].nodePort}')\" = '$DP1_CLIENT_NODEPORT' ] &&
-  [ \"\$(kubectl --context $(kctx dp1) -n $QUORUM_NAME get service $QUORUM_NAME-dp1 \
-      -o jsonpath='{.spec.ports[?(@.name==\"peer\")].nodePort}')\" = '$DP1_PEER_NODEPORT' ]"
-assert "status.endpoints carries the assigned client NodePort ($EP1)" \
-  bash -c "echo '$EP1' | grep -q ':${DP1_CLIENT_NODEPORT}\$'"
-
-# Members run the digest-pinned OKD origin-etcd image directly, straight
-# from the ladder in lib.sh — no local operand build (#16). The template
-# now creates at the ladder's bottom rung V0 (#42, ADR-0038); the update
-# suite rolls up from here.
-for dp in dp1 dp2 dp3; do
-  assert "member pod on $dp runs the digest-pinned origin-etcd image" \
-    bash -c "[ \"\$(kubectl --context $(kctx $dp) -n $QUORUM_NAME get pod $QUORUM_NAME-$dp \
-        -o jsonpath='{.spec.containers[?(@.name==\"etcd\")].image}')\" = '$ETCD_IMAGE_V0' ]"
-done
 
 MEMBERS="$(etcd_client "$CERTDIR" "$ENDPOINTS" member list -w json)"
 assert "member list has exactly 3 voters" \

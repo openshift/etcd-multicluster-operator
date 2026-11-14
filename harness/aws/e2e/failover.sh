@@ -112,18 +112,21 @@ for dp in dp3 dp2 dp1; do
   fi
 done
 [ -n "$VICTIM" ] || fail "no follower found in: $STATUS"
+# The member's name is not its plane (ND11): read it from placement.
+VICTIM_MEMBER="$(member_pod "$VICTIM")"
+[ -n "$VICTIM_MEMBER" ] || fail "no member placed on $VICTIM (status.placement.current)"
 VICTIM_ID="$(echo "$STATUS" | jq -r --arg ep "$VICTIM_EP" \
   '.[] | select(.Endpoint == $ep) | .Status.header.member_id')"
 # Targets are member pod IPs on the container port (ADR-0031 D3), not the
 # advertised NodePorts: read the address from the member's EndpointSlice.
 VICTIM_POD_IP="$(member_pod_ips "$NAME" "$VICTIM" | tr ' ' '\n' | head -1 || true)"
-[ -n "$VICTIM_POD_IP" ] || fail "no pod IP in $NAME-$VICTIM's EndpointSlice"
+[ -n "$VICTIM_POD_IP" ] || fail "no pod IP in $VICTIM_MEMBER's EndpointSlice"
 VICTIM_PORT=2379
 # The killer must run on the node the victim's pod runs on (hostPID, to
 # reach etcd). A plane runs whatever nodes Karpenter launched, so the killer
 # is pinned to the victim's node, never left to the scheduler.
 VICTIM_NODE="$(member_pod_node "$VICTIM")"
-[ -n "$VICTIM_NODE" ] || fail "no node for $NAME-$VICTIM's pod"
+[ -n "$VICTIM_NODE" ] || fail "no node for $VICTIM_MEMBER's pod"
 log "victim: $VICTIM ($VICTIM_POD_IP:$VICTIM_PORT on node $VICTIM_NODE, member $VICTIM_ID, follower)"
 assert_placement "before the failure"
 
@@ -166,7 +169,7 @@ spec:
       # The bracket keeps the pattern from matching this script's own
       # command line (sh -c carries the script text in argv): a bare
       # '/usr/bin/etcd --name=...' made pkill -f kill the killer itself.
-      pat='[/]usr/bin/etcd --name=$NAME-$VICTIM'
+      pat='[/]usr/bin/etcd --name=$VICTIM_MEMBER'
       pgrep -f "\$pat" >/dev/null || { echo "no etcd matching \$pat"; exit 1; }
       echo "KILL_AT \$(date +%s%3N)"
       end=\$(( \$(date +%s) + $HOLD_S )); n=0

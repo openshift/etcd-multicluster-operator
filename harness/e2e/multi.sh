@@ -91,10 +91,13 @@ wait_planes() { # namespace name timeout plane...
         -o jsonpath='{.status.memberStatuses[*].dataPlane}' | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ \$//')\" = '$expected' ]"
 }
 
-create_quorum() { # namespace name port plane...
-  local ns="$1" name="$2" port="$3"; shift 3
-  local list="" dp
-  for dp in "$@"; do list+="    - name: $dp"$'\n'; done
+create_quorum() { # namespace name port
+  # No planes are named: placement is the control operator's, selected
+  # from the Ready Dataplanes and reported in status.placement.current
+  # (#42, ADR-0039). The founding set is the first eligible planes in
+  # name order — dp1,dp2,dp3 on this fleet — which PLANES below records
+  # as the expected set.
+  local ns="$1" name="$2" port="$3"
   kubectl --context "$MGMT" -n "$ns" apply -f - >/dev/null <<EOF
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
@@ -109,8 +112,6 @@ spec:
   endpoint:
     host: $(vip_host)
     port: $port
-  dataplanes:
-$list
 EOF
 }
 
@@ -234,7 +235,7 @@ act_create() {
     q="${QUORUMS[$i]}"
     port="$(quorum_endpoint_port "$i")"
     log "creating $q on ${PLANES[*]} with VIP port $port"
-    create_quorum "$QUORUM_NAMESPACE" "$q" "$port" "${PLANES[@]}"
+    create_quorum "$QUORUM_NAMESPACE" "$q" "$port"
     wait_healthy "$QUORUM_NAMESPACE" "$q" 600
     wait_endpoint "$QUORUM_NAMESPACE" "$q" 180
     wait_for "$q VIP frontend answers on :$port" 180 tcp_open "$(vip_host)" "$port"
@@ -454,7 +455,7 @@ act_two_hubs() {
   local q2cd q2eps q2_prefix
   hub2_up
   log "act 3: creating $HUB2_QUORUM in hub2's namespace with VIP port $HUB2_PORT"
-  create_quorum "$HUB2_NS" "$HUB2_QUORUM" "$HUB2_PORT" "${PLANES[@]}"
+  create_quorum "$HUB2_NS" "$HUB2_QUORUM" "$HUB2_PORT"
   wait_healthy "$HUB2_NS" "$HUB2_QUORUM" 600
   wait_endpoint "$HUB2_NS" "$HUB2_QUORUM" 180
   wait_for "hq VIP frontend answers on :$HUB2_PORT" 180 tcp_open "$(vip_host)" "$HUB2_PORT"

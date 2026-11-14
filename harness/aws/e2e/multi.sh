@@ -119,14 +119,12 @@ wait_writer() {
 }
 
 create_quorum() { # q port
-  local q="$1" port="$2" planes=""
+  local q="$1" port="$2"
   # The aws e2e lib's single-quorum helpers (wipe_data_dir et al.) key off
   # the global NAME; set it so the fresh-run wipe path works (found at the
   # #5 AWS cue point: "NAME: unbound variable" rerunning over leftovers).
   # shellcheck disable=SC2034 # read by the sourced lib's helpers
   NAME="$q"
-  for dp in "${PLANES[@]}"; do planes="$planes
-    - name: $dp"; done
   if kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" >/dev/null 2>&1; then
     kc mgmt -n "$QUORUM_NAMESPACE" delete etcdcluster "$q" --wait=false >/dev/null
     wait_for "$q removed for a fresh run" 300 bash -c \
@@ -137,6 +135,9 @@ create_quorum() { # q port
       wipe_data_dir "$dp"
     done
   fi
+  # No planes are named: placement is the control operator's (#42,
+  # ADR-0039); the founding set is the first eligible planes in name
+  # order — PLANES on this fleet.
   kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<YAML
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
@@ -156,7 +157,6 @@ spec:
   endpoint:
     provider: aws-nlb
     port: $port
-  dataplanes:$planes
 YAML
   # Each member pod is scheduled pending: the plane launches a node on demand
   # (about NODE_LAUNCH_S, in parallel across planes) before the quorum forms.
