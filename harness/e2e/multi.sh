@@ -104,6 +104,7 @@ spec:
   members: 3
   image: ${ETCD_IMAGE_V1}
   etcdVersion: "${ETCD_VERSION_V1}"
+  deliveredVersion: "${ETCD_DELIVERED_V1}"
   failureDomain: cluster
   endpoint:
     host: $(vip_host)

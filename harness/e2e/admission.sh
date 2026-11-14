@@ -81,9 +81,9 @@ rejected "clearing spec.advertisement on $MEMBER is denied" \
   "spec.advertisement may be replaced" \
   kubectl --context "$DCTX" -n "$QUORUM_NAME" patch member "$MEMBER" --type=merge \
     -p '{"spec":{"advertisement":null}}'
-assert "none of the denied writes landed ($MEMBER still runs $ETCD_IMAGE_V1)" bash -c "
+assert "none of the denied writes landed ($MEMBER still runs $ETCD_IMAGE_V0)" bash -c "
   [ \"\$(kubectl --context $DCTX -n $QUORUM_NAME get member $MEMBER \
-      -o jsonpath='{.spec.image}')\" = '$ETCD_IMAGE_V1' ]"
+      -o jsonpath='{.spec.image}')\" = '$ETCD_IMAGE_V0' ]"
 
 # --- admitted: control's own re-publish of the live member ------------------
 LIVE="$(mktemp /tmp/quorum-admission-member-XXXXXX.json)"

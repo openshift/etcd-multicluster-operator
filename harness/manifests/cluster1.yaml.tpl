@@ -12,11 +12,14 @@ metadata:
   namespace: etcd-multicluster
 spec:
   members: 3
-  # Bottom rung of the origin-etcd ladder (harness/lib.sh, #16/#27);
-  # the update suite rolls up from here. Digest-pinned: etcdVersion
-  # carries the ordering information (ADR-0025).
-  image: __ETCD_IMAGE_V1__
-  etcdVersion: "__ETCD_VERSION_V1__"
+  # Bottom rung of the origin-etcd ladder (harness/lib.sh, #16/#42);
+  # the update suite rolls up from here. 4.20 runs etcd 3.5.26 — the
+  # real 3.5 -> 3.6 WAL line crossing one minor lower (ADR-0038).
+  # Digest-pinned: deliveredVersion and etcdVersion carry the ordering
+  # information (ADR-0025/0038).
+  image: __ETCD_IMAGE_V0__
+  etcdVersion: "__ETCD_VERSION_V0__"
+  deliveredVersion: "__ETCD_DELIVERED_V0__"
   endpoint:
     host: __VIP_HOST__
     port: __VIP_PORT__

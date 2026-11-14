@@ -65,6 +65,7 @@ spec:
   members: ${#PLANES[@]}
   image: $OPERAND
   etcdVersion: "$OPERAND_VERSION"
+  deliveredVersion: "$OPERAND_DELIVERED_VERSION"
   failureDomain: $FAILURE_DOMAIN
   endpoint:
     provider: aws-nlb

@@ -36,6 +36,16 @@ OPERAND="${ECR_ETCD_IMAGE_V3:?run harness/aws/registry.sh digests}"
 # alone.
 # shellcheck disable=SC2034
 OPERAND_VERSION="$ETCD_VERSION_V3"
+# Delivered rung of $OPERAND (#42, ADR-0038): the spec.deliveredVersion
+# every AWS suite declares alongside it (the V3 rung of the lib ladder).
+# shellcheck disable=SC2034
+OPERAND_DELIVERED_VERSION="$ETCD_DELIVERED_V3"
+# The respin repository on AWS (#42, ADR-0038 ND7): re-points the kind
+# ladder's ETCD_RESPIN_REPO at ECR. registry.sh digests records the full
+# reference as ECR_ETCD_RESPIN_REPO; the fallback covers an env file
+# written before the respin step existed.
+# shellcheck disable=SC2034
+ETCD_RESPIN_REPO="${ECR_ETCD_RESPIN_REPO:-$ETCD_RESPIN_REPO}"
 # shellcheck disable=SC2034
 CLIENT_DP=dp4
 # shellcheck disable=SC2034

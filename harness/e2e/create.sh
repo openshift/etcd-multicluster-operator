@@ -78,11 +78,13 @@ assert "status.endpoints carries the assigned client NodePort ($EP1)" \
   bash -c "echo '$EP1' | grep -q ':${DP1_CLIENT_NODEPORT}\$'"
 
 # Members run the digest-pinned OKD origin-etcd image directly, straight
-# from the ladder in lib.sh — no local operand build (#16).
+# from the ladder in lib.sh — no local operand build (#16). The template
+# now creates at the ladder's bottom rung V0 (#42, ADR-0038); the update
+# suite rolls up from here.
 for dp in dp1 dp2 dp3; do
   assert "member pod on $dp runs the digest-pinned origin-etcd image" \
     bash -c "[ \"\$(kubectl --context $(kctx $dp) -n $QUORUM_NAME get pod $QUORUM_NAME-$dp \
-        -o jsonpath='{.spec.containers[?(@.name==\"etcd\")].image}')\" = '$ETCD_IMAGE_V1' ]"
+        -o jsonpath='{.spec.containers[?(@.name==\"etcd\")].image}')\" = '$ETCD_IMAGE_V0' ]"
 done
 
 MEMBERS="$(etcd_client "$CERTDIR" "$ENDPOINTS" member list -w json)"

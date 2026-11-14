@@ -149,10 +149,12 @@ dataplanes() { # dataplanes [dp...] — register the named planes (default: all)
 vip() {
   # Render the quorum CR from the template — spec.endpoint must carry the
   # live mgmt node IP, which the checked-in control-operator/ sample cannot, and
-  # the operand image/version come from the ladder pin map in lib.sh
-  # (#16) — then bring up the VIP and its retarget watch loop (ADR-0022).
+  # the operand image/version/delivered rung come from the ladder pin map
+  # in lib.sh (#16/#42) — then bring up the VIP and its retarget watch
+  # loop (ADR-0022).
   sed -e "s/__VIP_HOST__/$(node_ip mgmt)/" -e "s/__VIP_PORT__/$(quorum_endpoint_port 0)/" \
-      -e "s|__ETCD_IMAGE_V1__|$ETCD_IMAGE_V1|" -e "s/__ETCD_VERSION_V1__/$ETCD_VERSION_V1/" \
+      -e "s|__ETCD_IMAGE_V0__|$ETCD_IMAGE_V0|" -e "s/__ETCD_VERSION_V0__/$ETCD_VERSION_V0/" \
+      -e "s/__ETCD_DELIVERED_V0__/$ETCD_DELIVERED_V0/" \
     "$ROOT/harness/manifests/cluster1.yaml.tpl" > "$ROOT/harness/state/cluster1.yaml"
   log "cluster1 rendered to harness/state/cluster1.yaml (endpoint $(vip_url "$(quorum_endpoint_port 0)"))"
   "$ROOT/harness/vip/vip.sh" up
