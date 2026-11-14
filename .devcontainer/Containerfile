@@ -12,7 +12,7 @@ ARG KUBEBUILDER_VERSION=v4.16.0
 ARG ETCDCTL_VERSION=v3.5.35
 
 RUN dnf install -y --setopt=install_weak_deps=False \
-      podman git make jq curl tar gzip less procps-ng findutils openssl \
+      podman git make jq curl tar gzip less procps-ng findutils openssl skopeo \
     && dnf clean all
 
 # Go toolchain

@@ -10,7 +10,7 @@
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
-usage() { echo "usage: $0 up|down" >&2; exit 2; }
+usage() { echo "usage: $0 up|down|respin" >&2; exit 2; }
 [ $# -eq 1 ] || usage
 
 registry_networks() {
@@ -66,8 +66,42 @@ down() {
   log "registry removed"
 }
 
+# Respin publishing (#42, ADR-0038 ND7): no same-minor image pair exists
+# upstream (4.22 and 4.22.0 are the same digest, likewise 5.0/5.1), so a
+# live patch-level move is declared on a RESPIN reference — the same
+# operand digest under a second repository name in the local registry.
+# The digest MUST be preserved: a respin is a new reference, never new
+# content, and the ladder pins the operand by digest. The update suite
+# (harness/e2e/update.sh) labels the rung synthetic in its own log.
+# The source is the quay.io Red-Hat image; the destination is the
+# harness's own registry, so the image gate stays green.
+respin() {
+  command -v skopeo >/dev/null 2>&1 \
+    || fail "skopeo not found — rebuild the devcontainer first (make dev-down dev-up)"
+  local repo d digest tag
+  repo="$REGISTRY_PUSH_HOST/${ETCD_RESPIN_REPO#*/}"
+  for d in "$ETCD_IMAGE_V0_DIGEST" "$ETCD_IMAGE_V1_DIGEST"; do
+    if skopeo inspect --raw --tls-verify=false "docker://$repo@$d" >/dev/null 2>&1; then
+      log "respin $d already published"
+      continue
+    fi
+    # Tag with the digest's first 12 hex characters so the image has a
+    # tag the registry cannot treat as untagged (same convention as the
+    # ECR mirror); the suite references the respin by digest.
+    tag="${d:7:12}"
+    skopeo copy --all --preserve-digests --dest-tls-verify=false \
+      "docker://$ETCD_IMAGE_REPO@$d" "docker://$repo:$tag"
+    digest="$(skopeo inspect --raw --tls-verify=false "docker://$repo@$d" \
+      | sha256sum | cut -d' ' -f1)" # lint-ok: pipefail
+    [ "sha256:$digest" = "$d" ] \
+      || fail "respin digest changed in transit: want $d, registry has sha256:$digest"
+    log "respinned $d (digest preserved)"
+  done
+}
+
 case "$1" in
-  up)   up ;;
-  down) down ;;
+  up)     up ;;
+  down)   down ;;
+  respin) respin ;;
   *) usage ;;
 esac

@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Build and push all component images to the local registry (ADR-0013).
 # The operand is NOT built here: members run the digest-pinned OKD
-# origin-etcd image directly (#16; the pin map lives in lib.sh).
+# origin-etcd image directly (#16; the pin map lives in lib.sh). Its
+# respin references — the same rung digests under a second repository
+# name — ARE published here (#42, ADR-0038 ND7): `all` fills the local
+# registry with everything the update suite references.
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
-usage() { echo "usage: $0 all|operators|vip|oracle" >&2; exit 2; }
+usage() { echo "usage: $0 all|operators|vip|oracle|respin" >&2; exit 2; }
 [ $# -eq 1 ] || usage
 
 push_image() { # push_image <local-tag> — tag for both registry names and push
@@ -58,10 +61,15 @@ build_oracle() {
   log "pushed ${REGISTRY_PULL_HOST}/${image}:dev"
 }
 
+# Respin: delegate to the registry script (it owns the local registry
+# and the skopeo copy with the digest-preservation check).
+respin() { "$(dirname "$0")/registry.sh" respin; }
+
 case "$1" in
-  all)       build_operators; build_vip; build_oracle ;;
+  all)       build_operators; build_vip; build_oracle; respin ;;
   operators) build_operators ;;
   vip)      build_vip ;;
   oracle)   build_oracle ;;
+  respin)   respin ;;
   *) usage ;;
 esac
