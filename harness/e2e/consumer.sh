@@ -2,8 +2,9 @@
 # E2E suite: consumer — a kube-apiserver whose only storage is the
 # quorum VIP, held under member churn (#17, ADR-0022). Four acts:
 #   A rolling update (the update.sh image flip, one ladder rung up)
-#   B healthy replace (the replace.sh act-1 retirement onto the free plane)
-#   C dead member (surgical etcd kill) + dead-plane replace (ADR-0021)
+#   B healthy replace (the replace.sh act-1 retirement, now a Dataplane
+#     deletion — the finalizer evacuates onto the free plane, #42/ADR-0039)
+#   C dead member (surgical etcd kill) + evacuation of its plane
 #   D VIP death (the only endpoint removed, then restored)
 # The oracle measures failed writes, watch data gaps, unready stretches
 # and watch-restart times through each act; the numbers are recorded in
@@ -18,20 +19,16 @@ source "$(dirname "$0")/lib.sh"
 MGMT="$(kctx mgmt)"
 FINDINGS="$ARTIFACTS_DIR/consumer-findings.md"
 
-wait_healthy_planes() { # wait_healthy_planes <timeout> <plane1> <plane2> <plane3>
-  local timeout="$1"; shift
-  local expected
-  expected="$(printf '%s ' "$@" | sed 's/ $//')"
-  wait_for "quorum healthy on $expected" "$timeout" bash -c "
-    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-        -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
-    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-        -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = '$expected' ]"
+# Placement is the control operator's (#42, ADR-0039): the retiree set
+# is read from status.placement.current and every move is a Dataplane
+# deletion (the finalizer evacuates) — nothing edits the spec.
+current_planes() { # current_planes — data planes holding members, one per word
+  placement_planes "$QUORUM_NAMESPACE" "$QUORUM_NAME"
 }
 
-current_planes() { # current_planes — data planes holding members, one per word
+current_member_on() { # current_member_on <plane> — the member name placed there
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
-    -o jsonpath='{.status.memberStatuses[*].dataPlane}'
+    -o jsonpath="{.status.placement.current[?(@.name==\"$1\")].member}"
 }
 
 free_plane() { # free_plane <current...> — first data plane holding no member
@@ -42,14 +39,16 @@ free_plane() { # free_plane <current...> — first data plane holding no member
   return 1
 }
 
-patch_data_planes() { # patch_data_planes <dp...>
-  local planes="" dp
-  for dp in "$@"; do
-    planes+=", {\"name\": \"$dp\"}"
-  done
-  planes="${planes#, }"
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" \
-    --type merge -p "{\"spec\":{\"dataplanes\":[$planes]}}" >/dev/null
+wait_healthy_set() { # wait_healthy_set <timeout> <plane...> — any order
+  local timeout="$1" expected; shift
+  expected="$(printf '%s\n' "$@" | sort | paste -sd, -)"
+  wait_for "quorum healthy on {$expected}" "$timeout" bash -c "
+    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+        -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
+    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+        -o jsonpath='{.status.placement.current[*].name}' | tr ' ' '\n' | sort | paste -sd, -)\" = '$expected' ] &&
+    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+        -o jsonpath='{.status.placement.target[*].name}' | tr ' ' '\n' | sort | paste -sd, -)\" = '$expected' ]"
 }
 
 voters_json() { etcd_client "$CERTDIR" "$ENDPOINTS" member list -w json; }

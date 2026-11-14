@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # E2E suite: scale — a single-member quorum grows to three via learner
 # joins and shrinks back to one via member removal (M8, ADR-0019), under
-# a continuous writer. Durability and availability are asserted across
-# both directions. Leaves a healthy 1-member cluster1 for destroy.sh.
+# a continuous writer. Every patch carries spec.members ONLY (#42,
+# ADR-0039): which planes host the members is the control operator's,
+# reported in status.placement.current. Durability and availability are
+# asserted across both directions. Leaves a healthy 3-member cluster1
+# (rejoined) for the consumer/replace suites.
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -64,11 +67,13 @@ trap 'kill -TERM $WRITER_PID 2>/dev/null || true' EXIT
 log "writer started (pid $WRITER_PID)"
 
 # --- grow 1 -> 3 ----------------------------------------------------------
-log "growing to 3 members"
-kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge -p '{
-  "spec": {"members": 3, "dataplanes": [
-    {"name": "dp1"}, {"name": "dp2"}, {"name": "dp3"}
-  ]}}' >/dev/null
+# The grow patch carries spec.members ONLY: placement is the control
+# operator's (#42, ADR-0039) — growth admits one plane per pass, in name
+# order, so the founding set dp1,dp2,dp3 is what the selector converges
+# on, but nothing declares it.
+log "growing to 3 members (spec.members only; the selector admits the planes)"
+kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
+  -p '{"spec":{"members":3}}' >/dev/null
 
 wait_for "grown quorum healthy on 3 members" 600 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
@@ -77,30 +82,42 @@ wait_for "grown quorum healthy on 3 members" 600 bash -c "
       -o jsonpath='{.status.memberStatuses[*].health}')\" = 'Healthy Healthy Healthy' ]"
 
 assert_placement "after growth"
+assert "grown placement is settled (current counts spec.members, equals target)" \
+  placement_settled "$QUORUM_NAMESPACE" "$QUORUM_NAME"
 GROW_JSON="$(members_json)"
 assert "grown to exactly 3 voters, no learners" \
   bash -c "echo '$GROW_JSON' | jq -e '(.members | length) == 3 and ([.members[] | select(.isLearner == true)] | length) == 0' >/dev/null"
 
 # --- shrink 3 -> 1 --------------------------------------------------------
-log "shrinking back to 1 member (dp1 survives)"
-kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge -p '{
-  "spec": {"members": 1, "dataplanes": [
-    {"name": "dp1"}
-  ]}}' >/dev/null
+# The shrink patch too: spec.members only. Which member survives is the
+# control operator's (current order keeps the first entry), so the
+# survivor and the retired planes are read from live status.
+GROWN_SET=($(placement_planes "$QUORUM_NAMESPACE" "$QUORUM_NAME"))
+log "shrinking back to 1 member (spec.members only)"
+kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
+  -p '{"spec":{"members":1}}' >/dev/null
 
 wait_for "shrunk quorum healthy on 1 member" 600 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-      -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = dp1 ]"
+      -o jsonpath='{.status.placement.current[*].name}' | wc -w)\" = 1 ] &&
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.memberStatuses[*].health}')\" = Healthy ]"
 
 assert_placement "after shrink"
+assert "shrunk placement is settled (current counts spec.members, equals target)" \
+  placement_settled "$QUORUM_NAMESPACE" "$QUORUM_NAME"
+SURVIVOR_PLANE="$(placement_planes "$QUORUM_NAMESPACE" "$QUORUM_NAME")"
+SURVIVOR_MEMBER="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
+  -o jsonpath="{.status.placement.current[?(@.name==\"$SURVIVOR_PLANE\")].member}")"
 SHRINK_JSON="$(members_json)"
-assert "shrunk to exactly 1 voter (the survivor, cluster1-dp1)" \
-  bash -c "echo '$SHRINK_JSON' | jq -e '(.members | length) == 1 and .members[0].name == \"cluster1-dp1\" and ([.members[] | select(.isLearner == true)] | length) == 0' >/dev/null"
+assert "shrunk to exactly 1 voter (the survivor, $SURVIVOR_MEMBER on $SURVIVOR_PLANE)" \
+  bash -c "echo '$SHRINK_JSON' | jq -e '(.members | length) == 1 and .members[0].name == \"$SURVIVOR_MEMBER\" and ([.members[] | select(.isLearner == true)] | length) == 0' >/dev/null"
 
 # Namespace deletion on the removed planes is asynchronous — wait it out.
-for dp in dp2 dp3; do
+for dp in "${GROWN_SET[@]}"; do
+  [ "$dp" != "$SURVIVOR_PLANE" ] || continue
   wait_for "removed data plane $dp projection gone" 120 \
     bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
   assert "removed data plane $dp projection is gone" \
@@ -108,18 +125,14 @@ for dp in dp2 dp3; do
 done
 
 # --- flip back mid-growth, then rejoin (ADR-0019 hardening) ---------------
-log "growing again to 3, then flipping back mid-growth"
-kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge -p '{
-  "spec": {"members": 3, "dataplanes": [
-    {"name": "dp1"}, {"name": "dp2"}, {"name": "dp3"}
-  ]}}' >/dev/null
+log "growing again to 3, then flipping back mid-growth (spec.members only)"
+kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
+  -p '{"spec":{"members":3}}' >/dev/null
 # Land mid-growth: the reconcile starts within ~1s, and each member's
 # learner add + projection takes several seconds.
 sleep 3
-kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge -p '{
-  "spec": {"members": 1, "dataplanes": [
-    {"name": "dp1"}
-  ]}}' >/dev/null
+kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
+  -p '{"spec":{"members":1}}' >/dev/null
 FLIPBACK_GEN="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
   -o jsonpath='{.metadata.generation}')"
 
@@ -134,25 +147,24 @@ wait_for "flipped-back quorum healthy on 1 member" 600 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-      -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = dp1 ]"
+      -o jsonpath='{.status.placement.current[*].name}' | wc -w)\" = 1 ]"
 
 assert_placement "after flip-back"
 FLIP_JSON="$(members_json)"
-assert "flip-back converged to exactly 1 voter" \
-  bash -c "echo '$FLIP_JSON' | jq -e '(.members | length) == 1 and .members[0].name == \"cluster1-dp1\"' >/dev/null"
+assert "flip-back converged to exactly 1 voter (still $SURVIVOR_MEMBER — the survivor never moved)" \
+  bash -c "echo '$FLIP_JSON' | jq -e '(.members | length) == 1 and .members[0].name == \"$SURVIVOR_MEMBER\"' >/dev/null"
 
-for dp in dp2 dp3; do
+for dp in "${GROWN_SET[@]}"; do
+  [ "$dp" != "$SURVIVOR_PLANE" ] || continue
   wait_for "flip-back left no orphaned projection on $dp" 300 \
     bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
   assert "flip-back left no orphaned projection on $dp" \
     bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
 done
 
-log "rejoining removed data planes (stale data auto-cleaned)"
-kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge -p '{
-  "spec": {"members": 3, "dataplanes": [
-    {"name": "dp1"}, {"name": "dp2"}, {"name": "dp3"}
-  ]}}' >/dev/null
+log "growing back to 3 members (the selector re-admits the planes; stale data auto-cleaned)"
+kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
+  -p '{"spec":{"members":3}}' >/dev/null
 
 wait_for "rejoined quorum healthy on 3 members" 600 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
