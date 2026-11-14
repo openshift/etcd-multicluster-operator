@@ -38,6 +38,13 @@ MGMT="$(kctx mgmt)"
 current_planes() { placement_planes "$QUORUM_NAMESPACE" "$QUORUM_NAME" | tr ' ' '\n' | sort | paste -sd, -; }
 target_planes()  { placement_target_planes "$QUORUM_NAMESPACE" "$QUORUM_NAME" | tr ' ' '\n' | sort | paste -sd, -; }
 planes_csv()     { printf '%s\n' "$@" | sort | paste -sd, -; }
+# target_planes_are <sorted-csv> — exit 0 iff placement.target is exactly
+# this plane set. Invoked by wait_for IN THIS SHELL: a bash -c child
+# cannot see the suite's functions, so a wait must never reference one
+# through an escaped \$() — the child resolves it as "command not found"
+# and the wait can never pass (observed live: act 1 timed out on an
+# admission that had landed 25s in).
+target_planes_are() { [ "$(target_planes)" = "$1" ]; }
 
 # wait_healthy_set <timeout> <plane...> — QuorumHealthy for the current
 # generation with exactly these member planes (any order: an evacuation
@@ -166,7 +173,7 @@ assert "Dataplane $RETIREE is held by its finalizer while Evacuating" \
 # The re-selection is published before anything acts on it: target admits
 # the spare, carrying the successor's minted member name.
 wait_for "placement.target admits $SPARE for the retiring $RETIREE" 120 \
-  bash -c "[ \"\$(target_planes)\" = '$(planes_csv "${AFTER1[@]}")' ]"
+  target_planes_are "$(planes_csv "${AFTER1[@]}")"
 NEW_MEMBER="$(target_member "$SPARE")"
 [ -n "$NEW_MEMBER" ] || fail "no member name in target for $SPARE"
 assert "the successor's name is minted on the spare ($NEW_MEMBER), distinct from the retiree's ($RETIREE_MEMBER)" \
@@ -239,7 +246,7 @@ wait_for "Dataplane $DEAD not Ready (node down)" 120 \
 # while the member's plane is down — the only trigger that ever moves a
 # settled placement (ADR-0039).
 wait_for "gap: placement.target admits $FREE2 while $DEAD is not Ready" 300 \
-  bash -c "[ \"\$(target_planes)\" = '$(planes_csv "${GAP_TARGET[@]}")' ]"
+  target_planes_are "$(planes_csv "${GAP_TARGET[@]}")"
 assert "outage: placement.current keeps the unreachable member (no churn from an outage)" \
   test "$(current_planes)" = "$BEFORE2_CURRENT"
 
@@ -260,7 +267,7 @@ wait_for "$DEAD apiserver back (new address)" 300 \
 # in place on its plane (re-advertised on the new node IP), and the
 # quorum returns to 3/3 on the ORIGINAL set.
 wait_for "gap healed: placement.target back to current (admission withdrawn)" 300 \
-  bash -c "[ \"\$(target_planes)\" = '$BEFORE2_CURRENT' ]"
+  target_planes_are "$BEFORE2_CURRENT"
 wait_healthy_set 600 "${CURRENT2[@]}"
 assert_placement "act 2 (after the outage healed in place)"
 assert "outage: placement.current never moved across the outage" \
@@ -342,7 +349,7 @@ assert "Dataplane $BLOCK is held by its finalizer while Evacuating" \
   bash -c "[ -n \"\$(kubectl --context $MGMT get dataplane '$BLOCK' -o jsonpath='{.metadata.deletionTimestamp}')\" ] &&
            kubectl --context $MGMT get dataplane '$BLOCK' -o jsonpath='{.metadata.finalizers[*]}' | grep -q 'dataplane-evacuation'"
 wait_for "placement.target swapped $BLOCK for $EVAC_SPARE" 120 \
-  bash -c "[ \"\$(target_planes)\" = '$(planes_csv "${AFTER3[@]}")' ]"
+  target_planes_are "$(planes_csv "${AFTER3[@]}")"
 
 evacuation_asserts "evacuation" "$ACT3_START" "$BLOCK" "$EVAC_SPARE" "${AFTER3[@]}"
 stop_writer
