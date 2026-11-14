@@ -207,7 +207,7 @@ act_healthy_replace() {
   assert "[B] replacement $new_member joined as voter on $replacement, retiree $retiree_member gone" \
     bash -c "echo '$(voters_json)' | jq -e '(.members | length) == 3 and
       ([.members[].name] | contains([\"$new_member\"])) and
-      ([.members[].name] | contains(\"$retiree_member\")] | any | not)' >/dev/null"
+      ([.members[].name | contains(\"$retiree_member\")] | any | not)' >/dev/null"
   # Re-register the retired plane so the fleet stays whole for act C.
   "$(dirname "$0")/../deploy.sh" dataplanes "$retiree" >/dev/null
   probes_clean
@@ -290,7 +290,7 @@ act_dead_member() {
   assert "[C] dead member $dead_member replaced by $free_member on $free, 3 voters" \
     bash -c "echo '$(voters_json)' | jq -e '(.members | length) == 3 and
       ([.members[].name] | contains([\"$free_member\"])) and
-      ([.members[].name] | contains(\"$dead_member\")] | any | not)' >/dev/null"
+      ([.members[].name | contains(\"$dead_member\")] | any | not)' >/dev/null"
   "$(dirname "$0")/../deploy.sh" dataplanes "$dead" >/dev/null
   probes_clean
 }
