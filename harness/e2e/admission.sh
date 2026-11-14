@@ -4,7 +4,8 @@
 # writes the control operator legitimately makes (#41). Runs against the
 # quorum e2e-create leaves.
 #
-# Every DENIED assertion patches the live member cluster1-dp1 and is
+# Every DENIED assertion patches the live dp1 member (read from
+# status.placement.current — its name is not its plane, ND11) and is
 # side-effect-free by construction: admission rejects the write, nothing
 # lands, the control operator never sees it. Every ADMITTED mutation that
 # would actually land (create, advertisement replacement, delete) runs on
@@ -27,7 +28,12 @@ source "$(dirname "$0")/lib.sh"
 MGMT="$(kctx mgmt)"
 DP="dp1"
 DCTX="$(kctx "$DP")"
-MEMBER="$QUORUM_NAME-$DP" # cluster1-dp1, the member e2e-create leaves
+# A member's name is not its plane (ND11, #42): the member e2e-create
+# leaves on dp1 carries the control operator's -a/-b suffix, so it is
+# read from status.placement.current, never derived from the plane name.
+MEMBER="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
+  -o jsonpath="{.status.placement.current[?(@.name==\"$DP\")].member}")"
+[ -n "$MEMBER" ] || fail "no member placed on $DP (status.placement.current)"
 SCRATCH_NS="admission-e2e"
 SCRATCH="admission-e2e-scratch"
 
