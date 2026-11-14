@@ -33,11 +33,11 @@
 #   R1  conservative-wins witness on a second 1-member quorum at 4.20:
 #       delivered patch-only + etcd 3.5 -> 3.6 crossing => REPLACE, proven
 #       by a changed member ID and Updating/Replacing. The successor lands
-#       on ANOTHER plane: a single voter is its successor's only source of
-#       entries, and two peers of one quorum cannot reach each other
-#       through their node-IP peer URLs when they share a node
-#       (ADR-0036's address model), so the 1-member replace is the one
-#       move ND8's in-plane snapshot cannot serve.
+#       on ANOTHER plane: the quorum's only member and its replacement
+#       must not share a failure domain for the duration of the roll, so
+#       the 1-member replace is the one move ND8's in-plane snapshot
+#       cannot serve (same-plane peers ARE reachable — their certificates
+#       carry their pod IPs, #42 ND12 — this is a placement choice).
 #
 # Plus the admission matrix (delivered backwards, pre-release shape,
 # declaration-ahead-of-delivery, etcdVersion clear/re-set rules,
@@ -383,6 +383,22 @@ for dp in "${DATA_PLANES[@]}"; do
 done
 
 # ============================================================================
+# ND12 posture guard (static): the peer client-cert SAN verification is
+# never skipped — not in either operator, not in the harness. The flag
+# name is assembled at runtime so this grep cannot match its own source
+# line; docs/adr records the rejected option as prose and is not code.
+# ============================================================================
+san_skip_flag="--peer-skip"
+san_skip_flag="${san_skip_flag}-client-san-verification"
+if grep -rn --include='*.go' --include='*.sh' --include='*.yaml' --include='*.tpl' \
+    -e "$san_skip_flag" control-operator member-operator harness 2>/dev/null; then
+  printf 'FAIL  no first-party code or harness skips the peer SAN verification (matches above)\n'
+  E2E_FAILURES=$((E2E_FAILURES + 1))
+else
+  printf 'PASS  no first-party code or harness skips the peer SAN verification\n'
+fi
+
+# ============================================================================
 # Clean slate: cluster1 at the ladder's bottom rung, 4.20 / etcd 3.5.26.
 # ============================================================================
 standing="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdclusters -o name 2>/dev/null || true)"
@@ -423,6 +439,29 @@ assert "[bottom] placement settled (current counts spec.members, equals target)"
 assert "[bottom] appliedImage is the 4.20 digest pin" test "$(applied_image)" = "$ETCD_IMAGE_V0"
 assert "[bottom] appliedVersion is $ETCD_DELIVERED_V0" test "$(applied_version)" = "$ETCD_DELIVERED_V0"
 assert_all_report "bottom" "$ETCD_VERSION_V0"
+
+# cert_sans <context> <namespace> <secret> — the serving certificate's IP
+# SANs, one per line (the readvertise.sh helper, verbatim).
+cert_sans() {
+  kubectl --context "$1" -n "$2" get secret "$3" -o jsonpath='{.data.tls\.crt}' | base64 -d \
+    | openssl x509 -noout -ext subjectAltName | tr ',' '\n' | sed -nE 's/.*IP Address:([0-9.]+).*/\1/p'
+}
+# cert_covers_pod_ip <plane> <member> — the member's ISSUED certificate
+# names its own pod's IP (ND12): same-plane peers connect pod-to-pod, so
+# the dialer's source address must be a SAN or the peer listener rejects
+# the client certificate. Checked at the bottom rung and again at the
+# top: every rung's certificates keep the posture.
+cert_covers_pod_ip() {
+  local pod_ip
+  pod_ip="$(kubectl --context "$(kctx "$1")" -n "$QUORUM_NAME" get member "$2" -o jsonpath='{.status.podIP}')"
+  [ -n "$pod_ip" ] || return 1
+  cert_sans "$MGMT" "$QUORUM_NAMESPACE" "$2-tls" | grep -qx "$pod_ip"
+}
+while read -r _member_plane _member_name; do
+  [ -n "$_member_name" ] || continue
+  assert "[bottom] $_member_name's serving certificate carries its pod IP (ND12)" \
+    cert_covers_pod_ip "$_member_plane" "$_member_name"
+done < <(members_of "$QUORUM_NAMESPACE" "$QUORUM_NAME")
 
 # One continuous writer across every act: puts a counter with retries;
 # the no-lost-writes oracle is its last acknowledged value. The writer
@@ -626,7 +665,7 @@ assert "[R1] member ID changed (conservative verdict: replace, not in-place)" \
   test -n "$R1_AFTER_ID" -a "$R1_BEFORE_ID" != "$R1_AFTER_ID"
 assert "[R1] Updating/Replacing observed in flight (never InPlaceRolling)" \
   bash -c "grep -q 'True/Replacing' '$REASONS_LOG' && ! grep -q 'InPlaceRolling' '$REASONS_LOG'"
-assert "[R1] the successor landed on ANOTHER plane ($R1_PLANE -> $R1_AFTER_PLANE: a single voter is its successor's only source of entries, and same-node peers cannot reach each other through node-IP peer URLs)" \
+assert "[R1] the successor landed on ANOTHER plane ($R1_PLANE -> $R1_AFTER_PLANE: a single voter and its replacement never share a failure domain during the roll)" \
   test "$R1_AFTER_PLANE" != "$R1_PLANE"
 assert "[R1] the successor's name is minted on its plane ($R1_MEMBER -> $R1_AFTER_MEMBER)" \
   test "${R1_AFTER_MEMBER%-*}" = "$R1-$R1_AFTER_PLANE"
@@ -654,6 +693,11 @@ assert "$QUORUM_NAME healthy at the ladder top for destroy.sh" bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
 assert "placement settled at the ladder top" placement_settled "$QUORUM_NAMESPACE" "$QUORUM_NAME"
+while read -r _member_plane _member_name; do
+  [ -n "$_member_name" ] || continue
+  assert "[top] $_member_name's serving certificate carries its pod IP (ND12)" \
+    cert_covers_pod_ip "$_member_plane" "$_member_name"
+done < <(members_of "$QUORUM_NAMESPACE" "$QUORUM_NAME")
 assert "appliedImage is the 5.1 digest pin" test "$(applied_image)" = "$ETCD_IMAGE_V3"
 assert "appliedVersion is $ETCD_DELIVERED_V3" test "$(applied_version)" = "$ETCD_DELIVERED_V3"
 assert "member list ends at $MEMBER_COUNT voters, no learners" \
