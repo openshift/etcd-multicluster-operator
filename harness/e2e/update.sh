@@ -421,9 +421,14 @@ assert "[bottom] appliedVersion is $ETCD_DELIVERED_V0" test "$(applied_version)"
 assert_all_report "bottom" "$ETCD_VERSION_V0"
 
 # One continuous writer across every act: puts a counter with retries;
-# the no-lost-writes oracle is its last acknowledged value.
+# the no-lost-writes oracle is its last acknowledged value. The writer
+# targets the VIP, never the member endpoints: every act replaces or
+# restarts members, and each replacement recreates its Service with new
+# NodePorts, so a writer pinned to the bottom rung's endpoints would
+# fail every put from the first act on. The VIP is the one stable
+# endpoint (its retarget watch follows status.endpoints).
 RESULTS="$(mktemp /tmp/quorum-update-writer-XXXXXX.results)"
-"$(dirname "$0")/writer.sh" "$CERTDIR" "$ENDPOINTS" "$RESULTS" &
+"$(dirname "$0")/writer.sh" "$CERTDIR" "$(vip_url "$(quorum_endpoint_port 0)")" "$RESULTS" &
 WRITER_PID=$!
 cleanup() {
   kill -TERM "${WRITER_PID:-}" "${REASON_PID:-}" 2>/dev/null || true
