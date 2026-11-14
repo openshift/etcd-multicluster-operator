@@ -294,7 +294,7 @@ act_isolation() {
   log "act 2: rolling q1 up to ${ETCD_VERSION_V3} (delivered ${ETCD_DELIVERED_V3}) while q2/q3 serve"
   q1_planes_before="$(placement_planes "$QUORUM_NAMESPACE" q1 | tr ' ' '\n' | sort | paste -sd, -)"
   q1_ids_before="$(etcd_client "$q1cd" "$(endpoints_of "$QUORUM_NAMESPACE" q1)" member list -w json \
-    | jq -r '.members[].id' | sort | paste -sd, -)"
+    | jq -r '.members[].ID' | sort | paste -sd, -)"
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster q1 --type merge \
     -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V3\",\"etcdVersion\":\"$ETCD_VERSION_V3\",\"deliveredVersion\":\"$ETCD_DELIVERED_V3\"}}" >/dev/null
   wait_for "q1 appliedImage=${ETCD_IMAGE_V3##*@} and appliedVersion=$ETCD_DELIVERED_V3" 900 bash -c "
@@ -306,7 +306,7 @@ act_isolation() {
   assert "q1's placement did not move across the replacement roll (same planes; only member names flip)" \
     test "$(placement_planes "$QUORUM_NAMESPACE" q1 | tr ' ' '\n' | sort | paste -sd, -)" = "$q1_planes_before"
   q1_ids_after="$(etcd_client "$q1cd" "$(endpoints_of "$QUORUM_NAMESPACE" q1)" member list -w json \
-    | jq -r '.members[].id' | sort | paste -sd, -)"
+    | jq -r '.members[].ID' | sort | paste -sd, -)"
   assert "q1's member IDs changed (replacement, not restart)" test "$q1_ids_before" != "$q1_ids_after"
   assert_placement "after q1's replacement roll" "$QUORUM_NAMESPACE" q1
 
