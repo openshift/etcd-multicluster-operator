@@ -32,8 +32,12 @@
 #       needs one.
 #   R1  conservative-wins witness on a second 1-member quorum at 4.20:
 #       delivered patch-only + etcd 3.5 -> 3.6 crossing => REPLACE, proven
-#       by a changed member ID and a flipped name suffix — on the SAME
-#       plane (ND8: placement does not move).
+#       by a changed member ID and Updating/Replacing. The successor lands
+#       on ANOTHER plane: a single voter is its successor's only source of
+#       entries, and two peers of one quorum cannot reach each other
+#       through their node-IP peer URLs when they share a node
+#       (ADR-0036's address model), so the 1-member replace is the one
+#       move ND8's in-plane snapshot cannot serve.
 #
 # Plus the admission matrix (delivered backwards, pre-release shape,
 # declaration-ahead-of-delivery, etcdVersion clear/re-set rules,
@@ -622,10 +626,10 @@ assert "[R1] member ID changed (conservative verdict: replace, not in-place)" \
   test -n "$R1_AFTER_ID" -a "$R1_BEFORE_ID" != "$R1_AFTER_ID"
 assert "[R1] Updating/Replacing observed in flight (never InPlaceRolling)" \
   bash -c "grep -q 'True/Replacing' '$REASONS_LOG' && ! grep -q 'InPlaceRolling' '$REASONS_LOG'"
-assert "[R1] the member was replaced ON ITS OWN PLANE ($R1_PLANE, ND8 — placement does not move)" \
-  test "$R1_AFTER_PLANE" = "$R1_PLANE"
-assert "[R1] the successor's name is the flipped suffix ($R1_MEMBER -> $R1_AFTER_MEMBER)" \
-  test "${R1_MEMBER%-a}" = "${R1_AFTER_MEMBER%-b}" -a "${R1_MEMBER##*-}" != "${R1_AFTER_MEMBER##*-}"
+assert "[R1] the successor landed on ANOTHER plane ($R1_PLANE -> $R1_AFTER_PLANE: a single voter is its successor's only source of entries, and same-node peers cannot reach each other through node-IP peer URLs)" \
+  test "$R1_AFTER_PLANE" != "$R1_PLANE"
+assert "[R1] the successor's name is minted on its plane ($R1_MEMBER -> $R1_AFTER_MEMBER)" \
+  test "${R1_AFTER_MEMBER%-*}" = "$R1-$R1_AFTER_PLANE"
 assert "[R1] the predecessor Member object is gone (its finalizer cleaned the data)" \
   bash -c "! kubectl --context $(kctx "$R1_PLANE") -n $R1 get member '$R1_MEMBER' 2>/dev/null"
 log "act R1: deleting the witness quorum"
