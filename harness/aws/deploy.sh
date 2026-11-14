@@ -9,6 +9,9 @@
 #   harness/aws/deploy.sh operators      member operators (data planes), the
 #                                        per-plane LBC, and the control
 #                                        operator (mgmt), from ECR
+#   harness/aws/deploy.sh backfill       patch spec.deliveredVersion onto
+#                                        pre-existing harness quorums from
+#                                        the ladder; REPORT foreign ones
 #   harness/aws/deploy.sh dataplanes     Dataplane objects, wait for Ready
 #   harness/aws/deploy.sh all            all of the above, in order
 #
@@ -33,7 +36,7 @@ source "$(dirname "$0")/../lib.sh"
 # shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
 
-usage() { echo "usage: $0 all|cert-manager|rbac|operators|dataplanes" >&2; exit 2; }
+usage() { echo "usage: $0 all|cert-manager|rbac|operators|backfill|dataplanes" >&2; exit 2; }
 [ $# -eq 1 ] || usage
 CMD="$1"
 
@@ -347,12 +350,60 @@ dataplanes() {
   "$ROOT/harness/aws/sts.sh" decommission-static "${DPS[@]}"
 }
 
+# delivered_for <image> — the ladder's delivered version for an image
+# reference, matched by digest (the pin map harness/lib.sh single-
+# sources). Fails when the image is not on the ladder.
+delivered_for() {
+  case "$1" in
+    *"$ETCD_IMAGE_V0_DIGEST") echo "$ETCD_DELIVERED_V0" ;;
+    *"$ETCD_IMAGE_V1_DIGEST") echo "$ETCD_DELIVERED_V1" ;;
+    *"$ETCD_IMAGE_V2_DIGEST") echo "$ETCD_DELIVERED_V2" ;;
+    *"$ETCD_IMAGE_V3_DIGEST") echo "$ETCD_DELIVERED_V3" ;;
+    *) return 1 ;;
+  esac
+}
+
+backfill() {
+  # spec.deliveredVersion is required under the #42 API (ADR-0038 D1):
+  # a pre-existing EtcdCluster must declare it before any spec write —
+  # the webhook skips the ordering floor when the old value is absent,
+  # so the backfill patch itself is admitted. Harness-labelled quorums
+  # are patched from the digest -> delivered ladder. The fleet is
+  # shared (#18 steer): a FOREIGN quorum missing the field is reported
+  # with the exact patch it needs and NEVER touched; so is a harness
+  # quorum whose image is not on the ladder (a delivered version must
+  # never be guessed — D9: the operator cannot verify a digest).
+  local ns name image label delivered
+  kc mgmt wait --for=condition=Established \
+    crd/etcdclusters.etcd-multicluster.managed.openshift.io --timeout=60s >/dev/null
+  while IFS=$'\t' read -r ns name image label; do
+    [ -n "$name" ] || continue
+    delivered="$(delivered_for "$image" || true)"
+    if [ -z "$delivered" ]; then
+      echo "REPORT: $ns/$name has no spec.deliveredVersion and its image (${image##*@}) is not on the harness ladder — set spec.deliveredVersion to the version that image actually delivers before its next spec write"
+      continue
+    fi
+    if [ "$label" = "true" ]; then
+      kc mgmt -n "$ns" patch etcdcluster "$name" --type merge \
+        -p "{\"spec\":{\"deliveredVersion\":\"$delivered\"}}" >/dev/null
+      log "backfilled $ns/$name: spec.deliveredVersion=$delivered (image ${image##*@})"
+    else
+      echo "REPORT: $ns/$name (not harness-owned) has no spec.deliveredVersion — patch it with: kubectl --context $FLEET-mgmt -n $ns patch etcdcluster $name --type merge -p '{\"spec\":{\"deliveredVersion\":\"$delivered\"}}'"
+    fi
+  done < <(kc mgmt get etcdclusters -A -o json 2>/dev/null \
+    | jq -r '.items[]
+        | select((.spec.deliveredVersion // "") == "")
+        | [.metadata.namespace, .metadata.name, (.spec.image // ""),
+           (.metadata.labels["harness-quorum"] // "")] | @tsv')
+}
+
 require_identity
 case "$CMD" in
-  all)          cert_manager; rbac; operators; dataplanes ;;
+  all)          cert_manager; rbac; operators; backfill; dataplanes ;;
   cert-manager) cert_manager ;;
   rbac)         rbac ;;
   operators)    operators ;;
+  backfill)     backfill ;;
   dataplanes)   dataplanes ;;
   *) usage ;;
 esac
