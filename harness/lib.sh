@@ -20,12 +20,16 @@ REGISTRY_PULL_HOST="kind-registry:5000" # image-reference path (node-side name)
 QUORUM_NAME="cluster1"
 QUORUM_NAMESPACE="etcd-multicluster"        # operators + kubeconfig secrets on mgmt
 
-# Operand image ladder (#16): members run the OKD build of OpenShift's
-# etcd, quay.io/openshift/origin-etcd, directly — digest-pinned. The
-# tag -> digest and tag -> etcd version map lives HERE and nowhere else
-# (the operand submodule is gone; this is the single source). The
-# rungs, all verified 2026-11-08:
-#   4.22 -> etcd 3.6.5   5.0 -> etcd 3.6.13   5.1 -> etcd 3.6.16
+# Operand image ladder (#16, re-based by #42 / ADR-0038): members run
+# the OKD build of OpenShift's etcd, quay.io/openshift/origin-etcd,
+# directly — digest-pinned. The tag -> digest, tag -> etcd version and
+# tag -> delivered version maps live HERE and nowhere else (the operand
+# submodule is gone; this is the single source). Every rung's etcd
+# version below was MEASURED with `etcd --version` inside the pinned
+# image on 2026-11-14 (#42; the 5.0 rung's stale 3.6.13 declaration is
+# corrected here):
+#   4.20 -> etcd 3.5.26   4.22 -> etcd 3.6.5
+#   5.0  -> etcd 3.6.16   5.1  -> etcd 3.6.16 (same operand)
 # The ladder STOPS at 5.1 / etcd 3.6.16 (#27): 3.7.0 is too new for
 # this project (it does not track the leading edge), and an in-place
 # roll onto it panics on any member whose WAL crosses a version line
@@ -33,23 +37,45 @@ QUORUM_NAMESPACE="etcd-multicluster"        # operators + kubeconfig secrets on 
 # at the top rung has no rung left. Updates past 3.6.16 become
 # replace-based so no member ever carries WAL across a version line.
 # Do not add a higher rung.
+# 4.20 (etcd 3.5.26) is the BOTTOM rung (#42, ADR-0038): it crosses the
+# 3.5 -> 3.6 WAL line one minor lower, so the etcd-dimension
+# classification rule is witnessed live on real images. 5.0 and 5.1 run
+# the SAME etcd (3.6.16), so the V2 -> V3 rung moves the delivered
+# dimension only.
 ETCD_IMAGE_REPO="quay.io/openshift/origin-etcd"
-ETCD_IMAGE_V1_DIGEST="sha256:8e2ec5973ea5bec500b2652e69eeb3a6a94fe6fd2ef4ac9aadcacf562e887722" # tag 4.22
+ETCD_IMAGE_V0_DIGEST="sha256:3ecd805fb196c13db09f4c203101449bf632683ca037c8a293705eaedc150415" # tag 4.20, etcd 3.5.26 (measured 2026-11-14)
+ETCD_IMAGE_V1_DIGEST="sha256:8e2ec5973ea5bec500b2652e69eeb3a6a94fe6fd2ef4ac9aadcacf562e887722" # tag 4.22, etcd 3.6.5 (measured 2026-11-14)
 # tag 5.0 was repointed upstream on 2026-11-09: the previous digest
 # (sha256:b8958953…) now 404s from quay and must not be pinned. 4.22 and
 # 5.1 are unchanged.
-# KNOWN BAD, deferred to #33: this digest runs etcd 3.6.16 (`etcd
-# --version`), not ETCD_VERSION_V2 below. The upgrade suites that use it
-# (update.sh, consumer act A) are out of the make e2e chain until #33
-# finds a real middle rung or reshapes the ladder.
-ETCD_IMAGE_V2_DIGEST="sha256:330bdb7c6abfc7d9a06bf1f198ccffa7cb54e809f5b4fe095c7e66c66502e915" # tag 5.0
-ETCD_IMAGE_V3_DIGEST="sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5" # tag 5.1 (top, #27)
+ETCD_IMAGE_V2_DIGEST="sha256:330bdb7c6abfc7d9a06bf1f198ccffa7cb54e809f5b4fe095c7e66c66502e915" # tag 5.0, etcd 3.6.16 (measured 2026-11-14; the digest runs 3.6.16, not the 3.6.13 once declared — corrected by #42)
+ETCD_IMAGE_V3_DIGEST="sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5" # tag 5.1, etcd 3.6.16 (measured 2026-11-14; top rung, #27)
+ETCD_IMAGE_V0="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V0_DIGEST"
 ETCD_IMAGE_V1="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V1_DIGEST"
 ETCD_IMAGE_V2="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V2_DIGEST"
 ETCD_IMAGE_V3="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V3_DIGEST"
-ETCD_VERSION_V1="3.6.5"   # origin-etcd:4.22
-ETCD_VERSION_V2="3.6.13"  # origin-etcd:5.0
-ETCD_VERSION_V3="3.6.16"  # origin-etcd:5.1
+ETCD_VERSION_V0="3.5.26"  # origin-etcd:4.20 (measured 2026-11-14)
+ETCD_VERSION_V1="3.6.5"   # origin-etcd:4.22 (measured 2026-11-14)
+ETCD_VERSION_V2="3.6.16"  # origin-etcd:5.0  (measured 2026-11-14; was declared 3.6.13 — corrected by #42)
+ETCD_VERSION_V3="3.6.16"  # origin-etcd:5.1  (measured 2026-11-14)
+# Delivered rungs (#42, ADR-0038 D1): the OpenShift/container version
+# spec.deliveredVersion declares per image rung. The operator validates
+# shape and ordering only (D9): it cannot verify a digest against a
+# declaration — this map is the operational control.
+ETCD_DELIVERED_V0="4.20.0" # origin-etcd:4.20 (measured 2026-11-14)
+ETCD_DELIVERED_V1="4.22.0" # origin-etcd:4.22 (measured 2026-11-14)
+ETCD_DELIVERED_V2="5.0.0"  # origin-etcd:5.0  (measured 2026-11-14)
+ETCD_DELIVERED_V3="5.1.0"  # origin-etcd:5.1  (measured 2026-11-14)
+# Synthetic patch rung (ADR-0038 ND7): no same-minor image pair exists
+# upstream (4.22 and 4.22.0 are the same digest, likewise 5.0/5.1), so a
+# live patch-level move is declared on a RESPIN reference — the same
+# digest under a second repository name, published by
+# `harness/registry.sh respin` (kind) and `harness/aws/registry.sh
+# respin` (ECR, where ETCD_RESPIN_REPO is re-pointed by the aws libs).
+ETCD_DELIVERED_PATCH="4.20.19" # synthetic, declared on the 4.20 respin image
+ETCD_RESPIN_REPO="$REGISTRY_PULL_HOST/etcd-operand-respin"
+ETCD_IMAGE_V0_RESPIN="$ETCD_RESPIN_REPO@$ETCD_IMAGE_V0_DIGEST" # etcd 3.5.26, same digest as V0 (measured 2026-11-14)
+ETCD_IMAGE_V1_RESPIN="$ETCD_RESPIN_REPO@$ETCD_IMAGE_V1_DIGEST" # etcd 3.6.5,  same digest as V1 (measured 2026-11-14)
 CERT_MANAGER_VERSION="v1.21.3"
 
 # VIP (ADR-0022/0030): ONE shared L4 endpoint fronting every quorum —
