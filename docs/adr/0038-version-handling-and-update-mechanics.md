@@ -15,7 +15,10 @@
   [ADR-0032](0032-dataplane-volume-templates.md) (storage immutability the
   retention contract must respect),
   [ADR-0037](0037-dataplane-admission-webhook.md) (the `spec.image` freeze the
-  patch mechanic must not relax)
+  patch mechanic must not relax),
+  [ADR-0039](0039-control-owned-placement.md) (placement ownership — this
+  ADR's D8/ND3 originally described a `spec.dataplanes` swap; ND8–ND11 below
+  are the amended text)
 
 ## Context
 
@@ -121,16 +124,22 @@ WAL. The etcd member ID is unchanged; the pod's Service is recreated (its
 NodePorts may change) and control re-adopts address and ports through the
 existing ADR-0030/0036 re-advertise path before etcd starts.
 
-### D8 — Major/minor = join-first member replacement, control writes `spec.dataplanes`
+### D8 — Major/minor = join-first member replacement, on the member's own plane
 
-One member at a time, leader last: control swaps the member's plane for a
-free one in a single one-for-one `spec.dataplanes` write (admitted by the
-ADR-0021 webhook rule), then lets the existing membership engine run
-add-learner → join → catch up → promote → remove-retiree. The new member is
-created with the target image and starts on a fresh WAL in the new format
-line — data arrives by learner catch-up, which is the point. With no spare
-plane, control refuses: `Updating=False/SpareDataplaneRequired`, message
-naming the member and the remedy.
+One member at a time, leader last: control creates a successor `Member` of
+the same quorum **on the same Dataplane, in the same zone** under a distinct
+member name (ND11), lets the existing membership engine run add-learner →
+join → catch up → promote → remove-retiree, then deletes the predecessor's
+projections. The new member is created with the target image and starts on a
+fresh WAL in the new format line — data arrives by learner catch-up over the
+plane's own network, which is the point. Placement is control's and is
+**never** written by this mechanic (ADR-0039): `status.placement` does not
+change across a version update, and no fourth plane is involved. The
+cross-plane path is the gap/DR path only — a plane that was deleted, is not
+`Ready` or is unavailable — and there the selector admits another `Ready`
+plane into `status.placement.target` (ADR-0039). With no eligible plane,
+control refuses: `Updating=False/SpareDataplaneRequired`, message naming the
+member and the remedy.
 
 ### D9 — The operator does not verify a declared version against an image
 
@@ -161,11 +170,53 @@ Same namespace, `metadata.name`/`memberName`, `volumeClaimTemplates`,
 No Service retention — the re-advertise path already exists and is proven in
 `e2e-readvertise`.
 
-### ND3 — `spec.dataplanes` is the second control-mutable spec surface
+### ND3 — superseded by ADR-0039 (placement is control-owned)
 
-Alongside `spec.advertisement`: written only during a major/minor update,
-only one-for-one, never during a membership change the owner just made (the
-generation guard covers that).
+The original text of this decision — "`spec.dataplanes` is the second
+control-mutable spec surface, written only during a major/minor update" —
+was wrong on principle: a controller must not write the spec of the resource
+it reconciles. `spec.dataplanes` is removed; placement is selected by the
+control operator and reported in `status.placement.{current,target}`
+([ADR-0039](0039-control-owned-placement.md)). ND8–ND11 below are the
+amended mechanics that replace the spec-swap text.
+
+### ND8 — A line-crossing update replaces a member in place of its plane
+
+A major/minor update is a join-first replacement *on the same Dataplane, in
+the same zone* (see D8): the successor joins as a learner against the
+running quorum over the plane's own network (intra-plane snapshot
+transfer), is promoted, and only then is its predecessor removed. One member
+at a time, leader last, health-gated. Consequence: `status.placement` does
+**not** change across a version update — no rotation, no churn, no fourth
+plane — and cross-plane placement is reserved for a real gap (the plane was
+deleted, is not `Ready`, or is unavailable): the DR path.
+
+### ND9 — The refusal is about planes, not about spare capacity
+
+With same-plane replacement a routine version move needs no spare plane at
+all. `Updating=False/SpareDataplaneRequired` fires only on the gap path: a
+plane is gone/unavailable and no other `Ready` plane can take the member.
+
+### ND10 — Dataplanes are shared hosting, never exclusively owned
+
+A `Dataplane` hosts members of *many* quorums; three planes must carry
+hundreds of members from distinct `EtcdCluster`s at once. The selector's
+only per-quorum constraints are distinct planes, distinct zones under
+`clusterZone`, the plane `Ready` and not deleting, and never the plane being
+retired. Never exclude a plane because another quorum already has a member
+there, and never impose a per-plane member cap — density is the plane's
+scheduling problem, not a placement precondition (ADR-0039).
+
+### ND11 — A member's name is not its plane
+
+The successor in a same-plane replacement gets a distinct name on the same
+plane: `<quorum>-<plane>-a` / `-b`, alternating per plane. The member name
+drives the data dir and the claim name, so the successor starts on a fresh
+directory or claim, and the join-time wipe clears a directory left by an
+earlier incarnation of that suffix. `status.placement[].member` is the
+authoritative name: the projection contract becomes
+`metadata.name == spec.memberName == status.placement[].member`
+(ADR-0039).
 
 ### ND4 — see D4 (declaration may not run ahead of delivery).
 
@@ -193,10 +244,15 @@ exists.
   restart needs no data copy, and etcd's own upgrade guidance draws the line
   at format compatibility, which is exactly the Patch/Minor boundary.
 - **Same-plane, generation-suffix replacement** (successor Member under a new
-  name on the same plane). Collides with the identity invariants the
-  projection contract and the suites assert (`metadata.name == memberName`,
-  member name = quorum-plane), and re-creates the ADR-0021 same-name rebuild
-  hazard one level up.
+  name on the same plane). Originally rejected because it collided with the
+  identity invariants the projection contract asserted (`metadata.name ==
+  memberName`, member name = quorum-plane). **Superseded by
+  [ADR-0039](0039-control-owned-placement.md) (ND8/ND11)**: that identity
+  invariant itself was wrong — a member's name is not its plane, the
+  suffix alternates (`-a`/`-b`), and the projection contract now reads
+  `metadata.name == spec.memberName == status.placement[].member`. This is
+  the accepted replacement mechanic; the ADR-0021 same-name rebuild hazard
+  does not apply, because the successor never reuses its predecessor's name.
 - **Owner-driven plane swaps** (the operator names the exact patch to apply
   per member). Rejected because the operator must *refuse with a named
   condition* based on spare availability, not require three hand-written
@@ -212,10 +268,12 @@ exists.
   image.
 + The ladder is honest again: every rung comment carries the measured
   `etcd --version`, and the 5.0 rung's declaration is corrected to 3.6.16.
-− **Residual: control writes `spec.dataplanes` during a major/minor update.**
-  After a 3-member replacement the quorum lives on a rotated plane set. The
-  owner reads the new set from spec (declarative and auditable); the
-  alternative (owner-driven swaps) is rejected above.
+− **Residual (amended by ADR-0039): a replacement leaves `status.placement`
+  untouched.** The original residual here — control writes
+  `spec.dataplanes` during a major/minor update, leaving the quorum on a
+  rotated plane set — no longer holds: placement is control-owned and
+  reported in `status.placement` (ADR-0039), a version update replaces
+  members on their own planes, and only the member-name suffix flips.
 − **Residual: `spec.deliveredVersion` is required.** Pre-existing objects
   must declare it before any spec write. Harness objects are backfilled by
   the deploy scripts (from the ladder's digest→delivered map) or recreated;
