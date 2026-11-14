@@ -58,6 +58,9 @@
 #      --max-members-per-node flag; every live harness quorum reports
 #      PlacementVerified=True. No node count is asserted anywhere: planes
 #      scale from zero.
+#   6. control-owned placement (#42, ADR-0039): every live harness quorum's
+#      status.placement.current counts spec.members, and its target equals
+#      current set-wise (a settled quorum — nothing in flight).
 # Prints PASS/FAIL per check and exits nonzero on any FAIL. Probe pods are
 # deleted on exit.
 # shellcheck source-path=SCRIPTDIR
@@ -239,13 +242,20 @@ tg_targets() {
 }
 
 # member_pod_targets <quorum> — every member EndpointSlice address on the
-# etcd container port (2379): what the planes' LBCs register (D3)
+# etcd container port (2379): what the planes' LBCs register (D3). A
+# Service is named after its member, and a member's name is not its plane
+# (#42, ND11: <quorum>-<plane>-a/-b from status.placement.current), so the
+# quorum's Services on each plane are enumerated, not composed.
 member_pod_targets() {
-  local q="$1" c ips
+  local q="$1" c svc ips
   for c in "${DPS[@]}"; do
-    ips="$(kc "$c" -n "$q" get endpointslice -l "kubernetes.io/service-name=$q-$c" \
-      -o jsonpath='{.items[*].endpoints[*].addresses[*]}' 2>/dev/null || true)"
-    for ip in $ips; do printf '%s:2379\n' "$ip"; done
+    for svc in $(kc "$c" -n "$q" get services -o name 2>/dev/null \
+        | sed -n "s|^service/$q-||p" || true); do
+      [ -n "$svc" ] || continue
+      ips="$(kc "$c" -n "$q" get endpointslice -l "kubernetes.io/service-name=$q-$svc" \
+        -o jsonpath='{.items[*].endpoints[*].addresses[*]}' 2>/dev/null || true)"
+      for ip in $ips; do printf '%s:2379\n' "$ip"; done
+    done
   done | sort -u
 }
 
@@ -317,17 +327,16 @@ jq -r '.items[]
        | .metadata.namespace as $ns
        | .metadata.name as $q
        | .status.memberStatuses[]?
-       | [$ns, $q, .dataPlane, .clientEndpoint, .peerEndpoint] | @tsv' \
+       | [$ns, $q, .dataPlane, .name, .clientEndpoint, .peerEndpoint] | @tsv' \
   "$TMP/etcdclusters.json" > "$TMP/members.tsv" 2>/dev/null || true
 
 row_count="$(grep -c . "$TMP/members.tsv" || true)"
 if [ "${row_count:-0}" -eq 0 ]; then
   log "no live member endpoints published; member-path checks skipped (run after launch)"
 else
-  while IFS=$'\t' read -r ns quorum dp client_url peer_url; do
+  while IFS=$'\t' read -r ns quorum dp member client_url peer_url; do
     [ -n "$dp" ] || continue
     cport="$(url_port "$client_url")"; pport="$(url_port "$peer_url")"
-    member="$quorum-$dp"
     # The EtcdCluster name is its namespace on the data planes (e2e/lib.sh);
     # $ns is the mgmt-side namespace of the EtcdCluster and does not exist
     # on the member clusters.
@@ -561,6 +570,31 @@ placement_verified_ok() { # placement_verified_ok <namespace> <name>
 while IFS=$'\t' read -r ns quorum; do
   [ -n "$quorum" ] || continue
   check "$ns/$quorum: PlacementVerified=True (current generation)" placement_verified_ok "$ns" "$quorum"
+done < <(jq -r '.items[] | [.metadata.namespace, .metadata.name] | @tsv' "$TMP/etcdclusters.json" 2>/dev/null || true)
+
+# Control-owned placement (#42, ADR-0039): current counts spec.members,
+# and on a settled quorum target equals current set-wise (the stability
+# rule — nothing is in flight).
+placement_current_count_ok() { # <namespace> <quorum>
+  local want cur
+  want="$(kc "$MGMT" -n "$1" get etcdcluster "$2" -o jsonpath='{.spec.members}')"
+  cur="$(kc "$MGMT" -n "$1" get etcdcluster "$2" \
+    -o jsonpath='{.status.placement.current[*].name}' | wc -w)"
+  [ "$cur" = "$want" ]
+}
+placement_target_matches_current() { # <namespace> <quorum>
+  local cur tgt
+  cur="$(kc "$MGMT" -n "$1" get etcdcluster "$2" \
+    -o jsonpath='{.status.placement.current[*].name}' | tr ' ' '\n' | sort | paste -sd, -)"
+  tgt="$(kc "$MGMT" -n "$1" get etcdcluster "$2" \
+    -o jsonpath='{.status.placement.target[*].name}' | tr ' ' '\n' | sort | paste -sd, -)"
+  [ "$cur" = "$tgt" ]
+}
+while IFS=$'\t' read -r ns quorum; do
+  [ -n "$quorum" ] || continue
+  check "$ns/$quorum: placement.current counts spec.members" placement_current_count_ok "$ns" "$quorum"
+  check "$ns/$quorum: placement.target equals placement.current (settled)" \
+    placement_target_matches_current "$ns" "$quorum"
 done < <(jq -r '.items[] | [.metadata.namespace, .metadata.name] | @tsv' "$TMP/etcdclusters.json" 2>/dev/null || true)
 
 if [ "$failures" -gt 0 ]; then fail "$failures check(s) failed"; fi
