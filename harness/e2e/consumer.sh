@@ -198,12 +198,16 @@ act_healthy_replace() {
   findings ""
   findings "## act B — healthy replace ($retiree -> $replacement)"
   assert_oracle B-healthy-replace churn
+  wait_for "act B: Dataplane $retiree gone (finalizer released)" 300 \
+    bash -c "! kubectl --context $MGMT get dataplane '$retiree' 2>/dev/null"
+  # Assert the raft membership only after the finalizer released: the
+  # release witnesses the retiree out of raft AND its projections gone,
+  # while placement.current flips at the successor's promotion — between
+  # the two the retiree is legitimately still a voter.
   assert "[B] replacement $new_member joined as voter on $replacement, retiree $retiree_member gone" \
     bash -c "echo '$(voters_json)' | jq -e '(.members | length) == 3 and
       ([.members[].name] | contains([\"$new_member\"])) and
       ([.members[].name] | contains(\"$retiree_member\")] | any | not)' >/dev/null"
-  wait_for "act B: Dataplane $retiree gone (finalizer released)" 300 \
-    bash -c "! kubectl --context $MGMT get dataplane '$retiree' 2>/dev/null"
   # Re-register the retired plane so the fleet stays whole for act C.
   "$(dirname "$0")/../deploy.sh" dataplanes "$retiree" >/dev/null
   probes_clean
@@ -281,12 +285,12 @@ act_dead_member() {
   assert_oracle C-dead-member churn
   local free_member
   free_member="$(current_member_on "$free")"
+  wait_for "act C: Dataplane $dead gone (finalizer released)" 300 \
+    bash -c "! kubectl --context $MGMT get dataplane '$dead' 2>/dev/null"
   assert "[C] dead member $dead_member replaced by $free_member on $free, 3 voters" \
     bash -c "echo '$(voters_json)' | jq -e '(.members | length) == 3 and
       ([.members[].name] | contains([\"$free_member\"])) and
       ([.members[].name] | contains(\"$dead_member\")] | any | not)' >/dev/null"
-  wait_for "act C: Dataplane $dead gone (finalizer released)" 300 \
-    bash -c "! kubectl --context $MGMT get dataplane '$dead' 2>/dev/null"
   "$(dirname "$0")/../deploy.sh" dataplanes "$dead" >/dev/null
   probes_clean
 }
