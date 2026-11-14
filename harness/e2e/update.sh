@@ -243,14 +243,33 @@ wait_healthy() { # <timeout>
 
 # --- act bodies -------------------------------------------------------------
 
+# writer_failures — the writer's hard-failure count so far (a put that
+# still failed after its ~10s retry budget).
+writer_failures() {
+  grep -c write-failure "$RESULTS" 2>/dev/null || true
+}
+
+# assert_writer_bounded <label> <before-count> <windows> — the writer's
+# availability budget: at most 3 hard failures per controlled member
+# restart window, the single-window budget the single-event suites
+# (readvertise, consumer) established. Counted per act so a runaway act
+# cannot hide inside a healthy total.
+assert_writer_bounded() {
+  local label="$1" before="$2" windows="$3" delta
+  delta=$(( $(writer_failures) - before ))
+  assert "[$label] writer failures bounded (got $delta over $windows restart window(s))" \
+    test "$delta" -le $((3 * windows))
+}
+
 act_in_place() { # <label> <image> <delivered> <expected-etcd> [etcd-to-declare]
   local label="$1" image="$2" delivered="$3" expected="$4"
   log "act $label: IN-PLACE move to ${image##*@} (delivered $delivered)"
-  local since before_ids before_snap before_placement
+  local since before_ids before_snap before_placement before_wfail
   since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   before_ids="$(member_ids)"
   before_snap="$(member_snapshot)"
   before_placement="$(placement_snapshot)"
+  before_wfail="$(writer_failures)"
   start_reason_poller "$QUORUM_NAME"
   if [ $# -ge 5 ]; then declare_update "$image" "$delivered" "$5"; else declare_update "$image" "$delivered"; fi
   wait_applied "$image" "$delivered" 600
@@ -274,6 +293,7 @@ act_in_place() { # <label> <image> <delivered> <expected-etcd> [etcd-to-declare]
   assert "[$label] no membership change during the act" \
     test "$(count_matches "$oplog" "promoted to voter")$(count_matches "$oplog" "removed from the quorum")" = "00"
   assert_no_snapshot_apply "$label" "$since"
+  assert_writer_bounded "$label" "$before_wfail" "$MEMBER_COUNT"
   assert_all_report "$label" "$expected"
   assert_placement "after $label"
 }
@@ -282,6 +302,7 @@ start_replace_act() { # capture the before-state and start the watchers
   ACT_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   BEFORE_IDS="$(member_ids)"
   BEFORE_PLACEMENT="$(placement_snapshot)"
+  BEFORE_WFAIL="$(writer_failures)"
   start_reason_poller "$QUORUM_NAME"
 }
 
@@ -312,6 +333,7 @@ finish_replace_act() { # <label> <image> <delivered> <expected-etcd>
   assert "[$label] appliedVersion advanced to $delivered" test "$(applied_version)" = "$delivered"
   assert "[$label] Updating/Replacing observed in flight (never InPlaceRolling)" \
     bash -c "grep -q 'True/Replacing' '$REASONS_LOG' && ! grep -q 'InPlaceRolling' '$REASONS_LOG'"
+  assert_writer_bounded "$label" "${BEFORE_WFAIL:-0}" "$MEMBER_COUNT"
   assert_all_report "$label" "$expected"
   assert_placement "after $label"
 }
@@ -509,6 +531,7 @@ S1_AFTER+=("$S1_SPARE")
 log "act S1: deleting Dataplane $S1_EVAC (member $S1_EVAC_MEMBER); the selector must re-select onto $S1_SPARE"
 
 S1_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+S1_WFAIL_BEFORE="$(writer_failures)"
 kubectl --context "$MGMT" delete dataplane "$S1_EVAC" --wait=false >/dev/null
 wait_for "S1: placement.target admits $S1_SPARE for the gap on $S1_EVAC" 120 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
@@ -540,6 +563,9 @@ assert "[S1] Dataplane $S1_EVAC is gone after its finalizer released" \
   bash -c "! kubectl --context $MGMT get dataplane '$S1_EVAC' 2>/dev/null"
 wait_for "S1: evacuated plane $S1_EVAC projection gone" 300 \
   bash -c "! kubectl --context $(kctx "$S1_EVAC") get namespace '$QUORUM_NAME' 2>/dev/null"
+# Join-first: the quorum never loses a voter, so the one window is the
+# VIP's retarget off the evacuee's endpoint.
+assert_writer_bounded "S1" "$S1_WFAIL_BEFORE" 1
 assert_placement "after S1 (the gap-path evacuation)"
 # Re-register the evacuated plane: the later acts replace on the members'
 # own planes and need no spare, but the fleet must end whole.
@@ -587,8 +613,12 @@ LAST="$(grep -o 'last=[0-9]*' "$RESULTS" | cut -d= -f2)"
 log "writer finished: writes=${WRITES:-0} failures=${FAILURES:-unknown} last=${LAST:-?}"
 
 assert "writer made progress across all six acts (${WRITES:-0} writes)" test "${WRITES:-0}" -gt 30
-assert "write failures bounded across both mechanics (got ${FAILURES:-unknown})" \
-  bash -c "[ '${FAILURES:-99}' -le 3 ]"
+# The ladder performs MEMBER_COUNT restart/replacement windows per act
+# across six acts, plus S1's evacuation window: the total budget is the
+# single-window budget (3) times that window count. The per-act asserts
+# above carry the same budget where it can be attributed.
+assert "write failures bounded across both mechanics (got ${FAILURES:-unknown}, budget 3 per restart window)" \
+  bash -c "[ '${FAILURES:-99}' -le $((3 * (MEMBER_COUNT * 6 + 1))) ]"
 FINAL="$(etcd_client "$CERTDIR" "$(current_endpoints)" get counter --print-value-only)"
 assert "no lost writes: last acknowledged counter durable (got '$FINAL', >= '${LAST:-?}')" \
   test "$FINAL" -ge "${LAST:-0}"
