@@ -15,37 +15,38 @@
 # The patch-level rungs are SYNTHETIC (ADR-0038 ND7): no same-minor image
 # pair exists upstream, so A1/A2/A4 move between the quay reference and
 # the respin reference of the SAME digest — a new reference, never new
-# content. In-place acts assert member IDs unchanged, the same planes,
-# successor Member UIDs on the same claims, InPlaceRolling in flight and
-# no snapshot transfer in the member logs; replacement acts assert
-# member IDs changed, spec.dataplanes rotated one-for-one per swap, and
-# MemberPromoted before MemberRemoved (the replace.sh technique).
+# content. In-place acts assert member IDs unchanged, the same placement
+# and successor Member UIDs on the same claims, InPlaceRolling in flight
+# and no snapshot transfer in the member logs; replacement acts assert
+# member IDs changed, the -a/-b member-name suffix flipped, and
+# status.placement UNCHANGED — same planes, same zones, a version update
+# must not move placement (#42, ND8) — plus MemberPromoted before
+# MemberRemoved (the replace.sh technique).
 #
-#   S1  before A3: a blocker quorum holds the spare, the A3 write is
-#       refused (Updating=False/SpareDataplaneRequired, nothing moved),
-#       and deleting the blocker lets the same write proceed.
+#   S1  the gap path (ADR-0039/ND9): a Dataplane hosting a member is
+#       deleted; the selector re-selects onto the free plane, the
+#       membership engine evacuates join-first, and the finalizer
+#       releases only once the member is out of raft and its projection
+#       is gone. There is no spare to exhaust any more — a routine
+#       version update replaces members on their own planes and never
+#       needs one.
 #   R1  conservative-wins witness on a second 1-member quorum at 4.20:
 #       delivered patch-only + etcd 3.5 -> 3.6 crossing => REPLACE, proven
-#       by a changed member ID and a non-in-place Updating reason.
-#       NB: the witness quorum is created on a plane SHARED with
-#       cluster1, not on the spare — a quorum ON the spare would leave no
-#       plane unreferenced for its own replacement swap (spare selection
-#       drops planes referenced by ANY quorum), and the witness would
-#       refuse instead of replace.
+#       by a changed member ID and a flipped name suffix — on the SAME
+#       plane (ND8: placement does not move).
 #
 # Plus the admission matrix (delivered backwards, pre-release shape,
-# declaration-ahead-of-delivery, etcdVersion clear/re-set rules) and a
-# verify-equivalent tail. Self-contained: re-creates cluster1 at the
-# ladder's bottom rung (4.20 / etcd 3.5.26) and leaves it healthy at the
-# top rung (5.1 / 3.6.16) for destroy.sh, which the chain runs next.
+# declaration-ahead-of-delivery, etcdVersion clear/re-set rules,
+# dataplanes absent from the served CRD schema) and a verify-equivalent
+# tail. Self-contained: re-creates cluster1 at the ladder's bottom rung
+# (4.20 / etcd 3.5.26) and leaves it healthy at the top rung (5.1 /
+# 3.6.16) for destroy.sh, which the chain runs next.
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
 MGMT="$(kctx mgmt)"
 MEMBER_COUNT=3
 # Scratch quorums and their VIP listener indexes (cluster1 keeps 0).
-BLOCKER="update-blocker"
-BLOCKER_PORT_INDEX=2
 R1="update-r1"
 R1_PORT_INDEX=1
 # Synthetic patch declarations (ADR-0038 ND7): each patch-level act
@@ -80,8 +81,30 @@ q_field() { # <quorum> <jsonpath>
 applied_image()  { q_field "$QUORUM_NAME" '{.status.appliedImage}'; }
 applied_version() { q_field "$QUORUM_NAME" '{.status.appliedVersion}'; }
 current_endpoints() { q_field "$QUORUM_NAME" '{.status.endpoints[*]}'; }
-status_planes() { q_field "$QUORUM_NAME" '{.status.memberStatuses[*].dataPlane}' | tr ' ' '\n' | sort | paste -sd, -; }
-spec_planes()   { q_field "$QUORUM_NAME" '{.spec.dataplanes[*].name}' | tr ' ' '\n' | sort | paste -sd, -; }
+
+# placement_snapshot — "plane member zone" per settled member, sorted.
+# The plane set and the zones witness ND8 (a version update must not move
+# placement); the member names witness ND11 (only the -a/-b suffix flips).
+placement_snapshot() {
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
+    -o jsonpath='{range .status.placement.current[*]}{.name} {.member} {.zone}{"\n"}{end}' | sort
+}
+# placement_planes_zones <snapshot> — the placement WITHOUT member names:
+# what must not move across a version update.
+placement_planes_zones() { awk '{print $1, $3}' <<< "$1"; }
+# suffixes_flipped <before-snapshot> <after-snapshot> — same planes, and
+# on every plane the member name's -a/-b suffix flipped (the successor is
+# a distinct name on the same plane, ND11).
+suffixes_flipped() {
+  local before="$1" after="$2" plane bmember amember
+  [ "$(placement_planes_zones "$before")" = "$(placement_planes_zones "$after")" ] || return 1
+  while read -r plane bmember _; do
+    amember="$(awk -v p="$plane" '$1 == p {print $2}' <<< "$after")"
+    [ -n "$amember" ] || return 1
+    [ "${bmember%-*}" = "${amember%-*}" ] || return 1
+    [ "${bmember##*-}" != "${amember##*-}" ] || return 1
+  done < <(printf '%s\n' "$before")
+}
 
 voters_json() { etcd_client "$CERTDIR" "$(current_endpoints)" member list -w json; }
 member_ids()  { voters_json | jq -r '.members[].id' | sort | tr '\n' ','; }
@@ -108,7 +131,7 @@ member_snapshot() {
     uid="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get member "$member" -o jsonpath='{.metadata.uid}')"
     claims="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get pvc -o name 2>/dev/null | grep -F "/$member-" | sort | paste -sd, - || true)"
     printf '%s %s %s\n' "$member" "$uid" "${claims:--}"
-  done < <(members_of "$QUORUM_NAMESPACE" "$QUORUM_NAME") | sort
+  done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME") | sort
 }
 
 # uid_succession <before-snapshot> <after-snapshot> — same member names,
@@ -134,9 +157,9 @@ member_names_of() { awk '{print $1}' <<< "$1"; }
 # --- watchers ---------------------------------------------------------------
 
 # start_reason_poller <quorum> — sample the Updating condition's
-# status/reason every second; the in-flight reason (InPlaceRolling vs a
-# replacement reason) is the mechanic witness, and it is only visible
-# while the roll runs.
+# status/reason every second; the in-flight reason (InPlaceRolling vs
+# Replacing) is the mechanic witness, and it is only visible while the
+# roll runs.
 start_reason_poller() {
   REASONS_LOG="$(mktemp /tmp/quorum-update-reasons-XXXXXX)"
   : > "$REASONS_LOG"
@@ -152,55 +175,14 @@ stop_reason_poller() {
   REASON_PID=""
 }
 
-# start_plane_watcher — sample spec.dataplanes every 2s; a replacement
-# act must rotate it by exactly one entry per swap, and the intermediate
-# sets (each ~a join long) are only visible while it runs.
-start_plane_watcher() {
-  PLANES_LOG="$(mktemp /tmp/quorum-update-planes-XXXXXX)"
-  : > "$PLANES_LOG"
-  ( while :; do
-      printf '%s\n' "$(spec_planes_raw)" >> "$PLANES_LOG"
-      sleep 2
-    done ) &
-  PLANE_PID=$!
-}
-stop_plane_watcher() {
-  kill "$PLANE_PID" 2>/dev/null || true
-  wait "$PLANE_PID" 2>/dev/null || true
-  PLANE_PID=""
-}
-spec_planes_raw() { q_field "$QUORUM_NAME" '{.spec.dataplanes[*].name}'; }
-# watched_states — the distinct consecutive plane sets the watcher saw.
-watched_states() { awk 'NF { if (n++ == 0 || $0 != prev) print; prev = $0 }' "$PLANES_LOG"; }
-# swap_is_one_for_one <set-a> <set-b> — exactly one entry swapped.
-swap_is_one_for_one() {
-  local diff
-  diff="$(printf '%s\n%s\n' $1 $2 | sort | uniq -u)"
-  [ "$(printf '%s\n' $diff | grep -c . || true)" -eq 2 ]
-}
-# transitions_ok <states> — at least MEMBER_COUNT swaps, every one of
-# them one-for-one (the ADR-0021 webhook admits exactly this shape).
-transitions_ok() {
-  local prev cur n=0
-  [ "$(printf '%s\n' "$1" | grep -c . || true)" -ge $((MEMBER_COUNT + 1)) ] || return 1
-  while read -r cur; do
-    if [ -n "$prev" ]; then
-      swap_is_one_for_one "$prev" "$cur" || return 1
-      n=$((n + 1))
-    fi
-    prev="$cur"
-  done < <(printf '%s\n' "$1")
-  [ "$n" -ge "$MEMBER_COUNT" ]
-}
-
 # --- operator-log witnesses (the replace.sh technique) ----------------------
 
 oplog_since() { # <since> — the control operator's log since <since>
   kubectl --context "$MGMT" -n etcd-multicluster-operator \
     logs deployment/etcd-multicluster-operator-controller-manager --since-time="$1" 2>/dev/null || true
 }
-first_line() { # <text> <pattern> — line number of the first match
-  printf '%s\n' "$1" | grep -nF "$2" | head -1 | cut -d: -f1 || true
+first_line() { # <text> <pattern> — line number of the last match
+  printf '%s\n' "$1" | grep -nF "$2" | tail -1 | cut -d: -f1 || true
 }
 count_matches() { # <text> <pattern>
   printf '%s\n' "$1" | grep -cF "$2" || true
@@ -219,7 +201,7 @@ assert_no_snapshot_apply() {
     hits="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" logs "$member" -c etcd --since-time="$2" 2>/dev/null \
       | grep -ciE 'fetching snapshot|recovering from snapshot|snapshot received' || true)"
     assert "[$1] member $member replayed its own WAL (no snapshot apply in its log)" test "$hits" = 0
-  done < <(members_of "$QUORUM_NAMESPACE" "$QUORUM_NAME")
+  done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
 }
 
 # assert_all_report <label> <expected-etcd-version> — live truth from
@@ -260,12 +242,11 @@ wait_healthy() { # <timeout>
 act_in_place() { # <label> <image> <delivered> <expected-etcd> [etcd-to-declare]
   local label="$1" image="$2" delivered="$3" expected="$4"
   log "act $label: IN-PLACE move to ${image##*@} (delivered $delivered)"
-  local since before_ids before_snap before_planes before_spec
+  local since before_ids before_snap before_placement
   since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   before_ids="$(member_ids)"
   before_snap="$(member_snapshot)"
-  before_planes="$(status_planes)"
-  before_spec="$(spec_planes)"
+  before_placement="$(placement_snapshot)"
   start_reason_poller "$QUORUM_NAME"
   if [ $# -ge 5 ]; then declare_update "$image" "$delivered" "$5"; else declare_update "$image" "$delivered"; fi
   wait_applied "$image" "$delivered" 600
@@ -274,9 +255,8 @@ act_in_place() { # <label> <image> <delivered> <expected-etcd> [etcd-to-declare]
 
   assert "[$label] member IDs unchanged (restart, not replacement)" \
     test "$before_ids" = "$(member_ids)"
-  assert "[$label] member planes unchanged" test "$before_planes" = "$(status_planes)"
-  assert "[$label] spec.dataplanes untouched by the in-place roll" \
-    test "$before_spec" = "$(spec_planes)"
+  assert "[$label] status.placement.current unchanged (no move, no churn)" \
+    test "$before_placement" = "$(placement_snapshot)"
   assert "[$label] every Member was replaced by a successor (new UID, same names)" \
     uid_succession "$before_snap" "$(member_snapshot)"
   assert "[$label] every member kept its data claim (retention contract)" \
@@ -297,9 +277,7 @@ act_in_place() { # <label> <image> <delivered> <expected-etcd> [etcd-to-declare]
 start_replace_act() { # capture the before-state and start the watchers
   ACT_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   BEFORE_IDS="$(member_ids)"
-  BEFORE_PLANES="$(status_planes)"
-  BEFORE_SPEC="$(spec_planes)"
-  start_plane_watcher
+  BEFORE_PLACEMENT="$(placement_snapshot)"
   start_reason_poller "$QUORUM_NAME"
 }
 
@@ -307,16 +285,16 @@ finish_replace_act() { # <label> <image> <delivered> <expected-etcd>
   local label="$1" image="$2" delivered="$3" expected="$4"
   wait_applied "$image" "$delivered" 900
   wait_healthy 180
-  stop_plane_watcher
   stop_reason_poller
 
   local after_ids oplog prom rem nprom nrem
   after_ids="$(member_ids)"
   assert "[$label] member IDs changed (replacement, not restart)" \
-    test "$before_ids" != "$after_ids" -a "$(voters_json | jq '.members | length')" = "$MEMBER_COUNT"
-  assert "[$label] member planes rotated" test "$BEFORE_PLANES" != "$(status_planes)"
-  assert "[$label] spec.dataplanes rotated by exactly one entry per swap" \
-    transitions_ok "$(watched_states)"
+    test "$BEFORE_IDS" != "$after_ids" -a "$(voters_json | jq '.members | length')" = "$MEMBER_COUNT"
+  assert "[$label] status.placement unchanged (same planes, same zones — a version update must not move placement)" \
+    test "$(placement_planes_zones "$BEFORE_PLACEMENT")" = "$(placement_planes_zones "$(placement_snapshot)")"
+  assert "[$label] the -a/-b member-name suffix flipped on every plane (successors on their own planes)" \
+    suffixes_flipped "$BEFORE_PLACEMENT" "$(placement_snapshot)"
   oplog="$(oplog_since "$ACT_SINCE")"
   prom="$(first_line "$oplog" "promoted to voter")"
   rem="$(first_line "$oplog" "removed from the quorum")"
@@ -328,15 +306,19 @@ finish_replace_act() { # <label> <image> <delivered> <expected-etcd>
     test "$nprom" = "$MEMBER_COUNT" -a "$nrem" = "$MEMBER_COUNT"
   assert "[$label] appliedImage advanced to ${image##*@}" test "$(applied_image)" = "$image"
   assert "[$label] appliedVersion advanced to $delivered" test "$(applied_version)" = "$delivered"
-  assert "[$label] Updating observed in flight with a replacement reason" \
-    bash -c "grep -q '^True/' '$REASONS_LOG' && ! grep -q 'InPlaceRolling' '$REASONS_LOG'"
+  assert "[$label] Updating/Replacing observed in flight (never InPlaceRolling)" \
+    bash -c "grep -q 'True/Replacing' '$REASONS_LOG' && ! grep -q 'InPlaceRolling' '$REASONS_LOG'"
   assert_all_report "$label" "$expected"
   assert_placement "after $label"
 }
 
-# --- scratch quorums (S1 blocker, R1 witness) -------------------------------
+# --- scratch quorums (R1 witness) --------------------------------------------
 
-create_scratch_quorum() { # <name> <plane> <vip-port-index>
+create_scratch_quorum() { # <name> <vip-port-index>
+  # No planes are named (ADR-0039): a fresh 1-member quorum lands on the
+  # first Ready plane in name order — dp1, shared with cluster1, which is
+  # exactly what the R1 witness wants (the fleet's other planes stay
+  # untouched; a same-plane replacement needs no spare, ND8/ND9).
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<EOF
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
@@ -350,9 +332,7 @@ spec:
   failureDomain: cluster
   endpoint:
     host: $(vip_host)
-    port: $(quorum_endpoint_port "$3")
-  dataplanes:
-    - name: $2
+    port: $(quorum_endpoint_port "$2")
 EOF
   wait_for "$1 QuorumHealthy=True" 300 bash -c "
     [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $1 \
@@ -375,7 +355,7 @@ delete_scratch_quorum() { # <name>
 # free_plane — the first fleet plane hosting no member of cluster1.
 free_plane() {
   local dp current
-  current="$(q_field "$QUORUM_NAME" '{.status.memberStatuses[*].dataPlane}')"
+  current="$(placement_planes "$QUORUM_NAMESPACE" "$QUORUM_NAME")"
   for dp in "${DATA_PLANES[@]}"; do
     printf '%s\n' $current | grep -qx "$dp" || { echo "$dp"; return 0; }
   done
@@ -427,10 +407,6 @@ spec:
   endpoint:
     host: $(vip_host)
     port: $(quorum_endpoint_port 0)
-  dataplanes:
-    - name: dp1
-    - name: dp2
-    - name: dp3
 EOF
 wait_healthy 300
 wait_applied "$ETCD_IMAGE_V0" "$ETCD_DELIVERED_V0" 120
@@ -438,6 +414,8 @@ wait_applied "$ETCD_IMAGE_V0" "$ETCD_DELIVERED_V0" 120
 CERTDIR="$(cert_dir_for "$QUORUM_NAME")"
 ENDPOINTS="$(current_endpoints)"
 assert_placement "bottom-rung launch"
+assert "[bottom] placement settled (current counts spec.members, equals target)" \
+  placement_settled "$QUORUM_NAMESPACE" "$QUORUM_NAME"
 assert "[bottom] appliedImage is the 4.20 digest pin" test "$(applied_image)" = "$ETCD_IMAGE_V0"
 assert "[bottom] appliedVersion is $ETCD_DELIVERED_V0" test "$(applied_version)" = "$ETCD_DELIVERED_V0"
 assert_all_report "bottom" "$ETCD_VERSION_V0"
@@ -448,7 +426,7 @@ RESULTS="$(mktemp /tmp/quorum-update-writer-XXXXXX.results)"
 "$(dirname "$0")/writer.sh" "$CERTDIR" "$ENDPOINTS" "$RESULTS" &
 WRITER_PID=$!
 cleanup() {
-  kill -TERM "${WRITER_PID:-}" "${REASON_PID:-}" "${PLANE_PID:-}" 2>/dev/null || true
+  kill -TERM "${WRITER_PID:-}" "${REASON_PID:-}" 2>/dev/null || true
 }
 trap cleanup EXIT
 log "writer started (pid $WRITER_PID)"
@@ -466,33 +444,68 @@ log "act A2 rung note: SYNTHETIC — back onto the quay reference of the same di
 act_in_place A2 "$ETCD_IMAGE_V0" "$PATCH_V0_B" "$ETCD_VERSION_V0"
 
 # ============================================================================
-# S1 + A3: the spare-refused replacement, then the real WAL-line crossing.
+# S1: the gap path — delete a Dataplane hosting a member, watch it
+# re-select and evacuate (ADR-0039/ND9). No spare is "exhausted": a
+# routine version update replaces on the members' own planes, so the
+# spare exists for exactly this path.
+# ============================================================================
+log "act S1: the gap path — deleting a Dataplane hosting a member of $QUORUM_NAME"
+S1_CURRENT=($(placement_planes "$QUORUM_NAMESPACE" "$QUORUM_NAME"))
+S1_EVAC="${S1_CURRENT[$(( ${#S1_CURRENT[@]} - 1 ))]}"
+[ "$S1_EVAC" != dp1 ] || S1_EVAC="${S1_CURRENT[0]}"
+S1_SPARE="$(free_plane)" || fail "precondition: a free data plane must exist for the gap path"
+S1_EVAC_MEMBER="$(q_field "$QUORUM_NAME" "{.status.placement.current[?(@.name==\"$S1_EVAC\")].member}")"
+S1_AFTER=()
+for dp in "${S1_CURRENT[@]}"; do [ "$dp" != "$S1_EVAC" ] && S1_AFTER+=("$dp"); done
+S1_AFTER+=("$S1_SPARE")
+log "act S1: deleting Dataplane $S1_EVAC (member $S1_EVAC_MEMBER); the selector must re-select onto $S1_SPARE"
+
+S1_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+kubectl --context "$MGMT" delete dataplane "$S1_EVAC" --wait=false >/dev/null
+wait_for "S1: placement.target admits $S1_SPARE for the gap on $S1_EVAC" 120 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.placement.target[*].name}' | tr ' ' '\n' | sort | paste -sd, -)\" \
+    = '$(printf '%s\n' "${S1_AFTER[@]}" | sort | paste -sd, -)' ]"
+S1_NEW_MEMBER="$(q_field "$QUORUM_NAME" "{.status.placement.target[?(@.name==\"$S1_SPARE\")].member}")"
+[ -n "$S1_NEW_MEMBER" ] || fail "S1: no member name in target for $S1_SPARE"
+wait_for "S1: quorum healthy on ${S1_AFTER[*]}, placement settled" 900 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.placement.current[*].name}' | tr ' ' '\n' | sort | paste -sd, -)\" \
+    = '$(printf '%s\n' "${S1_AFTER[@]}" | sort | paste -sd, -)' ] &&
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.placement.target[*].name}' | tr ' ' '\n' | sort | paste -sd, -)\" \
+    = '$(printf '%s\n' "${S1_AFTER[@]}" | sort | paste -sd, -)' ]"
+assert "[S1] the evacuated member's replacement joined as voter on $S1_SPARE ($S1_NEW_MEMBER), the evacuee is gone" \
+  bash -c "echo '$(voters_json)' | jq -e '(.members | length) == $MEMBER_COUNT and
+    ([.members[].name] | contains([\"$S1_NEW_MEMBER\"])) and
+    ([.members[].name | contains(\"$S1_EVAC_MEMBER\")] | any | not)' >/dev/null"
+S1_OPLOG="$(oplog_since "$S1_START")"
+S1_PROM="$(first_line "$S1_OPLOG" "$S1_NEW_MEMBER promoted to voter")"
+S1_REM="$(first_line "$S1_OPLOG" "$S1_EVAC_MEMBER removed from the quorum")"
+assert "[S1] replacement promoted before evacuee removed (join-first ordering)" \
+  test -n "$S1_PROM" -a -n "$S1_REM" -a "$S1_PROM" -lt "$S1_REM"
+wait_for "S1: Dataplane $S1_EVAC gone (finalizer released)" 300 \
+  bash -c "! kubectl --context $MGMT get dataplane '$S1_EVAC' 2>/dev/null"
+assert "[S1] Dataplane $S1_EVAC is gone after its finalizer released" \
+  bash -c "! kubectl --context $MGMT get dataplane '$S1_EVAC' 2>/dev/null"
+wait_for "S1: evacuated plane $S1_EVAC projection gone" 300 \
+  bash -c "! kubectl --context $(kctx "$S1_EVAC") get namespace '$QUORUM_NAME' 2>/dev/null"
+assert_placement "after S1 (the gap-path evacuation)"
+# Re-register the evacuated plane: the later acts replace on the members'
+# own planes and need no spare, but the fleet must end whole.
+"$(dirname "$0")/../deploy.sh" dataplanes "$S1_EVAC" >/dev/null
+wait_for "S1: re-registered Dataplane $S1_EVAC Ready" 180 bash -c "
+  [ \"\$(kubectl --context $MGMT get dataplane '$S1_EVAC' \
+      -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"
+
+# ============================================================================
+# A3: 4.20@quay -> 4.22@quay, delivered 4.20.20 -> 4.22.0 — replace (the
+# real WAL-line crossing: delivered minor AND etcd 3.5.26 -> 3.6.5).
 # ============================================================================
 start_replace_act
-log "act S1: blocking the spare with the 1-member quorum $BLOCKER"
-BLOCKED_FREE="$(free_plane)" || fail "precondition: a free data plane must exist"
-create_scratch_quorum "$BLOCKER" "$BLOCKED_FREE" "$BLOCKER_PORT_INDEX"
-
-log "act S1+A3: declaring the 4.22 replacement while the spare is blocked"
 declare_update "$ETCD_IMAGE_V1" "$ETCD_DELIVERED_V1" "$ETCD_VERSION_V1"
-wait_for "Updating=False/SpareDataplaneRequired" 180 bash -c "
-  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-      -o jsonpath='{.status.conditions[?(@.type==\"Updating\")].status}')\" = False ] &&
-  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-      -o jsonpath='{.status.conditions[?(@.type==\"Updating\")].reason}')\" = SpareDataplaneRequired ]"
-sleep 10 # several reconcile passes: it must still be refusing
-assert "[S1] Updating=False with reason SpareDataplaneRequired" bash -c "
-  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-      -o jsonpath='{.status.conditions[?(@.type==\"Updating\")].status}')\" = False ] &&
-  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-      -o jsonpath='{.status.conditions[?(@.type==\"Updating\")].reason}')\" = SpareDataplaneRequired ]"
-assert "[S1] no member moved while the spare was blocked" \
-  test "$BEFORE_IDS" = "$(member_ids)" -a "$BEFORE_PLANES" = "$(status_planes)" \
-       -a "$BEFORE_SPEC" = "$(spec_planes)"
-assert "[S1] appliedImage unchanged while refused" test "$(applied_image)" = "$ETCD_IMAGE_V0"
-
-log "act S1: deleting the blocker — the same write must now proceed"
-delete_scratch_quorum "$BLOCKER"
 finish_replace_act A3 "$ETCD_IMAGE_V1" "$ETCD_DELIVERED_V1" "$ETCD_VERSION_V1"
 
 # ============================================================================
@@ -563,6 +576,12 @@ assert "spec.deliveredVersion unchanged after the denied writes" \
   test "$(q_field "$QUORUM_NAME" '{.spec.deliveredVersion}')" = "$ETCD_DELIVERED_V3"
 assert "spec.etcdVersion settled at the observed $ETCD_VERSION_V2" \
   test "$(q_field "$QUORUM_NAME" '{.spec.etcdVersion}')" = "$ETCD_VERSION_V2"
+# spec.dataplanes is gone from the API (#42, ADR-0039): a create carrying
+# it is pruned silently, so the absence is asserted on the SERVED CRD
+# schema, never on a write.
+assert "spec.dataplanes is absent from the served CRD schema (the field is gone, not merely rejected)" \
+  bash -c "! kubectl --context $MGMT get crd etcdclusters.etcd-multicluster.managed.openshift.io \
+      -o jsonpath='{.spec.versions[?(@.name==\"v1alpha1\")].schema.openAPIV3Schema.properties.spec.properties.dataplanes}' | grep -q ."
 assert "the quorum is still healthy after the admission matrix" bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
@@ -570,11 +589,10 @@ assert "the quorum is still healthy after the admission matrix" bash -c "
 # ============================================================================
 # R1: conservative-wins witness on a second 1-member quorum.
 # ============================================================================
-read -r -a CURRENT_PLANES <<< "$(q_field "$QUORUM_NAME" '{.status.memberStatuses[*].dataPlane}')"
-SHARED="${CURRENT_PLANES[0]}"
-FREE="$(free_plane)" || fail "precondition: a free data plane must exist for the R1 witness"
-log "act R1: 1-member quorum $R1 at 4.20 on $SHARED (shared with $QUORUM_NAME); spare is $FREE"
-create_scratch_quorum "$R1" "$SHARED" "$R1_PORT_INDEX"
+log "act R1: 1-member quorum $R1 at 4.20 (control-selected plane, shared with $QUORUM_NAME)"
+create_scratch_quorum "$R1" "$R1_PORT_INDEX"
+R1_PLANE="$(q_field "$R1" '{.status.placement.current[0].name}')"
+R1_MEMBER="$(q_field "$R1" '{.status.placement.current[0].member}')"
 R1_CERT="$(cert_dir_for "$R1")"
 R1_EPS="$(q_field "$R1" '{.status.endpoints[*]}')"
 R1_BEFORE_ID="$(etcd_client "$R1_CERT" "$R1_EPS" member list -w json | jq -r '.members[0].id')"
@@ -592,17 +610,19 @@ wait_for "$R1 healthy after the replacement" 300 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $R1 \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
 stop_reason_poller
+R1_AFTER_MEMBER="$(q_field "$R1" '{.status.placement.current[0].member}')"
+R1_AFTER_PLANE="$(q_field "$R1" '{.status.placement.current[0].name}')"
 R1_AFTER_ID="$(etcd_client "$R1_CERT" "$(q_field "$R1" '{.status.endpoints[*]}')" member list -w json | jq -r '.members[0].id')"
 assert "[R1] member ID changed (conservative verdict: replace, not in-place)" \
   test -n "$R1_AFTER_ID" -a "$R1_BEFORE_ID" != "$R1_AFTER_ID"
-assert "[R1] Updating observed in flight with a non-in-place reason" \
-  bash -c "grep -q '^True/' '$REASONS_LOG' && ! grep -q 'InPlaceRolling' '$REASONS_LOG'"
-assert "[R1] the member replaced onto the spare $FREE" \
-  test "$(q_field "$R1" '{.status.memberStatuses[*].dataPlane}')" = "$FREE"
-wait_for "[R1] old projection gone on $SHARED" 300 \
-  bash -c "! kubectl --context $(kctx "$SHARED") get namespace '$R1' 2>/dev/null"
-assert "[R1] the witness quorum's old plane holds no projection" \
-  bash -c "! kubectl --context $(kctx "$SHARED") get namespace '$R1' 2>/dev/null"
+assert "[R1] Updating/Replacing observed in flight (never InPlaceRolling)" \
+  bash -c "grep -q 'True/Replacing' '$REASONS_LOG' && ! grep -q 'InPlaceRolling' '$REASONS_LOG'"
+assert "[R1] the member was replaced ON ITS OWN PLANE ($R1_PLANE, ND8 — placement does not move)" \
+  test "$R1_AFTER_PLANE" = "$R1_PLANE"
+assert "[R1] the successor's name is the flipped suffix ($R1_MEMBER -> $R1_AFTER_MEMBER)" \
+  test "${R1_MEMBER%-a}" = "${R1_AFTER_MEMBER%-b}" -a "${R1_MEMBER##*-}" != "${R1_AFTER_MEMBER##*-}"
+assert "[R1] the predecessor Member object is gone (its finalizer cleaned the data)" \
+  bash -c "! kubectl --context $(kctx "$R1_PLANE") -n $R1 get member '$R1_MEMBER' 2>/dev/null"
 log "act R1: deleting the witness quorum"
 delete_scratch_quorum "$R1"
 
@@ -624,6 +644,7 @@ done
 assert "$QUORUM_NAME healthy at the ladder top for destroy.sh" bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+assert "placement settled at the ladder top" placement_settled "$QUORUM_NAMESPACE" "$QUORUM_NAME"
 assert "appliedImage is the 5.1 digest pin" test "$(applied_image)" = "$ETCD_IMAGE_V3"
 assert "appliedVersion is $ETCD_DELIVERED_V3" test "$(applied_version)" = "$ETCD_DELIVERED_V3"
 assert "member list ends at $MEMBER_COUNT voters, no learners" \
