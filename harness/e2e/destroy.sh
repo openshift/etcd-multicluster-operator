@@ -23,7 +23,10 @@ wait_for "EtcdCluster removed (finalizer cleared)" 180 \
   bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$QUORUM_NAME'"
 
 # Data-plane cleanup: namespaces (projected CRs, pods, copied Secrets).
-for dp in dp1 dp2 dp3; do
+# Every fleet plane, not the create-time set: the update suite (#42)
+# rotates cluster1's planes through replacements, and this suite runs
+# right after it in the chain.
+for dp in "${DATA_PLANES[@]}"; do
   wait_for "namespace $QUORUM_NAME gone on $dp" 180 \
     bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME'"
 done
@@ -33,7 +36,7 @@ wait_for "certificates garbage-collected on mgmt" 120 \
   bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get certificates -o name 2>/dev/null | grep -q '$QUORUM_NAME'"
 
 # --- assertions -----------------------------------------------------------
-for dp in dp1 dp2 dp3; do
+for dp in "${DATA_PLANES[@]}"; do
   assert "namespace $QUORUM_NAME gone on $dp" \
     bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
   assert "no Members left on $dp" \

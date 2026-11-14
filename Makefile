@@ -120,9 +120,6 @@ e2e-create: dev-up
 e2e-admission: dev-up
 	@$(call in-dev) harness/e2e/admission.sh
 
-e2e-update: dev-up
-	@$(call in-dev) harness/e2e/update.sh
-
 e2e-scale: dev-up
 	@$(call in-dev) harness/e2e/scale.sh
 
@@ -137,6 +134,19 @@ e2e-consumer: dev-up
 
 e2e-replace: dev-up
 	@$(call in-dev) harness/e2e/replace.sh
+
+# Update suite (#42, ADR-0038): rolls cluster1 up the origin-etcd
+# ladder through BOTH update mechanics — patch-level moves restart
+# members in place on retained data (member IDs unchanged); minor and
+# major moves replace them join-first onto a spare plane (member IDs
+# changed) — under a continuous writer, with the spare refusal, the
+# conservative-wins witness and the admission matrix. Self-contained
+# (re-creates cluster1 at the ladder's bottom rung, 4.20 / etcd 3.5.26)
+# and needs the respin references `make images` publishes. Runs after
+# e2e-replace because it rotates the member planes and the suites
+# before it assume the create-time set.
+e2e-update: dev-up
+	@$(call in-dev) harness/e2e/update.sh
 
 e2e-destroy: dev-up
 	@$(call in-dev) harness/e2e/destroy.sh
@@ -174,11 +184,7 @@ image-gate: dev-up
 fips-check: dev-up
 	@$(call in-dev) harness/fips-check.sh
 
-# e2e-update is deferred to #33 and left out of the chain: the 5.0 rung's
-# digest (tag repointed upstream 2026-11-09) runs etcd 3.6.16, not the
-# pinned 3.6.13, so the ladder no longer has a real middle rung. The
-# target still exists for running it by hand.
-e2e: lint meta-test image-gate fips-check e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-destroy
+e2e: lint meta-test image-gate fips-check e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-update e2e-destroy
 	@echo "e2e: all suites green"
 
 clean: clusters-down dev-down
