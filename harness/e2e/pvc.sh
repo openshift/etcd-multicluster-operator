@@ -295,6 +295,11 @@ assert "replacement member $NEW_MEMBER advertises its pod's node IP" \
   member_address_ok "$REPLACEMENT" "$QUORUM_NAME" "$NEW_MEMBER"
 assert "projected replacement Member $NEW_MEMBER carries the data template with an empty dataDir" \
   member_stamped_with_template "$REPLACEMENT" "$NEW_MEMBER"
+# The finalizer releases on the drain pass AFTER the last member and
+# projection left the plane — bounded wait first, the S1 shape
+# (update.sh); asserting cold raced that pass once already.
+wait_for "Dataplane $RETIREE gone (finalizer released)" 300 \
+  bash -c "! kubectl --context $MGMT get dataplane '$RETIREE' 2>/dev/null"
 assert "Dataplane $RETIREE is gone after its finalizer released" \
   bash -c "! kubectl --context $MGMT get dataplane '$RETIREE' 2>/dev/null"
 
