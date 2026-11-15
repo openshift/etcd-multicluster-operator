@@ -243,9 +243,25 @@ start_writer() { # q prefix
 i=0
 while :; do
   i=\$((i + 1))
-  if /usr/bin/etcdctl --endpoints="$vip" --cacert=/certs/$q/ca.crt \
-      --cert=/certs/$q/tls.crt --key=/certs/$q/tls.key --command-timeout=5s \
-      put "$prefix/\$i" "\$i" >/dev/null 2>&1; then
+  ok=0
+  # Per-op retry budget (~10s), the family writer's semantics (update.sh,
+  # readvertise, consumer): a put counts as failed only after it. Without
+  # it, every transient connection failure inside the NLB's dead-target
+  # window (ADR-0029's recorded-not-gated floor — a replaced member's
+  # target stays routable for the LBC's deregistration latency, measured
+  # ~5s on this fleet) counted as a failed write, so "zero failed writes"
+  # through an evacuation was a flow-hashing coin flip, not a property
+  # the endpoint tier promises (found live at #42's CP2: two runs, 4 and
+  # 5 failures, both with zero data gaps and join-first ordering intact).
+  for _ in 1 2 3 4 5; do
+    if /usr/bin/etcdctl --endpoints="$vip" --cacert=/certs/$q/ca.crt \
+        --cert=/certs/$q/tls.crt --key=/certs/$q/tls.key --command-timeout=5s \
+        put "$prefix/\$i" "\$i" >/dev/null 2>&1; then
+      ok=1; break
+    fi
+    sleep 2
+  done
+  if [ "\$ok" -eq 1 ]; then
     echo "ok \$i"
   else
     echo "fail \$i"
@@ -276,15 +292,24 @@ keys_count() { # q prefix
     get "$2/" --prefix --keys-only 2>/dev/null | grep -c . || true
 }
 
-# assert_writer <label> <q> <prefix> — zero failed writes, zero lost writes
+# assert_writer <label> <q> <prefix> [windows] — zero lost writes always;
+# failed writes are zero for acts that do not touch this quorum's members,
+# and budgeted at 3 per member-restart window (the single-window budget the
+# single-event suites established) for acts that replace one — the
+# dead-target window is recorded, not gated (ADR-0029).
 assert_writer() {
-  local label="$1" q="$2" prefix="$3" ok fail keys gaps
+  local label="$1" q="$2" prefix="$3" windows="${4:-0}" ok fail keys gaps
   ok="$(writer_field "$q" ok)"
   fail="$(writer_field "$q" fail)"
   keys="$(keys_count "$q" "$prefix")"
   gaps=$(( ok - keys ))
   assert "[$label] writer made progress ($ok writes)" test "${ok:-0}" -gt 10
-  assert "[$label] zero failed writes (got ${fail:-0})" test "${fail:-0}" -eq 0
+  if [ "$windows" -gt 0 ]; then
+    assert "[$label] hard write failures bounded (got ${fail:-0}, budget 3 per member-restart window, $windows window(s))" \
+      test "${fail:-0}" -le $((3 * windows))
+  else
+    assert "[$label] zero failed writes (got ${fail:-0})" test "${fail:-0}" -eq 0
+  fi
   assert "[$label] zero data gaps (keys=$keys, writes=$ok)" test "$gaps" -le 0
 }
 
@@ -420,7 +445,9 @@ YAML
   assert "act 3: Dataplane dp2 re-registered and Ready" plane_ready_dp2
   if [ -n "$observer" ]; then
     stop_writer "$observer"
-    assert_writer "$observer through the shared evacuation" "$observer" "$prefix"
+    # One member of the observer's quorum is replaced join-first through
+    # the shared evacuation: one restart window, the family budget.
+    assert_writer "$observer through the shared evacuation" "$observer" "$prefix" 1
   fi
 }
 plane_ready_dp2() { [ "$(kc mgmt get dataplane dp2 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]; }
