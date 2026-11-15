@@ -141,9 +141,10 @@ e2e-replace: dev-up
 # major moves replace them join-first ON THEIR OWN PLANES (member IDs
 # changed, -a/-b suffix flipped, status.placement unmoved) — under a
 # continuous writer, with the gap-path evacuation (S1: a Dataplane
-# deletion re-selects and evacuates), the conservative-wins witness and
-# the admission matrix (including dataplanes absent from the served CRD
-# schema). Self-contained (re-creates cluster1 at the ladder's bottom
+# deletion re-selects and evacuates), the conservative-wins witnesses
+# (R1 on a single voter, R3 on three members — every member replaced,
+# never re-classified in place between replacements) and the admission
+# matrix (including dataplanes absent from the served CRD schema). Self-contained (re-creates cluster1 at the ladder's bottom
 # rung, 4.20 / etcd 3.5.26) and needs the respin references `make
 # images` publishes. Runs after e2e-replace: both suites read placement
 # from live status, and this one leaves cluster1 at the ladder top for

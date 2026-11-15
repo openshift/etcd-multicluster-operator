@@ -38,6 +38,13 @@
 #       the 1-member replace is the one move ND8's in-plane snapshot
 #       cannot serve (same-plane peers ARE reachable — their certificates
 #       carry their pod IPs, #42 ND12 — this is a placement choice).
+#   R3  the same move on a THIRD, 3-member quorum: the only live witness
+#       that "conservative wins" holds AFTER the first replacement. Each
+#       member is replaced on its own plane, never re-classified in place
+#       between replacements (the trailing etcd edge, ADR-0040 F5.1), and
+#       no predecessor Member is left behind by the last member's
+#       post-flip pass (F5.2) — under its own writer, budgeted at 3
+#       failures per replacement window.
 #
 # Plus the admission matrix (delivered backwards, pre-release shape,
 # declaration-ahead-of-delivery, etcdVersion clear/re-set rules,
@@ -53,12 +60,15 @@ MEMBER_COUNT=3
 # Scratch quorums and their VIP listener indexes (cluster1 keeps 0).
 R1="update-r1"
 R1_PORT_INDEX=1
+R3="update-r3"
+R3_PORT_INDEX=2
 # Synthetic patch declarations (ADR-0038 ND7): each patch-level act
 # declares the next patch number; the image content never changes.
 PATCH_V0_A="$ETCD_DELIVERED_PATCH" # 4.20.19 — onto the 4.20 respin (A1)
 PATCH_V0_B="4.20.20"               # back onto the quay reference (A2)
 PATCH_V1_A="4.22.19"               # onto the 4.22 respin (A4)
 PATCH_R1="4.20.21"                 # the R1 witness's conservative-wins write
+PATCH_R3="$PATCH_R1"               # R3: the same write on a 3-member quorum
 
 # rejected <description> <expected-message-substring> <command...> — PASS
 # iff the command fails AND its output names the substring: an admission
@@ -86,11 +96,12 @@ applied_image()  { q_field "$QUORUM_NAME" '{.status.appliedImage}'; }
 applied_version() { q_field "$QUORUM_NAME" '{.status.appliedVersion}'; }
 current_endpoints() { q_field "$QUORUM_NAME" '{.status.endpoints[*]}'; }
 
-# placement_snapshot — "plane member zone" per settled member, sorted.
-# The plane set and the zones witness ND8 (a version update must not move
-# placement); the member names witness ND11 (only the -a/-b suffix flips).
+# placement_snapshot [quorum] — "plane member zone" per settled member,
+# sorted (cluster1 by default). The plane set and the zones witness ND8 (a
+# version update must not move placement); the member names witness ND11
+# (only the -a/-b suffix flips).
 placement_snapshot() {
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "${1:-$QUORUM_NAME}" \
     -o jsonpath='{range .status.placement.current[*]}{.name} {.member} {.zone}{"\n"}{end}' | sort
 }
 # placement_planes_zones <snapshot> — the placement WITHOUT member names:
@@ -357,18 +368,20 @@ finish_replace_act() { # <label> <image> <delivered> <expected-etcd>
 
 # --- scratch quorums (R1 witness) --------------------------------------------
 
-create_scratch_quorum() { # <name> <vip-port-index>
+create_scratch_quorum() { # <name> <vip-port-index> [members]
   # No planes are named (ADR-0039): a fresh 1-member quorum lands on the
   # first Ready plane in name order — dp1, shared with cluster1, which is
   # exactly what the R1 witness wants (the fleet's other planes stay
-  # untouched; a same-plane replacement needs no spare, ND8/ND9).
+  # untouched; a same-plane replacement needs no spare, ND8/ND9). A
+  # 3-member one (R3) shares three of the fleet's planes with cluster1
+  # (ND10: planes are shared hosting).
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<EOF
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
 metadata:
   name: $1
 spec:
-  members: 1
+  members: ${3:-1}
   image: ${ETCD_IMAGE_V0}
   etcdVersion: "${ETCD_VERSION_V0}"
   deliveredVersion: "${ETCD_DELIVERED_V0}"
@@ -720,6 +733,101 @@ assert "[R1] the predecessor Member object is gone (its finalizer cleaned the da
   bash -c "! kubectl --context $(kctx "$R1_PLANE") -n $R1 get member '$R1_MEMBER' 2>/dev/null"
 log "act R1: deleting the witness quorum"
 delete_scratch_quorum "$R1"
+
+# ============================================================================
+# R3: the conservative-wins witness at THREE members (ADR-0040). R1's move
+# — a patch-only delivered move whose etcd line crosses 3.5 -> 3.6 — on a
+# 3-member quorum, where "between replacements" exists: after the first
+# member is replaced, the moved member already reports 3.6. Classified
+# from that leading edge the rest would be patch-restarted in place across
+# the WAL line; from the trailing edge every member is replaced, each on
+# its own plane. The last member's post-flip pass must also finish the
+# replacement (predecessor Member deleted), whatever its leftover distance
+# classifies as. A trailing in-place sample after the LAST replacement is
+# legitimate (it restarts nothing); one between replacements is the
+# defect.
+# ============================================================================
+log "act R3: 3-member quorum $R3 at 4.20 (control-selected planes, shared with $QUORUM_NAME)"
+create_scratch_quorum "$R3" "$R3_PORT_INDEX" "$MEMBER_COUNT"
+wait_for "$R3 EndpointReady=True (its VIP listener serves)" 300 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $R3 \
+      -o jsonpath='{.status.conditions[?(@.type==\"EndpointReady\")].status}')\" = True ]"
+R3_CERT="$(cert_dir_for "$R3")"
+r3_ids() {
+  etcd_client "$R3_CERT" "$(q_field "$R3" '{.status.endpoints[*]}')" member list -w json \
+    | jq -r '.members[].ID' | sort
+}
+R3_BEFORE_IDS="$(r3_ids)"
+R3_BEFORE_PLACEMENT="$(placement_snapshot "$R3")"
+assert "[R3] witness quorum runs the bottom rung on $MEMBER_COUNT members" \
+  test "$(q_field "$R3" '{.status.appliedImage}')" = "$ETCD_IMAGE_V0" -a "$(wc -l <<< "$R3_BEFORE_IDS")" = "$MEMBER_COUNT"
+
+# R3's own writer, on R3's own VIP listener: cluster1's writer has
+# stopped, and R3's three replacement windows are budgeted here.
+R3_RESULTS="$(mktemp /tmp/quorum-update-r3-writer-XXXXXX.results)"
+"$(dirname "$0")/writer.sh" "$R3_CERT" "$(vip_url "$(quorum_endpoint_port "$R3_PORT_INDEX")")" "$R3_RESULTS" &
+WRITER_PID=$!
+sleep 5 # a few acknowledged writes before the move
+
+log "act R3: declaring the 4.22 image with a PATCH-ONLY delivered move ($PATCH_R3) — the etcd line crosses 3.5 -> 3.6, so every member must be REPLACED"
+R3_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+start_reason_poller "$R3"
+kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$R3" --type merge \
+  -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V1\",\"deliveredVersion\":\"$PATCH_R3\",\"etcdVersion\":\"$ETCD_VERSION_V1\"}}" >/dev/null
+wait_for "$R3 applied the 4.22 image and $PATCH_R3" 900 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $R3 \
+      -o jsonpath='{.status.appliedImage}')\" = '$ETCD_IMAGE_V1' ] &&
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $R3 \
+      -o jsonpath='{.status.appliedVersion}')\" = '$PATCH_R3' ]"
+wait_for "$R3 healthy after the replacements" 300 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $R3 \
+      -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+stop_reason_poller
+kill -TERM "$WRITER_PID" 2>/dev/null || true
+wait "$WRITER_PID" 2>/dev/null || true
+WRITER_PID=""
+
+R3_AFTER_IDS="$(r3_ids)"
+R3_AFTER_PLACEMENT="$(placement_snapshot "$R3")"
+assert "[R3] every member ID changed (3 replacements, no in-place restart)" \
+  test -z "$(comm -12 <(printf '%s\n' "$R3_BEFORE_IDS") <(printf '%s\n' "$R3_AFTER_IDS"))" \
+    -a "$(wc -l <<< "$R3_AFTER_IDS")" = "$MEMBER_COUNT"
+assert "[R3] status.placement unchanged (same planes, same zones)" \
+  test "$(placement_planes_zones "$R3_BEFORE_PLACEMENT")" = "$(placement_planes_zones "$R3_AFTER_PLACEMENT")"
+assert "[R3] the -a/-b member-name suffix flipped on every plane (each member replaced on its own plane)" \
+  suffixes_flipped "$R3_BEFORE_PLACEMENT" "$R3_AFTER_PLACEMENT"
+R3_LAST_REPLACING="$(grep -n 'True/Replacing' "$REASONS_LOG" | tail -1 | cut -d: -f1)"
+R3_FIRST_INPLACE="$(grep -n -m1 'True/InPlaceRolling' "$REASONS_LOG" | cut -d: -f1 || true)"
+assert "[R3] Updating/Replacing drove every replacement: no in-place sample between replacements (F5.1)" \
+  test -n "$R3_LAST_REPLACING" -a \( -z "$R3_FIRST_INPLACE" -o "${R3_FIRST_INPLACE:-0}" -gt "${R3_LAST_REPLACING:-0}" \)
+R3_OPLOG="$(oplog_since "$R3_SINCE" | grep -F "Member $R3-" || true)"
+assert "[R3] $MEMBER_COUNT promotions and $MEMBER_COUNT removals (got $(count_matches "$R3_OPLOG" "promoted to voter")/$(count_matches "$R3_OPLOG" "removed from the quorum"))" \
+  test "$(count_matches "$R3_OPLOG" "promoted to voter")" = "$MEMBER_COUNT" \
+    -a "$(count_matches "$R3_OPLOG" "removed from the quorum")" = "$MEMBER_COUNT"
+assert "[R3] no member was restarted in place (no in-place successor across the WAL line)" \
+  test "$(count_matches "$R3_OPLOG" "replaced in place")" = 0
+while read -r _r3_plane _r3_member _; do
+  [ -n "$_r3_member" ] || continue
+  assert "[R3] predecessor $_r3_member is gone from $_r3_plane (no orphan left by the post-flip pass, F5.2)" \
+    bash -c "! kubectl --context $(kctx "$_r3_plane") -n $R3 get member '$_r3_member' 2>/dev/null"
+done <<< "$R3_BEFORE_PLACEMENT"
+assert "[R3] appliedEtcdVersion records the declared line $ETCD_VERSION_V1" \
+  test "$(q_field "$R3" '{.status.appliedEtcdVersion}')" = "$ETCD_VERSION_V1"
+R3_VERSIONS="$(etcd_client "$R3_CERT" "$(q_field "$R3" '{.status.endpoints[*]}')" endpoint status --cluster -w json)"
+assert "[R3] every member reports etcd $ETCD_VERSION_V1 ($(printf '%s' "$R3_VERSIONS" | jq -c '[.[] | .Status.version]'))" \
+  test "$(printf '%s' "$R3_VERSIONS" | jq -r --arg v "$ETCD_VERSION_V1" '[.[] | .Status.version] | all(. == $v)')" = true
+R3_WRITES="$(grep -o 'writes=[0-9]*' "$R3_RESULTS" | cut -d= -f2)"
+R3_FAILURES="$(grep -o 'failures=[0-9]*' "$R3_RESULTS" | cut -d= -f2)"
+R3_LAST="$(grep -o 'last=[0-9]*' "$R3_RESULTS" | cut -d= -f2)"
+log "R3 writer finished: writes=${R3_WRITES:-0} failures=${R3_FAILURES:-unknown} last=${R3_LAST:-?}"
+assert "[R3] writer made progress through the roll (${R3_WRITES:-0} writes)" test "${R3_WRITES:-0}" -gt 10
+assert "[R3] writer failures bounded (got ${R3_FAILURES:-unknown} over $MEMBER_COUNT replacement window(s), budget 3 per window)" \
+  bash -c "[ '${R3_FAILURES:-99}' -le $((3 * MEMBER_COUNT)) ]"
+R3_FINAL="$(etcd_client "$R3_CERT" "$(q_field "$R3" '{.status.endpoints[*]}')" get counter --print-value-only)"
+assert "[R3] no lost writes: last acknowledged counter durable (got '$R3_FINAL', >= '${R3_LAST:-?}')" \
+  test "${R3_FINAL:-0}" -ge "${R3_LAST:-0}"
+log "act R3: deleting the witness quorum"
+delete_scratch_quorum "$R3"
 
 # ============================================================================
 # Verify-equivalent tail: the suite's scratch quorums are gone, no claim
