@@ -4,7 +4,12 @@
   from the scheduled pod, members re-advertise on a move, the peer SAN check is
   restored, the density cap is retired — D5 and D8 below are superseded by them;
   D16: the adopted node and address are one grouped field,
-  `Member.spec.advertisement`)
+  `Member.spec.advertisement`); D12's address model superseded in part by
+  [ADR-0041](0041-peer-address-model-pod-ip-sans.md) (2026-11-15, #42:
+  same-plane peers connect pod-to-pod, certificates name the pod IP), and the
+  join wipe's marker rule amended by
+  [ADR-0040](0040-version-handling-consolidated.md) V6 (data marked with the
+  replaced Member's UID is kept)
 - **Date:** 2026-11-11
 - **Supersedes in part:**
   - [ADR-0002](0002-failure-domain-placement-abstraction.md) — its cloud

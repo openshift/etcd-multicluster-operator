@@ -742,8 +742,6 @@ metadata:
   labels: {$POC_LABEL: "true"}
 spec:
   members: 1
-  dataplanes:
-  - name: $ROSA_PLANE
   image: $ROSA_IMAGE_OPERAND
   etcdVersion: "$ROSA_OPERAND_VERSION"
   endpoint:
@@ -751,7 +749,7 @@ spec:
     host: $vip_ip
     port: $VIP_PORT
 EOF
-  log "EtcdCluster $QUORUM_A created on mgmt (1 member on $ROSA_PLANE)"
+  log "EtcdCluster $QUORUM_A created on mgmt (1 member, placement control-selected: $ROSA_PLANE is the fleet's only plane)"
   quorum_wait mgmt "$QUORUM_A" QuorumHealthy 900
   vip sync
   quorum_wait mgmt "$QUORUM_A" EndpointReady 300
@@ -771,17 +769,13 @@ metadata:
   labels: {$POC_LABEL: "true"}
 spec:
   members: 3
-  dataplanes:
-  - name: dp1
-  - name: dp2
-  - name: dp3
   image: $ECR_ETCD_IMAGE_V3
   etcdVersion: "$ROSA_OPERAND_VERSION"
   endpoint:
     provider: aws-nlb
     port: $VIP_PORT
 EOF
-  log "EtcdCluster $QUORUM_B created on ROSA (3 members on dp1-3, provider aws-nlb)"
+  log "EtcdCluster $QUORUM_B created on ROSA (3 members, placement control-selected on dp1-3, provider aws-nlb)"
   # First aws-nlb quorum creates the NLB (~2-5 min) before targets register.
   quorum_wait rosa "$QUORUM_B" QuorumHealthy 1800
   quorum_wait rosa "$QUORUM_B" EndpointReady 900
@@ -794,6 +788,17 @@ verify() {
   source "$AWS_IMAGES_ENV"
   local pass=0 failn=0
   v() { if eval "$2"; then echo "PASS: $1"; pass=$((pass+1)); else echo "FAIL: $1"; failn=$((failn+1)); fi; }
+  # A member's name is not its plane (ND11, #42 ADR-0039): read the
+  # authoritative member names from status.placement.current — part A's
+  # control operator runs on mgmt, part B's on ROSA.
+  rosa_placement_member() { # <quorum> <plane> — via the ROSA control operator
+    rc -n "$QUORUM_NAMESPACE" get etcdcluster "$1" \
+      -o jsonpath="{.status.placement.current[?(@.name==\"$2\")].member}"
+  }
+  local qa_member dp m
+  qa_member="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_A" \
+    -o jsonpath='{.status.placement.current[0].member}')"
+  [ -n "$qa_member" ] || { echo "FAIL: no member placed for $QUORUM_A"; exit 1; }
 
   echo "== part A: ROSA as a data plane, mgmt control =="
   v "Dataplane rosa Ready on mgmt" "mgmt_cond_true dataplane $ROSA_PLANE Ready"
@@ -802,31 +807,31 @@ verify() {
   v "EtcdCluster $QUORUM_A EndpointReady (external VIP on ROSA)" \
     "mgmt_cond_true etcdcluster $QUORUM_A EndpointReady $QUORUM_NAMESPACE"
   v "member pod Running on ROSA" \
-    "[ \"\$(rc -n $QUORUM_A get pod $QUORUM_A-$ROSA_PLANE -o jsonpath='{.status.phase}')\" = Running ]"
+    "[ \"\$(rc -n $QUORUM_A get pod $qa_member -o jsonpath='{.status.phase}')\" = Running ]"
   v "member pod admitted without a custom SCC (default restricted-v2)" \
-    "rc -n $QUORUM_A get pod $QUORUM_A-$ROSA_PLANE -o jsonpath='{.metadata.annotations.openshift\.io/scc}' | grep -qv -e privileged -e anyuid -e hostnetwork"
+    "rc -n $QUORUM_A get pod $qa_member -o jsonpath='{.metadata.annotations.openshift\.io/scc}' | grep -qv -e privileged -e anyuid -e hostnetwork"
   v "member data on a gp3-csi PVC (Bound)" \
-    "[ \"\$(rc -n $QUORUM_A get pvc $QUORUM_A-$ROSA_PLANE-data -o jsonpath='{.status.phase}')\" = Bound ]"
+    "[ \"\$(rc -n $QUORUM_A get pvc $qa_member-data -o jsonpath='{.status.phase}')\" = Bound ]"
   v "member pod has no hostPath data volume" \
-    "rc -n $QUORUM_A get pod $QUORUM_A-$ROSA_PLANE -o json | jq -e '.spec.volumes[]? | select(.name==\"data\") | has(\"hostPath\") | not' >/dev/null"
+    "rc -n $QUORUM_A get pod $qa_member -o json | jq -e '.spec.volumes[]? | select(.name==\"data\") | has(\"hostPath\") | not' >/dev/null"
   v "Member advertisement adopted (spec.advertisement.address set)" \
-    "[ -n \"\$(rc -n $QUORUM_A get member $QUORUM_A-$ROSA_PLANE -o jsonpath='{.spec.advertisement.address}')\" ]"
+    "[ -n \"\$(rc -n $QUORUM_A get member $qa_member -o jsonpath='{.spec.advertisement.address}')\" ]"
   v "member Service externalTrafficPolicy Local" \
-    "[ \"\$(rc -n $QUORUM_A get svc $QUORUM_A-$ROSA_PLANE -o jsonpath='{.spec.externalTrafficPolicy}')\" = Local ]"
+    "[ \"\$(rc -n $QUORUM_A get svc $qa_member -o jsonpath='{.spec.externalTrafficPolicy}')\" = Local ]"
   v "consumer URL published (status.endpoint)" \
     "[ -n \"\$(kc mgmt -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_A -o jsonpath='{.status.endpoint}')\" ]"
 
   echo "== part B: control on ROSA, members on EKS planes =="
   v "control-operator Running on ROSA" \
     "[ \"\$(rc -n etcd-multicluster-operator get deployment etcd-multicluster-operator-controller-manager -o jsonpath='{.status.readyReplicas}')\" = 1 ]"
-  local dp
   for dp in dp1 dp2 dp3; do
+    m="$(rosa_placement_member "$QUORUM_B" "$dp")"
     v "Dataplane $dp Ready on ROSA (sts profile, web identity)" \
       "rosa_cond_true dataplane $dp Ready"
     v "$dp: member pod Running" \
-      "[ \"\$(kc $dp -n $QUORUM_B get pod $QUORUM_B-$dp -o jsonpath='{.status.phase}')\" = Running ]"
+      "[ \"\$(kc $dp -n $QUORUM_B get pod $m -o jsonpath='{.status.phase}')\" = Running ]"
     v "$dp: member data on etcd-gp3 PVC (Bound)" \
-      "[ \"\$(kc $dp -n $QUORUM_B get pvc $QUORUM_B-$dp-data -o jsonpath='{.status.phase}')\" = Bound ]"
+      "[ \"\$(kc $dp -n $QUORUM_B get pvc $m-data -o jsonpath='{.status.phase}')\" = Bound ]"
   done
   v "EtcdCluster $QUORUM_B QuorumHealthy (control on ROSA)" \
     "rosa_cond_true etcdcluster $QUORUM_B QuorumHealthy $QUORUM_NAMESPACE"

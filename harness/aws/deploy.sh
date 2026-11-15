@@ -9,8 +9,29 @@
 #   harness/aws/deploy.sh operators      member operators (data planes), the
 #                                        per-plane LBC, and the control
 #                                        operator (mgmt), from ECR
+#   harness/aws/deploy.sh fleet-reset    destroy the fleet's whole CRD
+#                                        surface (every EtcdCluster and
+#                                        Member with the operators still
+#                                        live, then the three CRDs and
+#                                        their webhook configurations) and
+#                                        sweep any residue; requires
+#                                        --confirm-fleet-reset
 #   harness/aws/deploy.sh dataplanes     Dataplane objects, wait for Ready
-#   harness/aws/deploy.sh all            all of the above, in order
+#   harness/aws/deploy.sh all            all of the above (except
+#                                        fleet-reset), in order
+#
+# Fleet reset, no migration (#42, Steve 2026-11-14): nothing has been
+# deployed for real, so no object is migrated, converted or patched —
+# the API surface is torn down and `all` reinstalls it from this branch.
+# On KIND the reset is `make clusters-down && make clusters-up` (the
+# registry is recreated too, so `make images` follows): a rebuilt fleet
+# has no stale CRD, which is why nothing here scripts it. On AWS the
+# order matters for residue, not compatibility: the quorum CRs are
+# deleted while the CURRENT operators still run, so their finalizers
+# retire the operator-owned NLB listener/target group, the per-quorum
+# namespaces and the member PVCs; only then do the CRDs go. CRD deletion
+# skips finalizers, so when the CRDs are already gone (the inverted
+# order) the reset sweeps the residue itself and says so.
 #
 # Applies Kubernetes objects inside the fleet clusters and installs the
 # control-plane IRSA identities: operators() runs harness/aws/lbc.sh to
@@ -33,9 +54,15 @@ source "$(dirname "$0")/../lib.sh"
 # shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
 
-usage() { echo "usage: $0 all|cert-manager|rbac|operators|dataplanes" >&2; exit 2; }
-[ $# -eq 1 ] || usage
-CMD="$1"
+usage() { echo "usage: $0 all|cert-manager|rbac|operators|fleet-reset --confirm-fleet-reset|dataplanes" >&2; exit 2; }
+[ $# -ge 1 ] || usage
+CMD="$1"; shift || true
+# Only fleet-reset takes a further argument (the confirmation flag).
+if [ "$CMD" = fleet-reset ]; then
+  [ "${1:-}" = "--confirm-fleet-reset" ] || usage
+else
+  [ $# -eq 0 ] || usage
+fi
 
 KCFG="$AWS_STATE_DIR/kubeconfig"
 DEPLOY_DIR="$ROOT/harness/state/aws-deploy"
@@ -347,12 +374,214 @@ dataplanes() {
   "$ROOT/harness/aws/sts.sh" decommission-static "${DPS[@]}"
 }
 
+# fleet_reset — the AWS half of the no-migration reset (#42). Gated
+# behind --confirm-fleet-reset because it destroys every quorum CR on
+# the fleet. Phase 1 runs while the CURRENT operators are still live:
+# their finalizers are the cleanup engine (the operator-owned NLB
+# listener/target group, the per-quorum namespaces on the planes, the
+# member PVCs). Only then do the CRDs and their webhook configurations
+# go. Phase 2 sweeps the residue CRD deletion would have skipped and
+# reports it — it is a no-op when phase 1 ran in order.
+#
+# The sweep never touches anything outside the fleet's own CRD surface:
+# namespaces named after a quorum on every plane, member claims/volumes
+# inside them, `available` EBS volumes tagged kubernetes.io/created-for/
+# pvc/name (the CSI driver's residue), and the fleet NLB's listener and
+# target groups. Target groups are enumerated BEFORE the listener goes:
+# describe-target-groups --load-balancer-arn only returns the groups a
+# live listener still references.
+fleet_reset() {
+  local group ns dp quorum pvc pv vol lb tgs tg listener crd
+
+  # --- what will be deleted, printed before anything moves ---------------
+  log "fleet reset: enumerating the fleet's CRD surface"
+  local clusters="" members=""
+  clusters="$(kc mgmt get etcdclusters -A --no-headers 2>/dev/null || true)"
+  for dp in "${DPS[@]}"; do
+    members+="$(kc "$dp" get members -A --no-headers 2>/dev/null || true)"$'\n'
+  done
+  # count_lines <text> — non-empty line count; grep -c . exits 1 on zero
+  # matches, which set -e (from the sourced lib) turns into the script's
+  # own death on an empty fleet — count without a failing pipeline.
+  count_lines() { printf '%s\n' "$1" | grep -c . || true; }
+  echo "PLAN — the following will be deleted:"
+  echo "  EtcdClusters (mgmt, every namespace — their finalizers retire the"
+  echo "  NLB listener/target group, the per-quorum namespaces and the member PVCs):"
+  echo "    $(count_lines "$clusters") object(s)"
+  printf '%s\n' "$clusters" | sed 's/^/    /'
+  echo "  Members (data planes):"
+  echo "    $(count_lines "$members") object(s)"
+  echo "  CRDs: etcdclusters, members, dataplanes"
+  echo "    (etcd-multicluster.managed.openshift.io) and both operators'"
+  echo "    validating webhook configurations"
+  echo "  Residue (swept only if the CRDs are already gone or the finalizers"
+  echo "  left something behind): quorum namespaces, member PVCs/PVs, available"
+  echo "  EBS volumes tagged kubernetes.io/created-for/pvc/name, the fleet"
+  echo "  NLB's listener and target groups"
+
+  # --- phase 1: quorum CRs first, with the operators still running --------
+  if kc mgmt get crd etcdclusters.etcd-multicluster.managed.openshift.io >/dev/null 2>&1; then
+    if [ -n "$clusters" ]; then
+      log "deleting every EtcdCluster while the current operators run (finalizers do the cleanup)"
+      while IFS=$'\t' read -r ns quorum; do
+        [ -n "$quorum" ] || continue
+        kc mgmt -n "$ns" delete etcdcluster "$quorum" --wait=false >/dev/null 2>&1 || true
+      done < <(kc mgmt get etcdclusters -A -o json 2>/dev/null \
+        | jq -r '.items[] | [.metadata.namespace, .metadata.name] | @tsv')
+      wait_for "every EtcdCluster gone (finalizers retired NLB/namespaces/PVCs)" 900 bash -c "
+        [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $MGMT_CTX get etcdclusters -A -o name 2>/dev/null)\" ]"
+      log "every EtcdCluster is gone"
+    else
+      log "no EtcdClusters on the fleet"
+    fi
+    # Belt and braces: any Member the quorum finalizers left behind (an
+    # interrupted run, an abandoned cleanup) is deleted explicitly — the
+    # member operator's finalizer deletes its claims.
+    for dp in "${DPS[@]}"; do
+      if [ -n "$(kc "$dp" get members -A --no-headers 2>/dev/null || true)" ]; then
+        log "sweeping leftover Members on $dp"
+        kc "$dp" delete members -A --all --ignore-not-found >/dev/null 2>&1 || true
+        wait_for "Members gone on $dp" 600 bash -c "
+          [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get members -A -o name 2>/dev/null)\" ]"
+      fi
+    done
+
+    log "deleting the three CRDs and their webhook configurations"
+    for crd in etcdclusters members dataplanes; do
+      for group in mgmt "${DPS[@]}"; do
+        kc "$group" delete crd "${crd}.etcd-multicluster.managed.openshift.io" \
+          --ignore-not-found >/dev/null 2>&1 || true
+      done
+    done
+    kc mgmt delete validatingwebhookconfiguration \
+      etcd-multicluster-operator-validating-webhook-configuration \
+      --ignore-not-found >/dev/null 2>&1 || true
+    for dp in "${DPS[@]}"; do
+      kc "$dp" delete validatingwebhookconfiguration \
+        etcd-multicluster-member-operator-validating-webhook-configuration \
+        --ignore-not-found >/dev/null 2>&1 || true
+    done
+    log "CRDs and webhook configurations deleted; run '$0 all' to install this branch's"
+  else
+    log "the etcdclusters CRD is already gone — inverted order; sweeping the residue CRD deletion skipped"
+  fi
+
+  # --- phase 2: the residue sweep (a no-op when phase 1 ran in order) -----
+  sweep_residue
+}
+
+# sweep_residue — delete what CRD deletion (which skips finalizers)
+# leaves behind, and say so. Quorum namespaces on the planes are named
+# after EtcdClusters; with the CRs gone the names are recovered from the
+# residue itself: member claims follow the <member>-data shape and live
+# in the quorum's namespace, and the fleet NLB's target groups are named
+# <quorum>-tg. Platform namespaces are never touched.
+PLATFORM_NS='^(default|kube-system|kube-public|kube-node-lease|etcd-multicluster|etcd-multicluster-member-operator|etcd-multicluster-operator|cert-manager|eqo-e2e-client|eqo-multi-client|eqo-verify)$'
+sweep_residue() {
+  local dp ns quorum pvc pv vol lb tgs tg listener found=0
+
+  # Quorum namespaces on every plane (member claims point at them).
+  local quorum_ns=()
+  for dp in "${DPS[@]}"; do
+    while read -r ns; do
+      [ -n "$ns" ] || continue
+      printf '%s\n' "${quorum_ns[@]:-}" | grep -qx "$ns" && continue
+      quorum_ns+=("$ns")
+    done < <(kc "$dp" get namespaces --no-headers -o custom-columns=NAME:.metadata.name 2>/dev/null \
+      | awk -v re="$PLATFORM_NS" '$0 !~ re' || true)
+  done
+  if [ "${#quorum_ns[@]}" -gt 0 ]; then
+    found=1
+    log "RESIDUE: quorum namespaces ${quorum_ns[*]} on the data planes"
+    for dp in "${DPS[@]}"; do
+      for ns in "${quorum_ns[@]}"; do
+        kc "$dp" delete namespace "$ns" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+      done
+    done
+    for dp in "${DPS[@]}"; do
+      for ns in "${quorum_ns[@]}"; do
+        wait_for "namespace $ns gone on $dp" 600 bash -c "
+          ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace $ns 2>/dev/null" || true
+      done
+    done
+  fi
+
+  # Member claims and volumes left on the planes outside those namespaces.
+  for dp in "${DPS[@]}"; do
+    while read -r pvc; do
+      [ -n "$pvc" ] || continue
+      found=1
+      log "RESIDUE: deleting PVC $pvc on $dp"
+      kc "$dp" delete "$pvc" --ignore-not-found >/dev/null 2>&1 || true
+    done < <(kc "$dp" get pvc -A -o name 2>/dev/null \
+      | grep -E '/[A-Za-z0-9-]+-[A-Za-z0-9-]+-[ab]-data$' || true)
+    # A Bound PV has a live claim somewhere outside this sweep's surface
+    # (a member claim is deleted with its namespace above and its PV then
+    # self-deletes — reclaimPolicy Delete); only the stragglers go.
+    while read -r pv phase; do
+      [ -n "$pv" ] || continue
+      case "$phase" in
+        Available|Released|Failed)
+          found=1
+          log "RESIDUE: deleting $phase PV $pv on $dp"
+          kc "$dp" delete "$pv" --ignore-not-found >/dev/null 2>&1 || true
+          ;;
+        *) log "REPORT: PV $pv on $dp is $phase (a live claim holds it) — left in place" ;;
+      esac
+    done < <(kc "$dp" get pv -o custom-columns=NAME:.metadata.name,PHASE:.status.phase       --no-headers 2>/dev/null | grep . || true)
+  done
+
+  # Available EBS volumes the CSI driver created for member claims.
+  while read -r vol; do
+    [ -n "$vol" ] && [ "$vol" != None ] || continue
+    found=1
+    log "RESIDUE: deleting available EBS volume $vol (tagged kubernetes.io/created-for/pvc/name)"
+    awsx ec2 delete-volume --volume-id "$vol" >/dev/null 2>&1 || true
+  done < <(awsx ec2 describe-volumes \
+      --filters "Name=tag:kubernetes.io/created-for/pvc/name,Values=*" \
+      --query 'Volumes[?State==`available`].VolumeId' --output text 2>/dev/null \
+      | tr ' \t' '\n\n' | grep . || true)
+
+  # The fleet NLB's listener and target groups. Target groups are
+  # enumerated BEFORE the listener is deleted: describe-target-groups
+  # --load-balancer-arn only returns the groups a live listener
+  # references, so the reverse order would hide them.
+  lb="$(awsx elbv2 describe-load-balancers --names "$NLB_NAME" \
+    --query 'LoadBalancers[0].LoadBalancerArn' --output text 2>/dev/null || true)"
+  if [ -n "$lb" ] && [ "$lb" != None ]; then
+    tgs="$(awsx elbv2 describe-target-groups --load-balancer-arn "$lb" \
+      --query 'TargetGroups[].TargetGroupArn' --output text 2>/dev/null \
+      | tr ' \t' '\n\n' | grep . || true)"
+    while read -r listener; do
+      [ -n "$listener" ] && [ "$listener" != None ] || continue
+      found=1
+      log "RESIDUE: deleting the fleet NLB's listener $listener"
+      awsx elbv2 delete-listener --listener-arn "$listener" >/dev/null 2>&1 || true
+    done < <(awsx elbv2 describe-listeners --load-balancer-arn "$lb" \
+      --query 'Listeners[].ListenerArn' --output text 2>/dev/null \
+      | tr ' \t' '\n\n' | grep . || true)
+    while read -r tg; do
+      [ -n "$tg" ] && [ "$tg" != None ] || continue
+      found=1
+      log "RESIDUE: deleting the fleet NLB's target group $tg"
+      awsx elbv2 delete-target-group --target-group-arn "$tg" >/dev/null 2>&1 || true
+    done < <(printf '%s\n' "$tgs")
+  fi
+
+  if [ "$found" = 0 ]; then
+    log "no residue: the finalizers cleaned everything (the CRDs went last)"
+  else
+    log "residue swept — the order was inverted somewhere; everything named above is gone"
+  fi
+}
+
 require_identity
 case "$CMD" in
   all)          cert_manager; rbac; operators; dataplanes ;;
   cert-manager) cert_manager ;;
   rbac)         rbac ;;
   operators)    operators ;;
+  fleet-reset)  fleet_reset ;;
   dataplanes)   dataplanes ;;
   *) usage ;;
 esac

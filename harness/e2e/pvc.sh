@@ -197,8 +197,11 @@ assert "spec.endpoint.port follows the suite's quorum index ($EXPECTED_PORT)" \
   bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.spec.endpoint.port}')\" = '$EXPECTED_PORT' ]"
 
-for dp in dp1 dp2 dp3; do
-  member="$QUORUM_NAME-$dp"
+# Placement is the control operator's (#42, ADR-0039): the member set is
+# read from status.placement.current; a member's name carries the -a/-b
+# suffix (ND11) and names its claim (<member>-data).
+while read -r dp member; do
+  [ -n "$member" ] || continue
   claim="$member-data"
   assert "Member $member exists on $dp" dpk "$dp" get member "$member"
   assert "member pod $member is Running on $dp" pod_running "$dp" "$member"
@@ -216,7 +219,7 @@ for dp in dp1 dp2 dp3; do
     member_address_ok "$dp" "$QUORUM_NAME" "$member"
   assert "projected Member $member carries the data template with an empty dataDir" \
     member_stamped_with_template "$dp" "$member"
-done
+done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
 
 # The quorum itself serves from those claims (mTLS, as create.sh proves
 # for the hostPath default).
@@ -232,11 +235,12 @@ roundtrip="$(etcd_client "$CERTDIR" "$ENDPOINTS" get e2e-pvc --print-value-only)
 assert "put/get roundtrip over mTLS (got '$roundtrip')" test "$roundtrip" = "ok-$$"
 
 # --- replace act: a member created after the template rollout -------------
-IFS=' ' read -r -a CURRENT <<< "$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
-  -o jsonpath='{.status.memberStatuses[*].dataPlane}')"
+# The move is a Dataplane deletion (#42, ADR-0039): the finalizer
+# evacuates the retiree onto the free plane, and the new member must be
+# born PVC-backed (create-time stamping on a member that did not exist
+# when the quorum formed).
+IFS=' ' read -r -a CURRENT <<< "$(placement_planes "$QUORUM_NAMESPACE" "$QUORUM_NAME")"
 [ "${#CURRENT[@]}" -eq 3 ] || { echo "precondition: cluster1 must have 3 members (has ${#CURRENT[@]})" >&2; exit 2; }
-# One-for-one swap (the ADR-0021 flow): the spare takes a retiree's seat
-# and the new member must be born PVC-backed.
 REPLACEMENT=""
 for dp in "${DATA_PLANES[@]}"; do
   if ! printf '%s\n' "${CURRENT[@]}" | grep -qx "$dp"; then REPLACEMENT="$dp"; break; fi
@@ -244,10 +248,10 @@ done
 [ -n "$REPLACEMENT" ] || { echo "precondition: a free data plane must exist" >&2; exit 2; }
 RETIREE="${CURRENT[$((${#CURRENT[@]} - 1))]}"
 [ "$RETIREE" != "$REPLACEMENT" ] || { echo "precondition: retiree and replacement differ" >&2; exit 2; }
-NEW_MEMBER="$QUORUM_NAME-$REPLACEMENT"
-NEW_CLAIM="$NEW_MEMBER-data"
-RETIRED_CLAIM="$QUORUM_NAME-$RETIREE-data"
-log "retiring $RETIREE onto $REPLACEMENT (one-for-one swap)"
+RETIREE_MEMBER="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
+  -o jsonpath="{.status.placement.current[?(@.name==\"$RETIREE\")].member}")"
+RETIRED_CLAIM="$RETIREE_MEMBER-data"
+log "retiring $RETIREE_MEMBER on $RETIREE by deleting its Dataplane (onto $REPLACEMENT)"
 
 RESULTS="$(mktemp /tmp/quorum-pvc-writer-XXXXXX.results)"
 "$(dirname "$0")/writer.sh" "$CERTDIR" "$ENDPOINTS" "$RESULTS" &
@@ -256,26 +260,21 @@ trap 'kill -TERM "${WRITER_PID:-}" 2>/dev/null || true; unpatch_planes' EXIT
 log "writer started (pid $WRITER_PID)"
 
 # The replacement member does not exist yet, so neither does its claim —
-# that is what makes the Bound claim asserted below a NEW one.
-assert "replacement claim $NEW_CLAIM does not exist before the act" \
-  bash -c "! kubectl --context $(kctx "$REPLACEMENT") -n $QUORUM_NAMESPACE get pvc '$NEW_CLAIM' 2>/dev/null"
-
+# that is what makes the Bound claim asserted below a NEW one. Its name
+# is minted by the selector and published in status.placement.target.
+kubectl --context "$MGMT" delete dataplane "$RETIREE" --wait=false >/dev/null
 NEW_SET=()
 for dp in "${CURRENT[@]}"; do
   [ "$dp" != "$RETIREE" ] && NEW_SET+=("$dp")
 done
 NEW_SET+=("$REPLACEMENT")
-patch_data_planes() { # <dp...>
-  local planes="" dp
-  for dp in "$@"; do
-    planes+=", {\"name\": \"$dp\"}"
-  done
-  planes="${planes#, }"
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type=merge \
-    -p "{\"spec\":{\"dataplanes\":[$planes]}}" >/dev/null
-}
-patch_data_planes "${NEW_SET[@]}"
 quorum_healthy_on 600 "${NEW_SET[@]}"
+NEW_MEMBER="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
+  -o jsonpath="{.status.placement.current[?(@.name==\"$REPLACEMENT\")].member}")"
+[ -n "$NEW_MEMBER" ] || fail "no member placed on $REPLACEMENT after the evacuation"
+NEW_CLAIM="$NEW_MEMBER-data"
+assert "the replacement's name is freshly minted ($NEW_MEMBER, distinct from the retiree's $RETIREE_MEMBER), so its claim is new" \
+  test "$NEW_MEMBER" != "$RETIREE_MEMBER"
 
 wait_for "member pod $NEW_MEMBER Running" 300 pod_running "$REPLACEMENT" "$NEW_MEMBER"
 assert "replacement $NEW_MEMBER came up on a NEW Bound PVC $NEW_CLAIM ($STORAGE_CLASS)" \
@@ -296,6 +295,13 @@ assert "replacement member $NEW_MEMBER advertises its pod's node IP" \
   member_address_ok "$REPLACEMENT" "$QUORUM_NAME" "$NEW_MEMBER"
 assert "projected replacement Member $NEW_MEMBER carries the data template with an empty dataDir" \
   member_stamped_with_template "$REPLACEMENT" "$NEW_MEMBER"
+# The finalizer releases on the drain pass AFTER the last member and
+# projection left the plane — bounded wait first, the S1 shape
+# (update.sh); asserting cold raced that pass once already.
+wait_for "Dataplane $RETIREE gone (finalizer released)" 300 \
+  bash -c "! kubectl --context $MGMT get dataplane '$RETIREE' 2>/dev/null"
+assert "Dataplane $RETIREE is gone after its finalizer released" \
+  bash -c "! kubectl --context $MGMT get dataplane '$RETIREE' 2>/dev/null"
 
 # The retiree's projection and claim go with its Member (cleanup finalizer:
 # PVC members delete their claims instead of running a hostPath cleaner).
@@ -307,10 +313,16 @@ assert "retired member's claim $RETIRED_CLAIM is gone with its member" \
 LIVE_EP="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
 VOTERS="$(etcd_client "$CERTDIR" "$LIVE_EP" member list -w json)"
 assert_placement "after the PVC replacement onto $REPLACEMENT"
-assert "replacement joined as voter on $REPLACEMENT, retiree $RETIREE gone" \
-  bash -c "echo '$VOTERS' | jq -e '(.members | length) == 3 and ([.members[].name] | contains([\"$NEW_MEMBER\"])) and ([.members[].name | contains(\"$QUORUM_NAME-$RETIREE\")] | any) | not' >/dev/null"
+assert "replacement joined as voter on $REPLACEMENT, retiree $RETIREE_MEMBER gone" \
+  bash -c "echo '$VOTERS' | jq -e '(.members | length) == 3 and ([.members[].name] | contains([\"$NEW_MEMBER\"])) and ([.members[].name | contains(\"$RETIREE_MEMBER\")] | any) | not' >/dev/null"
 assert "no learners remain" \
   bash -c "echo '$VOTERS' | jq -e '[.members[] | select(.isLearner == true)] | length == 0' >/dev/null"
+
+# Re-register the retired plane so the fleet (and a rerun) finds all four
+# Dataplanes as deploy.sh left them; the restored plane carries no claim
+# template (the kind registry is template-free), which the teardown's
+# template-removed assertions then confirm.
+"$(dirname "$0")/../deploy.sh" dataplanes "$RETIREE" >/dev/null
 
 kill -TERM "$WRITER_PID" 2>/dev/null || true
 wait "$WRITER_PID" 2>/dev/null || true
@@ -335,11 +347,11 @@ for dp in "${PLANES[@]}"; do
 done
 # Existing members keep the backing they were born with: removing the
 # Dataplane template never flips a live member (ADR-0032 decision 4/#27).
-for dp in "${NEW_SET[@]}"; do
-  member="$QUORUM_NAME-$dp"
+while read -r dp member; do
+  [ -n "$member" ] || continue
   assert "existing Member $member keeps its PVC template after the Dataplane template is removed" \
     member_stamped_with_template "$dp" "$member"
-done
+done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
 
 log "deleting EtcdCluster $QUORUM_NAME"
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$QUORUM_NAME" >/dev/null

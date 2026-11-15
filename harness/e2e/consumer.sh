@@ -2,8 +2,9 @@
 # E2E suite: consumer — a kube-apiserver whose only storage is the
 # quorum VIP, held under member churn (#17, ADR-0022). Four acts:
 #   A rolling update (the update.sh image flip, one ladder rung up)
-#   B healthy replace (the replace.sh act-1 retirement onto the free plane)
-#   C dead member (surgical etcd kill) + dead-plane replace (ADR-0021)
+#   B healthy replace (the replace.sh act-1 retirement, now a Dataplane
+#     deletion — the finalizer evacuates onto the free plane, #42/ADR-0039)
+#   C dead member (surgical etcd kill) + evacuation of its plane
 #   D VIP death (the only endpoint removed, then restored)
 # The oracle measures failed writes, watch data gaps, unready stretches
 # and watch-restart times through each act; the numbers are recorded in
@@ -18,20 +19,16 @@ source "$(dirname "$0")/lib.sh"
 MGMT="$(kctx mgmt)"
 FINDINGS="$ARTIFACTS_DIR/consumer-findings.md"
 
-wait_healthy_planes() { # wait_healthy_planes <timeout> <plane1> <plane2> <plane3>
-  local timeout="$1"; shift
-  local expected
-  expected="$(printf '%s ' "$@" | sed 's/ $//')"
-  wait_for "quorum healthy on $expected" "$timeout" bash -c "
-    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-        -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
-    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-        -o jsonpath='{.status.memberStatuses[*].dataPlane}')\" = '$expected' ]"
+# Placement is the control operator's (#42, ADR-0039): the retiree set
+# is read from status.placement.current and every move is a Dataplane
+# deletion (the finalizer evacuates) — nothing edits the spec.
+current_planes() { # current_planes — data planes holding members, one per word
+  placement_planes "$QUORUM_NAMESPACE" "$QUORUM_NAME"
 }
 
-current_planes() { # current_planes — data planes holding members, one per word
+current_member_on() { # current_member_on <plane> — the member name placed there
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
-    -o jsonpath='{.status.memberStatuses[*].dataPlane}'
+    -o jsonpath="{.status.placement.current[?(@.name==\"$1\")].member}"
 }
 
 free_plane() { # free_plane <current...> — first data plane holding no member
@@ -42,14 +39,16 @@ free_plane() { # free_plane <current...> — first data plane holding no member
   return 1
 }
 
-patch_data_planes() { # patch_data_planes <dp...>
-  local planes="" dp
-  for dp in "$@"; do
-    planes+=", {\"name\": \"$dp\"}"
-  done
-  planes="${planes#, }"
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" \
-    --type merge -p "{\"spec\":{\"dataplanes\":[$planes]}}" >/dev/null
+wait_healthy_set() { # wait_healthy_set <timeout> <plane...> — any order
+  local timeout="$1" expected; shift
+  expected="$(printf '%s\n' "$@" | sort | paste -sd, -)"
+  wait_for "quorum healthy on {$expected}" "$timeout" bash -c "
+    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+        -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ] &&
+    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+        -o jsonpath='{.status.placement.current[*].name}' | tr ' ' '\n' | sort | paste -sd, -)\" = '$expected' ] &&
+    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+        -o jsonpath='{.status.placement.target[*].name}' | tr ' ' '\n' | sort | paste -sd, -)\" = '$expected' ]"
 }
 
 voters_json() { etcd_client "$CERTDIR" "$ENDPOINTS" member list -w json; }
@@ -147,7 +146,7 @@ act_rolling_update() {
   esac
   from_version="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
     -o jsonpath='{.spec.etcdVersion}')"
-  before_ids="$(voters_json | jq -r '.members[].id' | sort | tr '\n' ',')"
+  before_ids="$(voters_json | jq -r '.members[].ID' | sort | tr '\n' ',')"
   oracle_start A-rolling-update
   log "act A: patching spec.image -> ${target##*@} / etcdVersion -> $target_version"
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" \
@@ -163,14 +162,14 @@ act_rolling_update() {
   findings ""
   findings "## act A — rolling update (etcd $from_version -> $target_version)"
   assert_oracle A-rolling-update churn
-  after_ids="$(voters_json | jq -r '.members[].id' | sort | tr '\n' ',')"
+  after_ids="$(voters_json | jq -r '.members[].ID' | sort | tr '\n' ',')"
   assert "[A] membership unchanged by the roll" test "$before_ids" = "$after_ids"
   probes_clean
 }
 
 # --- Act B: healthy replace — replace.sh act 1, retire onto the free plane
 act_healthy_replace() {
-  local current replacement retiree
+  local current replacement retiree retiree_member new_member
   local new_set=()
   current=($(current_planes))
   [ "${#current[@]}" -eq 3 ] || fail "act B: expected 3 members, got ${#current[@]}"
@@ -182,29 +181,41 @@ act_healthy_replace() {
   retiree=""
   for dp in "${current[@]}"; do [ "$dp" != "dp1" ] && retiree="$dp" && break; done
   [ -n "$retiree" ] || retiree="dp1"
+  # A member's name is not its plane (ND11): read it from placement.
+  retiree_member="$(current_member_on "$retiree")"
+  [ -n "$retiree_member" ] || fail "act B: no member placed on $retiree"
   for dp in "${current[@]}"; do [ "$dp" != "$retiree" ] && new_set+=("$dp"); done
   new_set+=("$replacement")
   oracle_start B-healthy-replace
-  log "act B: retiring $retiree onto $replacement (one-for-one swap)"
-  patch_data_planes "${new_set[@]}"
-  wait_healthy_planes 600 "${new_set[@]}"
+  log "act B: retiring $retiree_member on $retiree by deleting its Dataplane (spare $replacement)"
+  kubectl --context "$MGMT" delete dataplane "$retiree" --wait=false >/dev/null
+  wait_healthy_set 600 "${new_set[@]}"
   ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
     -o jsonpath='{.status.endpoints[*]}')" # membership moved; refresh
+  new_member="$(current_member_on "$replacement")"
   sleep 10
   oracle_stop
   findings ""
   findings "## act B — healthy replace ($retiree -> $replacement)"
   assert_oracle B-healthy-replace churn
-  assert "[B] replacement joined as voter on $replacement, retiree $retiree gone" \
+  wait_for "act B: Dataplane $retiree gone (finalizer released)" 300 \
+    bash -c "! kubectl --context $MGMT get dataplane '$retiree' 2>/dev/null"
+  # Assert the raft membership only after the finalizer released: the
+  # release witnesses the retiree out of raft AND its projections gone,
+  # while placement.current flips at the successor's promotion — between
+  # the two the retiree is legitimately still a voter.
+  assert "[B] replacement $new_member joined as voter on $replacement, retiree $retiree_member gone" \
     bash -c "echo '$(voters_json)' | jq -e '(.members | length) == 3 and
-      ([.members[].name] | contains([\"$QUORUM_NAME-$replacement\"])) and
-      ([.members[].name | contains(\"$QUORUM_NAME-$retiree\")] | any | not)' >/dev/null"
+      ([.members[].name] | contains([\"$new_member\"])) and
+      ([.members[].name | contains(\"$retiree_member\")] | any | not)' >/dev/null"
+  # Re-register the retired plane so the fleet stays whole for act C.
+  "$(dirname "$0")/../deploy.sh" dataplanes "$retiree" >/dev/null
   probes_clean
 }
 
 # --- Act C: dead member + dead-plane replace (ADR-0021) -------------------
 act_dead_member() {
-  local current free dead healthy ready_ok
+  local current free dead dead_member healthy ready_ok
   local revived=()
   current=($(current_planes))
   [ "${#current[@]}" -eq 3 ] || fail "act C: expected 3 members, got ${#current[@]}"
@@ -216,14 +227,17 @@ act_dead_member() {
     if [ "$dp" != "dp1" ] && [ "$dp" != "$REPLACEMENT_B" ]; then dead="$dp"; break; fi
   done
   [ -n "$dead" ] || dead="dp1"
+  # A member's name is not its plane (ND11): read it from placement.
+  dead_member="$(current_member_on "$dead")"
+  [ -n "$dead_member" ] || fail "act C: no member placed on $dead"
   oracle_start C-dead-member
-  restarts_before="$(kubectl --context "$(kctx "$dead")" -n "$QUORUM_NAME" get pod "$QUORUM_NAME-$dead" \
+  restarts_before="$(kubectl --context "$(kctx "$dead")" -n "$QUORUM_NAME" get pod "$dead_member" \
     -o jsonpath='{.status.containerStatuses[0].restartCount}')"
-  log "act C: killing member etcd on $dead (kubelet will restart the container; the window is the churn)"
-  # Surgical: the member runs as /usr/bin/etcd --name=cluster1-<dp>
-  # (OpenShift etcd layout, #16); the node's own control-plane etcd
-  # (bare 'etcd') must survive.
-  podman exec "${dead}-control-plane" pkill -f "/usr/bin/etcd --name=$QUORUM_NAME-" \
+  log "act C: killing member etcd $dead_member (kubelet will restart the container; the window is the churn)"
+  # Surgical: the member runs as /usr/bin/etcd --name=<member> (OpenShift
+  # etcd layout, #16; the name carries the ND11 -a/-b suffix); the node's
+  # own control-plane etcd (bare 'etcd') must survive.
+  podman exec "${dead}-control-plane" pkill -f "/usr/bin/etcd --name=$dead_member" \
     || fail "act C: member etcd process not found on $dead (pattern mismatch?)"
   sleep 5 # the dead window: the consumer must keep serving on the survivors
   # The restart is asynchronous (kubelet restart + status sync), so poll
@@ -235,7 +249,7 @@ act_dead_member() {
   # depends on which member happened to be chosen.
   restarts_after="$restarts_before"
   for _ in $(seq 1 90); do
-    restarts_after="$(kubectl --context "$(kctx "$dead")" -n "$QUORUM_NAME" get pod "$QUORUM_NAME-$dead" \
+    restarts_after="$(kubectl --context "$(kctx "$dead")" -n "$QUORUM_NAME" get pod "$dead_member" \
       -o jsonpath='{.status.containerStatuses[0].restartCount}' 2>/dev/null || echo 0)"
     [ "${restarts_after:-0}" -gt "${restarts_before:-1}" ] && break
     sleep 1
@@ -257,11 +271,11 @@ act_dead_member() {
     | grep -c 'is healthy' || true)"
   assert "[C] quorum kept its majority through the kill (got $healthy of 3 healthy)" \
     test "$healthy" -ge 2
-  log "act C: swapping dead plane $dead for $free (dead-plane replace)"
+  log "act C: evacuating the dead member's plane $dead onto $free (dead-plane replace)"
   for dp in "${current[@]}"; do [ "$dp" != "$dead" ] && revived+=("$dp"); done
   revived+=("$free")
-  patch_data_planes "${revived[@]}"
-  wait_healthy_planes 600 "${revived[@]}"
+  kubectl --context "$MGMT" delete dataplane "$dead" --wait=false >/dev/null
+  wait_healthy_set 600 "${revived[@]}"
   ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
     -o jsonpath='{.status.endpoints[*]}')" # membership moved; refresh
   sleep 10
@@ -269,10 +283,15 @@ act_dead_member() {
   findings ""
   findings "## act C — dead member ($dead killed) + dead-plane replace ($dead -> $free)"
   assert_oracle C-dead-member churn
-  assert "[C] dead member $dead replaced by $free, 3 voters" \
+  local free_member
+  free_member="$(current_member_on "$free")"
+  wait_for "act C: Dataplane $dead gone (finalizer released)" 300 \
+    bash -c "! kubectl --context $MGMT get dataplane '$dead' 2>/dev/null"
+  assert "[C] dead member $dead_member replaced by $free_member on $free, 3 voters" \
     bash -c "echo '$(voters_json)' | jq -e '(.members | length) == 3 and
-      ([.members[].name] | contains([\"$QUORUM_NAME-$free\"])) and
-      ([.members[].name | contains(\"$QUORUM_NAME-$dead\")] | any | not)' >/dev/null"
+      ([.members[].name] | contains([\"$free_member\"])) and
+      ([.members[].name | contains(\"$dead_member\")] | any | not)' >/dev/null"
+  "$(dirname "$0")/../deploy.sh" dataplanes "$dead" >/dev/null
   probes_clean
 }
 

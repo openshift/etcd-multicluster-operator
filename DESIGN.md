@@ -275,7 +275,11 @@ clusters** (hubs). Implications:
   or cross-hub coordination. A member advertises `nodeIP:nodePort`; the node
   its pod was scheduled to determines the advertised address, adopted by the
   control operator after scheduling, and a change of that node IP is
-  re-advertised in place (ADR-0036), not replaced. The endpoint tier is one shared L4 VIP per
+  re-advertised in place (ADR-0036), not replaced. Peers on different
+  planes reach each other SNAT'd to the dialing node's IP; two members of
+  one quorum on one plane (a same-plane replacement's overlap) connect
+  pod-to-pod, so every member certificate also names its pod IP (ADR-0041).
+  The endpoint tier is one shared L4 VIP per
   fleet (one HAProxy on kind; on AWS one internal NLB owned by the control
   operator, ADR-0031) with one listener/frontend per quorum. On AWS the
   operator creates each quorum's target group and listener, and renders a

@@ -120,9 +120,6 @@ e2e-create: dev-up
 e2e-admission: dev-up
 	@$(call in-dev) harness/e2e/admission.sh
 
-e2e-update: dev-up
-	@$(call in-dev) harness/e2e/update.sh
-
 e2e-scale: dev-up
 	@$(call in-dev) harness/e2e/scale.sh
 
@@ -137,6 +134,23 @@ e2e-consumer: dev-up
 
 e2e-replace: dev-up
 	@$(call in-dev) harness/e2e/replace.sh
+
+# Update suite (#42, ADR-0038/0039): rolls cluster1 up the origin-etcd
+# ladder through BOTH update mechanics — patch-level moves restart
+# members in place on retained data (member IDs unchanged); minor and
+# major moves replace them join-first ON THEIR OWN PLANES (member IDs
+# changed, -a/-b suffix flipped, status.placement unmoved) — under a
+# continuous writer, with the gap-path evacuation (S1: a Dataplane
+# deletion re-selects and evacuates), the conservative-wins witnesses
+# (R1 on a single voter, R3 on three members — every member replaced,
+# never re-classified in place between replacements) and the admission
+# matrix (including dataplanes absent from the served CRD schema). Self-contained (re-creates cluster1 at the ladder's bottom
+# rung, 4.20 / etcd 3.5.26) and needs the respin references `make
+# images` publishes. Runs after e2e-replace: both suites read placement
+# from live status, and this one leaves cluster1 at the ladder top for
+# destroy.sh.
+e2e-update: dev-up
+	@$(call in-dev) harness/e2e/update.sh
 
 e2e-destroy: dev-up
 	@$(call in-dev) harness/e2e/destroy.sh
@@ -174,11 +188,7 @@ image-gate: dev-up
 fips-check: dev-up
 	@$(call in-dev) harness/fips-check.sh
 
-# e2e-update is deferred to #33 and left out of the chain: the 5.0 rung's
-# digest (tag repointed upstream 2026-11-09) runs etcd 3.6.16, not the
-# pinned 3.6.13, so the ladder no longer has a real middle rung. The
-# target still exists for running it by hand.
-e2e: lint meta-test image-gate fips-check e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-destroy
+e2e: lint meta-test image-gate fips-check e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-update e2e-destroy
 	@echo "e2e: all suites green"
 
 clean: clusters-down dev-down

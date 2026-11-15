@@ -36,6 +36,16 @@ OPERAND="${ECR_ETCD_IMAGE_V3:?run harness/aws/registry.sh digests}"
 # alone.
 # shellcheck disable=SC2034
 OPERAND_VERSION="$ETCD_VERSION_V3"
+# Delivered rung of $OPERAND (#42, ADR-0038): the spec.deliveredVersion
+# every AWS suite declares alongside it (the V3 rung of the lib ladder).
+# shellcheck disable=SC2034
+OPERAND_DELIVERED_VERSION="$ETCD_DELIVERED_V3"
+# The respin repository on AWS (#42, ADR-0038 ND7): re-points the kind
+# ladder's ETCD_RESPIN_REPO at ECR. registry.sh digests records the full
+# reference as ECR_ETCD_RESPIN_REPO; the fallback covers an env file
+# written before the respin step existed.
+# shellcheck disable=SC2034
+ETCD_RESPIN_REPO="${ECR_ETCD_RESPIN_REPO:-$ETCD_RESPIN_REPO}"
 # shellcheck disable=SC2034
 CLIENT_DP=dp4
 # shellcheck disable=SC2034
@@ -161,11 +171,20 @@ nlb_targets() {
     | awk 'NF >= 2 {print $1 ":" $2}' | sort -u
 }
 
-# member_pod_ips <quorum> <dp> — the member Service's pod IPs from its
-# EndpointSlice: the addresses the plane's LBC registers (ADR-0031 D3)
+# member_pod_ips <quorum> <dp> — the member Services' pod IPs from their
+# EndpointSlices: the addresses the plane's LBC registers (ADR-0031 D3).
+# A Service is named after its member, and a member's name is not its
+# plane (ND11: <quorum>-<plane>-a/-b), so the quorum's Services on the
+# plane are enumerated, not composed.
 member_pod_ips() {
-  kc "$2" -n "$1" get endpointslice -l "kubernetes.io/service-name=$1-$2" \
-    -o jsonpath='{.items[*].endpoints[*].addresses[*]}' 2>/dev/null || true
+  local svc ips
+  for svc in $(kc "$2" -n "$1" get services -o name 2>/dev/null \
+      | sed -n "s|^service/$1-||p" || true); do
+    [ -n "$svc" ] || continue
+    ips="$(kc "$2" -n "$1" get endpointslice -l "kubernetes.io/service-name=$1-$svc" \
+      -o jsonpath='{.items[*].endpoints[*].addresses[*]}' 2>/dev/null || true)"
+    printf '%s\n' $ips
+  done
 }
 
 # expected_tg_targets <quorum> — the union of the quorum's member pod IPs
@@ -191,8 +210,16 @@ tg_tracks_pods() {
   [ -n "$have" ] && [ "$have" = "$want" ]
 }
 
-# member_pod <dp> — the member pod name on a data plane
-member_pod() { echo "$NAME-$1"; }
+# member_pod <dp> [quorum] — the member name control placed on the plane
+# (status.placement.current, #42 ADR-0039). A member's name is not its
+# plane: it carries the -a/-b suffix (ND11) and is authoritative for the
+# projected Member, its pod, its Service, its certificate and its claim.
+# Empty when the quorum has no member on the plane.
+placement_member() {
+  kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "${2:-$NAME}" \
+    -o jsonpath="{.status.placement.current[?(@.name==\"$1\")].member}"
+}
+member_pod() { placement_member "$1" "${2:-$NAME}"; }
 
 # --- failure-domain policy (#8, ADR-0036) ----------------------------------
 # EtcdCluster.spec.failureDomain is cluster or clusterZone. The control
@@ -211,7 +238,7 @@ policy_arg() {
 
 # member_pod_node <dp> [quorum] — the node the member's pod runs on
 member_pod_node() {
-  kc "$1" -n "${2:-$NAME}" get pod "${2:-$NAME}-$1" -o jsonpath='{.spec.nodeName}'
+  kc "$1" -n "${2:-$NAME}" get pod "$(member_pod "$1" "${2:-$NAME}")" -o jsonpath='{.spec.nodeName}'
 }
 
 # node_zone_of <dp> <node> — the node's topology.kubernetes.io/zone label
@@ -223,7 +250,7 @@ node_zone_of() {
 # projected on that plane (zone, advertisement.nodeName, advertisement.address;
 # the field is a jsonpath below .spec)
 member_spec() {
-  kc "$1" -n "${3:-$NAME}" get member "${3:-$NAME}-$1" -o jsonpath="{.spec.$2}"
+  kc "$1" -n "${3:-$NAME}" get member "$(member_pod "$1" "${3:-$NAME}")" -o jsonpath="{.spec.$2}"
 }
 
 # member_planes <quorum> — the member planes in status, one per line
@@ -232,17 +259,44 @@ member_planes() {
     -o jsonpath='{range .status.memberStatuses[*]}{.dataPlane}{"\n"}{end}'
 }
 
+# placement_planes <quorum> — the planes hosting the quorum's settled
+# members (status.placement.current, #42 ADR-0039), one per line
+placement_planes() {
+  kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$1" \
+    -o jsonpath='{range .status.placement.current[*]}{.name}{"\n"}{end}'
+}
+
+# placement_settled <quorum> — exit 0 iff current counts spec.members and
+# target equals current set-wise (ADR-0039's stability rule: a settled
+# quorum's target is its current).
+placement_settled() {
+  local q="$1" want cur tgt
+  want="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" -o jsonpath='{.spec.members}')"
+  cur="$(placement_planes "$q")"
+  [ "$(printf '%s\n' "$cur" | grep -c .)" = "$want" ] || return 1
+  tgt="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
+    -o jsonpath='{.status.placement.target[*].name}')"
+  # shellcheck disable=SC2086 # intentional: [*].name is space-joined, so
+  # the unquoted expansion is what puts one plane per line — quoted, a
+  # 3-member target compares "dp1 dp2 dp3" against current's "dp1,dp2,dp3"
+  # and the check can never pass (found live at CP2: launch three's only
+  # failure; the 1-member launch-one pass hid it).
+  [ "$(printf '%s\n' "$cur" | sort | paste -sd, -)" = "$(printf '%s\n' $tgt | sort | paste -sd, -)" ]
+}
+
 # member_address_ok <dp> [quorum] — the address-after-scheduling invariant
 # (ADR-0036 I3): the member advertises the IP of the node its pod runs on.
 # Member.spec.advertisement.address, Member.status.nodeIP and the pod's own
 # status.hostIP are one address, and Member.spec.advertisement.nodeName is the
 # pod's node.
 member_address_ok() {
-  local dp="$1" q="${2:-$NAME}" addr node stip podip podnode
+  local dp="$1" q="${2:-$NAME}" addr node stip podip podnode m
+  m="$(member_pod "$dp" "$q")"
+  [ -n "$m" ] || return 1
   addr="$(member_spec "$dp" advertisement.address "$q")"
   node="$(member_spec "$dp" advertisement.nodeName "$q")"
-  stip="$(kc "$dp" -n "$q" get member "$q-$dp" -o jsonpath='{.status.nodeIP}')"
-  podip="$(kc "$dp" -n "$q" get pod "$q-$dp" -o jsonpath='{.status.hostIP}')"
+  stip="$(kc "$dp" -n "$q" get member "$m" -o jsonpath='{.status.nodeIP}')"
+  podip="$(kc "$dp" -n "$q" get pod "$m" -o jsonpath='{.status.hostIP}')"
   podnode="$(member_pod_node "$dp" "$q")"
   [ -n "$addr" ] && [ "$addr" = "$podip" ] && [ "$addr" = "$stip" ] && [ -n "$node" ] && [ "$node" = "$podnode" ]
 }
@@ -252,9 +306,11 @@ member_address_ok() {
 # peer SAN-verification skip flag. A cloud quorum that only forms with the
 # skip is a defect, never a configuration.
 member_posture_ok() {
-  local dp="$1" q="${2:-$NAME}"
-  [ "$(kc "$dp" -n "$q" get service "$q-$dp" -o jsonpath='{.spec.externalTrafficPolicy}')" = Local ] &&
-    kc "$dp" -n "$q" get pod "$q-$dp" -o json | jq -e \
+  local dp="$1" q="${2:-$NAME}" m
+  m="$(member_pod "$dp" "$q")"
+  [ -n "$m" ] || return 1
+  [ "$(kc "$dp" -n "$q" get service "$m" -o jsonpath='{.spec.externalTrafficPolicy}')" = Local ] &&
+    kc "$dp" -n "$q" get pod "$m" -o json | jq -e \
       '[.spec.containers[]? | ((.args // []) + (.command // []))[] | select(contains("skip-client-san"))] | length == 0' >/dev/null
 }
 

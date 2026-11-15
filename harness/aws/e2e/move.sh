@@ -1,26 +1,32 @@
 #!/usr/bin/env bash
 # AWS fleet e2e: move — replace a member onto a 4th data plane, end to end
-# (#10), with no operator code change: the capability is ADR-0027
-# (Dataplane finalizer + evacuation) and ADR-0021 (add-then-remove).
+# (#10), with no operator code change and no spec edit: the capability is
+# ADR-0027 (Dataplane finalizer + evacuation) driving the ADR-0005/0021
+# add-then-remove membership engine, and the trigger is always a Dataplane
+# deletion (#42, ADR-0039 — the EtcdCluster spec names no plane).
 #
-# Shape: members=3 on dp1,dp2,dp3. dp4 is the 4th data plane, the spare.
+# Shape: members=3, placement control-selected on dp1,dp2,dp3 (the founding
+# set in name order). dp4 is the 4th data plane, the spare.
 # Every plane registers all three AZs and keeps no node warm, so the zone a
 # member lands in is the control operator's decision (#8, ADR-0036), not a
 # property of the plane, and a swapped-in member's node is launched by
 # Karpenter for its pending pod (budgets here allow for it). The failure-domain policy is
 # FAILURE_DOMAIN (cluster by default, or clusterZone); under clusterZone
-# the swap onto dp4 must give the new member a zone unused by the
+# the move onto dp4 must give the new member a zone unused by the
 # survivors, and every step is validated (assert_placement).
 # The NoZoneCompatibleSpare blocked path cannot be produced on this fleet
 # (every plane offers every zone): it is covered by unit and envtest specs.
 #
-#   Act A (declared move): swap dp1 out and dp4 in on spec.dataplanes.
-#   Act B (operator-driven evacuation): delete dp4's Dataplane object; the
-#     control operator adds the now-free dp1 back and removes the dp4
-#     member, holding the finalizer until it is gone. On a shared fleet
-#     (#18 steer) that delete would evacuate foreign members too, so when
-#     dp4 hosts another quorum Act B declares dp4 -> dp1 instead and
-#     leaves the shared Dataplane in place.
+#   Act A: delete dp1's Dataplane; the finalizer evacuates its member onto
+#     dp4 (re-selection into status.placement.target, join-first
+#     replacement, finalizer released once the member is gone), then dp1
+#     is re-registered in the fleet's AWS shape.
+#   Act B: delete dp4's Dataplane; the member evacuates back onto the
+#     re-registered dp1, and dp4 is restored the same way. On a shared
+#     fleet (#18 steer) that delete would evacuate foreign members too,
+#     so when dp4 hosts another quorum Act B is SKIPPED with a report —
+#     under control-owned placement there is no per-quorum declaration to
+#     move only this suite's member back.
 # A continuous writer runs across both acts: no write failures, no lost
 # writes. AWS is untouched — Kubernetes objects only.
 #
@@ -81,10 +87,10 @@ done
 
 log "endpoint: provider aws-nlb, listener port $ENDPOINT_PORT (shared fleet NLB); failureDomain $FAILURE_DOMAIN"
 
-# --- launch a 3-member quorum on dp1,dp2,dp3 ------------------------------
-dataplanes=""
-for dp in "${PLANES[@]}"; do dataplanes="$dataplanes
-    - name: $dp"; done
+# --- launch a 3-member quorum (placement control-selected) -----------------
+# No planes are named: placement is the control operator's (#42,
+# ADR-0039); the founding set is the first eligible planes in name order
+# — dp1,dp2,dp3 on this fleet, which PLANES records as the expected set.
 kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<YAML
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
@@ -99,11 +105,11 @@ spec:
   members: ${#PLANES[@]}
   image: $OPERAND
   etcdVersion: "$OPERAND_VERSION"
+  deliveredVersion: "$OPERAND_DELIVERED_VERSION"
   failureDomain: $FAILURE_DOMAIN
   endpoint:
     provider: aws-nlb
     port: $ENDPOINT_PORT
-  dataplanes:$dataplanes
 YAML
 wait_for "$NAME healthy on ${PLANES[*]}" "$((5 * NODE_LAUNCH_S))" healthy_on "${PLANES[@]}"
 assert "launched healthy on ${PLANES[*]}" healthy_on "${PLANES[@]}"
@@ -187,16 +193,16 @@ voter_count()  { etcdc member list -w json | jq '.members | length'; }
 member_urls()  { etcdc member list -w json | jq -r '.members[].clientURLs[]'; }
 has_member_ip(){ member_urls | grep -q "$1"; }
 
-# --- Act A: declared move — dp1 out, dp4 in -------------------------------
-log "Act A: spec.dataplanes dp1 -> dp4"
-kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$NAME" --type=merge \
-  -p '{"spec":{"dataplanes":[{"name":"dp2"},{"name":"dp3"},{"name":"dp4"}]}}' >/dev/null
+# --- Act A: delete dp1's Dataplane — the member evacuates onto dp4 --------
+log "Act A: deleting Dataplane $MOVER (operator-driven evacuation onto $SPARE)"
+kc mgmt delete dataplane "$MOVER" --wait=false >/dev/null
 wait_for "$NAME healthy on dp2 dp3 dp4" "$((5 * NODE_LAUNCH_S))" healthy_on dp2 dp3 dp4
 # Target membership follows the member pods: the LBC deregisters the dp1
 # pod and registers the dp4 pod, and EndpointReady reflects both.
 wait_endpoint_ready 900
 "$NLB" wait "$NAME" >/dev/null
-assert "Act A: quorum healthy on dp2,dp3,dp4 at the new generation" healthy_on dp2 dp3 dp4
+assert "Act A: quorum healthy on dp2,dp3,dp4" healthy_on dp2 dp3 dp4
+assert "Act A: status.placement.current equals target (settled)" placement_settled "$NAME"
 assert "Act A: TG targets are the new member pod IPs on :2379" tg_tracks_pods "$NAME"
 SPARE_IP="$(advertised_ip "$SPARE")"
 z_spare="$(member_zone "$SPARE")"; z_dp2="$(member_zone dp2)"; z_dp3="$(member_zone dp3)"
@@ -218,66 +224,24 @@ dp1_gone_from_endpoints() { ! printf '%s\n' "$(cur_endpoints)" | grep -q "$MOVER
 assert "Act A: dp1 node IP ($MOVER_IP) is no longer a member endpoint" dp1_gone_from_endpoints
 assert "Act A: exactly three voters in etcd's member list (got $(voter_count))" \
   test "$(voter_count)" -eq 3
+dp_gone() { ! kc mgmt get dataplane "$1" >/dev/null 2>&1; }
+wait_for "Act A: Dataplane $MOVER gone after the finalizer" 300 dp_gone "$MOVER"
+assert "Act A: Dataplane $MOVER object released and gone" dp_gone "$MOVER"
 
-# --- Act B: operator-driven evacuation -----------------------------------
-# Deleting the spare Dataplane evacuates EVERY member on the plane,
-# including foreign quorums' members on a shared fleet (#18 steer). Take
-# the destructive path only when dp4 hosts no quorum but this suite's
-# own; otherwise move the member back by declaration, which exercises
-# the same replacement machinery without touching the shared Dataplane.
-spare_other_quorums() {
-  kc "$SPARE" get members -A -o json 2>/dev/null \
-    | jq -r --arg q "$NAME" '.items[]
-        | select(.metadata.namespace != $q) | .metadata.namespace' \
-    | sort -u
-}
-others="$(spare_other_quorums)"
-if [ -n "$others" ]; then
-  log "Act B: dp4 hosts other quorums (${others//$'\n'/ }) — shared fleet; declaring dp4 -> dp1 instead of deleting the Dataplane"
-  kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$NAME" --type=merge \
-    -p '{"spec":{"dataplanes":[{"name":"dp1"},{"name":"dp2"},{"name":"dp3"}]}}' >/dev/null
-  wait_for "$NAME healthy on dp1 dp2 dp3" 900 healthy_on dp1 dp2 dp3
-  wait_endpoint_ready 900
-  "$NLB" wait "$NAME" >/dev/null
-  wait_for "namespace $NAME gone on $SPARE" 300 bash -c \
-    "! kubectl --kubeconfig '$KCFG' --context $FLEET-$SPARE get namespace $NAME 2>/dev/null"
-  assert "Act B (shared): member returned to dp1,dp2,dp3" healthy_on dp1 dp2 dp3
-  assert_placement "Act B (shared, member returned to dp1)"
-  assert "Act B (shared): TG targets are the member pod IPs on :2379" tg_tracks_pods "$NAME"
-  assert "Act B (shared): dp4 node IP is no longer a member endpoint in etcd's member list" \
-    bash -c "! printf '%s\n' \"$(cur_endpoints)\" | grep -q '$SPARE_IP'"
-  assert "Act B (shared): dp4 Dataplane left in place" kc mgmt get dataplane "$SPARE"
-else
-  log "Act B: deleting Dataplane dp4 (operator-driven evacuation to dp1)"
-  kc mgmt delete dataplane "$SPARE" --wait=false >/dev/null
-  wait_for "$NAME healthy on dp1 dp2 dp3 after evacuation" 900 healthy_on dp1 dp2 dp3
-  wait_endpoint_ready 900
-  "$NLB" wait "$NAME" >/dev/null
-  assert "Act B: evacuated member is back on dp1,dp2,dp3" healthy_on dp1 dp2 dp3
-  # The evacuation went through the operator's own spare selection and
-  # placement: the replacement member must satisfy the policy too.
-  assert_placement "Act B (after evacuating $SPARE)"
-  assert "Act B: TG targets are the member pod IPs on :2379 after evacuation" tg_tracks_pods "$NAME"
-  assert "Act B: dp4 node IP is no longer a member endpoint in etcd's member list" \
-    bash -c "! printf '%s\n' \"$(cur_endpoints)\" | grep -q '$SPARE_IP'"
-  dp_gone() { ! kc mgmt get dataplane "$1" >/dev/null 2>&1; }
-  wait_for "Dataplane dp4 gone after the finalizer" 300 dp_gone "$SPARE"
-  assert "Act B: dp4 Dataplane object released and gone" dp_gone "$SPARE"
-
-  # Restore the registry for later suites, with the fleet's gp3 claim
-  # template (#13, ADR-0032) and the STS auth profile (#18, ADR-0035).
-  # Only the SPARE needs recreating — the other planes were never touched
-  # by this suite, and re-applying the shared registry (the kind
-  # kubeconfig shape) onto sts-flipped planes trips the exactly-one-of
-  # Dataplane webhook. Recreate the spare directly in the fleet's AWS
-  # shape: sts auth + gp3 claim template.
+# Restore dp1 for act B and later suites, with the fleet's gp3 claim
+# template (#13, ADR-0032) and the STS auth profile (#18, ADR-0035).
+# Re-applying the shared registry (the kind kubeconfig shape) onto
+# sts-flipped planes trips the exactly-one-of Dataplane webhook, so the
+# plane is recreated directly in the fleet's AWS shape: sts auth + gp3
+# claim template.
+restore_plane() { # restore_plane <dp>
   cat > "$TMP/dp-restore.yaml" <<YAML
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: Dataplane
 metadata:
-  name: $SPARE
+  name: $1
   labels:
-    harness-dataplane: $SPARE
+    harness-dataplane: $1
 spec:
   volumeClaimTemplates:
     - name: data
@@ -289,11 +253,50 @@ spec:
           requests:
             storage: 8Gi
   sts:
-    clusterName: $FLEET-$SPARE
+    clusterName: $FLEET-$1
 YAML
   kc mgmt apply -f "$TMP/dp-restore.yaml" >/dev/null
-  wait_for "Dataplane $SPARE Ready again" 300 plane_ready "$SPARE"
-  assert "dp4 Dataplane re-registered and Ready" plane_ready "$SPARE"
+  wait_for "Dataplane $1 Ready again" 300 plane_ready "$1"
+  assert "Dataplane $1 re-registered and Ready" plane_ready "$1"
+}
+restore_plane "$MOVER"
+
+# --- Act B: delete dp4's Dataplane — the member evacuates back onto dp1 ---
+# Deleting the spare Dataplane evacuates EVERY member on the plane,
+# including foreign quorums' members on a shared fleet (#18 steer). Take
+# the destructive path only when dp4 hosts no quorum but this suite's
+# own; otherwise skip the act with a report — under control-owned
+# placement there is no per-quorum declaration that would move only this
+# suite's member back.
+spare_other_quorums() {
+  kc "$SPARE" get members -A -o json 2>/dev/null \
+    | jq -r --arg q "$NAME" '.items[]
+        | select(.metadata.namespace != $q) | .metadata.namespace' \
+    | sort -u
+}
+others="$(spare_other_quorums)"
+if [ -n "$others" ]; then
+  log "Act B: dp4 hosts other quorums (${others//$'\n'/ }) — shared fleet; act B SKIPPED (a Dataplane deletion would evacuate them too, and placement is control-owned)"
+  assert "Act B (shared): TG targets are the member pod IPs on :2379" tg_tracks_pods "$NAME"
+  assert "Act B (shared): dp4 Dataplane left in place" kc mgmt get dataplane "$SPARE"
+else
+  ACT_B_RAN=1
+  log "Act B: deleting Dataplane dp4 (operator-driven evacuation to $MOVER)"
+  kc mgmt delete dataplane "$SPARE" --wait=false >/dev/null
+  wait_for "$NAME healthy on dp1 dp2 dp3 after evacuation" 900 healthy_on dp1 dp2 dp3
+  wait_endpoint_ready 900
+  "$NLB" wait "$NAME" >/dev/null
+  assert "Act B: evacuated member is back on dp1,dp2,dp3" healthy_on dp1 dp2 dp3
+  assert "Act B: status.placement.current equals target (settled)" placement_settled "$NAME"
+  # The evacuation went through the operator's own spare selection and
+  # placement: the replacement member must satisfy the policy too.
+  assert_placement "Act B (after evacuating $SPARE)"
+  assert "Act B: TG targets are the member pod IPs on :2379 after evacuation" tg_tracks_pods "$NAME"
+  assert "Act B: dp4 node IP is no longer a member endpoint in etcd's member list" \
+    bash -c "! printf '%s\n' \"\$(cur_endpoints)\" | grep -q '$SPARE_IP'"
+  wait_for "Dataplane dp4 gone after the finalizer" 300 dp_gone "$SPARE"
+  assert "Act B: dp4 Dataplane object released and gone" dp_gone "$SPARE"
+  restore_plane "$SPARE"
 fi
 
 # --- writer verdict -------------------------------------------------------
@@ -313,13 +316,20 @@ assert "exactly three members after the round trip (got $(voter_count))" test "$
 # --- residue --------------------------------------------------------------
 dp1_pods() { kc dp1 -n "$NAME" get pod -o name 2>/dev/null | grep -c . || true; }
 dp_pods()  { kc "$1" -n "$NAME" get pod -o name 2>/dev/null | grep -c . || true; }
-assert "dp1 hosts the returned member pod (found $(dp1_pods))" test "$(dp1_pods)" -ge 1
-assert "dp4 hosts no member pod (found $(dp_pods "$SPARE"))" test "$(dp_pods "$SPARE")" -eq 0
-assert "dp4 member namespace is gone" bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$SPARE get namespace $NAME"
-assert "dp4 member data dir is absent" test "$(data_dir_state "$SPARE")" = absent
-# A PVC-backed member's data is a claim, deleted with the member (#13).
-assert "dp4 holds no member data claim" bash -c \
-  "[ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$SPARE get pvc -A -o name 2>/dev/null | grep \"/$NAME-\")\" ]"
+if [ "${ACT_B_RAN:-0}" = 1 ]; then
+  assert "dp1 hosts the returned member pod (found $(dp1_pods))" test "$(dp1_pods)" -ge 1
+  assert "dp4 hosts no member pod (found $(dp_pods "$SPARE"))" test "$(dp_pods "$SPARE")" -eq 0
+  assert "dp4 member namespace is gone" bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$SPARE get namespace $NAME"
+  assert "dp4 member data dir is absent" test "$(data_dir_state "$SPARE")" = absent
+  # A PVC-backed member's data is a claim, deleted with the member (#13).
+  assert "dp4 holds no member data claim" bash -c \
+    "[ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$SPARE get pvc -A -o name 2>/dev/null | grep \"/$NAME-\")\" ]"
+else
+  # Act B skipped on the shared fleet: the member stays where act A moved it.
+  assert "dp4 hosts the moved member pod (found $(dp_pods "$SPARE"))" test "$(dp_pods "$SPARE")" -ge 1
+  assert "dp1 hosts no member pod (found $(dp1_pods))" test "$(dp1_pods)" -eq 0
+  assert "dp1 member namespace is gone" bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-dp1 get namespace $NAME"
+fi
 
 # --- teardown -------------------------------------------------------------
 log "tearing down $NAME"

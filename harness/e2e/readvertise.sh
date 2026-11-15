@@ -28,10 +28,13 @@ REJOIN_BUDGET_S=900
 eps() { kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}'; }
 member_json() { etcd_client "$CERTDIR" "$(eps)" member list -w json; }
 
-read -ra CURRENT <<< "$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.memberStatuses[*].dataPlane}')"
+read -ra CURRENT <<< "$(placement_planes "$QUORUM_NAMESPACE" "$QUORUM_NAME")"
 [ "${#CURRENT[@]}" -eq 3 ] || { echo "precondition: $QUORUM_NAME must have 3 members (has ${#CURRENT[@]})" >&2; exit 2; }
 VICTIM="${CURRENT[1]}"
-MEMBER="$QUORUM_NAME-$VICTIM"
+# A member's name is not its plane (ND11): read it from placement.
+MEMBER="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
+  -o jsonpath="{.status.placement.current[?(@.name==\"$VICTIM\")].member}")"
+[ -n "$MEMBER" ] || fail "no member placed on $VICTIM (status.placement.current)"
 VCTX="$(kctx "$VICTIM")"
 NODE="${VICTIM}${KIND_NODE_SUFFIX}"
 log "re-advertise target: member $MEMBER on plane $VICTIM (node $NODE)"
@@ -45,7 +48,7 @@ OLD_NODE_NAME="$(kubectl --context "$VCTX" -n "$QUORUM_NAME" get member "$MEMBER
 MEMBER_UID="$(kubectl --context "$VCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o jsonpath='{.metadata.uid}')"
 PEER_PORT="$(kubectl --context "$VCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o jsonpath='{.status.peerNodePort}')"
 OLD_ETCD_ID="$(member_json | jq -r --arg n "$MEMBER" '.members[] | select(.name == $n) | .ID')"
-PLANES_BEFORE="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.spec.dataplanes[*].name}')"
+PLANES_BEFORE="$(placement_planes "$QUORUM_NAMESPACE" "$QUORUM_NAME" | tr ' ' '\n' | sort | paste -sd, -)"
 [ -n "$OLD_IP" ] && [ -n "$OLD_ETCD_ID" ] || fail "no baseline for $MEMBER (address '$OLD_IP', etcd ID '$OLD_ETCD_ID')"
 assert "baseline: $MEMBER advertises its node IP $OLD_IP" member_address_ok "$VICTIM" "$QUORUM_NAME" "$MEMBER"
 etcd_client "$CERTDIR" "$(eps)" put readvertise-marker "before-$$" >/dev/null
@@ -119,8 +122,9 @@ assert "the node kept its name ($OLD_NODE_NAME): this is a move of the address, 
   bash -c "[ \"\$(kubectl --context $VCTX -n $QUORUM_NAME get member $MEMBER -o jsonpath='{.spec.advertisement.nodeName}')\" = '$OLD_NODE_NAME' ]"
 assert "the Member is the same object (not replaced)" \
   bash -c "[ \"\$(kubectl --context $VCTX -n $QUORUM_NAME get member $MEMBER -o jsonpath='{.metadata.uid}')\" = '$MEMBER_UID' ]"
-assert "EtcdCluster spec.dataplanes untouched ($PLANES_BEFORE)" \
-  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME -o jsonpath='{.spec.dataplanes[*].name}')\" = '$PLANES_BEFORE' ]"
+assert "EtcdCluster placement untouched by the re-advertise ($PLANES_BEFORE)" \
+  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.placement.current[*].name}' | tr ' ' '\n' | sort | paste -sd, -)\" = '$PLANES_BEFORE' ]"
 
 MEMBERS_AFTER="$(member_json)"
 assert "same etcd member ID ($OLD_ETCD_ID): re-advertised in place, not removed and re-added" \

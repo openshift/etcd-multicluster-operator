@@ -6,22 +6,27 @@
 #   harness/aws/registry.sh build [control-operator|member-operator|vip ...]
 #                                      multi-arch build + push (default: all)
 #   harness/aws/registry.sh mirror     copy the origin-etcd ladder into ECR
+#   harness/aws/registry.sh respin     copy the mirrored rungs into the
+#                                      respin repository (same digests)
 #   harness/aws/registry.sh digests    print the pushed digests (and write
 #                                      harness/state/aws-images.env)
-#   harness/aws/registry.sh all        repos, login, build, mirror, digests
+#   harness/aws/registry.sh all        repos, login, build, mirror,
+#                                      respin, digests
 #
 # Only creates and pushes: it never deletes a repository or an image.
 # The operators and the VIP are built for IMAGE_PLATFORMS (mgmt is arm64,
 # the data planes amd64) as a manifest list and pushed with `podman
 # manifest push --all`. The operand keeps the digests pinned in
 # harness/lib.sh: `skopeo copy --all --preserve-digests` makes the ECR
-# copy addressable by the very same digest.
+# copy addressable by the very same digest — and the respin copy (the
+# same digest under a second repository name, #42 ADR-0038 ND7) keeps it
+# again, because a respin is a new reference, never new content.
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/../lib.sh"
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"
 
-usage() { echo "usage: $0 repos|login|build [component...]|mirror|digests|all" >&2; exit 2; }
+usage() { echo "usage: $0 repos|login|build [component...]|mirror|respin|digests|all" >&2; exit 2; }
 [ $# -ge 1 ] || usage
 CMD="$1"; shift
 
@@ -39,7 +44,7 @@ source_dir() {
 
 repos() {
   local r
-  for r in "${ECR_COMPONENTS[@]/#/$ECR_PREFIX-}" "$ECR_OPERAND_REPO"; do
+  for r in "${ECR_COMPONENTS[@]/#/$ECR_PREFIX-}" "$ECR_OPERAND_REPO" "$ECR_RESPIN_REPO"; do
     if awsx ecr describe-repositories --repository-names "$r" >/dev/null 2>&1; then
       log "repository $r exists"
     else
@@ -119,7 +124,10 @@ mirror() {
   local reg creds v digest
   reg="$(ecr_registry)"
   creds="AWS:$(awsx ecr get-login-password)"
-  for v in "$ETCD_IMAGE_V1_DIGEST" "$ETCD_IMAGE_V2_DIGEST" "$ETCD_IMAGE_V3_DIGEST"; do
+  # V0 (4.20 / etcd 3.5.26) joined the ladder as its bottom rung (#42,
+  # ADR-0038): the etcd-dimension rule needs the real 3.5 -> 3.6
+  # crossing on AWS too.
+  for v in "$ETCD_IMAGE_V0_DIGEST" "$ETCD_IMAGE_V1_DIGEST" "$ETCD_IMAGE_V2_DIGEST" "$ETCD_IMAGE_V3_DIGEST"; do
     if skopeo inspect --raw --creds "$creds" \
          "docker://$reg/$ECR_OPERAND_REPO@$v" >/dev/null 2>&1; then
       log "operand $v already mirrored"
@@ -134,6 +142,36 @@ mirror() {
     [ "sha256:$digest" = "$v" ] \
       || fail "operand digest changed in transit: want $v, ECR has sha256:$digest"
     log "mirrored operand $v"
+  done
+}
+
+# Respin publishing (#42, ADR-0038 ND7): copy the mirrored rungs into
+# the respin repository — the same digest under a second ECR name, so a
+# live patch-level move can change the image reference without changing
+# the delivered version. The digest MUST be preserved: a respin is a new
+# reference, never new content. Copies ECR -> ECR (never quay), so the
+# data planes keep pulling over the NAT instance. Run after mirror.
+respin() {
+  local reg creds v digest tag
+  reg="$(ecr_registry)"
+  creds="AWS:$(awsx ecr get-login-password)"
+  for v in "$ETCD_IMAGE_V0_DIGEST" "$ETCD_IMAGE_V1_DIGEST"; do
+    if skopeo inspect --raw --creds "$creds" \
+         "docker://$reg/$ECR_RESPIN_REPO@$v" >/dev/null 2>&1; then
+      log "respin $v already published"
+      continue
+    fi
+    # Tag with the digest's first 12 hex characters so the image has a
+    # tag ECR's lifecycle cannot treat as untagged (same convention as
+    # mirror); the suites reference the respin by digest.
+    tag="${v:7:12}"
+    skopeo copy --all --preserve-digests --src-creds "$creds" --dest-creds "$creds" \
+      "docker://$reg/$ECR_OPERAND_REPO@$v" "docker://$reg/$ECR_RESPIN_REPO:$tag"
+    digest="$(skopeo inspect --raw --creds "$creds" "docker://$reg/$ECR_RESPIN_REPO@$v" \
+      | sha256sum | cut -d' ' -f1)" # lint-ok: pipefail
+    [ "sha256:$digest" = "$v" ] \
+      || fail "respin digest changed in transit: want $v, ECR has sha256:$digest"
+    log "respinned $v into $ECR_RESPIN_REPO (digest preserved)"
   done
 }
 
@@ -154,9 +192,11 @@ digests() {
       printf 'IMAGE_%s=%s/%s@%s\n' "$(echo "$c" | tr 'a-z-' 'A-Z_')" \
         "$reg" "$(repo_name "$c")" "$(image_digest "$(repo_name "$c")" "$IMAGE_TAG")"
     done
+    printf 'ECR_ETCD_IMAGE_V0=%s/%s@%s\n' "$reg" "$ECR_OPERAND_REPO" "$ETCD_IMAGE_V0_DIGEST"
     printf 'ECR_ETCD_IMAGE_V1=%s/%s@%s\n' "$reg" "$ECR_OPERAND_REPO" "$ETCD_IMAGE_V1_DIGEST"
     printf 'ECR_ETCD_IMAGE_V2=%s/%s@%s\n' "$reg" "$ECR_OPERAND_REPO" "$ETCD_IMAGE_V2_DIGEST"
     printf 'ECR_ETCD_IMAGE_V3=%s/%s@%s\n' "$reg" "$ECR_OPERAND_REPO" "$ETCD_IMAGE_V3_DIGEST"
+    printf 'ECR_ETCD_RESPIN_REPO=%s/%s\n' "$reg" "$ECR_RESPIN_REPO"
   } > "$out"
   mv "$out" "$AWS_IMAGES_ENV"
   cat "$AWS_IMAGES_ENV"
@@ -168,7 +208,8 @@ case "$CMD" in
   login)   login ;;
   build)   login; build "$@" ;;
   mirror)  mirror ;;
+  respin)  respin ;;
   digests) digests ;;
-  all)     repos; login; build; mirror; digests ;;
+  all)     repos; login; build; mirror; respin; digests ;;
   *) usage ;;
 esac

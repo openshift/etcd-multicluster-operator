@@ -45,11 +45,13 @@ for dp in "${PLANES[@]}"; do wipe_data_dir "$dp"; done
 NLB="$(dirname "$0")/../nlb.sh"
 ENDPOINT_PORT="${ENDPOINT_PORT:-2379}"
 log "endpoint: provider aws-nlb, listener port $ENDPOINT_PORT"
-dataplanes=""
-for dp in "${PLANES[@]}"; do dataplanes="$dataplanes
-    - name: $dp"; done
 
-log "creating EtcdCluster $NAME (${#PLANES[@]} member(s): ${PLANES[*]}; failureDomain $FAILURE_DOMAIN)"
+# No planes are named in the spec: placement is the control operator's,
+# selected from the Ready Dataplanes and reported in
+# status.placement.current (#42, ADR-0039). The founding set is the
+# first eligible planes in name order — the profile's PLANES on this
+# fleet — which the assertions below treat as the expected set.
+log "creating EtcdCluster $NAME (${#PLANES[@]} member(s), placement control-selected; failureDomain $FAILURE_DOMAIN)"
 START="$(date +%s)"
 kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<YAML
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
@@ -65,11 +67,11 @@ spec:
   members: ${#PLANES[@]}
   image: $OPERAND
   etcdVersion: "$OPERAND_VERSION"
+  deliveredVersion: "$OPERAND_DELIVERED_VERSION"
   failureDomain: $FAILURE_DOMAIN
   endpoint:
     provider: aws-nlb
     port: $ENDPOINT_PORT
-  dataplanes:$dataplanes
 YAML
 
 # Every member pod is created pending: each plane launches its node on
@@ -93,6 +95,8 @@ N="${#PLANES[@]}"
 assert "spec.failureDomain is $FAILURE_DOMAIN as declared" bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.spec.failureDomain}')\" = '$FAILURE_DOMAIN' ]"
+assert "status.placement.current counts spec.members and equals target (settled)" \
+  placement_settled "$NAME"
 assert_placement "launch"
 for dp in "${PLANES[@]}"; do
   pod="$(member_pod "$dp")"
