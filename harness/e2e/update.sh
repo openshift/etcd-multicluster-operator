@@ -796,7 +796,7 @@ assert "[R3] status.placement unchanged (same planes, same zones)" \
   test "$(placement_planes_zones "$R3_BEFORE_PLACEMENT")" = "$(placement_planes_zones "$R3_AFTER_PLACEMENT")"
 assert "[R3] the -a/-b member-name suffix flipped on every plane (each member replaced on its own plane)" \
   suffixes_flipped "$R3_BEFORE_PLACEMENT" "$R3_AFTER_PLACEMENT"
-R3_LAST_REPLACING="$(grep -n 'True/Replacing' "$REASONS_LOG" | tail -1 | cut -d: -f1)"
+R3_LAST_REPLACING="$(grep -n 'True/Replacing' "$REASONS_LOG" | tail -1 | cut -d: -f1 || true)" # empty fails the assert below
 R3_FIRST_INPLACE="$(grep -n -m1 'True/InPlaceRolling' "$REASONS_LOG" | cut -d: -f1 || true)"
 assert "[R3] Updating/Replacing drove every replacement: no in-place sample between replacements (F5.1)" \
   test -n "$R3_LAST_REPLACING" -a \( -z "$R3_FIRST_INPLACE" -o "${R3_FIRST_INPLACE:-0}" -gt "${R3_LAST_REPLACING:-0}" \)
