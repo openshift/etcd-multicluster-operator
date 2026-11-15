@@ -276,7 +276,12 @@ placement_settled() {
   [ "$(printf '%s\n' "$cur" | grep -c .)" = "$want" ] || return 1
   tgt="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
     -o jsonpath='{.status.placement.target[*].name}')"
-  [ "$(printf '%s\n' "$cur" | sort | paste -sd, -)" = "$(printf '%s\n' "$tgt" | sort | paste -sd, -)" ]
+  # shellcheck disable=SC2086 # intentional: [*].name is space-joined, so
+  # the unquoted expansion is what puts one plane per line — quoted, a
+  # 3-member target compares "dp1 dp2 dp3" against current's "dp1,dp2,dp3"
+  # and the check can never pass (found live at CP2: launch three's only
+  # failure; the 1-member launch-one pass hid it).
+  [ "$(printf '%s\n' "$cur" | sort | paste -sd, -)" = "$(printf '%s\n' $tgt | sort | paste -sd, -)" ]
 }
 
 # member_address_ok <dp> [quorum] — the address-after-scheduling invariant
