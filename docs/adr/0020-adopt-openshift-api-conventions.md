@@ -1,6 +1,8 @@
 # ADR-0020: Adopt OpenShift API conventions
 
-- **Status:** Accepted
+- **Status:** Accepted — one documented exception to the no-booleans rule:
+  `Member.spec.retainData`, a one-way latch
+  ([ADR-0040](0040-version-handling-consolidated.md) V6, #42)
 - **Date:** 2026-11-07
 
 ## Context

@@ -1,6 +1,9 @@
 # ADR-0038: Version handling and update mechanics — forward only, minor = replace, patch = in-place
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR-0040](0040-version-handling-consolidated.md)
+  (2026-11-15: the model as built after the CP1 gauntlet and the step-back
+  review — one classification rule, the trailing etcd edge, per-member
+  progress records; D1, D5, D6, D8, D9 and ND2 below are corrected there)
 - **Date:** 2026-11-14
 - **Work item:** #42
 - **Supersedes:** [ADR-0017](0017-mvp-membership-update-model.md) (its

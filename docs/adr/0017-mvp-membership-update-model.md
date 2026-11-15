@@ -1,6 +1,9 @@
 # ADR-0017: MVP membership and update model — static bootstrap, restart-in-place updates
 
-- **Status:** Accepted
+- **Status:** Accepted — its restart-in-place update model is superseded by
+  [ADR-0040](0040-version-handling-consolidated.md) (#42; first by
+  [ADR-0038](0038-version-handling-and-update-mechanics.md)); the static
+  bootstrap stands
 - **Date:** 2026-11-07
 
 ## Context

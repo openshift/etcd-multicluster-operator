@@ -1,6 +1,8 @@
 # ADR-0021: Member replacement — one-for-one data plane swap
 
-- **Status:** Accepted
+- **Status:** Accepted — its one-for-one `spec.dataplanes` swap is superseded
+  by [ADR-0039](0039-control-owned-placement.md) (#42); the add-then-remove
+  membership engine it drives stands
 - **Date:** 2026-11-08
 
 ## Context

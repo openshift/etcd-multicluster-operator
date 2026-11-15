@@ -1,6 +1,8 @@
 # ADR-0039: Control-owned placement
 
-- **Status:** Accepted
+- **Status:** Accepted; amended 2026-11-15 (A1: a single-voter quorum's
+  version update moves placement and can be refused for want of a second
+  plane; A2: the Dataplane finalizer's release is plane-scoped)
 - **Date:** 2026-11-14
 - **Work item:** #42
 - **Supersedes:** [ADR-0021](0021-member-replacement-data-plane-swap.md) (its
@@ -18,7 +20,8 @@
   [ADR-0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md)
   (multi-quorum density, now the supported posture rather than a fixture),
   [ADR-0038](0038-version-handling-and-update-mechanics.md) (the update
-  mechanics, whose ND8/ND9/ND10/ND11 this ADR carries)
+  mechanics, whose ND8/ND9/ND10/ND11 this ADR carries; superseded by
+  [ADR-0040](0040-version-handling-consolidated.md))
 
 ## Context
 
@@ -101,6 +104,7 @@ the retiree. The Dataplane finalizer stays held per cluster until the
 re-selection, learner join, promotion, predecessor retirement and projection
 cleanup are complete — and blocks, with a named reason, when no replacement
 can be selected, rather than releasing on a guess or dropping a member.
+(*Amended, A2:* the release also holds on what the plane itself hosts.)
 
 **A member's name is not its plane.** `status.placement[].member` is the
 authoritative member name: `<quorum>-<plane>-a` or `-b`, the suffix
@@ -119,7 +123,8 @@ member-name suffix flipping. The cross-plane path is reserved for a real
 gap — the plane was deleted, is not `Ready`, or is unavailable — which is
 also the only path on which `SpareDataplaneRequired` fires (ADR-0038 ND9):
 the refusal means the fleet has fewer distinct planes than the quorum needs
-to add-then-remove, never that a plane is "full".
+to add-then-remove, never that a plane is "full". (*Amended, A1:* a
+single-voter quorum's update is the exception on both counts.)
 
 ### Rejected options
 
@@ -169,3 +174,35 @@ to add-then-remove, never that a plane is "full".
   one admission per pass); that discipline is what keeps a settled quorum
   from churning, and it is now load-bearing rather than implied by a
   declarative list.
+
+## Amendment, 2026-11-15 — what the gauntlet showed
+
+The kind gauntlet (CP1) and the step-back review of its fixes found two
+statements above that the built system contradicts. Both corrections are
+behaviour the suites assert; the decisions they amend otherwise stand.
+
+**A1 — A single-voter quorum's version update moves placement.** A 1-member
+quorum's replacement successor lands on *another* plane
+([ADR-0040](0040-version-handling-consolidated.md) V8): the sole voter and
+its successor must not share a failure domain for the duration of the roll,
+because losing that plane mid-roll would take both. The flip therefore moves
+the quorum's `status.placement.current` entry to the successor's plane
+(`status.placement.target` follows on the next pass, as for any settled
+quorum), and the predecessor's plane leaves placement. When no other
+eligible plane exists, the update is refused with
+`Updating=False/SpareDataplaneRequired` — a refusal outside the gap path.
+"Placement does not move across a version update" and "`SpareDataplaneRequired`
+fires only on the gap path" hold for multi-voter quorums only. The update
+suite's R1 act asserts the cross-plane move.
+
+**A2 — The Dataplane finalizer's release is plane-scoped.** Dataplanes are
+cluster-scoped and shared (ND10), but a namespaced control operator — a
+second hub — lists only its own namespaces' `EtcdCluster`s, so "no cluster
+of mine is placed here" is one hub's view, not the plane's. The release
+therefore also holds on what the plane itself hosts: when the plane's API
+resolves, any `Member` of any quorum on it, whoever owns it, keeps the
+finalizer, and whichever hub's drain pass observes the empty plane last
+releases it. A plane a known cluster used but that cannot be verified still
+holds; an unverifiable plane no known cluster used releases at once (observed
+live before the change: the multi-quorum suite's second hub released a plane
+another hub's quorums still occupied, and their evacuations deadlocked).
