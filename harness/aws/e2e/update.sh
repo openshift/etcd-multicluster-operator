@@ -268,7 +268,7 @@ WSH
   log "[$q] writer started through $vip"
 }
 stop_writer() { # <quorum> — TERM; the in-pod trap appends the summary line
-  kc "$CLIENT_DP" -n "$CLIENT_NS" exec "etcd-client-$q" -- \
+  kc "$CLIENT_DP" -n "$CLIENT_NS" exec "etcd-client-$1" -- \
     pkill -f "/tmp/w-$1.sh" >/dev/null 2>&1 || true
   sleep 1
 }
@@ -785,6 +785,12 @@ assert "[S1] Dataplane $S1_EVAC is gone after its finalizer released" \
   bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt get dataplane '$S1_EVAC' 2>/dev/null"
 wait_for "S1: evacuated plane $S1_EVAC projection gone" 300 \
   bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$S1_EVAC get namespace '$NAME' 2>/dev/null"
+# The LBC retargets the target group from EndpointSlices after the member
+# moved (the same convergence every suite waits on before reading the TG):
+# EndpointReady subsumes listener + target health, then nlb wait confirms
+# every target healthy before the comparison against AWS truth.
+wait_endpoint_ready 900
+"$NLB" wait "$NAME" >/dev/null
 assert "[S1] TG targets are the new member pod IPs on :2379" tg_tracks_pods "$NAME"
 # Join-first: the quorum never loses a voter, so the one window is the
 # NLB's retarget off the evacuee's target.
