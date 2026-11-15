@@ -1044,6 +1044,11 @@ assert "no harness EtcdCluster remains on the fleet" bash -c "
 for dp in "${ALL_PLANES[@]}"; do
   assert "no PVCs remain on $dp" \
     bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pvc -A --no-headers 2>/dev/null | grep -q ."
+  # A member claim's PV is deleted asynchronously once the claim goes
+  # (the CSI driver's delete is not instantaneous); give it the same
+  # bounded drain the EBS volume check below allows before asserting.
+  wait_for "no PVs remain on $dp" 300 bash -c \
+    "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pv --no-headers 2>/dev/null | grep -q ."
   assert "no PVs remain on $dp" \
     bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pv --no-headers 2>/dev/null | grep -q ."
 done
