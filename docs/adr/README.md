@@ -46,6 +46,7 @@ superseding a decision happens through a new ADR that references it.
 | [0039](0039-control-owned-placement.md) | Control-owned placement — `status.placement.{current,target}`, no plane in spec, Dataplanes as shared hosting | Accepted (amended 2026-11-15: A1 single-voter update moves placement, A2 plane-scoped finalizer release) |
 | [0040](0040-version-handling-consolidated.md) | Version handling and update mechanics — one classification rule, two mechanics, as built | Accepted |
 | [0041](0041-peer-address-model-pod-ip-sans.md) | Peer address model — same-plane peers connect pod-to-pod; member certificates name the pod IP | Accepted |
+| [0042](0042-measured-etcd-versions.md) | Measured etcd versions — canary preflight and pod-start stamps | Proposed (#44) |
 
 Use [`0000-template.md`](0000-template.md) for new records.
 
