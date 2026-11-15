@@ -400,13 +400,17 @@ fleet_reset() {
   for dp in "${DPS[@]}"; do
     members+="$(kc "$dp" get members -A --no-headers 2>/dev/null || true)"$'\n'
   done
+  # count_lines <text> — non-empty line count; grep -c . exits 1 on zero
+  # matches, which set -e (from the sourced lib) turns into the script's
+  # own death on an empty fleet — count without a failing pipeline.
+  count_lines() { printf '%s\n' "$1" | grep -c . || true; }
   echo "PLAN — the following will be deleted:"
   echo "  EtcdClusters (mgmt, every namespace — their finalizers retire the"
   echo "  NLB listener/target group, the per-quorum namespaces and the member PVCs):"
-  printf '%s\n' "$clusters" | grep -c . | xargs -I{} echo "    {} object(s)"
+  echo "    $(count_lines "$clusters") object(s)"
   printf '%s\n' "$clusters" | sed 's/^/    /'
   echo "  Members (data planes):"
-  printf '%s\n' "$members" | grep -c . | xargs -I{} echo "    {} object(s)"
+  echo "    $(count_lines "$members") object(s)"
   echo "  CRDs: etcdclusters, members, dataplanes"
   echo "    (etcd-multicluster.managed.openshift.io) and both operators'"
   echo "    validating webhook configurations"
