@@ -290,20 +290,24 @@ writer_failures() {
 }
 
 # replacing_drove_the_move <reasons-log> — True/Replacing was observed,
-# and it came no later than any True/InPlaceRolling sample: the
-# replacement mechanic drove the move. A TRAILING in-place sample is
-# legitimate operator behavior, not a mis-verdict: once a roll's work is
-# done but the applied state has not advanced, the leftover distance
-# (delivered-only patch, the etcd line already satisfied by the
-# replacement itself) classifies in place and restarts nothing (observed
-# live: R1's single-voter replacement logged one True/InPlaceRolling
-# sample as its last in-flight observation, right before Completed).
+# and every True/InPlaceRolling sample comes AFTER the last
+# True/Replacing one: the replacement mechanic drove the whole move. A
+# TRAILING in-place sample is legitimate operator behavior, not a
+# mis-verdict: once a roll's work is done but the applied state has not
+# advanced, the leftover distance (delivered-only patch, the etcd line
+# already satisfied by the replacement itself) classifies in place and
+# restarts nothing (observed live: R1's single-voter replacement logged
+# one True/InPlaceRolling sample as its last in-flight observation,
+# right before Completed; #42 d09cb54). An in-place sample BETWEEN two
+# replacements is the mid-roll re-classification defect (ADR-0040 F5.1)
+# and fails — on a single voter the first and last Replacing samples
+# bracket the same replacement, so the #42 R1 shape is unchanged.
 replacing_drove_the_move() {
   grep -q 'True/Replacing' "$1" || return 1
-  local first_replacing first_inplace
-  first_replacing="$(grep -n -m1 'True/Replacing' "$1" | cut -d: -f1)"
+  local last_replacing first_inplace
+  last_replacing="$(grep -n 'True/Replacing' "$1" | tail -1 | cut -d: -f1 || true)"
   first_inplace="$(grep -n -m1 'True/InPlaceRolling' "$1" | cut -d: -f1)"
-  [ -z "$first_inplace" ] || [ "$first_replacing" -le "$first_inplace" ]
+  [ -z "$first_inplace" ] || [ "$first_inplace" -gt "$last_replacing" ]
 }
 
 # writer_drain — let the writer's in-flight puts resolve before a
@@ -948,6 +952,7 @@ wait_for "L0: MembersReady=False (the window opened)" 120 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"MembersReady\")].status}')\" = False ]"
 L0_SAMPLES=0
+L0_UNMEASURED=0
 while :; do
   L0_STATUS="$(q_field "$QUORUM_NAME" '{.status.conditions[?(@.type=="MembersReady")].status}')"
   if [ "$L0_STATUS" = True ]; then break; fi
@@ -958,25 +963,36 @@ while :; do
       bash -c "[ -n \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
           -o jsonpath='{.status.memberStatuses[?(@.name==\"${om#*:}\")].serverVersion}')\" ]"
   done
-  # The stamp-empty half of the window only holds while the pod is
-  # actually GONE — the podIP lifecycle. It must NOT be widened to "pod
-  # not Running": a pod whose etcd-version init container has finished
-  # legitimately carries its stamp before it reaches Running (and a
-  # running-but-unready one keeps it), so a phase read and a stamp read
-  # straddling that boundary false-fail (observed live in the #44
-  # branch tier). wait_stamped_return witnesses the stamp's return.
-  if [ -z "$(kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" get pod "$L0_MEMBER" \
-        -o jsonpath='{.metadata.uid}' 2>/dev/null || true)" ]; then
-    assert "[L0] $L0_MEMBER's stamp is empty while its pod is gone (the stamp follows the podIP lifecycle)" \
-      bash -c "[ -z \"\$(kubectl --context $(kctx "$L0_PLANE") -n $QUORUM_NAME get member $L0_MEMBER \
-          -o jsonpath='{.status.etcdVersion}')\" ]"
+  # The stamp-empty half of the window, read from ONE Member status
+  # object: the member operator writes podIP and the stamp from the same
+  # pod in the same status pass (the podIP lifecycle), and a stamp needs
+  # a finished init container, which needs the pod's sandbox — so a
+  # Member reporting no pod address (pod gone, or recreated Pending on
+  # the cordoned node) must report no stamp. One read, no straddle: a
+  # pod-object read followed by a stamp read races the init container's
+  # finish (observed live in the #44 branch tier with a phase read), and
+  # a pod-GONE-only condition never fires under the cordon — the pod
+  # object is back, Pending, within ~2 s (it ran 0 times in run 5).
+  # wait_stamped_return witnesses the stamp's return.
+  L0_ADDR_STAMP="$(kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" get member "$L0_MEMBER" \
+      -o jsonpath='{.status.podIP}|{.status.etcdVersion}' 2>/dev/null || true)"
+  if [ -n "$L0_ADDR_STAMP" ] && [ -z "${L0_ADDR_STAMP%%|*}" ]; then
+    L0_UNMEASURED=$((L0_UNMEASURED + 1))
+    assert "[L0] $L0_MEMBER's stamp is empty while it reports no pod address (the stamp follows the podIP lifecycle)" \
+      test -z "${L0_ADDR_STAMP#*|}"
   fi
-  # Two sampled rounds prove the window; then the uncordon lets the
-  # member return (the pod schedules, the init container stamps it).
-  if [ "$L0_SAMPLES" -ge 2 ]; then l0_uncordon; fi
+  # Two sampled rounds prove the window, and the stamp-empty half must
+  # have run at least once; then the uncordon lets the member return
+  # (the pod schedules, the init container stamps it). Past ten rounds
+  # the uncordon fires regardless and the count assert below fails.
+  if [ "$L0_SAMPLES" -ge 2 ] && { [ "$L0_UNMEASURED" -ge 1 ] || [ "$L0_SAMPLES" -ge 10 ]; }; then
+    l0_uncordon
+  fi
   sleep 2
 done
 assert "[L0] the window was observed ($L0_SAMPLES sample(s) with MembersReady=False)" test "$L0_SAMPLES" -ge 1
+assert "[L0] the down member was sampled unmeasured ($L0_UNMEASURED sample(s) with no pod address: the stamp-empty half ran)" \
+  test "$L0_UNMEASURED" -ge 1
 label_waker_stop
 wait_stamped_return "L0" "$L0_PLANE" "$L0_MEMBER" "$L0_OLD_UID" "$ETCD_VERSION_V3"
 wait_for "L0: MembersReady=True again" 300 bash -c "
@@ -1197,7 +1213,7 @@ assert "[T1] the report phase was witnessed (all three stale, every pod still se
 assert "[T1] never more than one member pod down at a time (one at a time)" \
   bash -c "! grep -q '^V2D' '$T1_LOG'"
 assert "[T1] the quorum stayed healthy through the report phase (before any restart)" \
-  bash -c "awk '/^CHANGE/{exit 0} /H False/{exit 1} END{exit 0}' '$T1_LOG'"
+  bash -c "awk '/^CHANGE/{exit} /H False/{bad=1; exit} END{exit bad}' '$T1_LOG'"
 T1_ORDER="$(grep '^CHANGE' "$T1_LOG" | cut -d' ' -f3 | paste -sd, -)"
 assert "[T1] all three pods restarted, the leader ($T1_LEADER) LAST (restart order: $T1_ORDER)" \
   bash -c "[ \"\$(grep -c '^CHANGE' '$T1_LOG')\" = $MEMBER_COUNT ] &&
@@ -1360,10 +1376,8 @@ assert "[R3] status.placement unchanged (same planes, same zones)" \
   test "$(placement_planes_zones "$R3_BEFORE_PLACEMENT")" = "$(placement_planes_zones "$R3_AFTER_PLACEMENT")"
 assert "[R3] the -a/-b member-name suffix flipped on every plane (each member replaced on its own plane)" \
   suffixes_flipped "$R3_BEFORE_PLACEMENT" "$R3_AFTER_PLACEMENT"
-R3_LAST_REPLACING="$(grep -n 'True/Replacing' "$REASONS_LOG" | tail -1 | cut -d: -f1 || true)" # empty fails the assert below
-R3_FIRST_INPLACE="$(grep -n -m1 'True/InPlaceRolling' "$REASONS_LOG" | cut -d: -f1 || true)"
 assert "[R3] Updating/Replacing drove every replacement: no in-place sample between replacements (F5.1)" \
-  test -n "$R3_LAST_REPLACING" -a \( -z "$R3_FIRST_INPLACE" -o "${R3_FIRST_INPLACE:-0}" -gt "${R3_LAST_REPLACING:-0}" \)
+  replacing_drove_the_move "$REASONS_LOG"
 R3_OPLOG="$(oplog_since "$R3_SINCE" | grep -F "Member $R3-" || true)"
 assert "[R3] $MEMBER_COUNT promotions and $MEMBER_COUNT removals (got $(count_matches "$R3_OPLOG" "promoted to voter")/$(count_matches "$R3_OPLOG" "removed from the quorum"))" \
   test "$(count_matches "$R3_OPLOG" "promoted to voter")" = "$MEMBER_COUNT" \
