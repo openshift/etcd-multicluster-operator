@@ -306,6 +306,31 @@ replacing_drove_the_move() {
   [ -z "$first_inplace" ] || [ "$first_replacing" -le "$first_inplace" ]
 }
 
+# writer_drain — let the writer's in-flight puts resolve before a
+# no-restart act captures its failure baseline. A put that started
+# during the previous act's roll keeps retrying for ~35 s (five
+# attempts), and its failure record is APPENDED only when the budget
+# is exhausted — after the acting act's asserts already ran. A
+# zero-budget act (L2, T0) whose baseline is captured in that gap is
+# then charged with the previous act's outage (observed live in the
+# #44 branch tier: A6's last roll outage recorded one failure in L2
+# and one in T0, both acts restarting nothing). A 45 s quiet window
+# on new records — longer than one put's whole retry budget — bounds
+# any in-flight put; the roll acts' own budgets and the final total
+# still bound the outages themselves.
+writer_drain() {
+  local deadline last quiet now
+  deadline=$(( $(date +%s) + 120 ))
+  last="$(writer_failures)"
+  quiet="$(date +%s)"
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    sleep 5
+    now="$(writer_failures)"
+    if [ "$now" -gt "$last" ]; then last="$now"; quiet="$(date +%s)"; fi
+    [ $(( $(date +%s) - quiet )) -ge 45 ] && return 0
+  done
+}
+
 # assert_writer_bounded <label> <before-count> <windows> — the writer's
 # availability budget: at most 3 hard failures per controlled member
 # restart window, the single-window budget the single-event suites
@@ -1015,6 +1040,7 @@ assert "the quorum is still healthy after the admission matrix" bash -c "
 # ImageVerified=True with the snapshot still identical.
 # ============================================================================
 log "act L2: the floor witness — patching spec.image to the 4.22 digest (etcd $ETCD_VERSION_V1 < floor $ETCD_VERSION_V3), delivered unchanged"
+writer_drain # L2 restarts nothing: its baseline must not absorb A6's in-flight retries
 L2_IDENTITY_BEFORE="$(quorum_identity)"
 L2_WFAIL_BEFORE="$(writer_failures)"
 start_reason_poller "$QUORUM_NAME"
@@ -1077,6 +1103,7 @@ assert "[L2] appliedImage is the top rung again" test "$(applied_image)" = "$ETC
 # zero writer failures — then one hand-deleted pod comes back stamped.
 # ============================================================================
 log "act T0: rebuilding and redeploying the branch operators over the standing quorum (make images && make deploy semantics)"
+writer_drain # T0 restarts nothing either: same in-flight-retry guard before its baseline
 T0_SNAPSHOT="$(t0_snapshot)"
 T0_WFAIL_BEFORE="$(writer_failures)"
 "$(dirname "$0")/../images.sh" operators >/dev/null
