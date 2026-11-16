@@ -770,6 +770,11 @@ RESULTS="$(mktemp /tmp/quorum-update-writer-XXXXXX.results)"
 WRITER_PID=$!
 cleanup() {
   kill -TERM "${WRITER_PID:-}" "${REASON_PID:-}" "${WAKER_PID:-}" "${T1_PID:-}" 2>/dev/null || true
+  # L0's cordon must not survive the suite: a later run's member pods
+  # would be unschedulable on the cordoned node.
+  if [ "${L0_UNCORDONED:-1}" -eq 0 ] && [ -n "${L0_NODE:-}" ]; then
+    kubectl --context "$(kctx "$L0_PLANE")" uncordon "$L0_NODE" >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 log "writer started (pid $WRITER_PID)"
@@ -880,10 +885,16 @@ act_in_place A6 "$ETCD_IMAGE_V3" "$ETCD_DELIVERED_V3" "$ETCD_VERSION_V3"
 # is deleted; the member operator empties its stamp (the podIP lifecycle:
 # no pod, no stamp) and writes PodRunning=False, and control's !allReady
 # pass must keep every OTHER member's serverVersion populated (before #44
-# it emptied all of them). The label waker pins control's observe cadence
-# to seconds, so the window — which the member operator closes by
-# recreating the pod — cannot open and close between the 30 s steady
-# passes. The stamp must return no later than PodRunning=True.
+# it emptied all of them). The member operator recreates the pod within
+# ~2 s — faster than any observe cadence — so the label waker alone
+# cannot keep the window from opening and closing between control passes
+# (found in the #44 branch tier: MembersReady=False was never observed).
+# The member's node is therefore CORDONED before the delete: the
+# recreation lands Unschedulable/Pending, which holds PodRunning=False
+# and the empty stamp (the stamp certifies a pod that finished its
+# etcd-version init container) until control's pass observes the window;
+# the uncordon after the sampled rounds lets the window close. The stamp
+# must return no later than PodRunning=True.
 # ============================================================================
 log "act L0: the empty-version window — deleting one member's pod"
 L0_PLANE=""; L0_MEMBER=""; L0_OTHERS=()
@@ -892,11 +903,21 @@ while read -r plane member; do
   if [ -z "$L0_MEMBER" ]; then L0_PLANE="$plane"; L0_MEMBER="$member"; else L0_OTHERS+=("$plane:$member"); fi
 done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
 [ -n "$L0_MEMBER" ] || fail "L0: no settled members found"
-log "act L0: deleting $L0_MEMBER's pod on $L0_PLANE (the others keep serving)"
+L0_NODE="$(kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" get pod "$L0_MEMBER" -o jsonpath='{.spec.nodeName}')"
+[ -n "$L0_NODE" ] || fail "L0: $L0_MEMBER's pod has no node assigned"
+L0_UNCORDONED=0
+l0_uncordon() {
+  if [ "$L0_UNCORDONED" -eq 0 ]; then
+    kubectl --context "$(kctx "$L0_PLANE")" uncordon "$L0_NODE" >/dev/null 2>&1 || true
+    L0_UNCORDONED=1
+  fi
+}
+log "act L0: deleting $L0_MEMBER's pod on $L0_PLANE (the others keep serving; $L0_NODE cordoned to hold the window)"
 L0_OLD_UID="$(kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" get pod "$L0_MEMBER" -o jsonpath='{.metadata.uid}')"
 L0_BEFORE_IDS="$(member_ids)"
 L0_WFAIL_BEFORE="$(writer_failures)"
 label_waker_start
+kubectl --context "$(kctx "$L0_PLANE")" cordon "$L0_NODE"
 kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" delete pod "$L0_MEMBER" --wait=false >/dev/null
 wait_for "L0: MembersReady=False (the window opened)" 120 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
@@ -912,16 +933,22 @@ while :; do
       bash -c "[ -n \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
           -o jsonpath='{.status.memberStatuses[?(@.name==\"${om#*:}\")].serverVersion}')\" ]"
   done
-  # The stamp-empty half of the window only holds while the pod is
-  # actually gone: once the member operator has recreated it, the new
-  # pod's stamp lands (with PodRunning=True) even though control has not
+  # The stamp-empty half of the window holds while the member's pod has
+  # not finished its etcd-version init container — gone, or recreated
+  # Pending on the cordoned node: the stamp certifies one pod's binary,
+  # and an unscheduled pod has not been measured. Once the pod runs, the
+  # stamp lands (with PodRunning=True) even though control has not
   # observed the return yet — wait_stamped_return witnesses that half.
-  if [ -z "$(kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" get pod "$L0_MEMBER" \
-        -o jsonpath='{.metadata.uid}' 2>/dev/null || true)" ]; then
-    assert "[L0] $L0_MEMBER's stamp is empty while its pod is gone (the stamp follows the podIP lifecycle)" \
+  L0_POD_PHASE="$(kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" get pod "$L0_MEMBER" \
+      -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+  if [ "$L0_POD_PHASE" != Running ]; then
+    assert "[L0] $L0_MEMBER's stamp is empty while its pod is not running (the stamp follows the podIP lifecycle)" \
       bash -c "[ -z \"\$(kubectl --context $(kctx "$L0_PLANE") -n $QUORUM_NAME get member $L0_MEMBER \
           -o jsonpath='{.status.etcdVersion}')\" ]"
   fi
+  # Two sampled rounds prove the window; then the uncordon lets the
+  # member return (the pod schedules, the init container stamps it).
+  if [ "$L0_SAMPLES" -ge 2 ]; then l0_uncordon; fi
   sleep 2
 done
 assert "[L0] the window was observed ($L0_SAMPLES sample(s) with MembersReady=False)" test "$L0_SAMPLES" -ge 1
