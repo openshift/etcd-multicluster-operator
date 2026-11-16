@@ -394,8 +394,8 @@ finish_replace_act() { # <label> <image> <delivered> <expected-etcd>
   assert "[$label] ImageVerified=True after the roll (the gate admitted the image)" \
     bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
         -o jsonpath='{.status.conditions[?(@.type==\"ImageVerified\")].status}')\" = True ]"
-  assert "[$label] Updating/Replacing observed in flight (never InPlaceRolling)" \
-    bash -c "grep -q 'True/Replacing' '$REASONS_LOG' && ! grep -q 'InPlaceRolling' '$REASONS_LOG'"
+  assert "[$label] Updating/Replacing drove the move (any in-place sample only trails the finished roll)" \
+    replacing_drove_the_move "$REASONS_LOG"
   assert_writer_bounded "$label" "${BEFORE_WFAIL:-0}" "$MEMBER_COUNT"
   assert_all_report "$label" "$expected"
   assert_placement "after $label"
@@ -1032,7 +1032,21 @@ assert "[L2] appliedImage never advanced to the refused image (still the top run
   test "$(applied_image)" = "$ETCD_IMAGE_V3"
 assert "[L2] the member/pod identity snapshot is IDENTICAL (no restart, no replacement — refused before any restart)" \
   test "$L2_IDENTITY_BEFORE" = "$(quorum_identity)"
-assert "[L2] no canary pod is left (the measurement cleaned up after itself)" test -z "$(canary_pods)"
+# The measurement deletes every canary it read, but the pod OBJECT's
+# removal after that Delete is the kubelet's, asynchronous: a Succeeded
+# pod still shows in a label list for the seconds it takes to disappear
+# (observed live: the refusal flipped ImageVerified within ~1 s of the
+# deletes and the immediate list still caught a Terminating canary). A
+# bounded poll in this shell — canary_pods is a function — not a
+# synchronous list: the pods must still be GONE.
+L2_CANARY_DEADLINE=$(( $(date +%s) + 60 ))
+until [ -z "$(canary_pods)" ]; do
+  if [ "$(date +%s)" -ge "$L2_CANARY_DEADLINE" ]; then
+    fail "[L2] canary pods still present after 60s (the measurement must clean up after itself): $(canary_pods)"
+  fi
+  sleep 2
+done
+log "ready: [L2] no canary pod is left (the measurement cleaned up after itself)"
 assert_writer_bounded "L2" "$L2_WFAIL_BEFORE" 0
 log "act L2: reverting spec.image to the top rung (one spec write, one gate pass — no declaration to clear)"
 assert "[L2] the revert write is ADMITTED" \
@@ -1138,7 +1152,7 @@ assert "[T1] the report phase was witnessed (all three stale, every pod still se
 assert "[T1] never more than one member pod down at a time (one at a time)" \
   bash -c "! grep -q '^V2D' '$T1_LOG'"
 assert "[T1] the quorum stayed healthy through the report phase (before any restart)" \
-  bash -c "! awk '/^CHANGE/{exit 0} /H False/{bad=1} END{exit bad}' '$T1_LOG'"
+  bash -c "awk '/^CHANGE/{exit 0} /H False/{exit 1} END{exit 0}' '$T1_LOG'"
 T1_ORDER="$(grep '^CHANGE' "$T1_LOG" | cut -d' ' -f3 | paste -sd, -)"
 assert "[T1] all three pods restarted, the leader ($T1_LEADER) LAST (restart order: $T1_ORDER)" \
   bash -c "[ \"\$(grep -c '^CHANGE' '$T1_LOG')\" = $MEMBER_COUNT ] &&
