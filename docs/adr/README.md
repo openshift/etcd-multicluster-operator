@@ -21,7 +21,7 @@ superseding a decision happens through a new ADR that references it.
 | [0014](0014-mvp-hub-member-communications.md) | MVP hub→member communications — direct Kubernetes API access | Accepted (superseded in part by [0027](0027-dataplane-resource-and-evacuation-semantics.md), #11; superseded for AWS data planes by [0035](0035-sts-assume-role-dataplane-access.md), #18) |
 | [0015](0015-cert-manager-hub-pki.md) | cert-manager as the hub PKI mechanism | Accepted |
 | [0016](0016-mvp-operand-shape.md) | MVP operand shape — bare hostNetwork pod, thin etcd image | Accepted (superseded in part by [0025](0025-origin-etcd-operand-and-explicit-etcdversion.md), #16; by [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md), #5; and by [0032](0032-dataplane-volume-templates.md), #13) |
-| [0017](0017-mvp-membership-update-model.md) | MVP membership and update model — static bootstrap, restart-in-place updates | Accepted (restart-in-place update model superseded by [0040](0040-version-handling-consolidated.md), #42) |
+| [0017](0017-mvp-membership-update-model.md) | MVP membership and update model — static bootstrap, restart-in-place updates | Accepted (restart-in-place update model superseded by [0040](0040-version-handling-consolidated.md), #42; restart-on-drift replaced by [0042](0042-measured-etcd-versions.md), #44/#48: reported and rolled coordinately) |
 | [0018](0018-reject-etcd-version-downgrades-at-admission.md) | Reject etcd version downgrades at admission | Accepted (amended by [0025](0025-origin-etcd-operand-and-explicit-etcdversion.md)) |
 | [0019](0019-scale-semantics-learner-growth-member-removal.md) | Scale semantics — 1↔3 via learner joins and member removal | Accepted |
 | [0020](0020-adopt-openshift-api-conventions.md) | Adopt OpenShift API conventions; kube-api-linter enforcement | Accepted (one documented no-booleans exception, `Member.spec.retainData`: [0040](0040-version-handling-consolidated.md) V6, #42) |
@@ -29,7 +29,7 @@ superseding a decision happens through a new ADR that references it.
 | [0022](0022-endpoint-tier-and-consumer-validation.md) | Endpoint tier and consumer validation — one VIP proven by a kube-apiserver under churn | Accepted |
 | [0023](0023-harness-failure-enforcement.md) | Harness failure enforcement — pipefail, .SHELLFLAGS, pipeline lint, meta-test proof | Accepted |
 | [0024](0024-repo-renames-and-api-group-move.md) | Repository renames and API group move — etcd-multicluster | Accepted (superseded in part by [0026](0026-rename-etcdcluster-and-member-objects.md), #28) |
-| [0025](0025-origin-etcd-operand-and-explicit-etcdversion.md) | OKD origin-etcd operand and explicit spec.etcdVersion | Accepted (amended by [0040](0040-version-handling-consolidated.md), #42: `spec.etcdVersion` optional) |
+| [0025](0025-origin-etcd-operand-and-explicit-etcdversion.md) | OKD origin-etcd operand and explicit spec.etcdVersion | Accepted (amended by [0040](0040-version-handling-consolidated.md), #42: `spec.etcdVersion` optional; retired by [0042](0042-measured-etcd-versions.md), #44: the etcd line is measured, never declared) |
 | [0026](0026-rename-etcdcluster-and-member-objects.md) | Object and submodule renames — EtcdCluster, Member, control-operator/, member-operator/ | Accepted |
 | [0027](0027-dataplane-resource-and-evacuation-semantics.md) | Dataplane resource and evacuation semantics | Accepted (declared `failureDomain` and soft spare preference superseded by [0036](0036-etcdcluster-failure-domain-policy.md), #8; the `spec.dataplanes` half superseded by [0039](0039-control-owned-placement.md), #42) |
 | [0028](0028-latency-spike-result-same-region-three-azs.md) | Latency spike result — same-region three-AZ quorum passes the write SLO on stock etcd tuning | Accepted |
@@ -44,7 +44,7 @@ superseding a decision happens through a new ADR that references it.
 | [0037](0037-dataplane-admission-webhook.md) | Data-plane admission webhook for Member CRs — plane-enforced projection shape, identity/storage immutability and advertisement grammar; self-managed serving certificates, leaf-only rotation | Accepted |
 | [0038](0038-version-handling-and-update-mechanics.md) | Version handling and update mechanics — forward only, minor = replace, patch = in-place | Superseded by [0040](0040-version-handling-consolidated.md) (#42) |
 | [0039](0039-control-owned-placement.md) | Control-owned placement — `status.placement.{current,target}`, no plane in spec, Dataplanes as shared hosting | Accepted (amended 2026-11-15: A1 single-voter update moves placement, A2 plane-scoped finalizer release) |
-| [0040](0040-version-handling-consolidated.md) | Version handling and update mechanics — one classification rule, two mechanics, as built | Accepted |
+| [0040](0040-version-handling-consolidated.md) | Version handling and update mechanics — one classification rule, two mechanics, as built | Accepted (two-declared-dimension model superseded by [0042](0042-measured-etcd-versions.md), #44: one measured etcd dimension, delivered is admission-only) |
 | [0041](0041-peer-address-model-pod-ip-sans.md) | Peer address model — same-plane peers connect pod-to-pod; member certificates name the pod IP | Accepted |
 | [0042](0042-measured-etcd-versions.md) | Measured etcd versions — canary preflight and pod-start stamps | Proposed (#44) |
 

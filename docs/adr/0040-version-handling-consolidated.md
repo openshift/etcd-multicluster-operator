@@ -3,6 +3,14 @@
 - **Status:** Accepted
 - **Date:** 2026-11-15
 - **Work item:** #42
+- **Amended by:** [ADR-0042](0042-measured-etcd-versions.md) (#44, 2026-11-15):
+  the two-declared-dimension model is superseded — there is one
+  **measured** etcd dimension (canary preflight + pod-start stamp), the
+  delivered dimension is admission-ordering only and never triggers
+  replacement, and the mechanics this ADR's step-back review recorded
+  (trailing-edge classification, successor-in-flight hold, the V7
+  backoff model, join-first replacement) carry forward unchanged on top
+  of the measured inputs
 - **Supersedes:** [ADR-0038](0038-version-handling-and-update-mechanics.md)
   in full (it carried ADR-0017's supersession; this ADR carries it on), and
   [ADR-0017](0017-mvp-membership-update-model.md)'s restart-in-place update

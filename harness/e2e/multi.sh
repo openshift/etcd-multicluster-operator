@@ -4,10 +4,11 @@
 #   1. create q1,q2,q3 sequentially on dp1-dp3 (spare dp4), each with its
 #      own VIP listener port, CA, namespace, data paths and NodePorts
 #   2. lifecycle isolation: writers on q2/q3 while q1 is rolled up the
-#      ladder (the per-quorum replacement: members replaced on their own
-#      planes, placement unmoved) and its member pod is killed, then q1
-#      is deleted — zero failed writes and zero lost writes for q2/q3,
-#      no q1 residue
+#      ladder (a per-quorum in-place roll under the measured-line
+#      classifier, #44: V1 -> V3 is an etcd patch move, so members
+#      restart on their own planes and placement is unmoved) and its
+#      member pod is killed, then q1 is deleted — zero failed writes and
+#      zero lost writes for q2/q3, no q1 residue
 #   3. two simulated hubs: a second control operator scoped to its own
 #      namespace owns hq on the same planes; the NodePort allocator keeps
 #      every member port distinct. The hub churn is a SHARED evacuation
@@ -110,7 +111,6 @@ metadata:
 spec:
   members: 3
   image: ${ETCD_IMAGE_V1}
-  etcdVersion: "${ETCD_VERSION_V1}"
   deliveredVersion: "${ETCD_DELIVERED_V1}"
   failureDomain: cluster
   endpoint:
@@ -286,29 +286,31 @@ act_isolation() {
   start_writer q2-isolation "$q2cd" "$q2eps" "$q2_prefix"
   start_writer q3-isolation "$q3cd" "$q3eps" "$q3_prefix"
 
-  # The churn is q1's alone, so it is a version move — the one per-quorum
-  # replacement the new model has (#42, ADR-0038/0039): members are
-  # replaced ON THEIR OWN PLANES (member IDs change, placement does not
-  # move) and no other quorum is touched. A Dataplane deletion would
-  # evacuate every quorum's member on the plane (shared hosting, ND10).
+  # The churn is q1's alone, so it is a version move — a per-quorum
+  # in-place roll (#44, ADR-0042 M6: V1 -> V3 is an etcd PATCH move,
+  # 3.6.5 -> 3.6.16, so members restart in place on retained data and
+  # placement does not move) and no other quorum is touched. A Dataplane
+  # deletion would evacuate every quorum's member on the plane (shared
+  # hosting, ND10).
   log "act 2: rolling q1 up to ${ETCD_VERSION_V3} (delivered ${ETCD_DELIVERED_V3}) while q2/q3 serve"
   q1_planes_before="$(placement_planes "$QUORUM_NAMESPACE" q1 | tr ' ' '\n' | sort | paste -sd, -)"
   q1_ids_before="$(etcd_client "$q1cd" "$(endpoints_of "$QUORUM_NAMESPACE" q1)" member list -w json \
     | jq -r '.members[].ID' | sort | paste -sd, -)"
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster q1 --type merge \
-    -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V3\",\"etcdVersion\":\"$ETCD_VERSION_V3\",\"deliveredVersion\":\"$ETCD_DELIVERED_V3\"}}" >/dev/null
+    -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V3\",\"deliveredVersion\":\"$ETCD_DELIVERED_V3\"}}" >/dev/null
   wait_for "q1 appliedImage=${ETCD_IMAGE_V3##*@} and appliedVersion=$ETCD_DELIVERED_V3" 900 bash -c "
     [ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster q1 \
         -o jsonpath='{.status.appliedImage}')\" = '$ETCD_IMAGE_V3' ] &&
     [ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster q1 \
         -o jsonpath='{.status.appliedVersion}')\" = '$ETCD_DELIVERED_V3' ]"
   wait_healthy "$QUORUM_NAMESPACE" q1 180
-  assert "q1's placement did not move across the replacement roll (same planes; only member names flip)" \
+  assert "q1's placement did not move across the in-place roll (same planes, same members)" \
     test "$(placement_planes "$QUORUM_NAMESPACE" q1 | tr ' ' '\n' | sort | paste -sd, -)" = "$q1_planes_before"
   q1_ids_after="$(etcd_client "$q1cd" "$(endpoints_of "$QUORUM_NAMESPACE" q1)" member list -w json \
     | jq -r '.members[].ID' | sort | paste -sd, -)"
-  assert "q1's member IDs changed (replacement, not restart)" test "$q1_ids_before" != "$q1_ids_after"
-  assert_placement "after q1's replacement roll" "$QUORUM_NAMESPACE" q1
+  assert "q1's member IDs unchanged (etcd patch move: restart in place, not replacement)" \
+    test "$q1_ids_before" = "$q1_ids_after"
+  assert_placement "after q1's in-place roll" "$QUORUM_NAMESPACE" q1
 
   # A member pod dies and is recreated in place (the plane keeps hosting
   # it): pure member churn with no placement change.

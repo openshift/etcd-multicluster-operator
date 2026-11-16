@@ -89,7 +89,33 @@ while read -r plane member; do
   assert "member pod $member on $plane runs the digest-pinned origin-etcd image" \
     bash -c "[ \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get pod $member \
         -o jsonpath='{.spec.containers[?(@.name==\"etcd\")].image}')\" = '$ETCD_IMAGE_V0' ]"
+  # The pod-start stamp (#44, ADR-0042 M2): the etcd-version init
+  # container terminated with the binary's own version, and control's
+  # observation carries it as serverVersion.
+  assert "member $member on $plane is stamped etcd $ETCD_VERSION_V0 at pod start" \
+    bash -c "[ \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get member $member \
+        -o jsonpath='{.status.etcdVersion}')\" = '$ETCD_VERSION_V0' ]"
+  assert "member $member's serverVersion matches its stamp" \
+    bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+        -o jsonpath='{.status.memberStatuses[?(@.name==\"$member\")].serverVersion}')\" = '$ETCD_VERSION_V0' ]"
 done <<< "$PLACEMENT"
+# The canary measured spec.image at creation (#44, OD-5: report only,
+# creation is never held up) and no declaration exists anywhere: the
+# measurement is the etcd line.
+assert "ImageVerified=True/Verified at creation (the canary measured the 4.20 digest)" \
+  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"ImageVerified\")].status}/{.status.conditions[?(@.type==\"ImageVerified\")].reason}')\" = True/Verified ]"
+assert "measuredImage records the 4.20 digest at etcd $ETCD_VERSION_V0" \
+  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.measuredImage.image}')\" = '$ETCD_IMAGE_V0' ] &&
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.measuredImage.etcdVersion}')\" = '$ETCD_VERSION_V0' ]"
+assert "no spec.etcdVersion is set on the live object (the declared line is retired, #44)" \
+  bash -c "[ -z \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.spec.etcdVersion}')\" ]"
+assert "spec.etcdVersion is absent from the served CRD schema (the field is gone, not merely unset)" \
+  bash -c "! kubectl --context $MGMT get crd etcdclusters.etcd-multicluster.managed.openshift.io \
+      -o jsonpath='{.spec.versions[?(@.name==\"v1alpha1\")].schema.openAPIV3Schema.properties.spec.properties.etcdVersion}' | grep -q ."
 assert "no member pod carries the peer SAN-verification skip and every member Service is Local" \
   addresses_ok "$QUORUM_NAMESPACE" "$QUORUM_NAME"
 

@@ -306,7 +306,6 @@ ROSA_IMAGE_MEMBER_OPERATOR=$(rosa_registry)/$POC_IMAGE_NS/member-operator:main
 ROSA_IMAGE_CONTROL_OPERATOR=$(rosa_registry)/$POC_IMAGE_NS/control-operator:main
 ROSA_IMAGE_VIP=$(rosa_registry)/$POC_IMAGE_NS/vip:main
 ROSA_IMAGE_OPERAND=$(rosa_registry)/$POC_IMAGE_NS/origin-etcd:main
-ROSA_OPERAND_VERSION=$ETCD_VERSION_V3
 EOF
   log "wrote $ROSA_IMAGES_ENV"
 }
@@ -743,7 +742,6 @@ metadata:
 spec:
   members: 1
   image: $ROSA_IMAGE_OPERAND
-  etcdVersion: "$ROSA_OPERAND_VERSION"
   endpoint:
     provider: external
     host: $vip_ip
@@ -770,7 +768,6 @@ metadata:
 spec:
   members: 3
   image: $ECR_ETCD_IMAGE_V3
-  etcdVersion: "$ROSA_OPERAND_VERSION"
   endpoint:
     provider: aws-nlb
     port: $VIP_PORT
