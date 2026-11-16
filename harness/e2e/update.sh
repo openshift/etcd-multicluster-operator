@@ -114,7 +114,7 @@ rejected() {
   elif printf '%s' "$out" | grep -q "$want"; then
     printf 'PASS  %s\n' "$desc"
   else
-    printf 'FAIL  %s (denied without naming %q)\n' "$desc" "$want"
+    printf 'FAIL  %s (denied without naming %q) — denial output: %s\n' "$desc" "$want" "$out"
     E2E_FAILURES=$((E2E_FAILURES + 1))
   fi
 }
@@ -1146,6 +1146,19 @@ wait_for "T1: no Member carries PodTemplateStale (every drift restart landed)" 9
 wait_for "T1: quorum healthy after the drift roll" 300 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+# The two waits above can both pass while the LAST restart is still
+# settling: PodTemplateStale clears when the new pod lands, and
+# QuorumHealthy holds a stale True through the !allReady passes (they
+# return before the health probe). The sequencer's own completion
+# signal is the settle point — without waiting for it the sampler
+# stops and the asserts run before the last member's new uid, its
+# MemberDriftRestart event and the Completed condition are observable
+# (observed live: run 3 of the #44 branch tier raced exactly there
+# while all three restarts and the leader-last order were confirmed in
+# the operator's own event log).
+wait_for "T1: DriftRolling=False/Completed (the drift sequencer finished)" 300 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"DriftRolling\")].status}/{.status.conditions[?(@.type==\"DriftRolling\")].reason}')\" = False/Completed ]"
 t1_sampler_stop
 assert "[T1] the report phase was witnessed (all three stale, every pod still serving)" \
   bash -c "grep -q '^REPORT' '$T1_LOG'"
@@ -1244,7 +1257,11 @@ assert "[R1] the successor landed on ANOTHER plane ($R1_PLANE -> $R1_AFTER_PLANE
   test "$R1_AFTER_PLANE" != "$R1_PLANE"
 assert "[R1] the successor's name is minted on its plane ($R1_MEMBER -> $R1_AFTER_MEMBER)" \
   test "${R1_AFTER_MEMBER%-*}" = "$R1-$R1_AFTER_PLANE"
-assert "[R1] the predecessor Member object is gone (its finalizer cleaned the data)" \
+# The predecessor's deletion is asynchronous: the Member's finalizer
+# drains its data before the object disappears, and the roll's own
+# waits (applied advanced, quorum healthy) do not cover it. Bounded
+# wait, not a synchronous get.
+wait_for "[R1] the predecessor Member object is gone (its finalizer cleaned the data)" 120 \
   bash -c "! kubectl --context $(kctx "$R1_PLANE") -n $R1 get member '$R1_MEMBER' 2>/dev/null"
 log "act R1: deleting the witness quorum"
 delete_scratch_quorum "$R1"
@@ -1323,7 +1340,8 @@ assert "[R3] no member was restarted in place (no in-place successor across the 
   test "$(count_matches "$R3_OPLOG" "replaced in place")" = 0
 while read -r _r3_plane _r3_member _; do
   [ -n "$_r3_member" ] || continue
-  assert "[R3] predecessor $_r3_member is gone from $_r3_plane (no orphan left by the post-flip pass, F5.2)" \
+  # Same asynchronous finalizer drain as R1's predecessor: bounded wait.
+  wait_for "[R3] predecessor $_r3_member is gone from $_r3_plane (no orphan left by the post-flip pass, F5.2)" 120 \
     bash -c "! kubectl --context $(kctx "$_r3_plane") -n $R3 get member '$_r3_member' 2>/dev/null"
 done <<< "$R3_BEFORE_PLACEMENT"
 assert "[R3] measuredImage records the measured line {4.22, $ETCD_VERSION_V1} (the canary's record, not a declaration)" \
