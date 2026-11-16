@@ -933,16 +933,16 @@ while :; do
       bash -c "[ -n \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
           -o jsonpath='{.status.memberStatuses[?(@.name==\"${om#*:}\")].serverVersion}')\" ]"
   done
-  # The stamp-empty half of the window holds while the member's pod has
-  # not finished its etcd-version init container — gone, or recreated
-  # Pending on the cordoned node: the stamp certifies one pod's binary,
-  # and an unscheduled pod has not been measured. Once the pod runs, the
-  # stamp lands (with PodRunning=True) even though control has not
-  # observed the return yet — wait_stamped_return witnesses that half.
-  L0_POD_PHASE="$(kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" get pod "$L0_MEMBER" \
-      -o jsonpath='{.status.phase}' 2>/dev/null || true)"
-  if [ "$L0_POD_PHASE" != Running ]; then
-    assert "[L0] $L0_MEMBER's stamp is empty while its pod is not running (the stamp follows the podIP lifecycle)" \
+  # The stamp-empty half of the window only holds while the pod is
+  # actually GONE — the podIP lifecycle. It must NOT be widened to "pod
+  # not Running": a pod whose etcd-version init container has finished
+  # legitimately carries its stamp before it reaches Running (and a
+  # running-but-unready one keeps it), so a phase read and a stamp read
+  # straddling that boundary false-fail (observed live in the #44
+  # branch tier). wait_stamped_return witnesses the stamp's return.
+  if [ -z "$(kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" get pod "$L0_MEMBER" \
+        -o jsonpath='{.metadata.uid}' 2>/dev/null || true)" ]; then
+    assert "[L0] $L0_MEMBER's stamp is empty while its pod is gone (the stamp follows the podIP lifecycle)" \
       bash -c "[ -z \"\$(kubectl --context $(kctx "$L0_PLANE") -n $QUORUM_NAME get member $L0_MEMBER \
           -o jsonpath='{.status.etcdVersion}')\" ]"
   fi
@@ -984,7 +984,7 @@ rejected "pre-release delivered string is denied by shape" \
     -p '{"spec":{"deliveredVersion":"5.2.0-rc.1"}}'
 rejected "raising deliveredVersion without a new image is denied (declaration ahead of delivery)" \
   "requires a new spec.image" \
-  kubectl --context $QUORUM_NAMESPACE patch etcdcluster "$QUORUM_NAME" --type merge \
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
     -p '{"spec":{"deliveredVersion":"5.2.0"}}'
 assert "spec.image unchanged after the denied writes" test "$(q_field "$QUORUM_NAME" '{.spec.image}')" = "$ETCD_IMAGE_V3"
 assert "spec.deliveredVersion unchanged after the denied writes" \
@@ -1121,6 +1121,11 @@ assert_writer_bounded "T0-return" "$T0_WFAIL_RETURN" 1
 # claims; conditions clear and stamps refresh as each returns.
 # ============================================================================
 log "act T1: coordinated drift — tampering all three member pods (pod-template-hash record removed)"
+# Events live an hour: consecutive suite runs overlap, so the event
+# asserts below are scoped to this act's start — an unscoped count
+# sees the previous run's MemberDriftRestart events too (observed
+# live: two runs within the TTL counted 6).
+T1_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 T1_BEFORE_IDS="$(member_ids)"
 T1_BEFORE_SNAP="$(member_snapshot)"
 T1_STATUS_JSON="$(etcd_client "$CERTDIR" "$(current_endpoints)" endpoint status --cluster -w json)"
@@ -1173,9 +1178,9 @@ assert "[T1] all three pods restarted, the leader ($T1_LEADER) LAST (restart ord
 T1_EVENTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get events \
   --field-selector reason=MemberDriftRestart -o json)"
 assert "[T1] control drove exactly $MEMBER_COUNT drift restarts (MemberDriftRestart events)" \
-  bash -c "echo '$T1_EVENTS' | jq -e '(.items | length) == $MEMBER_COUNT' >/dev/null"
+  bash -c "echo '$T1_EVENTS' | jq -e '([.items[] | select(.lastTimestamp >= \"$T1_SINCE\")] | length) == $MEMBER_COUNT' >/dev/null"
 assert "[T1] the leader's drift restart is the last event (leadership moved off it first)" \
-  bash -c "echo '$T1_EVENTS' | jq -e '([.items[]] | sort_by(.lastTimestamp) | last | .message | contains(\"$T1_LEADER\"))' >/dev/null"
+  bash -c "echo '$T1_EVENTS' | jq -e '([.items[] | select(.lastTimestamp >= \"$T1_SINCE\")] | sort_by(.lastTimestamp) | last | .message | contains(\"$T1_LEADER\"))' >/dev/null"
 assert "[T1] raft member IDs unchanged (restart-in-place, not replacement)" \
   test "$T1_BEFORE_IDS" = "$(member_ids)"
 assert "[T1] every Member kept its identity and its claim (a drift restart is not a replacement)" \
