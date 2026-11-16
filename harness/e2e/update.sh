@@ -284,7 +284,7 @@ wait_healthy() { # <timeout>
 # --- act bodies -------------------------------------------------------------
 
 # writer_failures — the writer's hard-failure count so far (a put that
-# still failed after its ~10s retry budget).
+# still failed after its retry budget: five attempts, ~35 s in all).
 writer_failures() {
   grep -c write-failure "$RESULTS" 2>/dev/null || true
 }
@@ -310,28 +310,31 @@ replacing_drove_the_move() {
   [ -z "$first_inplace" ] || [ "$first_inplace" -gt "$last_replacing" ]
 }
 
-# writer_drain — let the writer's in-flight puts resolve before a
-# no-restart act captures its failure baseline. A put that started
-# during the previous act's roll keeps retrying for ~35 s (five
-# attempts), and its failure record is APPENDED only when the budget
-# is exhausted — after the acting act's asserts already ran. A
-# zero-budget act (L2, T0) whose baseline is captured in that gap is
-# then charged with the previous act's outage (observed live in the
-# #44 branch tier: A6's last roll outage recorded one failure in L2
-# and one in T0, both acts restarting nothing). A 45 s quiet window
-# on new records — longer than one put's whole retry budget — bounds
-# any in-flight put; the roll acts' own budgets and the final total
-# still bound the outages themselves.
-writer_drain() {
-  local deadline last quiet now
-  deadline=$(( $(date +%s) + 120 ))
-  last="$(writer_failures)"
-  quiet="$(date +%s)"
-  while [ "$(date +%s)" -lt "$deadline" ]; do
-    sleep 5
-    now="$(writer_failures)"
-    if [ "$now" -gt "$last" ]; then last="$now"; quiet="$(date +%s)"; fi
-    [ $(( $(date +%s) - quiet )) -ge 45 ] && return 0
+# writer_recovered <label> — wait until the writer has ACKNOWLEDGED a
+# write made after this call (the quorum's counter, read from the
+# members, passes its current value). Writes are sequential, so every
+# failed put that preceded that write has already appended its record:
+# the act's outage is complete in the results file. An act's completion
+# signals (applied advanced, QuorumHealthy=True) do not cover the write
+# path — in run 5 of the #44 branch tier every in-place act's writer
+# outage outlived them, by 8 s (A1) to 62 s (A6, whose tail ran through
+# L0 and L2 into T0). Bounded: a write path that never recovers fails
+# the suite.
+writer_recovered() {
+  local label="$1" v0 v deadline
+  deadline=$(( $(date +%s) + 300 ))
+  v0=""
+  while :; do
+    v="$(etcd_client "$CERTDIR" "$(current_endpoints)" get counter --print-value-only 2>/dev/null || true)"
+    if [ -z "$v0" ]; then
+      v0="$v"
+    elif [ -n "$v" ] && [ "$v" -gt "$v0" ]; then
+      return 0
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      fail "[$label] the writer acknowledged no write within 300s (counter stuck at '${v:-unreadable}'): the write path never recovered"
+    fi
+    sleep 2
   done
 }
 
@@ -339,9 +342,13 @@ writer_drain() {
 # availability budget: at most 3 hard failures per controlled member
 # restart window, the single-window budget the single-event suites
 # (readvertise, consumer) established. Counted per act so a runaway act
-# cannot hide inside a healthy total.
+# cannot hide inside a healthy total — and counted only once the write
+# path has recovered (writer_recovered), so the act's whole outage,
+# including the tail past its completion signals, is charged to the act
+# and the next act's baseline starts on a working write path.
 assert_writer_bounded() {
   local label="$1" before="$2" windows="$3" delta
+  writer_recovered "$label"
   delta=$(( $(writer_failures) - before ))
   assert "[$label] writer failures bounded (got $delta over $windows restart window(s))" \
     test "$delta" -le $((3 * windows))
@@ -1056,7 +1063,6 @@ assert "the quorum is still healthy after the admission matrix" bash -c "
 # ImageVerified=True with the snapshot still identical.
 # ============================================================================
 log "act L2: the floor witness — patching spec.image to the 4.22 digest (etcd $ETCD_VERSION_V1 < floor $ETCD_VERSION_V3), delivered unchanged"
-writer_drain # L2 restarts nothing: its baseline must not absorb A6's in-flight retries
 L2_IDENTITY_BEFORE="$(quorum_identity)"
 L2_WFAIL_BEFORE="$(writer_failures)"
 start_reason_poller "$QUORUM_NAME"
@@ -1079,8 +1085,9 @@ assert "[L2] the member/pod identity snapshot is IDENTICAL (no restart, no repla
 # pod still shows in a label list for the seconds it takes to disappear
 # (observed live: the refusal flipped ImageVerified within ~1 s of the
 # deletes and the immediate list still caught a Terminating canary). A
-# bounded poll in this shell — canary_pods is a function — not a
-# synchronous list: the pods must still be GONE.
+# bounded poll, not a synchronous list: the pods must still be GONE.
+# (Hand-rolled rather than wait_for only so the failure names the pods
+# left behind; wait_for itself runs functions fine.)
 L2_CANARY_DEADLINE=$(( $(date +%s) + 60 ))
 until [ -z "$(canary_pods)" ]; do
   if [ "$(date +%s)" -ge "$L2_CANARY_DEADLINE" ]; then
@@ -1119,7 +1126,6 @@ assert "[L2] appliedImage is the top rung again" test "$(applied_image)" = "$ETC
 # zero writer failures — then one hand-deleted pod comes back stamped.
 # ============================================================================
 log "act T0: rebuilding and redeploying the branch operators over the standing quorum (make images && make deploy semantics)"
-writer_drain # T0 restarts nothing either: same in-flight-retry guard before its baseline
 T0_SNAPSHOT="$(t0_snapshot)"
 T0_WFAIL_BEFORE="$(writer_failures)"
 "$(dirname "$0")/../images.sh" operators >/dev/null
