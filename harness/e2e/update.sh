@@ -432,6 +432,11 @@ finish_replace_act() { # <label> <image> <delivered> <expected-etcd>
         -o jsonpath='{.status.conditions[?(@.type==\"ImageVerified\")].status}')\" = True ]"
   assert "[$label] Updating/Replacing drove the move (any in-place sample only trails the finished roll)" \
     replacing_drove_the_move "$REASONS_LOG"
+  # The trailing in-place sample is admitted only because that pass
+  # restarts nothing: prove it, as R3 does (MemberReplacedInPlace is
+  # recorded on every in-place restart).
+  assert "[$label] no member was restarted in place (no in-place successor across the WAL line)" \
+    test "$(count_matches "$oplog" "replaced in place")" = 0
   assert_writer_bounded "$label" "${BEFORE_WFAIL:-0}" "$MEMBER_COUNT"
   assert_all_report "$label" "$expected"
   assert_placement "after $label"
