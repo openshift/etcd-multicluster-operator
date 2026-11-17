@@ -1289,6 +1289,11 @@ assert_writer_bounded "T0-return" "$T0_WFAIL_RETURN" 1
 # claims; conditions clear and stamps refresh as each returns.
 # ============================================================================
 log "act T1: coordinated drift — tampering all three member pods (pod-template-hash record removed)"
+# Events live an hour: consecutive suite runs overlap, so the event
+# asserts below are scoped to this act's start — an unscoped count
+# sees the previous run's MemberDriftRestart events too (observed
+# live on kind: two runs within the TTL counted 6).
+T1_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 T1_BEFORE_IDS="$(member_ids)"
 T1_BEFORE_SNAP="$(member_snapshot)"
 T1_STATUS_JSON="$(etcdc "$NAME" endpoint status --cluster -w json)"
@@ -1315,13 +1320,26 @@ wait_for "T1: no Member carries PodTemplateStale (every drift restart landed)" \
 wait_for "T1: quorum healthy after the drift roll" 900 bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+# The two waits above can both pass while the LAST restart is still
+# settling: PodTemplateStale clears when the new pod lands, and
+# QuorumHealthy holds a stale True through the !allReady passes (they
+# return before the health probe). The sequencer's own completion
+# signal is the settle point — without waiting for it the sampler
+# stops and the asserts run before the last member's new uid, its
+# MemberDriftRestart event and the Completed condition are observable
+# (observed live on kind: run 3 of the #44 branch tier raced exactly
+# there; observed on AWS: the first merge-batch run asserted with only
+# 1 of 3 MemberDriftRestart events visible).
+wait_for "T1: DriftRolling=False/Completed (the drift sequencer finished)" 300 bash -c "
+  [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"DriftRolling\")].status}/{.status.conditions[?(@.type==\"DriftRolling\")].reason}')\" = False/Completed ]"
 t1_sampler_stop
 assert "[T1] the report phase was witnessed (all three stale, every pod still serving)" \
   bash -c "grep -q '^REPORT' '$T1_LOG'"
 assert "[T1] never more than one member pod down at a time (one at a time)" \
   bash -c "! grep -q '^V2D' '$T1_LOG'"
 assert "[T1] the quorum stayed healthy through the report phase (before any restart)" \
-  bash -c "! awk '/^CHANGE/{exit 0} /H False/{bad=1} END{exit bad}' '$T1_LOG'"
+  bash -c "awk '/^CHANGE/{exit} /H False/{bad=1; exit} END{exit bad}' '$T1_LOG'"
 T1_ORDER="$(grep '^CHANGE' "$T1_LOG" | cut -d' ' -f3 | paste -sd, -)"
 assert "[T1] all three pods restarted, the leader ($T1_LEADER) LAST (restart order: $T1_ORDER)" \
   bash -c "[ \"\$(grep -c '^CHANGE' '$T1_LOG')\" = $MEMBER_COUNT ] &&
@@ -1329,9 +1347,9 @@ assert "[T1] all three pods restarted, the leader ($T1_LEADER) LAST (restart ord
 T1_EVENTS="$(kc mgmt -n "$QUORUM_NAMESPACE" get events \
   --field-selector reason=MemberDriftRestart -o json)"
 assert "[T1] control drove exactly $MEMBER_COUNT drift restarts (MemberDriftRestart events)" \
-  bash -c "echo '$T1_EVENTS' | jq -e '(.items | length) == $MEMBER_COUNT' >/dev/null"
+  bash -c "echo '$T1_EVENTS' | jq -e '([.items[] | select(.lastTimestamp >= \"$T1_SINCE\")] | length) == $MEMBER_COUNT' >/dev/null"
 assert "[T1] the leader's drift restart is the last event (leadership moved off it first)" \
-  bash -c "echo '$T1_EVENTS' | jq -e '([.items[]] | sort_by(.lastTimestamp) | last | .message | contains(\"$T1_LEADER\"))' >/dev/null"
+  bash -c "echo '$T1_EVENTS' | jq -e '([.items[] | select(.lastTimestamp >= \"$T1_SINCE\")] | sort_by(.lastTimestamp) | last | .message | contains(\"$T1_LEADER\"))' >/dev/null"
 assert "[T1] raft member IDs unchanged (restart-in-place, not replacement)" \
   test "$T1_BEFORE_IDS" = "$(member_ids)"
 assert "[T1] every Member kept its identity and its claim (a drift restart is not a replacement)" \
