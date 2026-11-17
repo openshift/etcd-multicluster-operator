@@ -1215,9 +1215,16 @@ wait_for "T1: quorum healthy after the drift roll" 300 bash -c "
 # (observed live: run 3 of the #44 branch tier raced exactly there
 # while all three restarts and the leader-last order were confirmed in
 # the operator's own event log).
-wait_for "T1: DriftRolling=False/Completed (the drift sequencer finished)" 300 bash -c "
-  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-      -o jsonpath='{.status.conditions[?(@.type==\"DriftRolling\")].status}/{.status.conditions[?(@.type==\"DriftRolling\")].reason}')\" = False/Completed ]"
+# The False/Completed state is TRANSIENT: a later steady-state pass
+# removes the DriftRolling condition entirely (observed live on the AWS
+# merge-batch run 3: the roll landed, health returned, and the 300 s wait
+# never sampled False/Completed before the condition disappeared; run 2
+# caught it only by poll luck). The settle point is therefore "not actively
+# rolling": the condition is False or already absent. The restarts are
+# witnessed by the PodTemplateStale-cleared wait above and the asserts below.
+wait_for "T1: DriftRolling not True (the drift sequencer finished: False/Completed or removed in steady state)" 300 bash -c "
+  [ \"$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"DriftRolling\")].status}')\" != True ]"
 t1_sampler_stop
 assert "[T1] the report phase was witnessed (all three stale, every pod still serving)" \
   bash -c "grep -q '^REPORT' '$T1_LOG'"
