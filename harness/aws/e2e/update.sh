@@ -434,18 +434,26 @@ wait_healthy() { # <timeout>
 # --- act bodies -------------------------------------------------------------
 
 # replacing_drove_the_move <reasons-log> — True/Replacing was observed,
-# and it came no later than any True/InPlaceRolling sample: the
-# replacement mechanic drove the move. A TRAILING in-place sample is
-# legitimate operator behavior, not a mis-verdict: once a roll's work is
-# done but the applied state has not advanced, the leftover distance
-# (delivered-only patch, the etcd line already satisfied by the
-# replacement itself) classifies in place and restarts nothing.
+# and every True/InPlaceRolling sample comes AFTER the last
+# True/Replacing one: the replacement mechanic drove the whole move. A
+# TRAILING in-place sample is legitimate operator behavior, not a
+# mis-verdict: once a roll's work is done but the applied state has not
+# advanced, the leftover distance (delivered-only patch, the etcd line
+# already satisfied by the replacement itself) classifies in place and
+# restarts nothing (#42 d09cb54). An in-place sample BETWEEN two
+# replacements is the mid-roll re-classification defect (ADR-0040 F5.1)
+# and fails — on a single voter the first and last Replacing samples
+# bracket the same replacement, so R1's shape is unchanged. (Kind
+# 390829d; the earlier "first Replacing <= first InPlaceRolling" form
+# admitted Replacing, InPlaceRolling, Replacing. Every reasons log the
+# AWS runs recorded with a replacement — 11 across A3/R1/R3, runs 1-5 —
+# passes this form: the in-place sample only ever trails.)
 replacing_drove_the_move() {
   grep -q 'True/Replacing' "$1" || return 1
-  local first_replacing first_inplace
-  first_replacing="$(grep -n -m1 'True/Replacing' "$1" | cut -d: -f1)"
+  local last_replacing first_inplace
+  last_replacing="$(grep -n 'True/Replacing' "$1" | tail -1 | cut -d: -f1 || true)"
   first_inplace="$(grep -n -m1 'True/InPlaceRolling' "$1" | cut -d: -f1)"
-  [ -z "$first_inplace" ] || [ "$first_replacing" -le "$first_inplace" ]
+  [ -z "$first_inplace" ] || [ "$first_inplace" -gt "$last_replacing" ]
 }
 
 # assert_writer_bounded <label> <before-count> <windows> — the writer's
@@ -544,7 +552,8 @@ finish_replace_act() { # <label> <image> <delivered> <expected-etcd>
   # the strict "never InPlaceRolling" form fails the finished roll's
   # trailing pass on EKS's slower convergence (observed live: one
   # InPlaceRolling sample after ~140 Replacing samples, immediately
-  # before Completed, zero in-place restarts in the oplog).
+  # before Completed, zero in-place restarts in the oplog). A mid-roll
+  # flip is replacing_drove_the_move's to catch, not this assert's.
   assert "[$label] no member was restarted in place (no in-place successor across the WAL line)" \
     test "$(count_matches "$oplog" "replaced in place")" = 0
   assert_writer_bounded "$label" "${BEFORE_WFAIL:-0}" "$MEMBER_COUNT"
@@ -1529,10 +1538,8 @@ assert "[R3] status.placement unchanged (same planes, same zones)" \
   test "$(placement_planes_zones "$R3_BEFORE_PLACEMENT")" = "$(placement_planes_zones "$R3_AFTER_PLACEMENT")"
 assert "[R3] the -a/-b member-name suffix flipped on every plane (each member replaced on its own plane)" \
   suffixes_flipped "$R3_BEFORE_PLACEMENT" "$R3_AFTER_PLACEMENT"
-R3_LAST_REPLACING="$(grep -n 'True/Replacing' "$REASONS_LOG" | tail -1 | cut -d: -f1 || true)" # empty fails the assert below
-R3_FIRST_INPLACE="$(grep -n -m1 'True/InPlaceRolling' "$REASONS_LOG" | cut -d: -f1 || true)"
 assert "[R3] Updating/Replacing drove every replacement: no in-place sample between replacements (F5.1)" \
-  test -n "$R3_LAST_REPLACING" -a \( -z "$R3_FIRST_INPLACE" -o "${R3_FIRST_INPLACE:-0}" -gt "${R3_LAST_REPLACING:-0}" \)
+  replacing_drove_the_move "$REASONS_LOG"
 R3_OPLOG="$(oplog_since "$R3_SINCE" | grep -F "Member $R3-" || true)"
 assert "[R3] $MEMBER_COUNT promotions and $MEMBER_COUNT removals (got $(count_matches "$R3_OPLOG" "promoted to voter")/$(count_matches "$R3_OPLOG" "removed from the quorum"))" \
   test "$(count_matches "$R3_OPLOG" "promoted to voter")" = "$MEMBER_COUNT" \
