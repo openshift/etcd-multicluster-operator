@@ -140,7 +140,7 @@ IMG_V1_RESPIN="$ETCD_RESPIN_REPO@$ETCD_IMAGE_V1_DIGEST"
 TMP="$(mktemp -d)"
 cleanup() {
   stop_reason_poller 2>/dev/null || true
-  kill "${WAKER_PID:-}" "${T1_PID:-}" 2>/dev/null || true
+  kill "${WAKER_PID:-}" "${T1_PID:-}" "${L0_PID:-}" 2>/dev/null || true
   local q
   for q in "$NAME" "$R1" "$R3"; do
     stop_writer "$q" 2>/dev/null || true
@@ -754,6 +754,33 @@ t1_sampler_stop() {
   T1_PID=""
 }
 
+# l0_sampler_start <plane> <member> — the stamp-empty half of L0, read
+# back to back from ONE Member status object: "<podIP>|<etcdVersion>" per
+# line into L0_LOG. The member operator writes both from the same pod in
+# the same status pass, so a line with no pod address must carry no
+# stamp (kind 390829d's single read). Kind holds the window open with a
+# cordon; this fleet does not (a cordoned Auto Mode node with a pending
+# zone-pinned pod invites a node launch), and the unmeasured state lasts
+# only from the member operator's recreate — it persists the just-created
+# pod's empty address and stamp (member_controller.go: updateStatus with
+# the created pod) — until the sandbox has an IP, seconds on EKS. So the
+# read is dense and starts before the delete, where the suite's 2 s
+# MembersReady loop never once caught it in four AWS runs.
+l0_sampler_start() {
+  L0_LOG="$(mktemp /tmp/quorum-update-l0-XXXXXX)"
+  : > "$L0_LOG"
+  ( while :; do
+      kc "$1" -n "$NAME" get member "$2" \
+        -o jsonpath='{.status.podIP}|{.status.etcdVersion}{"\n"}' >> "$L0_LOG" 2>/dev/null || true
+    done ) &
+  L0_PID=$!
+}
+l0_sampler_stop() {
+  kill "$L0_PID" 2>/dev/null || true
+  wait "$L0_PID" 2>/dev/null || true
+  L0_PID=""
+}
+
 # --- scratch quorums (R1/R3 witnesses) ---------------------------------------
 
 create_scratch_quorum() { # <name> <listener-port> [members]
@@ -1101,8 +1128,10 @@ act_in_place A6 "$IMG_V3" "$ETCD_DELIVERED_V3" "$ETCD_VERSION_V3"
 # member's serverVersion populated (before #44 it emptied all of them).
 # The label waker pins control's observe cadence to seconds, so the
 # window — which the member operator closes by recreating the pod —
-# cannot open and close between the 30 s steady passes. The stamp must
-# return no later than PodRunning=True.
+# cannot open and close between the 30 s steady passes. The down
+# member's own address/stamp pair is sampled densely from before the
+# delete (l0_sampler_start: no cordon holds it open on this fleet). The
+# stamp must return no later than PodRunning=True.
 # ============================================================================
 log "act L0: the empty-version window — deleting one member's pod"
 L0_PLANE=""; L0_MEMBER=""; L0_OTHERS=()
@@ -1116,6 +1145,7 @@ L0_OLD_UID="$(kc "$L0_PLANE" -n "$NAME" get pod "$L0_MEMBER" -o jsonpath='{.meta
 L0_BEFORE_IDS="$(member_ids)"
 L0_WFAIL_BEFORE="$(writer_failures "$NAME")"
 label_waker_start
+l0_sampler_start "$L0_PLANE" "$L0_MEMBER"
 kc "$L0_PLANE" -n "$NAME" delete pod "$L0_MEMBER" --wait=false >/dev/null
 wait_for "L0: MembersReady=False (the window opened)" 300 bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
@@ -1131,19 +1161,21 @@ while :; do
       bash -c "[ -n \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
           -o jsonpath='{.status.memberStatuses[?(@.name==\"${om#*:}\")].serverVersion}')\" ]"
   done
-  # The stamp-empty half of the window only holds while the pod is
-  # actually gone: once the member operator has recreated it, the new
-  # pod's stamp lands (with PodRunning=True) even though control has not
-  # observed the return yet — wait_stamped_return witnesses that half.
-  if [ -z "$(kc "$L0_PLANE" -n "$NAME" get pod "$L0_MEMBER" \
-        -o jsonpath='{.metadata.uid}' 2>/dev/null || true)" ]; then
-    assert "[L0] $L0_MEMBER's stamp is empty while its pod is gone (the stamp follows the podIP lifecycle)" \
-      bash -c "[ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$L0_PLANE -n $NAME get member $L0_MEMBER \
-          -o jsonpath='{.status.etcdVersion}')\" ]"
-  fi
   sleep 2
 done
+l0_sampler_stop
 assert "[L0] the window was observed ($L0_SAMPLES sample(s) with MembersReady=False)" test "$L0_SAMPLES" -ge 1
+# The stamp-empty half (l0_sampler_start). It replaces a pod-GONE
+# conditional that never fired — the recreated pod object is back
+# within seconds, and four AWS runs executed it 0 times. Every sample
+# with no pod address must carry no stamp, and at least one such
+# sample must exist, or the half did not run (kind 390829d).
+L0_UNMEASURED="$(grep -c '^|' "$L0_LOG" || true)"
+L0_STAMPED_UNADDRESSED="$(grep -c '^|.' "$L0_LOG" || true)"
+assert "[L0] $L0_MEMBER's stamp is empty in every sample that reports no pod address ($L0_STAMPED_UNADDRESSED of $L0_UNMEASURED carried one; the stamp follows the podIP lifecycle)" \
+  test "$L0_STAMPED_UNADDRESSED" = 0
+assert "[L0] the down member was sampled unmeasured ($L0_UNMEASURED of $(grep -c . "$L0_LOG" || true) sample(s) with no pod address: the stamp-empty half ran)" \
+  test "$L0_UNMEASURED" -ge 1
 label_waker_stop
 wait_stamped_return "L0" "$L0_PLANE" "$L0_MEMBER" "$L0_OLD_UID" "$ETCD_VERSION_V3"
 wait_for "L0: MembersReady=True again" "$((2 * NODE_LAUNCH_S + 300))" bash -c "
