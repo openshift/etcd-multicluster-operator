@@ -169,7 +169,7 @@ rejected() {
   elif printf '%s' "$out" | grep -q "$want"; then
     printf 'PASS  %s\n' "$desc"
   else
-    printf 'FAIL  %s (denied without naming %q)\n' "$desc" "$want"
+    printf 'FAIL  %s (denied without naming %q) — denial output: %s\n' "$desc" "$want" "$out"
     E2E_FAILURES=$((E2E_FAILURES + 1))
   fi
 }
@@ -1556,7 +1556,11 @@ assert "[R1] the successor landed on ANOTHER plane ($R1_PLANE -> $R1_AFTER_PLANE
   test "$R1_AFTER_PLANE" != "$R1_PLANE"
 assert "[R1] the successor's name is minted on its plane ($R1_MEMBER -> $R1_AFTER_MEMBER)" \
   test "${R1_AFTER_MEMBER%-*}" = "$R1-$R1_AFTER_PLANE"
-assert "[R1] the predecessor Member object is gone (its finalizer cleaned the data)" \
+# The predecessor's deletion is asynchronous: the Member's finalizer
+# releases its retained claim before the object disappears, and the
+# roll's own waits (applied advanced, quorum healthy) do not cover it.
+# Bounded wait, not a synchronous get (kind c5b35d2).
+wait_for "[R1] the predecessor Member object is gone (its finalizer cleaned the data)" 300 \
   bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$R1_PLANE -n $R1 get member '$R1_MEMBER' 2>/dev/null"
 log "act R1: deleting the witness quorum"
 delete_scratch_quorum "$R1"
@@ -1627,7 +1631,8 @@ assert "[R3] no member was restarted in place (no in-place successor across the 
   test "$(count_matches "$R3_OPLOG" "replaced in place")" = 0
 while read -r _r3_plane _r3_member _; do
   [ -n "$_r3_member" ] || continue
-  assert "[R3] predecessor $_r3_member is gone from $_r3_plane (no orphan left by the post-flip pass, F5.2)" \
+  # Same asynchronous finalizer drain as R1's predecessor: bounded wait.
+  wait_for "[R3] predecessor $_r3_member is gone from $_r3_plane (no orphan left by the post-flip pass, F5.2)" 300 \
     bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$_r3_plane -n $R3 get member '$_r3_member' 2>/dev/null"
 done <<< "$R3_BEFORE_PLACEMENT"
 assert "[R3] measuredImage records the measured line {4.22, $ETCD_VERSION_V1} (the canary's record, not a declaration)" \
