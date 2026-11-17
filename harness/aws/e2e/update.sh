@@ -1353,12 +1353,22 @@ T1_ORDER="$(grep '^CHANGE' "$T1_LOG" | cut -d' ' -f3 | paste -sd, -)"
 assert "[T1] all three pods restarted, the leader ($T1_LEADER) LAST (restart order: $T1_ORDER)" \
   bash -c "[ \"\$(grep -c '^CHANGE' '$T1_LOG')\" = $MEMBER_COUNT ] &&
     [ \"\$(grep '^CHANGE' '$T1_LOG' | tail -1 | cut -d' ' -f3)\" = '$T1_LEADER' ]"
+# The K8s event channel drops repeated (same object, same reason) events
+# on EKS — observed live on both merge-batch runs: 1 of 3
+# MemberDriftRestart events in the API while the operator's own log held
+# all three (suspected client-go correlator budget shared per
+# source+object, exhausted by the suite's cumulative event volume). The
+# count and ordering witnesses therefore read the operator log — the
+# same channel the promotions/removals counts already trust — and the
+# API event count is recorded, not gated.
 T1_EVENTS="$(kc mgmt -n "$QUORUM_NAMESPACE" get events \
   --field-selector reason=MemberDriftRestart -o json)"
-assert "[T1] control drove exactly $MEMBER_COUNT drift restarts (MemberDriftRestart events)" \
-  bash -c "echo '$T1_EVENTS' | jq -e '([.items[] | select(.lastTimestamp >= \"$T1_SINCE\")] | length) == $MEMBER_COUNT' >/dev/null"
-assert "[T1] the leader's drift restart is the last event (leadership moved off it first)" \
-  bash -c "echo '$T1_EVENTS' | jq -e '([.items[] | select(.lastTimestamp >= \"$T1_SINCE\")] | sort_by(.lastTimestamp) | last | .message | contains(\"$T1_LEADER\"))' >/dev/null"
+log "T1: MemberDriftRestart events visible in the API: $(echo "$T1_EVENTS" | jq '.items | length' 2>/dev/null || echo '?') (recorded, not gated)"
+T1_OPLOG="$(oplog_since "$T1_SINCE")"
+assert "[T1] control drove exactly $MEMBER_COUNT drift restarts (operator log)" \
+  test "$(count_matches "$T1_OPLOG" "Deleted the pod of member")" = "$MEMBER_COUNT"
+assert "[T1] the leader's drift restart is the last (leadership moved off it first)" \
+  test -n "$(printf '%s\n' "$T1_OPLOG" | grep -F 'Deleted the pod of member' | tail -1 | grep -F "$T1_LEADER")"
 assert "[T1] raft member IDs unchanged (restart-in-place, not replacement)" \
   test "$T1_BEFORE_IDS" = "$(member_ids)"
 assert "[T1] every Member kept its identity and its claim (a drift restart is not a replacement)" \
