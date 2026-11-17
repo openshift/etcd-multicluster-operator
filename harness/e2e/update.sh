@@ -1251,8 +1251,19 @@ T1_EVENTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get events \
   --field-selector reason=MemberDriftRestart -o json)"
 assert "[T1] control drove exactly $MEMBER_COUNT drift restarts (MemberDriftRestart events)" \
   bash -c "echo '$T1_EVENTS' | jq -e '([.items[] | select(.lastTimestamp >= \"$T1_SINCE\")] | length) == $MEMBER_COUNT' >/dev/null"
-assert "[T1] the leader's drift restart is the last event (leadership moved off it first)" \
+assert "[T1] the leader's drift restart is the last event" \
   bash -c "echo '$T1_EVENTS' | jq -e '([.items[] | select(.lastTimestamp >= \"$T1_SINCE\")] | sort_by(.lastTimestamp) | last | .message | contains(\"$T1_LEADER\"))' >/dev/null"
+# Leadership moved off the leader BEFORE its restart (plan §8.4) — the
+# property the label above always named but no predicate read. Read
+# from the operator log (event ordering within one second is not
+# reliable): the sequencer records "Leadership moved off <leader> to
+# <member> before its drift restart" (drift.go, moveLeadershipOff) ahead
+# of the delete; branch-tier run 3 showed exactly that order.
+T1_OPLOG="$(oplog_since "$T1_SINCE")"
+T1_MOVED_AT="$(printf '%s\n' "$T1_OPLOG" | grep -nF "Leadership moved off $T1_LEADER to " | grep -F 'before its drift restart' | tail -1 | cut -d: -f1 || true)"
+T1_LEADER_DELETED_AT="$(printf '%s\n' "$T1_OPLOG" | grep -nF "Deleted the pod of member $T1_LEADER " | tail -1 | cut -d: -f1 || true)"
+assert "[T1] leadership moved off the leader ($T1_LEADER) before its drift restart (operator log)" \
+  test -n "$T1_MOVED_AT" -a -n "$T1_LEADER_DELETED_AT" -a "${T1_MOVED_AT:-0}" -lt "${T1_LEADER_DELETED_AT:-0}"
 assert "[T1] raft member IDs unchanged (restart-in-place, not replacement)" \
   test "$T1_BEFORE_IDS" = "$(member_ids)"
 assert "[T1] every Member kept its identity and its claim (a drift restart is not a replacement)" \

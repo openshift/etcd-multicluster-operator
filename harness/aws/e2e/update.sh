@@ -1473,12 +1473,22 @@ assert "[T1] all three pods restarted, the leader ($T1_LEADER) LAST (restart ord
 # API event count is recorded, not gated.
 T1_EVENTS="$(kc mgmt -n "$QUORUM_NAMESPACE" get events \
   --field-selector reason=MemberDriftRestart -o json)"
-log "T1: MemberDriftRestart events visible in the API: $(echo "$T1_EVENTS" | jq '.items | length' 2>/dev/null || echo '?') (recorded, not gated)"
+# The recorded count is scoped to this act like the asserts were: events
+# live an hour, and an unscoped count includes a previous run's.
+log "T1: MemberDriftRestart events visible in the API since $T1_SINCE: $(echo "$T1_EVENTS" | jq --arg since "$T1_SINCE" '[.items[] | select(.lastTimestamp >= $since)] | length' 2>/dev/null || echo '?') (recorded, not gated)"
 T1_OPLOG="$(oplog_since "$T1_SINCE")"
 assert "[T1] control drove exactly $MEMBER_COUNT drift restarts (operator log)" \
   test "$(count_matches "$T1_OPLOG" "Deleted the pod of member")" = "$MEMBER_COUNT"
-assert "[T1] the leader's drift restart is the last (leadership moved off it first)" \
+assert "[T1] the leader's drift restart is the last (operator log)" \
   test -n "$(printf '%s\n' "$T1_OPLOG" | grep -F 'Deleted the pod of member' | tail -1 | grep -F "$T1_LEADER")"
+# Leadership moved off the leader BEFORE its restart (plan §8.4) — the
+# property the restart-order label always named but no predicate read:
+# the sequencer records "Leadership moved off <leader> to <member> before
+# its drift restart" (drift.go, moveLeadershipOff) ahead of the delete.
+T1_MOVED_AT="$(printf '%s\n' "$T1_OPLOG" | grep -nF "Leadership moved off $T1_LEADER to " | grep -F 'before its drift restart' | tail -1 | cut -d: -f1 || true)"
+T1_LEADER_DELETED_AT="$(printf '%s\n' "$T1_OPLOG" | grep -nF "Deleted the pod of member $T1_LEADER " | tail -1 | cut -d: -f1 || true)"
+assert "[T1] leadership moved off the leader ($T1_LEADER) before its drift restart (operator log)" \
+  test -n "$T1_MOVED_AT" -a -n "$T1_LEADER_DELETED_AT" -a "${T1_MOVED_AT:-0}" -lt "${T1_LEADER_DELETED_AT:-0}"
 assert "[T1] raft member IDs unchanged (restart-in-place, not replacement)" \
   test "$T1_BEFORE_IDS" = "$(member_ids)"
 assert "[T1] every Member kept its identity and its claim (a drift restart is not a replacement)" \
