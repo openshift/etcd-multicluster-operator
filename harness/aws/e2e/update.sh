@@ -456,13 +456,45 @@ replacing_drove_the_move() {
   [ -z "$first_inplace" ] || [ "$first_inplace" -gt "$last_replacing" ]
 }
 
+# writer_recovered <label> — wait until the main quorum's writer has
+# ACKNOWLEDGED a write made after this call (the counter, read through
+# the client pod, passes its current value). Writes are sequential, so
+# every failed put that preceded that write has already appended its
+# record: the act's outage is complete in the writer's log. An act's
+# completion signals (applied advanced, QuorumHealthy=True) do not cover
+# the write path — in the #44 kind branch tier every in-place act's
+# writer outage outlived them, by 8 s (A1) to 62 s (A6, whose tail ran
+# into L2 and T0's zero budgets). Bounded: a write path that never
+# recovers fails the suite. (Kind bbeca29.)
+writer_recovered() {
+  local label="$1" v0 v deadline
+  deadline=$(( $(date +%s) + 300 ))
+  v0=""
+  while :; do
+    v="$(etcdc "$NAME" get counter --print-value-only 2>/dev/null | tr -d '\r' || true)"
+    if [ -z "$v0" ]; then
+      v0="$v"
+    elif [ -n "$v" ] && [ "$v" -gt "$v0" ]; then
+      return 0
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      fail "[$label] the writer acknowledged no write within 300s (counter stuck at '${v:-unreadable}'): the write path never recovered"
+    fi
+    sleep 2
+  done
+}
+
 # assert_writer_bounded <label> <before-count> <windows> — the writer's
 # availability budget: at most 3 hard failures per controlled member
 # restart window, the single-window budget the single-event suites
 # (readvertise, consumer) established. Counted per act so a runaway act
-# cannot hide inside a healthy total.
+# cannot hide inside a healthy total — and counted only once the write
+# path has recovered (writer_recovered), so the act's whole outage,
+# including the tail past its completion signals, is charged to the act
+# and the next act's baseline starts on a working write path.
 assert_writer_bounded() {
   local label="$1" before="$2" windows="$3" delta
+  writer_recovered "$label"
   delta=$(( $(writer_failures "$NAME") - before ))
   assert "[$label] writer failures bounded (got $delta over $windows restart window(s))" \
     test "$delta" -le $((3 * windows))
