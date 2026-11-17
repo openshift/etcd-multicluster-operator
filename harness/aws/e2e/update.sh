@@ -536,8 +536,17 @@ finish_replace_act() { # <label> <image> <delivered> <expected-etcd>
   assert "[$label] ImageVerified=True after the roll (the gate admitted the image)" \
     bash -c "[ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
         -o jsonpath='{.status.conditions[?(@.type==\"ImageVerified\")].status}')\" = True ]"
-  assert "[$label] Updating/Replacing observed in flight (never InPlaceRolling)" \
-    bash -c "grep -q 'True/Replacing' '$REASONS_LOG' && ! grep -q 'InPlaceRolling' '$REASONS_LOG'"
+  assert "[$label] Updating/Replacing drove the move (any in-place sample only trails the finished roll)" \
+    replacing_drove_the_move "$REASONS_LOG"
+  # The trailing in-place sample is admitted only because that pass
+  # restarts nothing: prove it, as R3 does (MemberReplacedInPlace is
+  # recorded on every in-place restart). Ported from kind 775a9e3 —
+  # the strict "never InPlaceRolling" form fails the finished roll's
+  # trailing pass on EKS's slower convergence (observed live: one
+  # InPlaceRolling sample after ~140 Replacing samples, immediately
+  # before Completed, zero in-place restarts in the oplog).
+  assert "[$label] no member was restarted in place (no in-place successor across the WAL line)" \
+    test "$(count_matches "$oplog" "replaced in place")" = 0
   assert_writer_bounded "$label" "${BEFORE_WFAIL:-0}" "$MEMBER_COUNT"
   assert_all_report "$label" "$expected"
   assert_placement "after $label"
