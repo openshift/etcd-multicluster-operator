@@ -1288,7 +1288,22 @@ assert "[L2] appliedImage never advanced to the refused image (still the top run
   test "$(applied_image)" = "$IMG_V3"
 assert "[L2] the member/pod identity snapshot is IDENTICAL (no restart, no replacement — refused before any restart)" \
   test "$L2_IDENTITY_BEFORE" = "$(quorum_identity)"
-assert "[L2] no canary pod is left (the measurement cleaned up after itself)" test -z "$(canary_pods)"
+# The measurement deletes every canary it read, but the pod OBJECT's
+# removal after that Delete is the kubelet's, asynchronous: a Succeeded
+# pod still shows in a label list for the seconds it takes to disappear
+# (observed live on kind: the refusal flipped ImageVerified within ~1 s
+# of the deletes and the immediate list still caught a Terminating
+# canary). A bounded poll, not a synchronous list: the pods must still be
+# GONE. (Hand-rolled rather than wait_for only so the failure names the
+# pods left behind. Kind 7f8ffe3.)
+L2_CANARY_DEADLINE=$(( $(date +%s) + 60 ))
+until [ -z "$(canary_pods)" ]; do
+  if [ "$(date +%s)" -ge "$L2_CANARY_DEADLINE" ]; then
+    fail "[L2] canary pods still present after 60s (the measurement must clean up after itself): $(canary_pods)"
+  fi
+  sleep 2
+done
+log "ready: [L2] no canary pod is left (the measurement cleaned up after itself)"
 assert_writer_bounded "L2" "$L2_WFAIL_BEFORE" 0
 log "act L2: reverting spec.image to the top rung (one spec write, one gate pass — no declaration to clear)"
 assert "[L2] the revert write is ADMITTED" \
