@@ -420,7 +420,10 @@ else
 
   # Node <-> node over the two NodePorts of ONE member: the raft peer path
   # across VPCs over the TGW, admitted by the NodePort-range SG rule.
-  IFS=$'\t' read -r ns quorum dstdp client_url peer_url < "$TMP/members.tsv"
+  # members.tsv rows are ns, quorum, plane, member, client URL, peer URL —
+  # six columns; the member name must be read off or every later field
+  # shifts one left (dst_ip empty, the client port probed as the peer).
+  IFS=$'\t' read -r ns quorum dstdp _member client_url peer_url < "$TMP/members.tsv"
   dst_ip="$(url_host "$client_url")"
   cport="$(url_port "$client_url")"; pport="$(url_port "$peer_url")"
   for src in "${DPS[@]}"; do
