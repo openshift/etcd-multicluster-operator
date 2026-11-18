@@ -151,6 +151,39 @@ aws_nlb_args_patch() {
 - op: add
   path: /spec/template/spec/containers/0/args/-
   value: --aws-nlb-subnets=$subnets
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --endpoint-port-range=${ENDPOINT_PORT_RANGE:-2379-2428}
+YAML
+}
+
+# control_operator_tuning_patch <file> — JSON6902 patch for the control
+# operator's throughput flags and resource posture (#43, ADR-0044; R2 of
+# #36/#37/#43). The flags mirror the kind overlay
+# (harness/kustomize/control-operator/patch-manager-args.yaml);
+# MAX_CONCURRENT_RECONCILES is overridable so the perf A/B can redeploy
+# the operator step alone at 1 worker. Requests are raised and limits
+# REMOVED so the density run reads the operator's real CPU/memory; the
+# kind resources patch carries the same two operations.
+control_operator_tuning_patch() {
+  local file="$1"
+  cat > "$file" <<YAML
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --max-concurrent-reconciles=${MAX_CONCURRENT_RECONCILES:-8}
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --dataplane-qps=50
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --dataplane-burst=100
+- op: replace
+  path: /spec/template/spec/containers/0/resources/requests
+  value:
+    cpu: 250m
+    memory: 256Mi
+- op: remove
+  path: /spec/template/spec/containers/0/resources/limits
 YAML
 }
 
@@ -280,9 +313,11 @@ operators() {
   # before any Dataplane moves to the sts profile: the operator fails
   # fast at startup when an sts Dataplane has no resolvable role.
   aws_sts_args_patch "$DEPLOY_DIR/control-operator-aws-sts-args.yaml"
+  control_operator_tuning_patch "$DEPLOY_DIR/control-operator-tuning.yaml"
   dir="$(overlay control-operator control-operator "$IMAGE_CONTROL_OPERATOR" \
           "$DEPLOY_DIR/control-operator-aws-nlb-args.yaml" \
-          "$DEPLOY_DIR/control-operator-aws-sts-args.yaml")"
+          "$DEPLOY_DIR/control-operator-aws-sts-args.yaml" \
+          "$DEPLOY_DIR/control-operator-tuning.yaml")"
   prune_legacy_operators kc mgmt
   kc mgmt apply -k "$dir" >/dev/null
   # No --max-members-per-node patch: the per-node density cap is retired —

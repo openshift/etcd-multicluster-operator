@@ -9,3 +9,22 @@
 - op: add
   path: /spec/template/spec/containers/0/args/-
   value: --watch-namespace=etcd-multicluster
+# --endpoint-port-range: the operator picks every quorum's listener port
+# from this range and publishes it in status.endpoint (#36, ADR-0043). It
+# is 22379-22428, not the product default 2379-2428, because the kind
+# node's own kubelet etcd owns 2379/2380 (ADR-0016). The harness declares
+# no port anywhere; the VIP and the suites read status.endpoint.
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --endpoint-port-range=22379-22428
+# Throughput (#43, ADR-0044): concurrent reconciles and data-plane client
+# QPS/burst, the same values the AWS deploy sets.
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --max-concurrent-reconciles=8
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --dataplane-qps=50
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --dataplane-burst=100
