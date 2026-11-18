@@ -165,9 +165,9 @@ this change, and the one an IaC NLB or HAProxy owner follows in production.
   if `CreateListener` is refused on a provisioning NLB the provider requeues
   (unverified until the AWS regression runs). ELB names and listener tags are
   keyed by the quorum name alone, so same-named quorums in two hub namespaces
-  collide on `<quorum>-tg` and the `etcdcluster` tag (follow-up F2 of #36).
+  collide on `<quorum>-tg` and the `etcdcluster` tag (#54).
   Every one-member quorum lands on the first Ready plane in name order
-  (follow-up F1).
+  (#53).
 - The `EtcdCluster` CRD loses a field: a manifest still carrying
   `spec.endpoint.port` is rejected under strict field validation and pruned
   otherwise (asserted by the admission suite).

@@ -325,10 +325,10 @@ bundle must span CA rotations.
 | Layer | Choice |
 |---|---|
 | Load balancing | **Client-side** (etcd clientv3 balancer) across all member endpoints; L4 NLB passthrough per endpoint; cross-zone LB disabled |
-| Endpoint shape | One stable fleet VIP per quorum listener (shared NLB, ADR-0030/0031); members advertise `nodeIP:NodePort`, while the NLB's client targets are member pod IPs on 2379; member replacement retargets the target group through TargetGroupBindings, never the apiserver config |
+| Endpoint shape | One stable fleet VIP per quorum listener (an NLB in the operator's pool, ADR-0031/0043; the operator picks the listener port and publishes it in `status.endpoint`); members advertise `nodeIP:NodePort`, while the NLB's client targets are member pod IPs on 2379; member replacement retargets the target group through TargetGroupBindings, never the apiserver config |
 | TLS | etcd client mTLS end-to-end; member serving certs carry the client-facing DNS names as SANs; LB is a dumb TCP pipe |
 | HyperShift wiring | Operator creates/renews the `etcd-client` clientSecret in each hosted-CP namespace; dual-CA bundles during rotation |
-| Scale path | One shared NLB for the fleet (ADR-0030/0031) with one listener port and target group per quorum endpoint, pod-IP targets on 2379 registered by the per-plane LBCs, and `traffic-port` health checks; membership is bounded by ports and resources, not by one NLB per quorum |
+| Scale path | An operator-owned NLB pool (`<name>-0..N`, ADR-0043): up to 50 listeners per NLB (the non-adjustable quota), one operator-assigned listener port and target group per quorum, lowest free slot reused first, a new NLB at the 51st quorum and each NLB deleted with its last listener; pod-IP targets on 2379 registered by the per-plane LBCs, `traffic-port` health checks; steady state costs one ELB call per quorum pass |
 
 **Endpoint cardinality (RESOLVED, from `hostedcluster_types.go`):**
 `UnmanagedEtcdSpec.Endpoint` is a **single string** (`^https://` pattern,

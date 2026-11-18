@@ -126,10 +126,10 @@ without limits (requests 100m / 256Mi). The product default
 - The roll takes more passes per quorum, so its wall time per quorum is no
   longer one pass's blocking waits; update-suite time budgets may shift.
 - Limitations: the 180 s blocking gates in `growMember`, `shrinkMember` and the
-  replace engine still hold a worker (follow-up F3 of #43). An operator restart
+  replace engine still hold a worker (#55). An operator restart
   between an in-place delete and the successor's create recreates a plain shell
   and the join-wipe deletes the retained WAL; this window already existed and
-  D3 does not widen it (follow-up F5).
+  D3 does not widen it (#56).
 - The kind PVC suite gains an in-place act proving claim retention and
   adoption, ahead of the AWS gp3 run (#47).
 
