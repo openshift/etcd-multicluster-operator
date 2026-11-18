@@ -51,11 +51,15 @@ spec:
 YAML
 }
 
-# perf_apply <members> <name...> — create the quorums in ONE apply
+# perf_apply <members> <name...> — create the quorums in ONE apply, server-side
+# under its own field manager: throughput.sh's waves patch with SSA as
+# eqo-perf, and a client-side create would let kubectl migrate every field to
+# eqo-perf, so the next partial wave patch would drop spec.members and be
+# rejected (found by kind perf-smoke at CP-A).
 perf_apply() {
   local members="$1" n; shift
   for n in "$@"; do perf_manifest "$n" "$members"; echo '---'; done \
-    | kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null
+    | kc mgmt -n "$QUORUM_NAMESPACE" apply --server-side --field-manager=eqo-perf-create -f - >/dev/null
 }
 
 perf_json() { kc mgmt -n "$QUORUM_NAMESPACE" get etcdclusters -l "$PERF_LABEL" -o json; }

@@ -77,12 +77,19 @@ member_ids() {
     kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get secret "$q-client-tls" \
       -o jsonpath="{.data.${k//./\\.}}" | base64 -d > "$dir/$k"
   done
-  ids="$(etcd_client "$dir" "$(quorum_endpoint "$QUORUM_NAMESPACE" "$q" 30)" member list -w json 2>/dev/null \
-    | jq -r '.members[].ID' | sort | paste -sd, - || true)"
-  printf '%s' "$ids"
+  # Retried like harness/aws/perf/throughput.sh: right after a create or a
+  # roll the VIP's 3s watch may not have reloaded yet, and a one-member
+  # quorum is briefly unreachable across its own restart.
+  for _ in 1 2 3 4 5 6; do
+    ids="$(etcd_client "$dir" "$(quorum_endpoint "$QUORUM_NAMESPACE" "$q" 30)" --command-timeout=10s \
+        member list -w json 2>/dev/null | jq -r '.members[].ID' | sort | paste -sd, - || true)"
+    if [ -n "$ids" ]; then printf '%s' "$ids"; return 0; fi
+    sleep 10
+  done
+  return 1
 }
 SAMPLE=("${NAMES[0]}" "${NAMES[$((N - 1))]}")
-ids_snapshot() { local q; for q in "${SAMPLE[@]}"; do printf '%s %s\n' "$q" "$(member_ids "$q")"; done; }
+ids_snapshot() { local q; for q in "${SAMPLE[@]}"; do printf '%s %s\n' "$q" "$(member_ids "$q" || true)"; done; }
 # ids_complete <snapshot> — every sampled quorum's IDs were actually read: an
 # unreadable quorum leaves an empty ID column, and two empty snapshots must
 # never compare equal as "unchanged"
@@ -125,7 +132,11 @@ spec:
     host: $(vip_host)
 ---
 YAML
-done | kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f - >/dev/null
+# Created by server-side apply under its OWN field manager: a client-side
+# create followed by the waves' SSA (eqo-perf) makes kubectl migrate every
+# field to eqo-perf, and the next partial wave patch then drops
+# spec.endpoint/spec.members and is rejected.
+done | kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply --server-side --field-manager=eqo-perf-create -f - >/dev/null
 wait_for "all $N smoke quorums EndpointReady and QuorumHealthy" "$BUDGET_S" smoke_ready
 assert "the operator assigned $N distinct ports, all in $VIP_PORT_FIRST-$VIP_PORT_LAST (got $(smoke_ports | sort -n | paste -sd' ' -))" \
   ports_distinct_in_range
