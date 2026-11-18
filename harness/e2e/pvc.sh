@@ -363,7 +363,7 @@ assert "in-place: every claim is ADOPTED by the successor Member (controller own
 assert "in-place: no claim still carries the retained-for marker (adoption cleared it)" \
   claims_unmarked "$IP_MEMBERS"
 assert "in-place: member IDs unchanged (a restart, not a replacement)" \
-  test "$IP_BEFORE_IDS" = "$(ids_of)"
+  test -n "$IP_BEFORE_IDS" -a "$IP_BEFORE_IDS" = "$(ids_of)"
 assert "in-place: status.placement planes unchanged (no move)" \
   test "$IP_BEFORE_PLANES" = "$(placement_planes "$QUORUM_NAMESPACE" "$QUORUM_NAME" | tr ' ' '\n' | sort | paste -sd, -)"
 assert "in-place: every member replayed its own WAL (no snapshot apply in any member log)" \

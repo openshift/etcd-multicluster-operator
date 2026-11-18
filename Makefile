@@ -51,7 +51,7 @@ endef
 .PHONY: dev-build dev-up dev-exec dev-down verify-env clusters-up clusters-down \
         clusters-status registry-up images deploy vip-up vip-down vip-status \
         e2e-create e2e-admission e2e-update e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-destroy e2e-multi e2e-pvc \
-        lint meta-test image-gate e2e clean
+        perf-smoke lint meta-test image-gate e2e clean
 
 dev-build:
 	$(PODMAN) build --build-arg DEV_UID=$(DEV_UID) --build-arg DEV_GID=$(DEV_GID) \
@@ -169,6 +169,14 @@ e2e-multi: dev-up
 # e2e-multi.
 e2e-pvc: dev-up
 	@$(call in-dev) harness/e2e/pvc.sh
+
+# Throughput smoke (#43, ADR-0044): the shape of harness/aws/perf/
+# throughput.sh at 8 one-member quorums on kind — patched at once, rolled in
+# place, member IDs unchanged — so the wave mechanics are proven before the
+# AWS perf run spends money. Self-contained and NOT part of `make e2e`; needs
+# the respin reference `make images` publishes.
+perf-smoke: dev-up
+	@$(call in-dev) harness/perf/throughput-smoke.sh
 
 lint: dev-up
 	@$(call in-dev) harness/lint-pipelines.sh

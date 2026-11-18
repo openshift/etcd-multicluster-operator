@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# Shared helpers for the AWS perf suite (#36/#37/#43, ADR-0043/0044): the
+# density run (110 one-member quorums over a 3-NLB pool) and the throughput
+# run (waves of in-place patch moves on the standing fleet). Run on the HOST
+# like every AWS script. This is NOT part of the regression chain: it costs
+# real money (extra i4i.large node-hours, ~110 x 8Gi gp3, three NLBs), runs
+# after CP-B is green, and is driven by the supervisor (see README.md).
+#
+# Everything here is read-or-apply on Kubernetes objects; AWS is read through
+# nlb.sh and describe-volumes only, exactly as the regression suites do.
+# shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
+source "$(dirname "${BASH_SOURCE[0]}")/../e2e/lib.sh"
+set -euo pipefail
+
+PERF_LABEL="perf-suite=true"
+PERF_PREFIX="${PERF_PREFIX:-perf}"
+PERF_OUT="${PERF_OUT:-$ROOT/harness/state/aws-deploy/perf}"
+mkdir -p "$PERF_OUT"
+OPERATOR_NS=etcd-multicluster-operator
+OPERATOR_DEPLOY=etcd-multicluster-operator-controller-manager
+
+# The 4.20 bottom rung and its respin reference of the SAME digest: the
+# throughput waves are patch-class moves between the two (update.sh's A1/A2
+# shape), so every roll is in place and nothing changes content.
+IMG_V0="${ECR_ETCD_IMAGE_V0:?aws-images.env predates #42 — run harness/aws/registry.sh all}"
+# shellcheck disable=SC2034 # read by throughput.sh
+IMG_V0_RESPIN="$ETCD_RESPIN_REPO@$ETCD_IMAGE_V0_DIGEST"
+
+perf_name() { printf '%s-%03d' "$PERF_PREFIX" "$1"; } # perf_name <n> -> perf-007
+
+# perf_manifest <name> <members> — a harness- and perf-labelled quorum at the
+# 4.20 rung. No port, no host: the operator assigns the pool slot (#36).
+perf_manifest() {
+  cat <<YAML
+apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
+kind: EtcdCluster
+metadata:
+  name: $1
+  namespace: $QUORUM_NAMESPACE
+  labels:
+    harness-quorum: "true"
+    perf-suite: "true"
+spec:
+  members: $2
+  image: $IMG_V0
+  deliveredVersion: "$ETCD_DELIVERED_V0"
+  failureDomain: cluster
+  endpoint:
+    provider: aws-nlb
+YAML
+}
+
+# perf_apply <members> <name...> — create the quorums in ONE apply
+perf_apply() {
+  local members="$1" n; shift
+  for n in "$@"; do perf_manifest "$n" "$members"; echo '---'; done \
+    | kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null
+}
+
+perf_json() { kc mgmt -n "$QUORUM_NAMESPACE" get etcdclusters -l "$PERF_LABEL" -o json; }
+perf_names() { perf_json | jq -r '.items[].metadata.name' | sort || true; }
+perf_count() { perf_json | jq '.items | length'; }
+
+# perf_not_ready <name...> — the given quorums that are not yet both
+# EndpointReady and QuorumHealthy (one list call, however many names)
+perf_not_ready() {
+  local want
+  want="$(printf '%s\n' "$@" | jq -R . | jq -s .)"
+  perf_json | jq -r --argjson want "$want" '
+    ([.items[]
+      | select([.status.conditions[]?
+                | select(.type == "EndpointReady" or .type == "QuorumHealthy")
+                | select(.status == "True")] | length == 2)
+      | .metadata.name]) as $ready
+    | $want[] | select(. as $n | ($ready | index($n)) == null)'
+}
+
+# wait_perf_ready <timeout-s> <name...> — every quorum EndpointReady and
+# QuorumHealthy; fails the script naming the laggards on timeout. A brand-new
+# NLB takes 2-5 minutes, so callers pass a generous budget.
+wait_perf_ready() {
+  local timeout="$1" late deadline; shift
+  deadline=$(( $(date +%s) + timeout ))
+  while :; do
+    late="$(perf_not_ready "$@" | paste -sd' ' -)"
+    if [ -z "$late" ]; then log "ready: $# quorum(s) EndpointReady and QuorumHealthy"; return 0; fi
+    [ "$(date +%s)" -lt "$deadline" ] || fail "timed out after ${timeout}s; not ready: $late"
+    sleep 10
+  done
+}
+
+# pool_shape — "<names>|<listener counts>" of the NLB pool, e.g.
+# "eqo-vip-0,eqo-vip-1|50,3" (the density gates compare it whole)
+pool_shape() {
+  printf '%s|%s' "$("$NLB_SH" pool | awk '{print $1}' | paste -sd, - || true)" \
+    "$("$NLB_SH" pool | awk '{print $3}' | paste -sd, - || true)"
+}
+
+available_volumes() { # unattached member EBS volumes (the CSI driver's residue)
+  awsx ec2 describe-volumes \
+    --filters "Name=tag:kubernetes.io/created-for/pvc/name,Values=*" \
+    --query "length(Volumes[?State=='available'])" --output text
+}
+
+# --- operator metrics (§5.6): scrape path verified at the first CP-C step ---
+# Primary: the apiserver pod proxy. Fallback: a port-forward plus a token for
+# a ServiceAccount bound to the operator's metrics-reader ClusterRole (the
+# metrics endpoint authenticates the caller). METRICS_MODE is raw|forward|none;
+# `none` makes every metrics-dependent gate FAIL rather than pass unmeasured.
+METRICS_MODE=none
+METRICS_PF_PID=""
+METRICS_PORT="${METRICS_PORT:-18443}"
+METRICS_SA=eqo-perf-metrics
+
+operator_pod() {
+  kc mgmt -n "$OPERATOR_NS" get pods -o name 2>/dev/null \
+    | sed -n "s|^pod/\\($OPERATOR_DEPLOY-.*\\)\$|\\1|p" | head -1 || true
+}
+
+metrics_raw() {
+  local pod; pod="$(operator_pod)"
+  [ -n "$pod" ] || return 1
+  kc mgmt get --raw "/api/v1/namespaces/$OPERATOR_NS/pods/https:$pod:8443/proxy/metrics"
+}
+
+metrics_forward() {
+  curl -sk --max-time 20 -H "Authorization: Bearer $METRICS_TOKEN" "https://127.0.0.1:$METRICS_PORT/metrics"
+}
+
+# metrics_start — pick the scrape path; returns 0 when metrics are readable
+metrics_start() {
+  local pod
+  if metrics_raw 2>/dev/null | grep -q '^workqueue_depth'; then
+    METRICS_MODE=raw; log "metrics: apiserver pod proxy works"; return 0
+  fi
+  pod="$(operator_pod)"
+  [ -n "$pod" ] || { log "metrics: no operator pod"; return 1; }
+  kc mgmt -n "$OPERATOR_NS" create serviceaccount "$METRICS_SA" --dry-run=client -o yaml \
+    | kc mgmt apply -f - >/dev/null
+  # The kustomize namePrefix makes the product's metrics-reader ClusterRole
+  # etcd-multicluster-operator-metrics-reader.
+  kc mgmt create clusterrolebinding "$METRICS_SA" \
+    --clusterrole=etcd-multicluster-operator-metrics-reader \
+    --serviceaccount="$OPERATOR_NS:$METRICS_SA" --dry-run=client -o yaml \
+    | kc mgmt apply -f - >/dev/null
+  METRICS_TOKEN="$(kc mgmt -n "$OPERATOR_NS" create token "$METRICS_SA" --duration=4h)"
+  kc mgmt -n "$OPERATOR_NS" port-forward "pod/$pod" "$METRICS_PORT:8443" >/dev/null 2>&1 &
+  METRICS_PF_PID=$!
+  sleep 3
+  if metrics_forward 2>/dev/null | grep -q '^workqueue_depth'; then
+    METRICS_MODE=forward; log "metrics: port-forward with a metrics-reader token works"; return 0
+  fi
+  metrics_stop
+  log "metrics: neither the pod proxy nor a port-forward could read the operator's metrics"
+  return 1
+}
+
+metrics_stop() {
+  if [ -n "$METRICS_PF_PID" ]; then kill "$METRICS_PF_PID" 2>/dev/null || true; fi
+  METRICS_PF_PID=""
+  METRICS_MODE=none
+}
+
+# metrics_scrape — the operator's /metrics text ("" when unreadable)
+metrics_scrape() {
+  case "$METRICS_MODE" in
+    raw)     metrics_raw 2>/dev/null || true ;;
+    forward) metrics_forward 2>/dev/null || true ;;
+    *)       true ;;
+  esac
+}
+
+# metric_sum <metrics-text> <series-regex> — the summed value of every
+# series line matching the regex (0 when none)
+metric_sum() {
+  printf '%s\n' "$1" | awk -v re="$2" '$0 ~ re {s += $NF} END {printf "%d\n", s}'
+}
+
+# elb_calls <metrics-text> [outcome] — etcd_multicluster_aws_elb_api_calls_total
+# summed over operations, optionally for one outcome (success|throttled|error)
+elb_calls() {
+  if [ -n "${2:-}" ]; then
+    metric_sum "$1" "^etcd_multicluster_aws_elb_api_calls_total[{].*outcome=\"$2\""
+  else
+    metric_sum "$1" "^etcd_multicluster_aws_elb_api_calls_total[{]"
+  fi
+}
+
+# bucket_quantile <metrics-text> <histogram-name> <label-regex> <q> — the
+# q-quantile (seconds) of a Prometheus histogram's cumulative buckets over
+# the series whose labels match, by linear interpolation; "n/a" without data
+bucket_quantile() {
+  printf '%s\n' "$1" | awk -v name="$2" -v lre="$3" -v q="$4" '
+    $0 ~ "^" name "_bucket[{]" && $0 ~ lre {
+      match($0, /le="[^"]+"/); le = substr($0, RSTART + 4, RLENGTH - 5)
+      cnt[le] += $NF; if (!(le in seen)) { seen[le] = 1; order[++n] = le }
+    }
+    END {
+      if (n == 0) { print "n/a"; exit }
+      total = cnt["+Inf"]; if (total == 0) { print "n/a"; exit }
+      target = q * total; prev = 0; prevle = 0
+      for (i = 1; i <= n; i++) {
+        le = order[i]; if (le == "+Inf") { printf "%s\n", prevle; exit }
+        if (cnt[le] >= target) {
+          span = cnt[le] - prev
+          frac = (span > 0) ? (target - prev) / span : 0
+          printf "%.3f\n", prevle + (le - prevle) * frac; exit
+        }
+        prev = cnt[le]; prevle = le
+      }
+      printf "%s\n", prevle
+    }'
+}
+
+# aws_nlb_error_events — AWSNLBError events recorded fleet-wide so far; the
+# gates compare a before and an after count (events age out, so the delta
+# is the gate, never the absolute)
+aws_nlb_error_events() {
+  kc mgmt get events -A --field-selector reason=AWSNLBError -o json | jq '.items | length'
+}
