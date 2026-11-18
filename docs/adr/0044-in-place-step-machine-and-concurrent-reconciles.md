@@ -110,6 +110,17 @@ limits, so the density run reads its real consumption; members already run
 without limits (requests 100m / 256Mi). The product default
 (`config/manager/manager.yaml`) is unchanged.
 
+**D9 — A conflicted status write merges three-way; it never rolls back another
+pass's write.** With one member per pass, the roll's progress lives in
+`Updating` *between* passes, so a status write that rolls it back hides the roll
+and releases `notEvacuable`'s hold on Dataplane evacuation. A pass that reads a
+stale informer copy and loses a conflict retries against the status it last saw
+on the server: the fields and condition types it changed take its value, every
+other field keeps the server's. Every `EtcdCluster` status write goes through
+this one path (`persistStatus`). Found by the AWS regression (act A2's
+in-flight witness read 36 samples of `False/Completed` over a three-member roll)
+and fixed in control-operator `cf9c8ce`.
+
 ## Alternatives considered
 
 - **Keep the blocking loop and raise the worker count.** Every in-flight roll
