@@ -14,7 +14,7 @@
 #                        data planes through the REAL sts profile (web
 #                        identity via the ROSA OIDC provider — no static
 #                        credentials), places a 3-member quorum on dp1-3 and
-#                        owns its own aws-nlb endpoint (eqo-rosa-vip).
+#                        owns its own aws-nlb endpoint pool (eqo-rosa-vip-0..).
 #
 # Every created object carries the label eqo.io/rosa-poc; every AWS object
 # the tag eqo:poc=rosa. teardown reverses exactly those.
@@ -450,8 +450,8 @@ EOF
   awsx iam put-role-policy --role-name "$ROSA_CONTROL_ROLE" \
     --policy-name rosa-sts --policy-document "file://$ROSA_STATE/rosa-sts-policy.json" >/dev/null
 
-  # Policy 2: NLB lifecycle for the PoC's own NLB (eqo-rosa-vip), the same
-  # scope lbc.sh grants the mgmt control role for eqo-vip.
+  # Policy 2: NLB lifecycle for the PoC's own NLB pool (eqo-rosa-vip-<n>,
+  # #36), the same scope lbc.sh grants the mgmt control role for eqo-vip-*.
   cat > "$ROSA_STATE/rosa-nlb-policy.json" <<EOF
 {
   "Version": "2012-10-17",
@@ -472,8 +472,8 @@ EOF
         "elasticloadbalancing:DeleteTargetGroup"
       ],
       "Resource": [
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:loadbalancer/net/$ROSA_NLB_NAME/*",
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:listener/net/$ROSA_NLB_NAME/*",
+        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:loadbalancer/net/$ROSA_NLB_NAME-*/*",
+        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:listener/net/$ROSA_NLB_NAME-*/*",
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/$FLEET-*",
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/*-tg/*"
       ]
@@ -489,8 +489,8 @@ EOF
       "Effect": "Allow",
       "Action": ["elasticloadbalancing:AddTags", "elasticloadbalancing:RemoveTags"],
       "Resource": [
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:loadbalancer/net/$ROSA_NLB_NAME/*",
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:listener/net/$ROSA_NLB_NAME/*",
+        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:loadbalancer/net/$ROSA_NLB_NAME-*/*",
+        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:listener/net/$ROSA_NLB_NAME-*/*",
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/$FLEET-*",
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/*-tg/*"
       ]

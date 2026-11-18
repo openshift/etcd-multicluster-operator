@@ -2,8 +2,10 @@
 # Per-plane AWS Load Balancer Controller + IRSA wiring (#35, ADR-0031).
 # Run on the HOST.
 #
-# The control operator owns the fleet NLB (load balancer, per-quorum target
-# groups and listeners) through the ELB API. Each data plane runs an AWS
+# The control operator owns the fleet's NLB pool (#36: <fleet>-vip-0, -1, ...
+# — up to 50 listeners each — their per-quorum target groups and listeners)
+# through the ELB API; the mgmt IAM policy is scoped to the pool's names
+# (<fleet>-vip-*). Each data plane runs an AWS
 # Load Balancer Controller (helm chart aws-load-balancer-controller) whose
 # only job is TargetGroupBinding reconciliation: it registers and
 # deregisters member pod IPs in the fleet's target groups as the members'
@@ -33,6 +35,9 @@
 #   harness/aws/lbc.sh render [plane...] print the eksctl/helm/IAM commands and
 #                                        the policy JSON, changing nothing
 #                                        (mirrors clusters.sh render)
+#
+# Optional: LBC_TGB_CONCURRENCY=<n> sets the chart's
+# targetgroupbindingMaxConcurrentReconciles on `up` (unset = chart default 3).
 #
 # Kubeconfig contexts are <fleet>-<plane> in harness/state/aws/kubeconfig
 # (clusters.sh). Generated policy documents are written under
@@ -233,8 +238,8 @@ mgmt_policy_json() {
         "elasticloadbalancing:DeleteTargetGroup"
       ],
       "Resource": [
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:loadbalancer/net/$NLB_NAME/*",
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:listener/net/$NLB_NAME/*",
+        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:loadbalancer/net/$NLB_NAME-*/*",
+        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:listener/net/$NLB_NAME-*/*",
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/$FLEET-*",
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/*-tg/*"
       ]
@@ -253,8 +258,8 @@ mgmt_policy_json() {
         "elasticloadbalancing:RemoveTags"
       ],
       "Resource": [
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:loadbalancer/net/$NLB_NAME/*",
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:listener/net/$NLB_NAME/*",
+        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:loadbalancer/net/$NLB_NAME-*/*",
+        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:listener/net/$NLB_NAME-*/*",
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/$FLEET-*",
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/*-tg/*"
       ]
@@ -313,7 +318,12 @@ ensure_role() {
 # install_lbc <plane> <role-arn> — helm release in LBC_NAMESPACE, pinned to
 # the chart that carries multiClusterTargetGroup (>= v2.12.0)
 install_lbc() {
-  local c="$1" arn="$2"
+  local c="$1" arn="$2" tgb=()
+  # LBC_TGB_CONCURRENCY (#36 R5): the chart's TargetGroupBinding worker
+  # count; unset keeps the chart default (3). The density run measures
+  # whether registration lag at 110 quorums needs more.
+  [ -z "${LBC_TGB_CONCURRENCY:-}" ] \
+    || tgb=(--set "targetgroupbindingMaxConcurrentReconciles=$LBC_TGB_CONCURRENCY")
   run helm upgrade --install "$LBC_RELEASE" eks/aws-load-balancer-controller \
     --version "$LBC_CHART_VERSION" \
     --namespace "$LBC_NAMESPACE" --create-namespace \
@@ -324,6 +334,7 @@ install_lbc() {
     --set "serviceAccount.create=true" \
     --set "serviceAccount.name=$LBC_SA" \
     --set "serviceAccount.annotations.eks\\.amazonaws\\.com/role-arn=$arn" \
+    ${tgb[@]+"${tgb[@]}"} \
     --wait --timeout 5m
   log "$c: AWS Load Balancer Controller $LBC_CHART_VERSION -> $LBC_NAMESPACE"
 }
