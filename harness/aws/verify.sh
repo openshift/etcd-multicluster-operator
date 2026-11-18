@@ -281,8 +281,7 @@ endpoint_is_pool_slot() {
   local slot dns port
   slot="$("$NLB" slot "$1" 2>/dev/null || true)"
   [ "$(printf '%s\n' "$slot" | grep -c .)" = 1 ] || return 1
-  dns="$(printf '%s' "$slot" | awk '{print $2}')"
-  port="$(printf '%s' "$slot" | awk '{print $3}')"
+  read -r _ dns port <<< "$slot"
   [ "$2" = "https://$dns:$port" ] \
     && [ "$port" -ge "${ENDPOINT_PORT_RANGE%-*}" ] && [ "$port" -le "${ENDPOINT_PORT_RANGE#*-}" ]
 }
