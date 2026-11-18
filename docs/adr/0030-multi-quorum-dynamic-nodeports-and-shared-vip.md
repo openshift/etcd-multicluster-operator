@@ -2,6 +2,13 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-09
+- **Superseded in part:** [ADR-0043](0043-nlb-pool-and-operator-assigned-endpoint-ports.md)
+  (#36) — D7's outcome: a collision on `spec.endpoint.host` + port no longer
+  parks the newer quorum in `PortConflict`; `spec.endpoint.port` is gone and
+  the operator re-assigns the newer quorum's port (event
+  `EndpointReassigned`). D7's rule that the older object keeps the endpoint
+  stands. D3's per-quorum bind port is now the port in `status.endpoint`,
+  not a declared one, and D4's listener port likewise
 - **Superseded in part:** [ADR-0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md)
   — D4's harness-owned NLB and per-target NodePort registrations for the
   **client** path (targets are now member pod IPs on 2379, registered by
