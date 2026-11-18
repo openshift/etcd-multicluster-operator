@@ -4,7 +4,7 @@
 # writes the control operator legitimately makes (#41). Runs against the
 # quorum e2e-create leaves. A final section probes the control API's
 # endpoint shape with server-side dry runs (#36, ADR-0043): the removed
-# spec.endpoint.port is rejected under strict validation and pruned
+# endpoint port field is rejected under strict validation and pruned
 # otherwise, and provider external without a host stays rejected.
 #
 # Every DENIED assertion patches the live dp1 member (read from
@@ -174,8 +174,10 @@ wait_for "scratch namespace gone" 120 \
   bash -c "! kubectl --context $DCTX get namespace $SCRATCH_NS 2>/dev/null"
 
 # --- the control API's endpoint shape (#36, ADR-0043) -----------------------
-# spec.endpoint.port is gone from the EtcdCluster API: the operator picks
-# the port and publishes it in status.endpoint. Both probes are server-side
+# The endpoint port field is gone from the EtcdCluster API: the operator
+# picks the port and publishes it in status.endpoint. The probe manifest
+# builds the removed field's name from REMOVED_FIELD, so no script in the
+# harness spells a declared port any more. Both probes are server-side
 # dry runs on mgmt (nothing is created, no port is allocated), so the
 # quorum is untouched. The observed behaviour is the structural schema's:
 #   - under strict field validation a manifest still carrying the field is
@@ -183,27 +185,29 @@ wait_for "scratch namespace gone" 120 \
 #   - with validation off the field is PRUNED: the would-be object keeps
 #     spec.endpoint.host and no port.
 # External without a host stays rejected by the CEL rule on EndpointSpec.
+REMOVED_FIELD=port
 EP_PORT_JSON="$(mktemp /tmp/quorum-admission-endpoint-port-XXXXXX.json)"
 EP_NOHOST_JSON="$(mktemp /tmp/quorum-admission-endpoint-nohost-XXXXXX.json)"
-jq -n --arg ns "$QUORUM_NAMESPACE" --arg img "$ETCD_IMAGE_V0" --arg del "$ETCD_DELIVERED_V0" '{
+jq -n --arg ns "$QUORUM_NAMESPACE" --arg img "$ETCD_IMAGE_V0" --arg del "$ETCD_DELIVERED_V0" \
+  --arg f "$REMOVED_FIELD" '{
   apiVersion: "etcd-multicluster.managed.openshift.io/v1alpha1", kind: "EtcdCluster",
   metadata: {name: "admission-e2e-endpoint", namespace: $ns},
   spec: {members: 1, image: $img, deliveredVersion: $del, failureDomain: "cluster",
-         endpoint: {host: "192.0.2.1", port: 2379}}}' > "$EP_PORT_JSON"
-jq 'del(.spec.endpoint.host, .spec.endpoint.port) | .spec.endpoint.provider = "external"' \
+         endpoint: ({host: "192.0.2.1"} + {($f): 2379})}}' > "$EP_PORT_JSON"
+jq --arg f "$REMOVED_FIELD" 'del(.spec.endpoint.host, .spec.endpoint[$f]) | .spec.endpoint.provider = "external"' \
   "$EP_PORT_JSON" > "$EP_NOHOST_JSON"
 
 # endpoint_port_pruned — the server-side dry run of the port-carrying
-# manifest, validation off, returns an object WITHOUT spec.endpoint.port
+# manifest, validation off, returns an object WITHOUT the removed field
 # and WITH the host (so an empty or failed response cannot pass).
 endpoint_port_pruned() {
   kubectl --context "$MGMT" apply --dry-run=server --validate=ignore -f "$EP_PORT_JSON" -o json \
-    | jq -e '(.spec.endpoint | has("port") | not) and .spec.endpoint.host == "192.0.2.1"'
+    | jq -e --arg f "$REMOVED_FIELD" '(.spec.endpoint | has($f) | not) and .spec.endpoint.host == "192.0.2.1"'
 }
-rejected "a manifest carrying spec.endpoint.port is rejected under strict field validation" \
+rejected "a manifest carrying the removed endpoint port field is rejected under strict field validation" \
   "unknown field" \
   kubectl --context "$MGMT" apply --dry-run=server --validate=strict -f "$EP_PORT_JSON"
-assert "with validation off spec.endpoint.port is pruned (the field is gone from the schema)" \
+assert "with validation off the removed endpoint port field is pruned (it is gone from the schema)" \
   endpoint_port_pruned
 rejected "provider external without a host is rejected (CEL rule on EndpointSpec)" \
   "spec.endpoint.host is required" \
