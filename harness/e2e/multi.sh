@@ -2,7 +2,11 @@
 # E2E suite: multi — K independent quorums sharing the SAME data planes
 # and ONE shared VIP (#5 acceptance, ADR-0030). Acts:
 #   1. create q1,q2,q3 sequentially on dp1-dp3 (spare dp4), each with its
-#      own VIP listener port, CA, namespace, data paths and NodePorts
+#      own VIP listener port (picked by the operator, never declared), CA,
+#      namespace, data paths and NodePorts
+#   1b. allocator picks (#36, ADR-0043): scratch quorums pk-a/pk-b take the
+#      next two ports; pk-a is removed and a fresh pk-c takes exactly the
+#      freed port while pk-b keeps its own
 #   2. lifecycle isolation: writers on q2/q3 while q1 is rolled up the
 #      ladder (a per-quorum in-place roll under the measured-line
 #      classifier, #44: V1 -> V3 is an etcd patch move, so members
@@ -10,8 +14,9 @@
 #      member pod is killed, then q1 is deleted — zero failed writes and
 #      zero lost writes for q2/q3, no q1 residue
 #   3. two simulated hubs: a second control operator scoped to its own
-#      namespace owns hq on the same planes; the NodePort allocator keeps
-#      every member port distinct. The hub churn is a SHARED evacuation
+#      namespace owns hq on the same planes and the same VIP host (its port
+#      is one no hub-1 quorum holds); the NodePort allocator keeps every
+#      member port distinct. The hub churn is a SHARED evacuation
 #      (#42, ADR-0039 ND10): deleting dp3's Dataplane moves hq's, q2's
 #      and q3's dp3 members onto dp4 through one finalizer-gated path,
 #      and one hub's churn does not disturb the other's writer
@@ -34,7 +39,11 @@ QUORUMS=(q1 q2 q3)
 PLANES=(dp1 dp2 dp3)
 HUB2_NS="hub2"
 HUB2_QUORUM="hq"
-HUB2_PORT="$(quorum_endpoint_port 3)"
+# Scratch 1-member quorums for the allocator's pick witness (act 1b); they
+# are removed inside that act, and listed here so ensure_clean and the
+# teardown sweep any a crashed run left behind.
+PICK_QUORUMS=(pk-a pk-b pk-c)
+ALL_QUORUMS=("${QUORUMS[@]}" "${PICK_QUORUMS[@]}" "$HUB2_QUORUM")
 RESULTS_DIR="$(mktemp -d /tmp/multi-writers-XXXXXX)"
 FINDINGS="$ARTIFACTS_DIR/multi-findings.md"
 WRITER_PIDS=()
@@ -44,7 +53,6 @@ mkdir -p "$ARTIFACTS_DIR"
 findings() { printf '%s\n' "$*" >> "$FINDINGS"; }
 
 tcp_open() { timeout 2 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null; }
-qport() { kubectl --context "$MGMT" -n "$1" get etcdcluster "$2" -o jsonpath='{.spec.endpoint.port}'; }
 endpoints_of() { kubectl --context "$MGMT" -n "$1" get etcdcluster "$2" -o jsonpath='{.status.endpoints[*]}'; }
 
 quorum_cert_dir() { # namespace name
@@ -96,26 +104,26 @@ wait_planes() { # namespace name timeout plane...
         -o jsonpath='{.status.memberStatuses[*].dataPlane}' | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ \$//')\" = '$expected' ]"
 }
 
-create_quorum() { # namespace name port
+create_quorum() { # namespace name [members]
   # No planes are named: placement is the control operator's, selected
   # from the Ready Dataplanes and reported in status.placement.current
   # (#42, ADR-0039). The founding set is the first eligible planes in
   # name order — dp1,dp2,dp3 on this fleet — which PLANES below records
-  # as the expected set.
-  local ns="$1" name="$2" port="$3"
+  # as the expected set. No port is declared either (#36, ADR-0043): the
+  # operator picks the lowest free port of its range on the VIP host.
+  local ns="$1" name="$2" members="${3:-3}"
   kubectl --context "$MGMT" -n "$ns" apply -f - >/dev/null <<EOF
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
 metadata:
   name: $name
 spec:
-  members: 3
+  members: $members
   image: ${ETCD_IMAGE_V1}
   deliveredVersion: "${ETCD_DELIVERED_V1}"
   failureDomain: cluster
   endpoint:
     host: $(vip_host)
-    port: $port
 EOF
 }
 
@@ -216,11 +224,11 @@ assert_no_gaps() {
 ensure_clean() {
   local ns q dp
   for ns in "$QUORUM_NAMESPACE" "$HUB2_NS"; do
-    for q in "${QUORUMS[@]}" "$HUB2_QUORUM"; do
+    for q in "${ALL_QUORUMS[@]}"; do
       delete_quorum "$ns" "$q"
     done
   done
-  for q in "${QUORUMS[@]}" "$HUB2_QUORUM"; do
+  for q in "${ALL_QUORUMS[@]}"; do
     wait_for "$q EtcdCluster removed from every namespace" 420 bash -c "
       ! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$q' >/dev/null 2>&1 &&
       ! kubectl --context '$MGMT' -n '$HUB2_NS' get etcdcluster '$q' >/dev/null 2>&1"
@@ -232,26 +240,35 @@ ensure_clean() {
   done
 }
 
+# ports_of_quorums — the status.endpoint port of each of q1..q3, one per
+# line (empty for a quorum that has published none: the distinct-count
+# assertions then fail rather than pass by omission).
+ports_of_quorums() {
+  local q
+  for q in "${QUORUMS[@]}"; do
+    url_port "$(quorum_endpoint "$QUORUM_NAMESPACE" "$q" 30)"
+    echo
+  done | grep -v '^$' || true
+}
+
 # --- Act 1: create three quorums on the same planes -----------------------
 act_create() {
   local i q port
   for i in "${!QUORUMS[@]}"; do
     q="${QUORUMS[$i]}"
-    port="$(quorum_endpoint_port "$i")"
-    log "creating $q on ${PLANES[*]} with VIP port $port"
-    create_quorum "$QUORUM_NAMESPACE" "$q" "$port"
+    log "creating $q on ${PLANES[*]} (the operator picks the VIP port)"
+    create_quorum "$QUORUM_NAMESPACE" "$q"
     wait_healthy "$QUORUM_NAMESPACE" "$q" 600
     wait_endpoint "$QUORUM_NAMESPACE" "$q" 180
+    port="$(url_port "$(quorum_endpoint "$QUORUM_NAMESPACE" "$q")")"
     wait_for "$q VIP frontend answers on :$port" 180 tcp_open "$(vip_host)" "$port"
   done
 
   for i in "${!QUORUMS[@]}"; do
     q="${QUORUMS[$i]}"
-    port="$(quorum_endpoint_port "$i")"
     assert_placement "launch" "$QUORUM_NAMESPACE" "$q"
-    assert "$q declared endpoint port $port" \
-      bash -c "[ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$q' \
-          -o jsonpath='{.spec.endpoint.port}')\" = '$port' ]"
+    assert "$q status.endpoint port is in $VIP_PORT_FIRST-$VIP_PORT_LAST and unique among live quorums" \
+      endpoint_port_ok "$QUORUM_NAMESPACE" "$q"
     assert "$q publishes NodePort member endpoints" bash -c "
       for e in \$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$q' \
           -o jsonpath='{.status.endpoints[*]}'); do
@@ -259,9 +276,8 @@ act_create() {
         [ \"\$p\" -ge 30000 ] && [ \"\$p\" -le 32767 ] || exit 1
       done"
   done
-  assert "three quorums declare three distinct endpoint ports" bash -c "
-    [ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdclusters \
-        -o jsonpath='{.items[*].spec.endpoint.port}' | tr ' ' '\n' | sort -u | wc -l)\" = 3 ]"
+  assert "three quorums hold three distinct ports from the range (got $(ports_of_quorums | paste -sd, -))" \
+    test "$(ports_of_quorums | sort -u | wc -l)" = 3
   local dp
   for dp in "${PLANES[@]}"; do nodeport_check "$dp"; done
   assert "all three quorums are healthy concurrently" bash -c "
@@ -271,14 +287,59 @@ act_create() {
     done"
 }
 
+# --- Act 1b: the allocator's picks (#36, ADR-0043) ------------------------
+# The endpoint allocator hands out the lowest free port of the operator's
+# range on the VIP host and reuses a freed one. With q1-q3 holding three
+# ports, two scratch quorums take the next two; removing the FIRST leaves a
+# hole below the second, and the next fresh quorum must take exactly that
+# freed port while the second keeps its own (sticky, no rebalancing). The
+# scratch quorums are one member each and are gone before the next act.
+act_port_picking() {
+  local pa pb pc q held
+  log "act 1b: allocator pick witness on scratch quorums ${PICK_QUORUMS[*]}"
+  create_quorum "$QUORUM_NAMESPACE" pk-a 1
+  wait_healthy "$QUORUM_NAMESPACE" pk-a 300
+  pa="$(url_port "$(quorum_endpoint "$QUORUM_NAMESPACE" pk-a)")"
+  create_quorum "$QUORUM_NAMESPACE" pk-b 1
+  wait_healthy "$QUORUM_NAMESPACE" pk-b 300
+  pb="$(url_port "$(quorum_endpoint "$QUORUM_NAMESPACE" pk-b)")"
+  held="$(ports_of_quorums | paste -sd' ' -)"
+  assert "pk-a and pk-b took distinct ports (:$pa, :$pb), neither one of q1-q3's ($held)" bash -c "
+    [ '$pa' != '$pb' ] && [ \"\$(printf '%s\n' $held '$pa' '$pb' | sort | uniq -d | wc -l)\" = 0 ]"
+  assert "pk-a's port :$pa is in $VIP_PORT_FIRST-$VIP_PORT_LAST" port_in_range "$pa"
+  assert "pk-b's port :$pb is in $VIP_PORT_FIRST-$VIP_PORT_LAST" port_in_range "$pb"
+  assert "pk-a's port :$pa is lower than pk-b's :$pb (lowest free first)" test "$pa" -lt "$pb"
+
+  delete_quorum "$QUORUM_NAMESPACE" pk-a
+  wait_quorum_gone "$QUORUM_NAMESPACE" pk-a
+  wait_q_ns_gone pk-a
+  clean_member_data pk-a
+
+  create_quorum "$QUORUM_NAMESPACE" pk-c 1
+  pc="$(url_port "$(quorum_endpoint "$QUORUM_NAMESPACE" pk-c)")"
+  assert "the fresh quorum pk-c took exactly the freed port :$pa (got :$pc)" test "$pc" = "$pa"
+  assert "pk-b kept its port :$pb through the churn (got :$(url_port "$(quorum_endpoint "$QUORUM_NAMESPACE" pk-b 30)"))" \
+    test "$(url_port "$(quorum_endpoint "$QUORUM_NAMESPACE" pk-b 30)")" = "$pb"
+  wait_healthy "$QUORUM_NAMESPACE" pk-c 300
+
+  for q in pk-b pk-c; do
+    delete_quorum "$QUORUM_NAMESPACE" "$q"
+  done
+  for q in pk-b pk-c; do
+    wait_quorum_gone "$QUORUM_NAMESPACE" "$q"
+    wait_q_ns_gone "$q"
+    clean_member_data "$q"
+  done
+}
+
 # --- Act 2: lifecycle isolation -------------------------------------------
 act_isolation() {
   local q1cd q2cd q3cd q2eps q3eps q2_prefix q3_prefix old_uid
   q1cd="$(quorum_cert_dir "$QUORUM_NAMESPACE" q1)"
   q2cd="$(quorum_cert_dir "$QUORUM_NAMESPACE" q2)"
   q3cd="$(quorum_cert_dir "$QUORUM_NAMESPACE" q3)"
-  q2eps="$(vip_url "$(qport "$QUORUM_NAMESPACE" q2)")"
-  q3eps="$(vip_url "$(qport "$QUORUM_NAMESPACE" q3)")"
+  q2eps="$(quorum_endpoint "$QUORUM_NAMESPACE" q2)"
+  q3eps="$(quorum_endpoint "$QUORUM_NAMESPACE" q3)"
   q2_prefix="e2e-multi/q2"; q3_prefix="e2e-multi/q3"
   etcd_client "$q2cd" "$(endpoints_of "$QUORUM_NAMESPACE" q2)" del "$q2_prefix/" --prefix >/dev/null 2>&1 || true
   etcd_client "$q3cd" "$(endpoints_of "$QUORUM_NAMESPACE" q3)" del "$q3_prefix/" --prefix >/dev/null 2>&1 || true
@@ -440,6 +501,11 @@ spec:
             - --metrics-bind-address=0
             - --webhook-port=-1
             - --watch-namespace=$HUB2_NS
+            # Shares the mgmt VIP host with hub 1, so it allocates from the
+            # same range (22379-22428: the kind node's own etcd owns 2379).
+            # Its picks are made against the fleet-wide published endpoints,
+            # so hq never gets a port a hub-1 quorum holds.
+            - --endpoint-port-range=22379-22428
           env:
             - name: ENABLE_WEBHOOKS
               value: "false"
@@ -476,11 +542,17 @@ hub2_down() {
 act_two_hubs() {
   local q2cd q2eps q2_prefix
   hub2_up
-  log "act 3: creating $HUB2_QUORUM in hub2's namespace with VIP port $HUB2_PORT"
-  create_quorum "$HUB2_NS" "$HUB2_QUORUM" "$HUB2_PORT"
+  log "act 3: creating $HUB2_QUORUM in hub2's namespace (hub 2's operator picks its VIP port)"
+  create_quorum "$HUB2_NS" "$HUB2_QUORUM"
   wait_healthy "$HUB2_NS" "$HUB2_QUORUM" 600
   wait_endpoint "$HUB2_NS" "$HUB2_QUORUM" 180
+  HUB2_PORT="$(url_port "$(quorum_endpoint "$HUB2_NS" "$HUB2_QUORUM")")"
   wait_for "hq VIP frontend answers on :$HUB2_PORT" 180 tcp_open "$(vip_host)" "$HUB2_PORT"
+  # Two operators allocate on ONE VIP host: hq's port must be in the range
+  # and held by no other live quorum of either hub (the older object keeps
+  # a contested pick, the newer re-picks — ADR-0043).
+  assert "hq's port :$HUB2_PORT is in $VIP_PORT_FIRST-$VIP_PORT_LAST and held by no hub-1 quorum" \
+    endpoint_port_ok "$HUB2_NS" "$HUB2_QUORUM"
 
   local dp
   for dp in "${PLANES[@]}"; do nodeport_check "$dp"; done
@@ -493,7 +565,7 @@ act_two_hubs() {
         -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
 
   q2cd="$(quorum_cert_dir "$QUORUM_NAMESPACE" q2)"
-  q2eps="$(vip_url "$(qport "$QUORUM_NAMESPACE" q2)")"
+  q2eps="$(quorum_endpoint "$QUORUM_NAMESPACE" q2)"
   q2_prefix="e2e-multi/q2-hub2"
   etcd_client "$q2cd" "$(endpoints_of "$QUORUM_NAMESPACE" q2)" del "$q2_prefix/" --prefix >/dev/null 2>&1 || true
   start_writer q2-two-hubs "$q2cd" "$q2eps" "$q2_prefix"
@@ -541,11 +613,10 @@ recovery_ms() { # start-ms certdir endpoints
 act_vip_death() {
   local q cds=() epss=() prefixes=() tags=() i restore rec
   for q in q2 q3 "$HUB2_QUORUM"; do
-    local ns="$QUORUM_NAMESPACE" port
+    local ns="$QUORUM_NAMESPACE"
     [ "$q" = "$HUB2_QUORUM" ] && ns="$HUB2_NS"
-    port="$(qport "$ns" "$q")"
     cds+=("$(quorum_cert_dir "$ns" "$q")")
-    epss+=("$(vip_url "$port")")
+    epss+=("$(quorum_endpoint "$ns" "$q")")
     prefixes+=("e2e-multi/vip-$q")
     tags+=("$q-vip-death")
     etcd_client "${cds[-1]}" "$(endpoints_of "$ns" "$q")" del "${prefixes[-1]}/" --prefix >/dev/null 2>&1 || true
@@ -608,7 +679,7 @@ density_probe() {
     [ -n "$avg" ] || fail "density probe: no fsync number from $q_dp1_member"
 
     cd="$(quorum_cert_dir "$ns" "$q")"
-    eps="$(vip_url "$(qport "$ns" "$q")")"
+    eps="$(quorum_endpoint "$ns" "$q")"
     tmp="$(mktemp /tmp/density-commit-XXXXXX)"
     for i in $(seq 1 100); do
       start="$(date +%s%N)"
@@ -639,25 +710,26 @@ trap cleanup EXIT
 
 # --- suite ----------------------------------------------------------------
 [ "${#DATA_PLANES[@]}" -ge 4 ] || fail "the harness needs a spare plane (dp4)"
-log "multi-quorum suite: K=3 quorums on ${PLANES[*]}, spare dp4, VIP port base $VIP_BASE_PORT"
+log "multi-quorum suite: K=3 quorums on ${PLANES[*]}, spare dp4, VIP ports from the operator's range $VIP_PORT_FIRST-$VIP_PORT_LAST"
 ensure_clean
 
 {
   echo "# Multi-quorum findings — #5 / ADR-0030"
   echo ""
   echo "- date: $(date -Is)"
-  echo "- quorums: q1 q2 q3 on ${PLANES[*]} (spare dp4), VIP ports $(quorum_endpoint_port 0)/$(quorum_endpoint_port 1)/$(quorum_endpoint_port 2)"
-  echo "- second hub: namespace $HUB2_NS, quorum $HUB2_QUORUM on ${PLANES[*]}, VIP port $HUB2_PORT"
+  echo "- quorums: q1 q2 q3 on ${PLANES[*]} (spare dp4), VIP ports picked by the operator from $VIP_PORT_FIRST-$VIP_PORT_LAST"
+  echo "- second hub: namespace $HUB2_NS, quorum $HUB2_QUORUM on ${PLANES[*]}, VIP port picked by hub 2's operator on the same host"
 } > "$FINDINGS"
 
 act_create
+act_port_picking
 act_isolation
 act_two_hubs
 act_vip_death
 density_probe
 
 # --- teardown: remove every suite quorum, keep the fleet VIP --------------
-local_qs=("${QUORUMS[@]}" "$HUB2_QUORUM")
+local_qs=("${ALL_QUORUMS[@]}")
 for q in "${local_qs[@]}"; do
   ns="$QUORUM_NAMESPACE"; [ "$q" = "$HUB2_QUORUM" ] && ns="$HUB2_NS"
   delete_quorum "$ns" "$q"

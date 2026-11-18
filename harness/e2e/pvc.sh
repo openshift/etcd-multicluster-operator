@@ -192,10 +192,13 @@ wait_for "QuorumHealthy=True" 420 bash -c "
 # --- assertions: every member is PVC-backed end to end --------------------
 CERTDIR="$(client_cert_dir)"
 ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
-EXPECTED_PORT="$(quorum_endpoint_port 0)"
-assert "spec.endpoint.port follows the suite's quorum index ($EXPECTED_PORT)" \
-  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-      -o jsonpath='{.spec.endpoint.port}')\" = '$EXPECTED_PORT' ]"
+# The spec declares no port (#36, ADR-0043): the operator's pick is
+# published in status.endpoint.
+ENDPOINT="$(quorum_endpoint "$QUORUM_NAMESPACE" "$QUORUM_NAME")"
+assert "status.endpoint is on the VIP host $(vip_host) (got $ENDPOINT)" \
+  test "$(url_host "$ENDPOINT")" = "$(vip_host)"
+assert "status.endpoint port is in $VIP_PORT_FIRST-$VIP_PORT_LAST and unique among live quorums (got $(url_port "$ENDPOINT"))" \
+  endpoint_port_ok "$QUORUM_NAMESPACE" "$QUORUM_NAME"
 
 # Placement is the control operator's (#42, ADR-0039): the member set is
 # read from status.placement.current; a member's name carries the -a/-b

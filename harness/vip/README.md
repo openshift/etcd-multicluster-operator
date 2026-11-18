@@ -29,11 +29,16 @@ local stand-in, and the `external` path is untouched.
   suite compensates by drilling VIP death and recovery.
 - **One deployment, one section pair per quorum.** `vip.sh` sweeps every
   live `EtcdCluster` in every namespace and renders a `frontend`/`backend`
-  pair for each: the bind port is that quorum's declared
-  `spec.endpoint.port`. The kind harness allocates sequential ports from
-  `VIP_BASE_PORT=22379` (a quorum at index *i* gets `22379 + 2i`, so
-  neighbouring quorums cannot collide); production profiles use 2379 and
-  up. The base is defined once in `harness/lib.sh`.
+  pair for each quorum whose published `status.endpoint` is on the VIP
+  host: the bind port is the one in that URL. No quorum declares a port
+  (#36, ADR-0043) — the control operator picks each from its
+  `--endpoint-port-range` (kind: `22379-22428`, set in
+  `harness/kustomize/control-operator/patch-manager-args.yaml`; production
+  profiles use `2379-2428`) and publishes it, so neighbouring quorums
+  cannot collide and a freed port is reused. A quorum with no published
+  endpoint yet is skipped until the next watch cycle. An `external` VIP
+  owner (this one, an IaC NLB, HAProxy) reads the port from
+  `status.endpoint` instead of declaring it.
 - **Backends are dynamic member endpoints.** Each backend is a member's
   advertised client URL, `nodeIP:<nodePort>` where the NodePort was
   assigned by the plane's API server (ADR-0030). The VIP is port-agnostic

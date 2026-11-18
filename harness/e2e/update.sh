@@ -88,11 +88,10 @@ source "$(dirname "$0")/lib.sh"
 
 MGMT="$(kctx mgmt)"
 MEMBER_COUNT=3
-# Scratch quorums and their VIP listener indexes (cluster1 keeps 0).
+# Scratch quorums. No quorum declares a port (#36, ADR-0043): the operator
+# picks each one's VIP port and the suite reads it back from status.endpoint.
 R1="update-r1"
-R1_PORT_INDEX=1
 R3="update-r3"
-R3_PORT_INDEX=2
 # Synthetic patch declarations (ADR-0038 ND7): each patch-level act
 # declares the next patch number; the image content never changes.
 PATCH_V0_A="$ETCD_DELIVERED_PATCH" # 4.20.19 — onto the 4.20 respin (A1)
@@ -635,7 +634,7 @@ t1_sampler_stop() {
 
 # --- scratch quorums (R1 witness) --------------------------------------------
 
-create_scratch_quorum() { # <name> <vip-port-index> [members]
+create_scratch_quorum() { # <name> [members]
   # No planes are named (ADR-0039): a fresh 1-member quorum lands on the
   # first Ready plane in name order — dp1, shared with cluster1, which is
   # exactly what the R1 witness wants (the fleet's other planes stay
@@ -648,13 +647,12 @@ kind: EtcdCluster
 metadata:
   name: $1
 spec:
-  members: ${3:-1}
+  members: ${2:-1}
   image: ${ETCD_IMAGE_V0}
   deliveredVersion: "${ETCD_DELIVERED_V0}"
   failureDomain: cluster
   endpoint:
     host: $(vip_host)
-    port: $(quorum_endpoint_port "$2")
 EOF
   wait_for "$1 QuorumHealthy=True" 300 bash -c "
     [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $1 \
@@ -743,7 +741,6 @@ spec:
   failureDomain: cluster
   endpoint:
     host: $(vip_host)
-    port: $(quorum_endpoint_port 0)
 EOF
 wait_healthy 300
 wait_applied "$ETCD_IMAGE_V0" "$ETCD_DELIVERED_V0" 120
@@ -807,7 +804,7 @@ done < <(members_of "$QUORUM_NAMESPACE" "$QUORUM_NAME")
 # fail every put from the first act on. The VIP is the one stable
 # endpoint (its retarget watch follows status.endpoints).
 RESULTS="$(mktemp /tmp/quorum-update-writer-XXXXXX.results)"
-"$(dirname "$0")/writer.sh" "$CERTDIR" "$(vip_url "$(quorum_endpoint_port 0)")" "$RESULTS" &
+"$(dirname "$0")/writer.sh" "$CERTDIR" "$(quorum_endpoint "$QUORUM_NAMESPACE" "$QUORUM_NAME")" "$RESULTS" &
 WRITER_PID=$!
 cleanup() {
   kill -TERM "${WRITER_PID:-}" "${REASON_PID:-}" "${WAKER_PID:-}" "${T1_PID:-}" 2>/dev/null || true
@@ -1314,7 +1311,7 @@ assert "no lost writes: last acknowledged counter durable (got '$FINAL', >= '${L
 # R1: conservative-wins witness on a second 1-member quorum.
 # ============================================================================
 log "act R1: 1-member quorum $R1 at 4.20 (control-selected plane, shared with $QUORUM_NAME)"
-create_scratch_quorum "$R1" "$R1_PORT_INDEX"
+create_scratch_quorum "$R1"
 R1_PLANE="$(q_field "$R1" '{.status.placement.current[0].name}')"
 R1_MEMBER="$(q_field "$R1" '{.status.placement.current[0].member}')"
 R1_CERT="$(cert_dir_for "$R1")"
@@ -1368,7 +1365,7 @@ delete_scratch_quorum "$R1"
 # defect.
 # ============================================================================
 log "act R3: 3-member quorum $R3 at 4.20 (control-selected planes, shared with $QUORUM_NAME)"
-create_scratch_quorum "$R3" "$R3_PORT_INDEX" "$MEMBER_COUNT"
+create_scratch_quorum "$R3" "$MEMBER_COUNT"
 wait_for "$R3 EndpointReady=True (its VIP listener serves)" 300 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $R3 \
       -o jsonpath='{.status.conditions[?(@.type==\"EndpointReady\")].status}')\" = True ]"
@@ -1385,7 +1382,7 @@ assert "[R3] witness quorum runs the bottom rung on $MEMBER_COUNT members" \
 # R3's own writer, on R3's own VIP listener: cluster1's writer has
 # stopped, and R3's three replacement windows are budgeted here.
 R3_RESULTS="$(mktemp /tmp/quorum-update-r3-writer-XXXXXX.results)"
-"$(dirname "$0")/writer.sh" "$R3_CERT" "$(vip_url "$(quorum_endpoint_port "$R3_PORT_INDEX")")" "$R3_RESULTS" &
+"$(dirname "$0")/writer.sh" "$R3_CERT" "$(quorum_endpoint "$QUORUM_NAMESPACE" "$R3")" "$R3_RESULTS" &
 WRITER_PID=$!
 sleep 5 # a few acknowledged writes before the move
 

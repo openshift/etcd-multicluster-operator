@@ -16,10 +16,13 @@
 set -euo pipefail
 source "$(dirname "$0")/../lib.sh"
 
-# 1. Render the manifest with the live VIP address.
-sed -e "s/__VIP_HOST__/$(vip_host)/" -e "s/__VIP_PORT__/$(quorum_endpoint_port 0)/" \
+# 1. Render the manifest with the quorum's published endpoint. The port is
+# the operator's pick (#36, ADR-0043), read from status.endpoint, never
+# computed here.
+VIP_URL="$(quorum_endpoint "$QUORUM_NAMESPACE" "$QUORUM_NAME")"
+sed -e "s|__ETCD_SERVERS__|$VIP_URL|" \
   "$ROOT/harness/e2e/consumer/kube-apiserver.yaml.tpl" > "$CONSUMER_RENDERED"
-log "rendered $CONSUMER_NAME: --etcd-servers=$(vip_url "$(quorum_endpoint_port 0)")"
+log "rendered $CONSUMER_NAME: --etcd-servers=$VIP_URL"
 
 # 2. Quorum client cert/key/CA onto the node; the template mounts
 # $CONSUMER_CERT_DIR (hostPath) into the pod for the etcd client flags.
@@ -55,15 +58,15 @@ wait_for "consumer /readyz ok (authenticated)" 300 consumer_readyz "$ADMINS"
 rm -rf "$ADMINS"
 deadline=$(( $(date +%s) + 300 ))
 while true; do
-  keys="$(etcd_client "$CERTDIR" "$(vip_url)" get /registry-quorum17 --prefix --keys-only 2>/dev/null | wc -l || true)"
+  keys="$(etcd_client "$CERTDIR" "$VIP_URL" get /registry-quorum17 --prefix --keys-only 2>/dev/null | wc -l || true)"
   if [ "${keys:-0}" -gt 0 ]; then
     break
   fi
   if [ "$(date +%s)" -ge "$deadline" ]; then
-    fail "no keys under /registry-quorum17 through $(vip_url) within 300s — \
+    fail "no keys under /registry-quorum17 through $VIP_URL within 300s — \
 check: kubectl --context $(kctx mgmt) -n kube-system describe pod $CONSUMER_NAME-$MGMT_NODE"
   fi
   sleep 2
 done
 rm -rf "$CERTDIR"
-log "consumer writing through the VIP: $keys keys under /registry-quorum17 ($(vip_url))"
+log "consumer writing through the VIP: $keys keys under /registry-quorum17 ($VIP_URL)"

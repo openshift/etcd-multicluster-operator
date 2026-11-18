@@ -11,6 +11,7 @@ defaults
   option redispatch
 
 # One frontend/backend section pair per quorum, rendered by
-# harness/vip/vip.sh: the bind port is the quorum's spec.endpoint.port
-# and the backends are its status.endpoints (per-member host:port).
+# harness/vip/vip.sh: the bind port is the one in the quorum's
+# status.endpoint (the operator picks it) and the backends are its
+# status.endpoints (per-member host:port).
 __SECTIONS__

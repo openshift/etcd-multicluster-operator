@@ -1,10 +1,11 @@
 # The fleet CR (ADR-0014), templated for the harness: spec.endpoint names
 # the VIP on the mgmt node (ADR-0022). deploy.sh substitutes the live
-# mgmt node IP and VIP port for the placeholder tokens — the checked-in
+# mgmt node IP for the placeholder token — the checked-in
 # control-operator/ sample cannot carry a dynamic address — into
 # harness/state/cluster1.yaml (gitignored), which e2e/create.sh applies.
-# The port is 22379, not 2379, because the kind node's own kubelet etcd
-# owns 2379 (ADR-0016); production profiles use 2379.
+# No port is declared (#36, ADR-0043): the operator picks it from its
+# --endpoint-port-range (22379-22428 on kind, because the kind node's own
+# kubelet etcd owns 2379, ADR-0016) and publishes it in status.endpoint.
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
 metadata:
@@ -22,7 +23,6 @@ spec:
   deliveredVersion: "__ETCD_DELIVERED_V0__"
   endpoint:
     host: __VIP_HOST__
-    port: __VIP_PORT__
   # The placement policy is stated, not defaulted (#8, ADR-0036): kind
   # planes report no zones, so only cluster (distinct Dataplanes) is
   # creatable here; the suites validate it at launch and after every

@@ -2,7 +2,10 @@
 # E2E suite: admission — the member operator's validating webhook (ADR-0037)
 # denies in-place corruption of a projected Member and admits exactly the
 # writes the control operator legitimately makes (#41). Runs against the
-# quorum e2e-create leaves.
+# quorum e2e-create leaves. A final section probes the control API's
+# endpoint shape with server-side dry runs (#36, ADR-0043): the removed
+# spec.endpoint.port is rejected under strict validation and pruned
+# otherwise, and provider external without a host stays rejected.
 #
 # Every DENIED assertion patches the live dp1 member (read from
 # status.placement.current — its name is not its plane, ND11) and is
@@ -98,7 +101,7 @@ scratch_down() { # best-effort, safe in an EXIT trap: remove the temp files
   # and initiate the scratch namespace delete without waiting, so a failed
   # run leaves nothing behind; on a passing run the inline teardown below
   # has already removed the namespace and this is a no-op.
-  rm -f "$LIVE" "$SCRATCH_JSON"
+  rm -f "$LIVE" "$SCRATCH_JSON" "${EP_PORT_JSON:-}" "${EP_NOHOST_JSON:-}"
   kubectl --context "$DCTX" delete namespace "$SCRATCH_NS" --ignore-not-found --wait=false \
     >/dev/null 2>&1 || true
 }
@@ -169,6 +172,44 @@ wait_for "scratch Member removed (cleanup finalizer released)" "$CLEANUP_BUDGET_
 kubectl --context "$DCTX" delete namespace "$SCRATCH_NS" >/dev/null
 wait_for "scratch namespace gone" 120 \
   bash -c "! kubectl --context $DCTX get namespace $SCRATCH_NS 2>/dev/null"
+
+# --- the control API's endpoint shape (#36, ADR-0043) -----------------------
+# spec.endpoint.port is gone from the EtcdCluster API: the operator picks
+# the port and publishes it in status.endpoint. Both probes are server-side
+# dry runs on mgmt (nothing is created, no port is allocated), so the
+# quorum is untouched. The observed behaviour is the structural schema's:
+#   - under strict field validation a manifest still carrying the field is
+#     REJECTED ("unknown field") — what kubectl does by default;
+#   - with validation off the field is PRUNED: the would-be object keeps
+#     spec.endpoint.host and no port.
+# External without a host stays rejected by the CEL rule on EndpointSpec.
+EP_PORT_JSON="$(mktemp /tmp/quorum-admission-endpoint-port-XXXXXX.json)"
+EP_NOHOST_JSON="$(mktemp /tmp/quorum-admission-endpoint-nohost-XXXXXX.json)"
+jq -n --arg ns "$QUORUM_NAMESPACE" --arg img "$ETCD_IMAGE_V0" --arg del "$ETCD_DELIVERED_V0" '{
+  apiVersion: "etcd-multicluster.managed.openshift.io/v1alpha1", kind: "EtcdCluster",
+  metadata: {name: "admission-e2e-endpoint", namespace: $ns},
+  spec: {members: 1, image: $img, deliveredVersion: $del, failureDomain: "cluster",
+         endpoint: {host: "192.0.2.1", port: 2379}}}' > "$EP_PORT_JSON"
+jq 'del(.spec.endpoint.host, .spec.endpoint.port) | .spec.endpoint.provider = "external"' \
+  "$EP_PORT_JSON" > "$EP_NOHOST_JSON"
+
+# endpoint_port_pruned — the server-side dry run of the port-carrying
+# manifest, validation off, returns an object WITHOUT spec.endpoint.port
+# and WITH the host (so an empty or failed response cannot pass).
+endpoint_port_pruned() {
+  kubectl --context "$MGMT" apply --dry-run=server --validate=ignore -f "$EP_PORT_JSON" -o json \
+    | jq -e '(.spec.endpoint | has("port") | not) and .spec.endpoint.host == "192.0.2.1"'
+}
+rejected "a manifest carrying spec.endpoint.port is rejected under strict field validation" \
+  "unknown field" \
+  kubectl --context "$MGMT" apply --dry-run=server --validate=strict -f "$EP_PORT_JSON"
+assert "with validation off spec.endpoint.port is pruned (the field is gone from the schema)" \
+  endpoint_port_pruned
+rejected "provider external without a host is rejected (CEL rule on EndpointSpec)" \
+  "spec.endpoint.host is required" \
+  kubectl --context "$MGMT" apply --dry-run=server --validate=strict -f "$EP_NOHOST_JSON"
+assert "the dry runs created no EtcdCluster" bash -c "
+  ! kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster admission-e2e-endpoint 2>/dev/null"
 
 # The suite must leave the quorum exactly as it found it.
 assert "the quorum is still healthy after the admission probe" bash -c "

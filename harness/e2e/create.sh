@@ -35,12 +35,14 @@ assert "spec.failureDomain is stated explicitly as cluster" \
 CERTDIR="$(client_cert_dir)"
 ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
 EP1="${ENDPOINTS%% *}" # per-member ports are assigned dynamically now
-# The suite's quorum is index 0 of the fleet's quorum list, so its VIP
-# listener port follows the same rule multi.sh uses for later quorums.
-EXPECTED_PORT="$(quorum_endpoint_port 0)"
-assert "spec.endpoint.port follows the suite's quorum index ($EXPECTED_PORT)" \
-  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-      -o jsonpath='{.spec.endpoint.port}')\" = '$EXPECTED_PORT' ]"
+# The spec declares no port (#36, ADR-0043): the operator picks it from its
+# --endpoint-port-range and publishes it in status.endpoint, which is the
+# only place it is read.
+ENDPOINT="$(quorum_endpoint "$QUORUM_NAMESPACE" "$QUORUM_NAME")"
+assert "status.endpoint is on the VIP host $(vip_host) (got $ENDPOINT)" \
+  test "$(url_host "$ENDPOINT")" = "$(vip_host)"
+assert "status.endpoint port is in $VIP_PORT_FIRST-$VIP_PORT_LAST and unique among live quorums (got $(url_port "$ENDPOINT"))" \
+  endpoint_port_ok "$QUORUM_NAMESPACE" "$QUORUM_NAME"
 
 # Placement is the control operator's (#42, ADR-0039): the spec named no
 # plane, so the launch set is read from status.placement.current — it

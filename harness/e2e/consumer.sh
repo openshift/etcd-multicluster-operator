@@ -364,6 +364,7 @@ assert "VIP deployment ready" \
 CERTDIR="$(client_cert_dir)"
 ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
   -o jsonpath='{.status.endpoints[*]}')"
+VIP_URL="$(quorum_endpoint "$QUORUM_NAMESPACE" "$QUORUM_NAME")"
 ADMINS="$(consumer_admin_certs)"
 
 {
@@ -372,7 +373,7 @@ ADMINS="$(consumer_admin_certs)"
   echo "- date: $(date -Is)"
   echo "- quorum: $QUORUM_NAME on [$(current_planes)], image $(kubectl --context "$MGMT" \
   -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.appliedImage}')"
-  echo "- VIP: $(vip_url "$(quorum_endpoint_port 0)") — shared HAProxy L4 passthrough on the mgmt node"
+  echo "- VIP: $VIP_URL — shared HAProxy L4 passthrough on the mgmt node"
   echo "- consumer: https://$(vip_host):$CONSUMER_PORT — static pod $CONSUMER_NAME, etcd-prefix /registry-quorum17, no kubelet probes"
   echo "- oracle: ConfigMap writes every 100ms with no retry, bookmarked watch, authenticated /readyz at 1Hz"
   echo "- bounds: failures<=3, data_gaps=0, max_unready_ms<5000, max_restart_ms<5000 (plan #17);"
@@ -387,7 +388,7 @@ assert "consumer static pod Running" \
       -o jsonpath='{.status.phase}')\" = Running ]"
 assert "consumer readyz ok (authenticated)" consumer_readyz "$ADMINS"
 assert "TLS through the VIP verifies against the quorum CA (VIP SAN present)" \
-  bash -c "openssl s_client -connect $(vip_host):$(quorum_endpoint_port 0) -CAfile '$CERTDIR/ca.crt' \
+  bash -c "openssl s_client -connect $(vip_host):$(url_port "$VIP_URL") -CAfile '$CERTDIR/ca.crt' \
     -cert '$CERTDIR/tls.crt' -key '$CERTDIR/tls.key' </dev/null 2>/dev/null \
     | grep -q 'Verify return code: 0 (ok)'"
 probes_clean # start every act on fresh creates, not updates of old probes

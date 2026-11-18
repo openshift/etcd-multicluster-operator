@@ -96,22 +96,21 @@ ETCD_IMAGE_V1_RESPIN="$ETCD_RESPIN_REPO@$ETCD_IMAGE_V1_DIGEST" # etcd 3.6.5,  sa
 CERT_MANAGER_VERSION="v1.21.3"
 
 # VIP (ADR-0022/0030): ONE shared L4 endpoint fronting every quorum —
-# the kind stand-in for an internal NLB with ip targets. Each quorum
-# declares its own listener port in spec.endpoint.port; the first keeps
-# the base port and later quorums step by 2. 22379, not 2379, because
-# the kind node's own kubelet etcd owns 2379/2380 (ADR-0016);
-# production profiles use 2379.
-VIP_BASE_PORT=22379
+# the kind stand-in for an internal NLB with ip targets. The harness
+# declares no port anywhere (#36, ADR-0043): the control operator picks
+# each quorum's listener port from its --endpoint-port-range (22379-22428
+# on kind, patch-manager-args.yaml; the kind node's own kubelet etcd owns
+# 2379/2380, ADR-0016; production profiles use 2379-2428) and publishes
+# it in status.endpoint, which the VIP (vip.sh), the consumer render and
+# every suite read back. These two bounds mirror that flag for assertions.
+VIP_PORT_FIRST=22379
+VIP_PORT_LAST=22428
 
 # The shared VIP's fleet-level object names (ADR-0030): ONE deployment
 # and ConfigMap serve every quorum, one listener section per quorum.
 VIP_NAME="etcd-vip"
 VIP_CONFIGMAP="etcd-vip-haproxy"
 VIP_NAMESPACE="${VIP_NAMESPACE:-$QUORUM_NAMESPACE}"
-
-# quorum_endpoint_port <index> — the VIP port a quorum declares:
-# VIP_BASE_PORT + 2*index (index 0 keeps the base port).
-quorum_endpoint_port() { echo $(( VIP_BASE_PORT + 2 * ${1:-0} )); }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-$ROOT/e2e-artifacts}"
@@ -172,10 +171,55 @@ kctx() { echo "kind-$1"; }
 # VIP pod binds
 vip_host() { node_ip mgmt; }
 
-# vip_url [port] — a quorum's stable client URL (status.endpoint). The
-# default port is the first quorum's (VIP_BASE_PORT); every quorum has
-# its own listener on the shared VIP (ADR-0030).
-vip_url() { echo "https://$(vip_host):${1:-$VIP_BASE_PORT}"; }
+# quorum_endpoint <namespace> <name> [timeout-seconds] — the quorum's
+# published client URL (status.endpoint), the only place its port is read
+# (#36). The operator publishes it in the pass that first reconciles the
+# object, so this waits (default QUORUM_ENDPOINT_TIMEOUT=180s). It prints
+# the URL, or reports on stderr and returns 1 on timeout: call it in a
+# plain assignment (ep="$(quorum_endpoint ...)") so set -e carries the
+# failure.
+quorum_endpoint() {
+  local ns="$1" name="$2" timeout="${3:-${QUORUM_ENDPOINT_TIMEOUT:-180}}" ep deadline
+  deadline=$(( $(date +%s) + timeout ))
+  while :; do
+    ep="$(kubectl --context "$(kctx mgmt)" -n "$ns" get etcdcluster "$name" \
+      -o jsonpath='{.status.endpoint}' 2>/dev/null || true)"
+    if [ -n "$ep" ]; then printf '%s\n' "$ep"; return 0; fi
+    [ "$(date +%s)" -lt "$deadline" ] || break
+    sleep 2
+  done
+  printf '[%s] FAIL: %s/%s published no status.endpoint within %ss\n' \
+    "$(basename "$0")" "$ns" "$name" "$timeout" >&2
+  return 1
+}
+
+# url_host <url> / url_port <url> — the host and port of a published
+# status.endpoint (https://<host>:<port>).
+url_host() { local u="${1#*://}"; echo "${u%:*}"; }
+url_port() { echo "${1##*:}"; }
+
+# port_in_range <port> — is the port inside the kind operator's
+# --endpoint-port-range (VIP_PORT_FIRST-VIP_PORT_LAST)?
+port_in_range() { [ "$1" -ge "$VIP_PORT_FIRST" ] && [ "$1" -le "$VIP_PORT_LAST" ]; }
+
+# live_quorum_ports — the status.endpoint port of every live quorum on the
+# mgmt cluster, one per line (a quorum that has not published one yet is
+# absent).
+live_quorum_ports() {
+  kubectl --context "$(kctx mgmt)" get etcdclusters -A -o json \
+    | jq -r '.items[] | select((.metadata.deletionTimestamp // null) == null)
+             | (.status.endpoint // "") | select(. != "") | sub("^.*:"; "")'
+}
+
+# endpoint_port_ok <namespace> <name> — the quorum's published port lies
+# in the operator's range AND no other live quorum holds it (the
+# allocator's invariant, which replaces the old index formula).
+endpoint_port_ok() {
+  local port
+  port="$(url_port "$(quorum_endpoint "$1" "$2" 30)")"
+  port_in_range "$port" || return 1
+  [ "$(live_quorum_ports | grep -cx "$port" || true)" = 1 ]
+}
 
 # vip_watch_stop — stop the VIP retarget watch loop if it is running
 # (pidfile plus /proc cmdline guard against stale or reused pids)

@@ -39,7 +39,6 @@ spec:
   failureDomain: cluster
   endpoint:
     host: $(vip_host)
-    port: $(quorum_endpoint_port 0)
 EOF
 
 wait_for "single-member quorum healthy" 300 bash -c "
