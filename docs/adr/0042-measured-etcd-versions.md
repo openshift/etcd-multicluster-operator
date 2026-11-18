@@ -1,6 +1,6 @@
 # ADR-0042: Measured etcd versions — canary preflight and pod-start stamps
 
-- **Status:** Proposed — becomes Accepted after #44's branch tier
+- **Status:** Accepted — kind merge-batch 637 PASS / 0 FAIL and the AWS cue point 261 PASS / 0 FAIL on #44's gates (2026-11-17)
 - **Date:** 2026-11-15
 - **Work items:** #44 (this item); #48 closes with it, no residual
 - **Supersedes:** [ADR-0040](0040-version-handling-consolidated.md)'s
