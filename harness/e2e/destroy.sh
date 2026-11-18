@@ -48,6 +48,13 @@ for dp in "${CHECK_PLANES[@]}"; do
     bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
   assert "no Members left on $dp" \
     bash -c "! kubectl --context $(kctx "$dp") get members -A 2>/dev/null | grep -q '$QUORUM_NAME'"
+  # The etcd-version canary (#44, ADR-0042) carries no owner reference —
+  # one cannot cross clusters — so its cleanup is the controller's own:
+  # delete on read, the sweep, and this namespace deletion as the last
+  # resort. Nothing may outlive the quorum.
+  assert "no etcd-version canary pod left on $dp" \
+    bash -c "! kubectl --context $(kctx "$dp") get pods -A \
+        -l etcd-multicluster.managed.openshift.io/canary=etcd-version --no-headers 2>/dev/null | grep -q ."
 done
 
 assert "certificates gone (ownerRef GC)" \

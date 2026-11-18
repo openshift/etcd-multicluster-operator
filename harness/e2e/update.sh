@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
 # E2E suite: update — roll cluster1 up the origin-etcd ladder under the
-# one version model (#42, ADR-0038), exercising BOTH update mechanics on
-# real images, under one continuous writer:
+# MEASURED version model (#44, ADR-0042), exercising BOTH update mechanics
+# on real images, under one continuous writer. Classification keys on the
+# measured etcd line (ADR-0042 M6): replacement iff the etcd version
+# crosses a major or minor; etcd patch moves and delivered-only moves are
+# in-place. Every act goes through the canary gate first — no restart or
+# replacement starts unless ImageVerified=True (M4):
 #
 #   A1  4.20@quay    -> 4.20@respin   delivered 4.20.0  -> 4.20.19  in place
 #   A2  4.20@respin  -> 4.20@quay     delivered 4.20.19 -> 4.20.20  in place
 #   A3  4.20@quay    -> 4.22@quay     delivered 4.20.20 -> 4.22.0   replace
-#       (delivered minor AND etcd 3.5.26 -> 3.6.5: the real WAL line)
+#       (etcd 3.5.26 -> 3.6.5: the real minor crossing / WAL line)
 #   A4  4.22@quay    -> 4.22@respin   delivered 4.22.0  -> 4.22.19  in place
-#   A5  4.22@respin  -> 5.0@quay      delivered 4.22.19 -> 5.0.0    replace
-#   A6  5.0@quay     -> 5.1@quay      delivered 5.0.0   -> 5.1.0    replace
-#       (delivered minor, operand unchanged: 5.0 and 5.1 both run 3.6.16)
+#   A5  4.22@respin  -> 5.0@quay      delivered 4.22.19 -> 5.0.0    in place
+#       (etcd PATCH move 3.6.5 -> 3.6.16 under a delivered minor; the
+#       delivered dimension no longer triggers replacement, #44)
+#   A6  5.0@quay     -> 5.1@quay      delivered 5.0.0   -> 5.1.0    in place
+#       (delivered-only move, operand unchanged: 5.0 and 5.1 both run
+#       3.6.16 — the image swap restarts the pods, nothing else)
 #
 # The patch-level rungs are SYNTHETIC (ADR-0038 ND7): no same-minor image
 # pair exists upstream, so A1/A2/A4 move between the quay reference and
@@ -30,6 +37,29 @@
 #       is gone. There is no spare to exhaust any more — a routine
 #       version update replaces members on their own planes and never
 #       needs one.
+#   L0  the empty-version window (#44): one member's pod is deleted;
+#       while MembersReady=False every OTHER member's serverVersion
+#       stays populated (the !allReady pass persists stamps), the down
+#       Member's stamp empties with its pod, and the stamp returns no
+#       later than PodRunning=True.
+#   L2  the floor witness (#44, replaces the deleted L1 — there is no
+#       declaration to lie about): from the top rung, spec.image is
+#       patched to the 4.22 digest with delivered unchanged — admitted
+#       as a legal respin, then REFUSED before any restart:
+#       ImageVerified=False/BelowObservedVersion, measuredImage names
+#       {V1, 3.6.5}, and the member/pod identity snapshot is IDENTICAL.
+#       Reverting the image restores ImageVerified=True, still identical.
+#   T0  the #48 init-only witness: the branch member-operator image is
+#       rebuilt and redeployed over the standing healthy quorum (make
+#       images && make deploy semantics) — zero member pod deletions,
+#       zero writer failures, serverVersion populated throughout — then
+#       one hand-deleted pod comes back stamped.
+#   T1  the #48 coordinated-drift witness: all three member pods are
+#       tampered (the pod-template-hash record removed — the API-executable
+#       tamper; pod-spec env vars are immutable); each Member reports
+#       PodTemplateStale while its pod keeps serving, then control's
+#       drift sequencer restarts them ONE at a time, leader last, raft
+#       IDs and claims intact, conditions clearing as each returns.
 #   R1  conservative-wins witness on a second 1-member quorum at 4.20:
 #       delivered patch-only + etcd 3.5 -> 3.6 crossing => REPLACE, proven
 #       by a changed member ID and Updating/Replacing. The successor lands
@@ -47,11 +77,12 @@
 #       failures per replacement window.
 #
 # Plus the admission matrix (delivered backwards, pre-release shape,
-# declaration-ahead-of-delivery, etcdVersion clear/re-set rules,
-# dataplanes absent from the served CRD schema) and a verify-equivalent
-# tail. Self-contained: re-creates cluster1 at the ladder's bottom rung
-# (4.20 / etcd 3.5.26) and leaves it healthy at the top rung (5.1 /
-# 3.6.16) for destroy.sh, which the chain runs next.
+# declaration-ahead-of-delivery, etcdVersion absent from the served CRD
+# schema — the field is gone, not merely rejected — and dataplanes absent
+# the same way) and a verify-equivalent tail. Self-contained: re-creates
+# cluster1 at the ladder's bottom rung (4.20 / etcd 3.5.26) and leaves it
+# healthy at the top rung (5.1 / 3.6.16) for destroy.sh, which the chain
+# runs next.
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -83,7 +114,7 @@ rejected() {
   elif printf '%s' "$out" | grep -q "$want"; then
     printf 'PASS  %s\n' "$desc"
   else
-    printf 'FAIL  %s (denied without naming %q)\n' "$desc" "$want"
+    printf 'FAIL  %s (denied without naming %q) — denial output: %s\n' "$desc" "$want" "$out"
     E2E_FAILURES=$((E2E_FAILURES + 1))
   fi
 }
@@ -231,11 +262,9 @@ assert_all_report() {
 
 # --- the update writes ------------------------------------------------------
 
-declare_update() { # <image> <delivered> [etcd-version]
-  local patch="{\"spec\":{\"image\":\"$1\",\"deliveredVersion\":\"$2\""
-  if [ $# -ge 3 ]; then patch="$patch,\"etcdVersion\":\"$3\""; fi
-  patch="$patch}}"
-  log "declaring image ${1##*@} / delivered $2${3:+ / etcd $3}"
+declare_update() { # <image> <delivered>
+  local patch="{\"spec\":{\"image\":\"$1\",\"deliveredVersion\":\"$2\"}}"
+  log "declaring image ${1##*@} / delivered $2 (the canary measures the etcd line)"
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" \
     --type merge -p "$patch" >/dev/null
 }
@@ -255,41 +284,77 @@ wait_healthy() { # <timeout>
 # --- act bodies -------------------------------------------------------------
 
 # writer_failures — the writer's hard-failure count so far (a put that
-# still failed after its ~10s retry budget).
+# still failed after its retry budget: five attempts, ~35 s in all).
 writer_failures() {
   grep -c write-failure "$RESULTS" 2>/dev/null || true
 }
 
 # replacing_drove_the_move <reasons-log> — True/Replacing was observed,
-# and it came no later than any True/InPlaceRolling sample: the
-# replacement mechanic drove the move. A TRAILING in-place sample is
-# legitimate operator behavior, not a mis-verdict: once a roll's work is
-# done but the applied state has not advanced, the leftover distance
-# (delivered-only patch, the etcd line already satisfied by the
-# replacement itself) classifies in place and restarts nothing (observed
-# live: R1's single-voter replacement logged one True/InPlaceRolling
-# sample as its last in-flight observation, right before Completed).
+# and every True/InPlaceRolling sample comes AFTER the last
+# True/Replacing one: the replacement mechanic drove the whole move. A
+# TRAILING in-place sample is legitimate operator behavior, not a
+# mis-verdict: once a roll's work is done but the applied state has not
+# advanced, the leftover distance (delivered-only patch, the etcd line
+# already satisfied by the replacement itself) classifies in place and
+# restarts nothing (observed live: R1's single-voter replacement logged
+# one True/InPlaceRolling sample as its last in-flight observation,
+# right before Completed; #42 d09cb54). An in-place sample BETWEEN two
+# replacements is the mid-roll re-classification defect (ADR-0040 F5.1)
+# and fails — on a single voter the first and last Replacing samples
+# bracket the same replacement, so the #42 R1 shape is unchanged.
 replacing_drove_the_move() {
   grep -q 'True/Replacing' "$1" || return 1
-  local first_replacing first_inplace
-  first_replacing="$(grep -n -m1 'True/Replacing' "$1" | cut -d: -f1)"
+  local last_replacing first_inplace
+  last_replacing="$(grep -n 'True/Replacing' "$1" | tail -1 | cut -d: -f1 || true)"
   first_inplace="$(grep -n -m1 'True/InPlaceRolling' "$1" | cut -d: -f1)"
-  [ -z "$first_inplace" ] || [ "$first_replacing" -le "$first_inplace" ]
+  [ -z "$first_inplace" ] || [ "$first_inplace" -gt "$last_replacing" ]
+}
+
+# writer_recovered <label> — wait until the writer has ACKNOWLEDGED a
+# write made after this call (the quorum's counter, read from the
+# members, passes its current value). Writes are sequential, so every
+# failed put that preceded that write has already appended its record:
+# the act's outage is complete in the results file. An act's completion
+# signals (applied advanced, QuorumHealthy=True) do not cover the write
+# path — in run 5 of the #44 branch tier every in-place act's writer
+# outage outlived them, by 8 s (A1) to 62 s (A6, whose tail ran through
+# L0 and L2 into T0). Bounded: a write path that never recovers fails
+# the suite.
+writer_recovered() {
+  local label="$1" v0 v deadline
+  deadline=$(( $(date +%s) + 300 ))
+  v0=""
+  while :; do
+    v="$(etcd_client "$CERTDIR" "$(current_endpoints)" get counter --print-value-only 2>/dev/null || true)"
+    if [ -z "$v0" ]; then
+      v0="$v"
+    elif [ -n "$v" ] && [ "$v" -gt "$v0" ]; then
+      return 0
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      fail "[$label] the writer acknowledged no write within 300s (counter stuck at '${v:-unreadable}'): the write path never recovered"
+    fi
+    sleep 2
+  done
 }
 
 # assert_writer_bounded <label> <before-count> <windows> — the writer's
 # availability budget: at most 3 hard failures per controlled member
 # restart window, the single-window budget the single-event suites
 # (readvertise, consumer) established. Counted per act so a runaway act
-# cannot hide inside a healthy total.
+# cannot hide inside a healthy total — and counted only once the write
+# path has recovered (writer_recovered), so the act's whole outage,
+# including the tail past its completion signals, is charged to the act
+# and the next act's baseline starts on a working write path.
 assert_writer_bounded() {
   local label="$1" before="$2" windows="$3" delta
+  writer_recovered "$label"
   delta=$(( $(writer_failures) - before ))
   assert "[$label] writer failures bounded (got $delta over $windows restart window(s))" \
     test "$delta" -le $((3 * windows))
 }
 
-act_in_place() { # <label> <image> <delivered> <expected-etcd> [etcd-to-declare]
+act_in_place() { # <label> <image> <delivered> <expected-etcd>
   local label="$1" image="$2" delivered="$3" expected="$4"
   log "act $label: IN-PLACE move to ${image##*@} (delivered $delivered)"
   local since before_ids before_snap before_placement before_wfail
@@ -299,7 +364,7 @@ act_in_place() { # <label> <image> <delivered> <expected-etcd> [etcd-to-declare]
   before_placement="$(placement_snapshot)"
   before_wfail="$(writer_failures)"
   start_reason_poller "$QUORUM_NAME"
-  if [ $# -ge 5 ]; then declare_update "$image" "$delivered" "$5"; else declare_update "$image" "$delivered"; fi
+  declare_update "$image" "$delivered"
   wait_applied "$image" "$delivered" 600
   wait_healthy 180
   stop_reason_poller
@@ -314,6 +379,9 @@ act_in_place() { # <label> <image> <delivered> <expected-etcd> [etcd-to-declare]
     claims_survived "$before_snap" "$(member_snapshot)"
   assert "[$label] appliedImage advanced to ${image##*@}" test "$(applied_image)" = "$image"
   assert "[$label] appliedVersion advanced to $delivered" test "$(applied_version)" = "$delivered"
+  assert "[$label] ImageVerified=True after the roll (the gate admitted the image)" \
+    bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+        -o jsonpath='{.status.conditions[?(@.type==\"ImageVerified\")].status}')\" = True ]"
   assert "[$label] Updating/InPlaceRolling observed in flight" \
     bash -c "grep -q 'True/InPlaceRolling' '$REASONS_LOG'"
   local oplog
@@ -359,11 +427,210 @@ finish_replace_act() { # <label> <image> <delivered> <expected-etcd>
     test "$nprom" = "$MEMBER_COUNT" -a "$nrem" = "$MEMBER_COUNT"
   assert "[$label] appliedImage advanced to ${image##*@}" test "$(applied_image)" = "$image"
   assert "[$label] appliedVersion advanced to $delivered" test "$(applied_version)" = "$delivered"
-  assert "[$label] Updating/Replacing observed in flight (never InPlaceRolling)" \
-    bash -c "grep -q 'True/Replacing' '$REASONS_LOG' && ! grep -q 'InPlaceRolling' '$REASONS_LOG'"
+  assert "[$label] ImageVerified=True after the roll (the gate admitted the image)" \
+    bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+        -o jsonpath='{.status.conditions[?(@.type==\"ImageVerified\")].status}')\" = True ]"
+  assert "[$label] Updating/Replacing drove the move (any in-place sample only trails the finished roll)" \
+    replacing_drove_the_move "$REASONS_LOG"
+  # The trailing in-place sample is admitted only because that pass
+  # restarts nothing: prove it, as R3 does (MemberReplacedInPlace is
+  # recorded on every in-place restart).
+  assert "[$label] no member was restarted in place (no in-place successor across the WAL line)" \
+    test "$(count_matches "$oplog" "replaced in place")" = 0
   assert_writer_bounded "$label" "${BEFORE_WFAIL:-0}" "$MEMBER_COUNT"
   assert_all_report "$label" "$expected"
   assert_placement "after $label"
+}
+
+# --- witness helpers (#44/#48, ADR-0042) -------------------------------------
+
+# quorum_identity — everything a refused image must leave untouched: one
+# "<member> <member-uid> <pod-uid> <etcd-restarts>" line per settled
+# member (sorted), plus the raft IDs and appliedImage. The L2 floor
+# witness compares this before, during and after the refusal.
+quorum_identity() {
+  local plane member uid poduid restarts
+  while read -r plane member; do
+    [ -n "$member" ] || continue
+    uid="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get member "$member" -o jsonpath='{.metadata.uid}')"
+    poduid="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get pod "$member" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
+    restarts="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get pod "$member" \
+      -o jsonpath='{.status.containerStatuses[?(@.name=="etcd")].restartCount}' 2>/dev/null || true)"
+    printf '%s %s %s %s\n' "$member" "$uid" "${poduid:-none}" "${restarts:-0}"
+  done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME") | sort
+  printf 'IDS %s\n' "$(member_ids)"
+  printf 'IMG %s\n' "$(applied_image)"
+}
+
+# t0_snapshot — the standing quorum as the #48 init-only witness sees it:
+# one "<member> <pod-uid> <etcd-restarts> <stamp> <serverVersion>" line
+# per settled member (sorted). An operator rollout must return the SAME
+# string: no pod deleted, no container restarted, no stamp or observed
+# version lost.
+t0_snapshot() {
+  local plane member poduid restarts stamp serverver
+  while read -r plane member; do
+    [ -n "$member" ] || continue
+    poduid="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get pod "$member" -o jsonpath='{.metadata.uid}')"
+    restarts="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get pod "$member" \
+      -o jsonpath='{.status.containerStatuses[?(@.name=="etcd")].restartCount}')"
+    stamp="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get member "$member" -o jsonpath='{.status.etcdVersion}')"
+    serverver="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
+      -o jsonpath="{.status.memberStatuses[?(@.name==\"$member\")].serverVersion}")"
+    printf '%s %s %s %s %s\n' "$member" "$poduid" "${restarts:-0}" "${stamp:-none}" "${serverver:-none}"
+  done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME") | sort
+}
+
+# canary_pods — etcd-version canary pods left in the quorum's namespace
+# on any plane (the canary label is the operator's own). Empty = none.
+canary_pods() {
+  local dp found=""
+  for dp in "${DATA_PLANES[@]}"; do
+    found+="$(kubectl --context "$(kctx "$dp")" -n "$QUORUM_NAME" get pods \
+      -l etcd-multicluster.managed.openshift.io/canary=etcd-version -o name 2>/dev/null || true)"
+  done
+  printf '%s' "$found"
+}
+
+# wait_stamped_return <label> <plane> <member> <old-pod-uid> [expected] —
+# wait for the member's replacement pod and assert its pod-start stamp
+# lands NO LATER than PodRunning=True: the member operator writes the
+# stamp and the condition from the same status pass, so the first sample
+# reporting the NEW pod running must already carry it (#44, ADR-0042
+# §6.2). With <expected>, the stamp must equal it.
+wait_stamped_return() {
+  local label="$1" plane="$2" member="$3" olduid="$4" want="${5:-}"
+  local deadline=$(( $(date +%s) + 600 )) poduid line running version
+  while :; do
+    poduid="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get pod "$member" \
+      -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
+    if [ -n "$poduid" ] && [ "$poduid" != "$olduid" ]; then
+      line="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get member "$member" \
+        -o jsonpath='{.status.conditions[?(@.type=="PodRunning")].status} {.status.etcdVersion}')"
+      running="${line%% *}"; version="${line#* }"
+      if [ "$running" = True ]; then
+        if [ -n "$want" ]; then
+          assert "[$label] $member's stamp returned no later than PodRunning=True (etcdVersion=${version:-EMPTY}, want $want)" \
+            test "$version" = "$want"
+        else
+          assert "[$label] $member's stamp returned no later than PodRunning=True (etcdVersion=${version:-EMPTY})" \
+            test -n "$version"
+        fi
+        return 0
+      fi
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      fail "[$label] $member did not return running on a new pod within 600s"
+    fi
+    sleep 1
+  done
+}
+
+# label_waker_start/stop — pin the control operator's observe cadence for
+# the L0 window: every label write is an EtcdCluster update event, so the
+# reconciler runs within seconds instead of on the 30 s steady requeue.
+# Without it a member's pod-missing window — the member operator
+# recreates the pod within seconds — can open and close between control
+# passes, leaving MembersReady=False unobserved.
+label_waker_start() {
+  (
+    i=0
+    while :; do
+      i=$((i + 1))
+      kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" label etcdcluster "$QUORUM_NAME" \
+        eqo-l0-wake="$i" --overwrite >/dev/null 2>&1 || true
+      sleep 2
+    done
+  ) &
+  WAKER_PID=$!
+}
+label_waker_stop() {
+  if [ -n "${WAKER_PID:-}" ]; then
+    kill "$WAKER_PID" 2>/dev/null || true
+    wait "$WAKER_PID" 2>/dev/null || true
+    WAKER_PID=""
+  fi
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" label etcdcluster "$QUORUM_NAME" \
+    eqo-l0-wake- >/dev/null 2>&1 || true
+}
+
+# no_member_stale — no Member of cluster1 carries PodTemplateStale=True
+# (the T1 roll's completion condition).
+no_member_stale() {
+  local plane member stale
+  while read -r plane member; do
+    [ -n "$member" ] || continue
+    stale="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get member "$member" \
+      -o jsonpath='{.status.conditions[?(@.type=="PodTemplateStale")].status}' 2>/dev/null || true)"
+    if [ "$stale" = True ]; then return 1; fi
+  done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
+  return 0
+}
+
+# t1_sampler_start <member:plane:pod-uid>... — the T1 witness's recorder:
+# once a second, per member, its pod uid, whether its pod is down
+# (missing or not Running) and its PodTemplateStale flag; one quorum-health
+# line per sample. The invariants are checked online and recorded as
+# tagged lines (the subshell cannot touch the parent's failure count):
+# REPORT at the first all-stale sample with every pod still serving (the
+# report phase), CHANGE at each member's first pod identity change (the
+# restart-order witness), V2D when two members are down in one sample
+# (the one-at-a-time violation).
+t1_sampler_start() {
+  T1_LOG="$(mktemp /tmp/quorum-update-t1-XXXXXX)"
+  : > "$T1_LOG"
+  (
+    declare -A preuid changed
+    for t in "$@"; do preuid["${t%%:*}"]="${t##*:}"; done
+    n=0
+    reported=0
+    while :; do
+      n=$((n + 1))
+      down=0; stalecount=0; changedcount=0
+      for t in "$@"; do
+        m="${t%%:*}"; rest="${t#*:}"; p="${rest%%:*}"
+        state="$(kubectl --context "$(kctx "$p")" -n "$QUORUM_NAME" get pod "$m" \
+          -o jsonpath='{.metadata.uid} {.status.phase}' 2>/dev/null || true)"
+        if [ -z "$state" ]; then
+          pud="-"; d=1
+        else
+          pud="${state%% *}"; ph="${state#* }"
+          if [ "$ph" = Running ]; then d=0; else d=1; fi
+        fi
+        st="$(kubectl --context "$(kctx "$p")" -n "$QUORUM_NAME" get member "$m" \
+          -o jsonpath='{.status.conditions[?(@.type=="PodTemplateStale")].status}' 2>/dev/null || true)"
+        if [ "$st" = True ]; then s=1; else s=0; fi
+        printf 'S %d M %s %s %d %d\n' "$n" "$m" "$pud" "$d" "$s" >> "$T1_LOG"
+        down=$((down + d)); stalecount=$((stalecount + s))
+        if [ "$pud" != "${preuid[$m]}" ]; then
+          changedcount=$((changedcount + 1))
+          if [ -z "${changed[$m]:-}" ]; then
+            changed[$m]=1
+            printf 'CHANGE %d %s\n' "$n" "$m" >> "$T1_LOG"
+          fi
+        fi
+      done
+      qh="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
+        -o jsonpath='{.status.conditions[?(@.type=="QuorumHealthy")].status}' 2>/dev/null || true)"
+      printf 'S %d H %s\n' "$n" "${qh:-unknown}" >> "$T1_LOG"
+      if [ "$down" -gt 1 ]; then
+        printf 'V2D %d %d members down\n' "$n" "$down" >> "$T1_LOG"
+      fi
+      if [ "$stalecount" -eq "$#" ] && [ "$reported" -eq 0 ]; then
+        if [ "$down" -eq 0 ] && [ "$changedcount" -eq 0 ]; then
+          reported=1
+          printf 'REPORT %d\n' "$n" >> "$T1_LOG"
+        fi
+      fi
+      sleep 1
+    done
+  ) &
+  T1_PID=$!
+}
+t1_sampler_stop() {
+  kill "$T1_PID" 2>/dev/null || true
+  wait "$T1_PID" 2>/dev/null || true
+  T1_PID=""
 }
 
 # --- scratch quorums (R1 witness) --------------------------------------------
@@ -383,7 +650,6 @@ metadata:
 spec:
   members: ${3:-1}
   image: ${ETCD_IMAGE_V0}
-  etcdVersion: "${ETCD_VERSION_V0}"
   deliveredVersion: "${ETCD_DELIVERED_V0}"
   failureDomain: cluster
   endpoint:
@@ -473,7 +739,6 @@ metadata:
 spec:
   members: $MEMBER_COUNT
   image: ${ETCD_IMAGE_V0}
-  etcdVersion: "${ETCD_VERSION_V0}"
   deliveredVersion: "${ETCD_DELIVERED_V0}"
   failureDomain: cluster
   endpoint:
@@ -490,6 +755,25 @@ assert "[bottom] placement settled (current counts spec.members, equals target)"
   placement_settled "$QUORUM_NAMESPACE" "$QUORUM_NAME"
 assert "[bottom] appliedImage is the 4.20 digest pin" test "$(applied_image)" = "$ETCD_IMAGE_V0"
 assert "[bottom] appliedVersion is $ETCD_DELIVERED_V0" test "$(applied_version)" = "$ETCD_DELIVERED_V0"
+# The canary measured spec.image at creation (OD-5: report only, never a
+# creation gate) and every founding pod stamped its version at start.
+assert "[bottom] ImageVerified=True/Verified (the canary measured the 4.20 digest at creation)" \
+  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"ImageVerified\")].status}/{.status.conditions[?(@.type==\"ImageVerified\")].reason}')\" = True/Verified ]"
+assert "[bottom] measuredImage records the 4.20 digest at etcd $ETCD_VERSION_V0" \
+  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.measuredImage.image}')\" = '$ETCD_IMAGE_V0' ] &&
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.measuredImage.etcdVersion}')\" = '$ETCD_VERSION_V0' ]"
+while read -r _bottom_plane _bottom_member; do
+  [ -n "$_bottom_member" ] || continue
+  assert "[bottom] $_bottom_member's pod-start stamp is $ETCD_VERSION_V0" \
+    bash -c "[ \"\$(kubectl --context $(kctx "$_bottom_plane") -n $QUORUM_NAME get member $_bottom_member \
+        -o jsonpath='{.status.etcdVersion}')\" = '$ETCD_VERSION_V0' ]"
+  assert "[bottom] $_bottom_member's serverVersion matches its stamp" \
+    bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+        -o jsonpath='{.status.memberStatuses[?(@.name==\"$_bottom_member\")].serverVersion}')\" = '$ETCD_VERSION_V0' ]"
+done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
 assert_all_report "bottom" "$ETCD_VERSION_V0"
 
 # cert_sans <context> <namespace> <secret> — the serving certificate's IP
@@ -526,7 +810,12 @@ RESULTS="$(mktemp /tmp/quorum-update-writer-XXXXXX.results)"
 "$(dirname "$0")/writer.sh" "$CERTDIR" "$(vip_url "$(quorum_endpoint_port 0)")" "$RESULTS" &
 WRITER_PID=$!
 cleanup() {
-  kill -TERM "${WRITER_PID:-}" "${REASON_PID:-}" 2>/dev/null || true
+  kill -TERM "${WRITER_PID:-}" "${REASON_PID:-}" "${WAKER_PID:-}" "${T1_PID:-}" 2>/dev/null || true
+  # L0's cordon must not survive the suite: a later run's member pods
+  # would be unschedulable on the cordoned node.
+  if [ "${L0_UNCORDONED:-1}" -eq 0 ] && [ -n "${L0_NODE:-}" ]; then
+    kubectl --context "$(kctx "$L0_PLANE")" uncordon "$L0_NODE" >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 log "writer started (pid $WRITER_PID)"
@@ -606,10 +895,11 @@ wait_for "S1: re-registered Dataplane $S1_EVAC Ready" 180 bash -c "
 
 # ============================================================================
 # A3: 4.20@quay -> 4.22@quay, delivered 4.20.20 -> 4.22.0 — replace (the
-# real WAL-line crossing: delivered minor AND etcd 3.5.26 -> 3.6.5).
+# real WAL-line crossing: etcd 3.5.26 -> 3.6.5 is a minor crossing; the
+# delivered minor is admission ordering only, #44).
 # ============================================================================
 start_replace_act
-declare_update "$ETCD_IMAGE_V1" "$ETCD_DELIVERED_V1" "$ETCD_VERSION_V1"
+declare_update "$ETCD_IMAGE_V1" "$ETCD_DELIVERED_V1"
 finish_replace_act A3 "$ETCD_IMAGE_V1" "$ETCD_DELIVERED_V1" "$ETCD_VERSION_V1"
 
 # ============================================================================
@@ -618,44 +908,124 @@ finish_replace_act A3 "$ETCD_IMAGE_V1" "$ETCD_DELIVERED_V1" "$ETCD_VERSION_V1"
 log "act A4 rung note: SYNTHETIC — $ETCD_IMAGE_V1_RESPIN is the 4.22 digest under the respin repository"
 act_in_place A4 "$ETCD_IMAGE_V1_RESPIN" "$PATCH_V1_A" "$ETCD_VERSION_V1"
 
-# A5: 4.22@respin -> 5.0@quay, delivered 4.22.19 -> 5.0.0 — replace
-# (delivered minor; etcd 3.6.5 -> 3.6.16 is minor too).
-start_replace_act
-declare_update "$ETCD_IMAGE_V2" "$ETCD_DELIVERED_V2" "$ETCD_VERSION_V2"
-finish_replace_act A5 "$ETCD_IMAGE_V2" "$ETCD_DELIVERED_V2" "$ETCD_VERSION_V2"
+# A5: 4.22@respin -> 5.0@quay, delivered 4.22.19 -> 5.0.0 — IN PLACE
+# (#44, ADR-0042 M6): the measured etcd line moves 3.6.5 -> 3.6.16, a
+# PATCH move, so the delivered minor no longer triggers replacement.
+log "act A5 rung note: etcd PATCH move under a delivered minor — in place under the measured-line classifier"
+act_in_place A5 "$ETCD_IMAGE_V2" "$ETCD_DELIVERED_V2" "$ETCD_VERSION_V2"
 
-# A6: 5.0@quay -> 5.1@quay, delivered 5.0.0 -> 5.1.0 — replace with the
-# operand UNCHANGED (both rungs run etcd 3.6.16; etcdVersion is not
-# re-declared, so only the delivered dimension moves).
-start_replace_act
-declare_update "$ETCD_IMAGE_V3" "$ETCD_DELIVERED_V3"
-finish_replace_act A6 "$ETCD_IMAGE_V3" "$ETCD_DELIVERED_V3" "$ETCD_VERSION_V3"
-
-# ============================================================================
-# Writer verdict: bounded failures, zero lost writes, across all six acts.
-# ============================================================================
-kill -TERM "$WRITER_PID" 2>/dev/null || true
-wait "$WRITER_PID" 2>/dev/null || true
-WRITER_PID=""
-WRITES="$(grep -o 'writes=[0-9]*' "$RESULTS" | cut -d= -f2)"
-FAILURES="$(grep -o 'failures=[0-9]*' "$RESULTS" | cut -d= -f2)"
-LAST="$(grep -o 'last=[0-9]*' "$RESULTS" | cut -d= -f2)"
-log "writer finished: writes=${WRITES:-0} failures=${FAILURES:-unknown} last=${LAST:-?}"
-
-assert "writer made progress across all six acts (${WRITES:-0} writes)" test "${WRITES:-0}" -gt 30
-# The ladder performs MEMBER_COUNT restart/replacement windows per act
-# across six acts, plus S1's evacuation window: the total budget is the
-# single-window budget (3) times that window count. The per-act asserts
-# above carry the same budget where it can be attributed.
-assert "write failures bounded across both mechanics (got ${FAILURES:-unknown}, budget 3 per restart window)" \
-  bash -c "[ '${FAILURES:-99}' -le $((3 * (MEMBER_COUNT * 6 + 1))) ]"
-FINAL="$(etcd_client "$CERTDIR" "$(current_endpoints)" get counter --print-value-only)"
-assert "no lost writes: last acknowledged counter durable (got '$FINAL', >= '${LAST:-?}')" \
-  test "$FINAL" -ge "${LAST:-0}"
+# A6: 5.0@quay -> 5.1@quay, delivered 5.0.0 -> 5.1.0 — IN PLACE with the
+# operand UNCHANGED (both rungs run etcd 3.6.16): the delivered-only-move
+# witness. The image swap restarts the pods on the new digest; nothing
+# else moves.
+log "act A6 rung note: delivered-only move, operand unchanged — the image swap is the only restart"
+act_in_place A6 "$ETCD_IMAGE_V3" "$ETCD_DELIVERED_V3" "$ETCD_VERSION_V3"
 
 # ============================================================================
-# Admission matrix (ADR-0038 D3/D4; cluster1 sits at 5.1.0 / etcd 3.6.16).
-# Every denied write is side-effect-free: admission rejects it.
+# L0: the empty-version window (#44, ADR-0042 §6.2/OD-3). One member's pod
+# is deleted; the member operator empties its stamp (the podIP lifecycle:
+# no pod, no stamp) and writes PodRunning=False, and control's !allReady
+# pass must keep every OTHER member's serverVersion populated (before #44
+# it emptied all of them). The member operator recreates the pod within
+# ~2 s — faster than any observe cadence — so the label waker alone
+# cannot keep the window from opening and closing between control passes
+# (found in the #44 branch tier: MembersReady=False was never observed).
+# The member's node is therefore CORDONED before the delete: the
+# recreation lands Unschedulable/Pending, which holds PodRunning=False
+# and the empty stamp (the stamp certifies a pod that finished its
+# etcd-version init container) until control's pass observes the window;
+# the uncordon after the sampled rounds lets the window close. The stamp
+# must return no later than PodRunning=True.
+# ============================================================================
+log "act L0: the empty-version window — deleting one member's pod"
+L0_PLANE=""; L0_MEMBER=""; L0_OTHERS=()
+while read -r plane member; do
+  [ -n "$member" ] || continue
+  if [ -z "$L0_MEMBER" ]; then L0_PLANE="$plane"; L0_MEMBER="$member"; else L0_OTHERS+=("$plane:$member"); fi
+done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
+[ -n "$L0_MEMBER" ] || fail "L0: no settled members found"
+L0_NODE="$(kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" get pod "$L0_MEMBER" -o jsonpath='{.spec.nodeName}')"
+[ -n "$L0_NODE" ] || fail "L0: $L0_MEMBER's pod has no node assigned"
+L0_UNCORDONED=0
+l0_uncordon() {
+  if [ "$L0_UNCORDONED" -eq 0 ]; then
+    kubectl --context "$(kctx "$L0_PLANE")" uncordon "$L0_NODE" >/dev/null 2>&1 || true
+    L0_UNCORDONED=1
+  fi
+}
+log "act L0: deleting $L0_MEMBER's pod on $L0_PLANE (the others keep serving; $L0_NODE cordoned to hold the window)"
+L0_OLD_UID="$(kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" get pod "$L0_MEMBER" -o jsonpath='{.metadata.uid}')"
+L0_BEFORE_IDS="$(member_ids)"
+L0_WFAIL_BEFORE="$(writer_failures)"
+label_waker_start
+kubectl --context "$(kctx "$L0_PLANE")" cordon "$L0_NODE"
+kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" delete pod "$L0_MEMBER" --wait=false >/dev/null
+wait_for "L0: MembersReady=False (the window opened)" 120 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"MembersReady\")].status}')\" = False ]"
+L0_SAMPLES=0
+L0_UNMEASURED=0
+while :; do
+  L0_STATUS="$(q_field "$QUORUM_NAME" '{.status.conditions[?(@.type=="MembersReady")].status}')"
+  if [ "$L0_STATUS" = True ]; then break; fi
+  L0_SAMPLES=$((L0_SAMPLES + 1))
+  if [ "$L0_SAMPLES" -gt 30 ]; then fail "L0: MembersReady never returned to True (last: $L0_STATUS)"; fi
+  for om in "${L0_OTHERS[@]}"; do
+    assert "[L0] ${om#*:}'s serverVersion stays populated while $L0_MEMBER is down (the !allReady pass persists stamps)" \
+      bash -c "[ -n \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+          -o jsonpath='{.status.memberStatuses[?(@.name==\"${om#*:}\")].serverVersion}')\" ]"
+  done
+  # The stamp-empty half of the window, read from ONE Member status
+  # object: the member operator writes podIP and the stamp from the same
+  # pod in the same status pass (the podIP lifecycle), and a stamp needs
+  # a finished init container, which needs the pod's sandbox — so a
+  # Member reporting no pod address (pod gone, or recreated Pending on
+  # the cordoned node) must report no stamp. One read, no straddle: a
+  # pod-object read followed by a stamp read races the init container's
+  # finish (observed live in the #44 branch tier with a phase read), and
+  # a pod-GONE-only condition never fires under the cordon — the pod
+  # object is back, Pending, within ~2 s (it ran 0 times in run 5).
+  # wait_stamped_return witnesses the stamp's return.
+  L0_ADDR_STAMP="$(kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" get member "$L0_MEMBER" \
+      -o jsonpath='{.status.podIP}|{.status.etcdVersion}' 2>/dev/null || true)"
+  if [ -n "$L0_ADDR_STAMP" ] && [ -z "${L0_ADDR_STAMP%%|*}" ]; then
+    L0_UNMEASURED=$((L0_UNMEASURED + 1))
+    assert "[L0] $L0_MEMBER's stamp is empty while it reports no pod address (the stamp follows the podIP lifecycle)" \
+      test -z "${L0_ADDR_STAMP#*|}"
+  fi
+  # Two sampled rounds prove the window, and the stamp-empty half must
+  # have run at least once; then the uncordon lets the member return
+  # (the pod schedules, the init container stamps it). Past ten rounds
+  # the uncordon fires regardless and the count assert below fails.
+  if [ "$L0_SAMPLES" -ge 2 ] && { [ "$L0_UNMEASURED" -ge 1 ] || [ "$L0_SAMPLES" -ge 10 ]; }; then
+    l0_uncordon
+  fi
+  sleep 2
+done
+assert "[L0] the window was observed ($L0_SAMPLES sample(s) with MembersReady=False)" test "$L0_SAMPLES" -ge 1
+assert "[L0] the down member was sampled unmeasured ($L0_UNMEASURED sample(s) with no pod address: the stamp-empty half ran)" \
+  test "$L0_UNMEASURED" -ge 1
+label_waker_stop
+wait_stamped_return "L0" "$L0_PLANE" "$L0_MEMBER" "$L0_OLD_UID" "$ETCD_VERSION_V3"
+wait_for "L0: MembersReady=True again" 300 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"MembersReady\")].status}')\" = True ]"
+wait_healthy 180
+assert "[L0] $L0_MEMBER's serverVersion refreshed on the EtcdCluster ($ETCD_VERSION_V3)" \
+  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.memberStatuses[?(@.name==\"$L0_MEMBER\")].serverVersion}')\" = '$ETCD_VERSION_V3' ]"
+assert "[L0] raft member IDs unchanged (a pod bounce, not a replacement)" \
+  test "$L0_BEFORE_IDS" = "$(member_ids)"
+assert_writer_bounded "L0" "$L0_WFAIL_BEFORE" 1
+assert "[L0] no canary pod is left (the image never changed)" test -z "$(canary_pods)"
+
+# ============================================================================
+# Admission matrix (ADR-0040 V3, reshaped by #44; cluster1 sits at 5.1.0 /
+# etcd 3.6.16). Every denied write is side-effect-free: admission rejects
+# it. The etcdVersion clear/re-set rows are GONE with the field: there is
+# no etcd-line declaration to clear or re-set, and the floor lives at the
+# roll gate (L2 below witnesses it). The field's absence is asserted on
+# the SERVED CRD schema, the dataplanes technique.
 # ============================================================================
 rejected "delivered version moving backwards is denied" \
   "may never move backwards" \
@@ -667,32 +1037,278 @@ rejected "pre-release delivered string is denied by shape" \
     -p '{"spec":{"deliveredVersion":"5.2.0-rc.1"}}'
 rejected "raising deliveredVersion without a new image is denied (declaration ahead of delivery)" \
   "requires a new spec.image" \
-  kubectl --context "$MGMT" -n $QUORUM_NAMESPACE patch etcdcluster "$QUORUM_NAME" --type merge \
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
     -p '{"spec":{"deliveredVersion":"5.2.0"}}'
-assert "clearing spec.etcdVersion is admitted" \
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
-    -p '{"spec":{"etcdVersion":null}}'
-rejected "re-setting etcdVersion below the observed version is denied" \
-  "etcdVersion" \
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
-    -p "{\"spec\":{\"etcdVersion\":\"$ETCD_VERSION_V1\"}}"
-assert "re-setting etcdVersion at the observed version is admitted" \
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
-    -p "{\"spec\":{\"etcdVersion\":\"$ETCD_VERSION_V2\"}}"
 assert "spec.image unchanged after the denied writes" test "$(q_field "$QUORUM_NAME" '{.spec.image}')" = "$ETCD_IMAGE_V3"
 assert "spec.deliveredVersion unchanged after the denied writes" \
   test "$(q_field "$QUORUM_NAME" '{.spec.deliveredVersion}')" = "$ETCD_DELIVERED_V3"
-assert "spec.etcdVersion settled at the observed $ETCD_VERSION_V2" \
-  test "$(q_field "$QUORUM_NAME" '{.spec.etcdVersion}')" = "$ETCD_VERSION_V2"
 # spec.dataplanes is gone from the API (#42, ADR-0039): a create carrying
 # it is pruned silently, so the absence is asserted on the SERVED CRD
 # schema, never on a write.
 assert "spec.dataplanes is absent from the served CRD schema (the field is gone, not merely rejected)" \
   bash -c "! kubectl --context $MGMT get crd etcdclusters.etcd-multicluster.managed.openshift.io \
       -o jsonpath='{.spec.versions[?(@.name==\"v1alpha1\")].schema.openAPIV3Schema.properties.spec.properties.dataplanes}' | grep -q ."
+# spec.etcdVersion is gone the same way (#44, OD-8): the measurement is
+# the etcd line, and nothing declares it.
+assert "spec.etcdVersion is absent from the served CRD schema (the declared line is retired, #44)" \
+  bash -c "! kubectl --context $MGMT get crd etcdclusters.etcd-multicluster.managed.openshift.io \
+      -o jsonpath='{.spec.versions[?(@.name==\"v1alpha1\")].schema.openAPIV3Schema.properties.spec.properties.etcdVersion}' | grep -q ."
 assert "the quorum is still healthy after the admission matrix" bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+
+# ============================================================================
+# L2: the floor witness (#44, ADR-0042 M4) — replaces the deleted L1
+# (there is no declaration to lie about; the measurement is the line).
+# From the top rung, spec.image is patched to the 4.22 digest (runs etcd
+# 3.6.5 < the observed floor 3.6.16) with delivered unchanged: ADMITTED
+# as a legal respin, then refused BEFORE any restart — ImageVerified=
+# False/BelowObservedVersion, measuredImage={V1, 3.6.5}, and the
+# member/pod identity snapshot IDENTICAL. Reverting the image restores
+# ImageVerified=True with the snapshot still identical.
+# ============================================================================
+log "act L2: the floor witness — patching spec.image to the 4.22 digest (etcd $ETCD_VERSION_V1 < floor $ETCD_VERSION_V3), delivered unchanged"
+L2_IDENTITY_BEFORE="$(quorum_identity)"
+L2_WFAIL_BEFORE="$(writer_failures)"
+start_reason_poller "$QUORUM_NAME"
+assert "[L2] the regressed image write is ADMITTED (a legal respin; the floor is the roll gate's, not admission's)" \
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
+    -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V1\"}}"
+wait_for "L2: ImageVerified=False/BelowObservedVersion and measuredImage={V1, $ETCD_VERSION_V1}" 240 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"ImageVerified\")].status}/{.status.conditions[?(@.type==\"ImageVerified\")].reason}')\" = False/BelowObservedVersion ] &&
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.measuredImage.image}')\" = '$ETCD_IMAGE_V1' ] &&
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.measuredImage.etcdVersion}')\" = '$ETCD_VERSION_V1' ]"
+assert "[L2] appliedImage never advanced to the refused image (still the top rung)" \
+  test "$(applied_image)" = "$ETCD_IMAGE_V3"
+assert "[L2] the member/pod identity snapshot is IDENTICAL (no restart, no replacement — refused before any restart)" \
+  test "$L2_IDENTITY_BEFORE" = "$(quorum_identity)"
+# The measurement deletes every canary it read, but the pod OBJECT's
+# removal after that Delete is the kubelet's, asynchronous: a Succeeded
+# pod still shows in a label list for the seconds it takes to disappear
+# (observed live: the refusal flipped ImageVerified within ~1 s of the
+# deletes and the immediate list still caught a Terminating canary). A
+# bounded poll, not a synchronous list: the pods must still be GONE.
+# (Hand-rolled rather than wait_for only so the failure names the pods
+# left behind; wait_for itself runs functions fine.)
+L2_CANARY_DEADLINE=$(( $(date +%s) + 60 ))
+until [ -z "$(canary_pods)" ]; do
+  if [ "$(date +%s)" -ge "$L2_CANARY_DEADLINE" ]; then
+    fail "[L2] canary pods still present after 60s (the measurement must clean up after itself): $(canary_pods)"
+  fi
+  sleep 2
+done
+log "ready: [L2] no canary pod is left (the measurement cleaned up after itself)"
+assert_writer_bounded "L2" "$L2_WFAIL_BEFORE" 0
+log "act L2: reverting spec.image to the top rung (one spec write, one gate pass — no declaration to clear)"
+assert "[L2] the revert write is ADMITTED" \
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
+    -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V3\"}}"
+wait_for "L2: ImageVerified=True on the reverted image" 240 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"ImageVerified\")].status}')\" = True ]"
+stop_reason_poller
+assert "[L2] no roll mechanic ever engaged (no InPlaceRolling or Replacing sample in flight)" \
+  bash -c "! grep -qE 'InPlaceRolling|Replacing' '$REASONS_LOG'"
+assert "[L2] the identity snapshot is still IDENTICAL after the revert" \
+  test "$L2_IDENTITY_BEFORE" = "$(quorum_identity)"
+assert "[L2] appliedImage is the top rung again" test "$(applied_image)" = "$ETCD_IMAGE_V3"
+
+# ============================================================================
+# T0: the #48 init-only witness (#44, ADR-0042 §6.7) — a member-operator
+# rollout over the standing healthy quorum restarts NOTHING. The act
+# follows `make images && make deploy` semantics: rebuild the branch's
+# operator images, then re-apply and restart the operators (deploy.sh
+# operators rolls the member operators on every plane and control on
+# mgmt; the harness reuses the mutable :dev tag, so the restart re-runs
+# the image). The branch member operator carries the stamp init
+# container and the podTemplateHash init-exclusion; on this fleet the
+# standing pods were created by it (same render), and on a fleet whose
+# pods predate the stamp the same asserts cover the digest-fallback floor
+# (the AWS run of this witness). Either way: zero member pod deletions,
+# zero writer failures — then one hand-deleted pod comes back stamped.
+# ============================================================================
+log "act T0: rebuilding and redeploying the branch operators over the standing quorum (make images && make deploy semantics)"
+T0_SNAPSHOT="$(t0_snapshot)"
+T0_WFAIL_BEFORE="$(writer_failures)"
+"$(dirname "$0")/../images.sh" operators >/dev/null
+"$(dirname "$0")/../deploy.sh" operators >/dev/null
+log "act T0: operators redeployed — asserting the rollout restarted nothing"
+assert "[T0] zero member pod deletions (pod UIDs, restartCounts, stamps and serverVersions all unchanged)" \
+  test "$T0_SNAPSHOT" = "$(t0_snapshot)"
+assert "[T0] ImageVerified stays True across the rollout (spec.image unchanged)" \
+  test "$(q_field "$QUORUM_NAME" '{.status.conditions[?(@.type=="ImageVerified")].status}')" = True
+assert "[T0] no canary pod ran (spec.image unchanged, no measurement due)" test -z "$(canary_pods)"
+assert_writer_bounded "T0" "$T0_WFAIL_BEFORE" 0
+assert "[T0] the quorum stayed healthy through the rollout" bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+log "act T0: hand-deleting one member's pod — its replacement must come back stamped (the init container runs on new pods)"
+T0_PLANE=""; T0_MEMBER=""
+while read -r plane member; do
+  [ -n "$member" ] || continue
+  if [ -z "$T0_MEMBER" ]; then T0_PLANE="$plane"; T0_MEMBER="$member"; fi
+done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
+T0_OLD_UID="$(kubectl --context "$(kctx "$T0_PLANE")" -n "$QUORUM_NAME" get pod "$T0_MEMBER" -o jsonpath='{.metadata.uid}')"
+T0_WFAIL_RETURN="$(writer_failures)"
+kubectl --context "$(kctx "$T0_PLANE")" -n "$QUORUM_NAME" delete pod "$T0_MEMBER" --wait=false >/dev/null
+wait_stamped_return "T0" "$T0_PLANE" "$T0_MEMBER" "$T0_OLD_UID" "$ETCD_VERSION_V3"
+wait_healthy 180
+assert_writer_bounded "T0-return" "$T0_WFAIL_RETURN" 1
+
+# ============================================================================
+# T1: the #48 coordinated-drift witness (#44, ADR-0042 §6.7 part 2 / M9).
+# Process-shaping drift on ALL THREE member pods — the tamper case. The
+# tamper removes the pod-template-hash annotation from each member pod:
+# that annotation is the record of the rendered template that created
+# the pod, and drift detection compares it against the template the
+# member operator renders now (podTemplateHash, #48), so removing it is
+# the hand-tamper that fires the report (reason PodSpecChanged — the
+# live and rendered specs are otherwise equal). The plan's "stray env
+# var" shape is not API-executable (pod-spec env vars are immutable) and
+# a live-spec edit would not reach the annotation comparison in any
+# case. The member operator must REPORT (PodTemplateStale) and keep
+# every pod serving; control's drift sequencer then restarts them ONE at
+# a time, leader last, health-gated — same Members, same raft IDs, same
+# claims; conditions clear and stamps refresh as each returns.
+# ============================================================================
+log "act T1: coordinated drift — tampering all three member pods (pod-template-hash record removed)"
+# Events live an hour: consecutive suite runs overlap, so the event
+# asserts below are scoped to this act's start — an unscoped count
+# sees the previous run's MemberDriftRestart events too (observed
+# live: two runs within the TTL counted 6).
+T1_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+T1_BEFORE_IDS="$(member_ids)"
+T1_BEFORE_SNAP="$(member_snapshot)"
+T1_STATUS_JSON="$(etcd_client "$CERTDIR" "$(current_endpoints)" endpoint status --cluster -w json)"
+T1_LEADER_EP="$(printf '%s' "$T1_STATUS_JSON" | jq -r '[.[] | select(.Status.leader == .Status.header.member_id)][0].Endpoint')"
+T1_LEADER="$(printf '%s' "$(voters_json)" | jq -r --arg ep "$T1_LEADER_EP" '.members[] | select(.clientURLs | index($ep) != null) | .name')"
+[ -n "$T1_LEADER" ] || fail "T1: could not identify the quorum's leader"
+log "act T1: leader is $T1_LEADER (its restart must be the last)"
+T1_TRIPLES=()
+while read -r plane member; do
+  [ -n "$member" ] || continue
+  T1_TRIPLES+=("$member:$plane:$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get pod "$member" -o jsonpath='{.metadata.uid}')")
+done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
+[ "${#T1_TRIPLES[@]}" -eq "$MEMBER_COUNT" ] || fail "T1: expected $MEMBER_COUNT members, got ${#T1_TRIPLES[@]}"
+T1_WFAIL_BEFORE="$(writer_failures)"
+t1_sampler_start "${T1_TRIPLES[@]}"
+for t in "${T1_TRIPLES[@]}"; do
+  rest="${t#*:}"
+  kubectl --context "$(kctx "${rest%%:*}")" -n "$QUORUM_NAME" annotate pod "${t%%:*}" \
+    etcd-multicluster.managed.openshift.io/pod-template-hash- >/dev/null
+done
+log "act T1: all three pods tampered — waiting for the report and the coordinated roll"
+wait_for "T1: no Member carries PodTemplateStale (every drift restart landed)" 900 no_member_stale
+wait_for "T1: quorum healthy after the drift roll" 300 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+# The two waits above can both pass while the LAST restart is still
+# settling: PodTemplateStale clears when the new pod lands, and
+# QuorumHealthy holds a stale True through the !allReady passes (they
+# return before the health probe). The sequencer's own completion
+# signal is the settle point — without waiting for it the sampler
+# stops and the asserts run before the last member's new uid, its
+# MemberDriftRestart event and the Completed condition are observable
+# (observed live: run 3 of the #44 branch tier raced exactly there
+# while all three restarts and the leader-last order were confirmed in
+# the operator's own event log).
+# The settle point is exactly False/Completed — the state the assert
+# below requires. The condition is never removed: the sequencer only
+# ever sets it (drift.go reconcileDrift completes it to False/Completed
+# and nothing in the control operator removes a condition), and the AWS
+# merge-batch rerun 5 passed that assert. The predicate is built once and
+# polled, so every poll runs its kubectl (an unescaped \$( ) in the
+# bash -c string runs it ONCE, in this shell, and freezes the answer —
+# the "not True" form shipped that way and passed on its first poll).
+# A timeout dumps the quorum's conditions before failing.
+T1_DRIFT_PRED="[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+    -o jsonpath='{.status.conditions[?(@.type==\"DriftRolling\")].status}/{.status.conditions[?(@.type==\"DriftRolling\")].reason}')\" = False/Completed ]"
+T1_DRIFT_DEADLINE=$(( $(date +%s) + 300 ))
+until bash -c "$T1_DRIFT_PRED" >/dev/null 2>&1; do
+  if [ "$(date +%s)" -ge "$T1_DRIFT_DEADLINE" ]; then
+    kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o json 2>/dev/null \
+      | jq -c '.status.conditions[]?' | sed "s/^/[$(basename "$0")] T1 condition at timeout: /" >&2 || true
+    fail "timed out after 300s waiting for: T1: DriftRolling=False/Completed (the drift sequencer finished)"
+  fi
+  sleep 2
+done
+log "ready: T1: DriftRolling=False/Completed (the drift sequencer finished)"
+t1_sampler_stop
+assert "[T1] the report phase was witnessed (all three stale, every pod still serving)" \
+  bash -c "grep -q '^REPORT' '$T1_LOG'"
+assert "[T1] never more than one member pod down at a time (one at a time)" \
+  bash -c "! grep -q '^V2D' '$T1_LOG'"
+assert "[T1] the quorum stayed healthy through the report phase (before any restart)" \
+  bash -c "awk '/^CHANGE/{exit} /H False/{bad=1; exit} END{exit bad}' '$T1_LOG'"
+T1_ORDER="$(grep '^CHANGE' "$T1_LOG" | cut -d' ' -f3 | paste -sd, -)"
+assert "[T1] all three pods restarted, the leader ($T1_LEADER) LAST (restart order: $T1_ORDER)" \
+  bash -c "[ \"\$(grep -c '^CHANGE' '$T1_LOG')\" = $MEMBER_COUNT ] &&
+    [ \"\$(grep '^CHANGE' '$T1_LOG' | tail -1 | cut -d' ' -f3)\" = '$T1_LEADER' ]"
+T1_EVENTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get events \
+  --field-selector reason=MemberDriftRestart -o json)"
+assert "[T1] control drove exactly $MEMBER_COUNT drift restarts (MemberDriftRestart events)" \
+  bash -c "echo '$T1_EVENTS' | jq -e '([.items[] | select(.lastTimestamp >= \"$T1_SINCE\")] | length) == $MEMBER_COUNT' >/dev/null"
+assert "[T1] the leader's drift restart is the last event" \
+  bash -c "echo '$T1_EVENTS' | jq -e '([.items[] | select(.lastTimestamp >= \"$T1_SINCE\")] | sort_by(.lastTimestamp) | last | .message | contains(\"$T1_LEADER\"))' >/dev/null"
+# Leadership moved off the leader BEFORE its restart (plan §8.4) — the
+# property the label above always named but no predicate read. Read
+# from the operator log (event ordering within one second is not
+# reliable): the sequencer records "Leadership moved off <leader> to
+# <member> before its drift restart" (drift.go, moveLeadershipOff) ahead
+# of the delete; branch-tier run 3 showed exactly that order.
+T1_OPLOG="$(oplog_since "$T1_SINCE")"
+T1_MOVED_AT="$(printf '%s\n' "$T1_OPLOG" | grep -nF "Leadership moved off $T1_LEADER to " | grep -F 'before its drift restart' | tail -1 | cut -d: -f1 || true)"
+T1_LEADER_DELETED_AT="$(printf '%s\n' "$T1_OPLOG" | grep -nF "Deleted the pod of member $T1_LEADER " | tail -1 | cut -d: -f1 || true)"
+assert "[T1] leadership moved off the leader ($T1_LEADER) before its drift restart (operator log)" \
+  test -n "$T1_MOVED_AT" -a -n "$T1_LEADER_DELETED_AT" -a "${T1_MOVED_AT:-0}" -lt "${T1_LEADER_DELETED_AT:-0}"
+assert "[T1] raft member IDs unchanged (restart-in-place, not replacement)" \
+  test "$T1_BEFORE_IDS" = "$(member_ids)"
+assert "[T1] every Member kept its identity and its claim (a drift restart is not a replacement)" \
+  test "$T1_BEFORE_SNAP" = "$(member_snapshot)"
+while read -r plane member; do
+  [ -n "$member" ] || continue
+  assert "[T1] $member's stamp refreshed on its new pod (etcd $ETCD_VERSION_V3)" \
+    bash -c "[ \"\$(kubectl --context $(kctx "$plane") -n $QUORUM_NAME get member $member \
+        -o jsonpath='{.status.etcdVersion}')\" = '$ETCD_VERSION_V3' ]"
+  assert "[T1] $member's pod carries the pod-template-hash record again (rendered == live, no loop)" \
+    bash -c "[ -n \"\$(kubectl --context $(kctx "$plane") -n $QUORUM_NAME get pod $member \
+        -o jsonpath='{.metadata.annotations.etcd-multicluster\\.managed\\.openshift\\.io/pod-template-hash}')\" ]"
+done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
+assert "[T1] no PodTemplateStale remains" no_member_stale
+assert "[T1] DriftRolling=False/Completed (the sequencer finished)" \
+  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"DriftRolling\")].status}/{.status.conditions[?(@.type==\"DriftRolling\")].reason}')\" = False/Completed ]"
+assert_all_report "T1" "$ETCD_VERSION_V3"
+assert_writer_bounded "T1" "$T1_WFAIL_BEFORE" "$MEMBER_COUNT"
+assert_placement "after T1 (the coordinated drift roll)"
+
+# ============================================================================
+# Writer verdict: bounded failures, zero lost writes, across the acts and
+# the witnesses.
+# ============================================================================
+kill -TERM "$WRITER_PID" 2>/dev/null || true
+wait "$WRITER_PID" 2>/dev/null || true
+WRITER_PID=""
+WRITES="$(grep -o 'writes=[0-9]*' "$RESULTS" | cut -d= -f2)"
+FAILURES="$(grep -o 'failures=[0-9]*' "$RESULTS" | cut -d= -f2)"
+LAST="$(grep -o 'last=[0-9]*' "$RESULTS" | cut -d= -f2)"
+log "writer finished: writes=${WRITES:-0} failures=${FAILURES:-unknown} last=${LAST:-?}"
+
+assert "writer made progress across the acts and witnesses (${WRITES:-0} writes)" test "${WRITES:-0}" -gt 30
+# The ladder performs MEMBER_COUNT restart/replacement windows per act
+# across six acts, plus S1's evacuation window, L0's pod-bounce window
+# and T1's three drift-restart windows (T0 restarts nothing, L2 refuses
+# before any restart): the total budget is the single-window budget (3)
+# times that window count. The per-act asserts above carry the same
+# budget where it can be attributed.
+assert "write failures bounded across both mechanics and the witnesses (got ${FAILURES:-unknown}, budget 3 per restart window)" \
+  bash -c "[ '${FAILURES:-99}' -le $((3 * (MEMBER_COUNT * 6 + 5))) ]"
+FINAL="$(etcd_client "$CERTDIR" "$(current_endpoints)" get counter --print-value-only)"
+assert "no lost writes: last acknowledged counter durable (got '$FINAL', >= '${LAST:-?}')" \
+  test "$FINAL" -ge "${LAST:-0}"
 
 # ============================================================================
 # R1: conservative-wins witness on a second 1-member quorum.
@@ -707,10 +1323,10 @@ R1_BEFORE_ID="$(etcd_client "$R1_CERT" "$R1_EPS" member list -w json | jq -r '.m
 assert "[R1] witness quorum runs the bottom rung" \
   test "$(q_field "$R1" '{.status.appliedImage}')" = "$ETCD_IMAGE_V0"
 
-log "act R1: declaring the 4.22 image with a PATCH-ONLY delivered move ($PATCH_R1) — the etcd line crosses 3.5 -> 3.6, so the conservative verdict must be REPLACE"
+log "act R1: declaring the 4.22 image with a PATCH-ONLY delivered move ($PATCH_R1) — the MEASURED line crosses 3.5 -> 3.6 (a minor), so the verdict must be REPLACE"
 start_reason_poller "$R1"
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$R1" --type merge \
-  -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V1\",\"deliveredVersion\":\"$PATCH_R1\",\"etcdVersion\":\"$ETCD_VERSION_V1\"}}" >/dev/null
+  -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V1\",\"deliveredVersion\":\"$PATCH_R1\"}}" >/dev/null
 wait_for "$R1 applied the 4.22 image" 600 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $R1 \
       -o jsonpath='{.status.appliedImage}')\" = '$ETCD_IMAGE_V1' ]"
@@ -729,7 +1345,11 @@ assert "[R1] the successor landed on ANOTHER plane ($R1_PLANE -> $R1_AFTER_PLANE
   test "$R1_AFTER_PLANE" != "$R1_PLANE"
 assert "[R1] the successor's name is minted on its plane ($R1_MEMBER -> $R1_AFTER_MEMBER)" \
   test "${R1_AFTER_MEMBER%-*}" = "$R1-$R1_AFTER_PLANE"
-assert "[R1] the predecessor Member object is gone (its finalizer cleaned the data)" \
+# The predecessor's deletion is asynchronous: the Member's finalizer
+# drains its data before the object disappears, and the roll's own
+# waits (applied advanced, quorum healthy) do not cover it. Bounded
+# wait, not a synchronous get.
+wait_for "[R1] the predecessor Member object is gone (its finalizer cleaned the data)" 120 \
   bash -c "! kubectl --context $(kctx "$R1_PLANE") -n $R1 get member '$R1_MEMBER' 2>/dev/null"
 log "act R1: deleting the witness quorum"
 delete_scratch_quorum "$R1"
@@ -769,11 +1389,11 @@ R3_RESULTS="$(mktemp /tmp/quorum-update-r3-writer-XXXXXX.results)"
 WRITER_PID=$!
 sleep 5 # a few acknowledged writes before the move
 
-log "act R3: declaring the 4.22 image with a PATCH-ONLY delivered move ($PATCH_R3) — the etcd line crosses 3.5 -> 3.6, so every member must be REPLACED"
+log "act R3: declaring the 4.22 image with a PATCH-ONLY delivered move ($PATCH_R3) — the MEASURED line crosses 3.5 -> 3.6 (a minor), so every member must be REPLACED"
 R3_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 start_reason_poller "$R3"
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$R3" --type merge \
-  -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V1\",\"deliveredVersion\":\"$PATCH_R3\",\"etcdVersion\":\"$ETCD_VERSION_V1\"}}" >/dev/null
+  -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V1\",\"deliveredVersion\":\"$PATCH_R3\"}}" >/dev/null
 wait_for "$R3 applied the 4.22 image and $PATCH_R3" 900 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $R3 \
       -o jsonpath='{.status.appliedImage}')\" = '$ETCD_IMAGE_V1' ] &&
@@ -796,10 +1416,8 @@ assert "[R3] status.placement unchanged (same planes, same zones)" \
   test "$(placement_planes_zones "$R3_BEFORE_PLACEMENT")" = "$(placement_planes_zones "$R3_AFTER_PLACEMENT")"
 assert "[R3] the -a/-b member-name suffix flipped on every plane (each member replaced on its own plane)" \
   suffixes_flipped "$R3_BEFORE_PLACEMENT" "$R3_AFTER_PLACEMENT"
-R3_LAST_REPLACING="$(grep -n 'True/Replacing' "$REASONS_LOG" | tail -1 | cut -d: -f1 || true)" # empty fails the assert below
-R3_FIRST_INPLACE="$(grep -n -m1 'True/InPlaceRolling' "$REASONS_LOG" | cut -d: -f1 || true)"
 assert "[R3] Updating/Replacing drove every replacement: no in-place sample between replacements (F5.1)" \
-  test -n "$R3_LAST_REPLACING" -a \( -z "$R3_FIRST_INPLACE" -o "${R3_FIRST_INPLACE:-0}" -gt "${R3_LAST_REPLACING:-0}" \)
+  replacing_drove_the_move "$REASONS_LOG"
 R3_OPLOG="$(oplog_since "$R3_SINCE" | grep -F "Member $R3-" || true)"
 assert "[R3] $MEMBER_COUNT promotions and $MEMBER_COUNT removals (got $(count_matches "$R3_OPLOG" "promoted to voter")/$(count_matches "$R3_OPLOG" "removed from the quorum"))" \
   test "$(count_matches "$R3_OPLOG" "promoted to voter")" = "$MEMBER_COUNT" \
@@ -808,11 +1426,15 @@ assert "[R3] no member was restarted in place (no in-place successor across the 
   test "$(count_matches "$R3_OPLOG" "replaced in place")" = 0
 while read -r _r3_plane _r3_member _; do
   [ -n "$_r3_member" ] || continue
-  assert "[R3] predecessor $_r3_member is gone from $_r3_plane (no orphan left by the post-flip pass, F5.2)" \
+  # Same asynchronous finalizer drain as R1's predecessor: bounded wait.
+  wait_for "[R3] predecessor $_r3_member is gone from $_r3_plane (no orphan left by the post-flip pass, F5.2)" 120 \
     bash -c "! kubectl --context $(kctx "$_r3_plane") -n $R3 get member '$_r3_member' 2>/dev/null"
 done <<< "$R3_BEFORE_PLACEMENT"
-assert "[R3] appliedEtcdVersion records the declared line $ETCD_VERSION_V1" \
-  test "$(q_field "$R3" '{.status.appliedEtcdVersion}')" = "$ETCD_VERSION_V1"
+assert "[R3] measuredImage records the measured line {4.22, $ETCD_VERSION_V1} (the canary's record, not a declaration)" \
+  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $R3 \
+      -o jsonpath='{.status.measuredImage.image}')\" = '$ETCD_IMAGE_V1' ] &&
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $R3 \
+      -o jsonpath='{.status.measuredImage.etcdVersion}')\" = '$ETCD_VERSION_V1' ]"
 R3_VERSIONS="$(etcd_client "$R3_CERT" "$(q_field "$R3" '{.status.endpoints[*]}')" endpoint status --cluster -w json)"
 assert "[R3] every member reports etcd $ETCD_VERSION_V1 ($(printf '%s' "$R3_VERSIONS" | jq -c '[.[] | .Status.version]'))" \
   test "$(printf '%s' "$R3_VERSIONS" | jq -r --arg v "$ETCD_VERSION_V1" '[.[] | .Status.version] | all(. == $v)')" = true

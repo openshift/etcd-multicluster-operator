@@ -28,7 +28,10 @@ rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
-  # Cleaner pods wipe stale member data before a rejoin (ADR-0019).
+  # Etcd-version canary pods (#44, ADR-0042) and coordinated drift-roll
+  # pod deletions (#48, ADR-0042 M9): the control operator runs and
+  # reads the canary on every plane and deletes a member pod only
+  # through the drift sequencer, one member at a time, leader last.
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch", "create", "delete"]

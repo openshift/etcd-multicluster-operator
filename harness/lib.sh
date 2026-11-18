@@ -31,11 +31,15 @@ registry_api() {
 QUORUM_NAME="cluster1"
 QUORUM_NAMESPACE="etcd-multicluster"        # operators + kubeconfig secrets on mgmt
 
-# Operand image ladder (#16, re-based by #42 / ADR-0038): members run
-# the OKD build of OpenShift's etcd, quay.io/openshift/origin-etcd,
-# directly — digest-pinned. The tag -> digest, tag -> etcd version and
-# tag -> delivered version maps live HERE and nowhere else (the operand
-# submodule is gone; this is the single source). Every rung's etcd
+# Operand image ladder (#16, re-based by #42 / ADR-0038; #44, ADR-0042):
+# members run the OKD build of OpenShift's etcd, quay.io/openshift/
+# origin-etcd, directly — digest-pinned. The operator MEASURES the etcd
+# line by executing the image (the canary preflight and the pod-start
+# stamp, ADR-0042); nothing declares it any more — spec.etcdVersion is
+# retired. This map is the measurement truth the suites assert against
+# (Member.status.etcdVersion, memberStatuses[*].serverVersion,
+# status.measuredImage); the tag -> digest and tag -> delivered maps
+# below remain the harness's operational control. Every rung's etcd
 # version below was MEASURED with `etcd --version` inside the pinned
 # image on 2026-11-14 (#42; the 5.0 rung's stale 3.6.13 declaration is
 # corrected here):
@@ -69,10 +73,12 @@ ETCD_VERSION_V0="3.5.26"  # origin-etcd:4.20 (measured 2026-11-14)
 ETCD_VERSION_V1="3.6.5"   # origin-etcd:4.22 (measured 2026-11-14)
 ETCD_VERSION_V2="3.6.16"  # origin-etcd:5.0  (measured 2026-11-14; was declared 3.6.13 — corrected by #42)
 ETCD_VERSION_V3="3.6.16"  # origin-etcd:5.1  (measured 2026-11-14)
-# Delivered rungs (#42, ADR-0038 D1): the OpenShift/container version
-# spec.deliveredVersion declares per image rung. The operator validates
-# shape and ordering only (D9): it cannot verify a digest against a
-# declaration — this map is the operational control.
+# Delivered rungs (#42, ADR-0038 D1; #44, ADR-0042 M6): the OpenShift/
+# container version spec.deliveredVersion declares per image rung. The
+# delivered dimension is admission-ordering only — it never triggers
+# replacement (the measured etcd line does) — and the operator still
+# validates shape and ordering only: it cannot verify a digest against a
+# declaration, so this map remains the operational control.
 ETCD_DELIVERED_V0="4.20.0" # origin-etcd:4.20 (measured 2026-11-14)
 ETCD_DELIVERED_V1="4.22.0" # origin-etcd:4.22 (measured 2026-11-14)
 ETCD_DELIVERED_V2="5.0.0"  # origin-etcd:5.0  (measured 2026-11-14)

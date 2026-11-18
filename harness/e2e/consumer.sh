@@ -144,13 +144,15 @@ act_rolling_update() {
       ;;
     *) fail "act A: quorum image $current is not on the origin-etcd ladder (harness/lib.sh)" ;;
   esac
+  # The from-version is the operator's MEASUREMENT of the current image
+  # (#44, ADR-0042): nothing declares the etcd line any more.
   from_version="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
-    -o jsonpath='{.spec.etcdVersion}')"
+    -o jsonpath='{.status.measuredImage.etcdVersion}')"
   before_ids="$(voters_json | jq -r '.members[].ID' | sort | tr '\n' ',')"
   oracle_start A-rolling-update
-  log "act A: patching spec.image -> ${target##*@} / etcdVersion -> $target_version"
+  log "act A: patching spec.image -> ${target##*@} (the canary will measure it as etcd $target_version)"
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" \
-    --type merge -p "{\"spec\":{\"image\":\"$target\",\"etcdVersion\":\"$target_version\"}}" >/dev/null
+    --type merge -p "{\"spec\":{\"image\":\"$target\"}}" >/dev/null
   wait_for "rolled to ${target##*@}" 600 bash -c "
     [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
         -o jsonpath='{.status.appliedImage}')\" = '$target' ]"

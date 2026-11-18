@@ -5,6 +5,12 @@
   [ADR-0038](0038-version-handling-and-update-mechanics.md)); the static
   bootstrap stands
 - **Date:** 2026-11-07
+- **Amended by:** [ADR-0042](0042-measured-etcd-versions.md) (#44/#48, 2026-11-15):
+  restart-on-drift is replaced — init-container churn is excluded from
+  `podTemplateHash` and restarts nothing, and process-shaping drift is
+  reported (`PodTemplateStale`) and resolved by control's coordinated
+  drift roll (one member at a time, leader last, health-gated); a drifted
+  or tampered pod serves until that pass, which is accepted behavior
 
 ## Context
 
