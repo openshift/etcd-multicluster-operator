@@ -27,11 +27,16 @@
 #      skipped (nothing to dial), never guessed. Checks are scoped to
 #      harness-owned quorums (label harness-quorum=true); foreign
 #      quorums on the shared fleet are reported and ignored.
-#   2b. the operator-owned endpoint tier (ADR-0031): every live aws-nlb
-#      quorum's status.endpoint is the fleet NLB on its declared port,
+#   2b. the operator-owned endpoint tier (ADR-0031, ADR-0043): every live
+#      aws-nlb quorum's status.endpoint is the pool NLB and port of the
+#      listener AWS holds tagged with the quorum (the operator picks the
+#      port from --endpoint-port-range; nothing declares it), no two
+#      quorums share an (NLB, port), no pool NLB exceeds 50 listeners,
 #      and its target group holds exactly the member pod IPs on :2379 —
 #      the set the planes' Load Balancer Controllers reconcile through
-#      TargetGroupBindings. Only read-only nlb.sh verbs are used.
+#      TargetGroupBindings. Only read-only nlb.sh verbs are used. With no
+#      EtcdCluster on the fleet at all, no pool NLB and no available
+#      member EBS volume may remain (zero quorums = zero NLBs).
 #   2c. every live member's storage backing (#13, ADR-0032): the data
 #      claim <member>-data exists, is Bound, carries the fleet's gp3
 #      StorageClass and Filesystem volume mode, and the member pod mounts
@@ -157,8 +162,8 @@ sg_has_rule() {
     --output text)" != 0 ]
 }
 
-# url_ip <https://ip:port> / url_port <https://ip:port>
-url_ip()   { printf '%s' "$1" | sed -nE 's#^https://([^:]+):([0-9]+).*#\1#p'; }
+# url_host <https://host:port> / url_port <https://host:port>
+url_host() { printf '%s' "$1" | sed -nE 's#^https://([^:]+):([0-9]+).*#\1#p'; }
 url_port() { printf '%s' "$1" | sed -nE 's#^https://([^:]+):([0-9]+).*#\2#p'; }
 
 # tcp_from <cluster> <ip> <port> — TCP connect from that cluster's probe pod
@@ -267,11 +272,46 @@ tg_tracks_pods() {
   [ -n "$have" ] && [ "$have" = "$want" ]
 }
 
-# endpoint_is_nlb <url> <port> — status.endpoint is the fleet NLB on the
-# quorum's declared listener port
-endpoint_is_nlb() {
-  local dns; dns="$("$NLB" dns 2>/dev/null || true)"
-  [ -n "$dns" ] && [ "$1" = "https://$dns:$2" ]
+# endpoint_is_pool_slot <quorum> <url> — status.endpoint is exactly the
+# pool NLB DNS name and port of the listener AWS holds tagged with the
+# quorum (nlb.sh slot): the published URL agrees with the store, and the
+# port lies inside the operator's --endpoint-port-range.
+ENDPOINT_PORT_RANGE="${ENDPOINT_PORT_RANGE:-2379-2428}"
+endpoint_is_pool_slot() {
+  local slot dns port
+  slot="$("$NLB" slot "$1" 2>/dev/null || true)"
+  [ "$(printf '%s\n' "$slot" | grep -c .)" = 1 ] || return 1
+  dns="$(printf '%s' "$slot" | awk '{print $2}')"
+  port="$(printf '%s' "$slot" | awk '{print $3}')"
+  [ "$2" = "https://$dns:$port" ] \
+    && [ "$port" -ge "${ENDPOINT_PORT_RANGE%-*}" ] && [ "$port" -le "${ENDPOINT_PORT_RANGE#*-}" ]
+}
+
+# endpoints_unique <urls...> — no two published endpoints are the same
+# (NLB, port): the allocator's core invariant
+endpoints_unique() {
+  [ "$(printf '%s\n' "$@" | sort | uniq -d | grep -c .)" = 0 ]
+}
+
+# pool_within_quota — no pool NLB holds more than 50 listeners (G1: the
+# non-adjustable quota; the operator's --endpoint-port-range must fit it)
+pool_within_quota() {
+  local name n
+  while read -r name _ n; do
+    [ -n "$name" ] || continue
+    [ "$n" -le 50 ] || return 1
+  done < <("$NLB" pool)
+}
+
+# no_pool_nlbs — zero quorums = zero NLBs, pool-wide
+no_pool_nlbs() { [ "$("$NLB" pool | grep -c .)" = 0 ]; }
+
+# no_available_member_volumes — the CSI driver left no unattached member
+# EBS volume behind
+no_available_member_volumes() {
+  [ "$(awsx ec2 describe-volumes \
+    --filters "Name=tag:kubernetes.io/created-for/pvc/name,Values=*" \
+    --query "length(Volumes[?State=='available'])" --output text)" = 0 ]
 }
 
 require_identity
@@ -345,7 +385,7 @@ else
     policy="Local"
     check "$dp/$quorum: Service $member publishes NodePorts $cport/$pport ($policy)" \
       member_service_ok "$dp" "$quorum" "$member" "$cport" "$pport" "$policy"
-    check "$dp/$quorum: member $member advertises its pod's node IP ($(url_ip "$client_url"))" \
+    check "$dp/$quorum: member $member advertises its pod's node IP ($(url_host "$client_url"))" \
       member_address_ok "$dp" "$quorum" "$member"
     check "$dp/$quorum: no pod flag skips the peer SAN check on $member" \
       member_san_check_on "$dp" "$quorum" "$member"
@@ -361,25 +401,28 @@ else
   # status.endpoint and the target group the LBCs maintain.
   jq -r '.items[]
          | select((.spec.endpoint.provider // "external") == "aws-nlb")
-         | [.metadata.namespace, .metadata.name,
-            (.spec.endpoint.port // 2379 | tostring), (.status.endpoint // "")]
+         | [.metadata.namespace, .metadata.name, (.status.endpoint // "")]
          | @tsv' "$TMP/etcdclusters.json" > "$TMP/awsnlb-quorums.tsv" 2>/dev/null || true
   if [ ! -s "$TMP/awsnlb-quorums.tsv" ]; then
     log "no live aws-nlb quorums; endpoint-tier checks skipped (run after launch)"
   else
-    while IFS=$'\t' read -r ns quorum port url; do
+    urls=()
+    while IFS=$'\t' read -r ns quorum url; do
       [ -n "$quorum" ] || continue
-      check "$ns/$quorum: status.endpoint is the fleet NLB on :$port" \
-        endpoint_is_nlb "$url" "$port"
+      urls+=("$url")
+      check "$ns/$quorum: status.endpoint is the pool slot AWS holds for it, port in $ENDPOINT_PORT_RANGE" \
+        endpoint_is_pool_slot "$quorum" "$url"
       check "$ns/$quorum: TG targets equal the member pod IPs on :2379" \
         tg_tracks_pods "$quorum"
     done < "$TMP/awsnlb-quorums.tsv"
+    check "no two live aws-nlb quorums publish the same (NLB, port)" endpoints_unique "${urls[@]}"
+    check "no pool NLB exceeds the 50-listener quota" pool_within_quota
   fi
 
   # Node <-> node over the two NodePorts of ONE member: the raft peer path
   # across VPCs over the TGW, admitted by the NodePort-range SG rule.
   IFS=$'\t' read -r ns quorum dstdp client_url peer_url < "$TMP/members.tsv"
-  dst_ip="$(url_ip "$client_url")"
+  dst_ip="$(url_host "$client_url")"
   cport="$(url_port "$client_url")"; pport="$(url_port "$peer_url")"
   for src in "${DPS[@]}"; do
     [ "$src" != "$dstdp" ] || continue
@@ -490,6 +533,36 @@ check "mgmt: $MGMT_ROLE carries the sts-assume-role policy" mgmt_assume_policy_o
 check "mgmt: control operator Deployment carries --aws-sts-role-arn" \
   control_sts_flag_ok
 
+# The NLB pool (#36, ADR-0043): the mgmt role's NLB lifecycle policy is
+# scoped to the pool's names (<fleet>-vip-*), not one named NLB; the
+# operator carries the allocator's port range and the throughput flags; and
+# the Deployment runs with raised requests and no limits (R2 of
+# #36/#37/#43 — the density run reads real consumption).
+mgmt_nlb_policy_pool_ok() {
+  awsx iam get-role-policy --role-name "$MGMT_ROLE" --policy-name nlb-lifecycle \
+      --query PolicyDocument --output json \
+    | jq -e --arg f "$FLEET-vip" '
+        [.Statement[].Resource | if type == "array" then .[] else . end] as $r
+        | ($r | any(.[]; endswith("loadbalancer/net/" + $f + "-*/*")))
+          and ($r | any(.[]; endswith("listener/net/" + $f + "-*/*")))
+          and (($r | any(.[]; endswith("net/" + $f + "/*"))) | not)'
+}
+control_flag_ok() { # control_flag_ok <flag-prefix> — the manager args carry it
+  kc mgmt -n "$CONTROL_NS" get deployment etcd-multicluster-operator-controller-manager \
+    -o jsonpath='{range .spec.template.spec.containers[0].args[*]}{@}{"\n"}{end}' \
+    2>/dev/null | grep -Fq -- "$1"
+}
+control_resources_ok() {
+  kc mgmt -n "$CONTROL_NS" get deployment etcd-multicluster-operator-controller-manager \
+      -o json \
+    | jq -e '.spec.template.spec.containers[0].resources
+             | .requests.cpu == "250m" and .requests.memory == "256Mi" and (.limits == null)'
+}
+check "mgmt: $MGMT_ROLE NLB policy is scoped to the pool $FLEET-vip-*" mgmt_nlb_policy_pool_ok
+check "mgmt: control operator carries --endpoint-port-range=" control_flag_ok "--endpoint-port-range="
+check "mgmt: control operator carries --max-concurrent-reconciles=" control_flag_ok "--max-concurrent-reconciles="
+check "mgmt: control operator requests 250m/256Mi with no limits" control_resources_ok
+
 # --- 5. failure-domain policy plumbing (#8, ADR-0036) ----------------------
 # Zones are observed, not declared: the dp-admin role may resolve each
 # plane's subnets to zones, every sts Dataplane carries the three hydrated
@@ -596,6 +669,17 @@ while IFS=$'\t' read -r ns quorum; do
   check "$ns/$quorum: placement.target equals placement.current (settled)" \
     placement_target_matches_current "$ns" "$quorum"
 done < <(jq -r '.items[] | [.metadata.namespace, .metadata.name] | @tsv' "$TMP/etcdclusters.json" 2>/dev/null || true)
+
+# --- 7. residue (#36): zero quorums = zero NLBs ----------------------------
+# Only when NO EtcdCluster exists on the fleet at all (a foreign quorum
+# legitimately holds a pool NLB and its volumes): the pool is empty and no
+# member volume was left unattached.
+if [ "$(jq '.items | length' "$TMP/etcdclusters-all.json")" = 0 ]; then
+  check "no EtcdCluster on the fleet: zero pool NLBs ($FLEET-vip-*)" no_pool_nlbs
+  check "no EtcdCluster on the fleet: zero available member EBS volumes" no_available_member_volumes
+else
+  log "EtcdClusters exist on the fleet; zero-residue checks skipped"
+fi
 
 if [ "$failures" -gt 0 ]; then fail "$failures check(s) failed"; fi
 log "all fleet connectivity checks passed"
