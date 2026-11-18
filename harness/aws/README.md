@@ -12,26 +12,32 @@ in **us-east-2**. These scripts run on the **host** with the
 | `node-probe.sh` | storage/SELinux/fsync probe of a data-plane node; `peer-path` and `density` table modes for the #5 measurements (ADR-0030) |
 | `verify.sh` | fleet connectivity: mgmt→data-plane APIs, SG NodePort range, member Services/EndpointSlices and node↔node NodePort paths, member PVCs on `etcd-gp3` (ADR-0032), the aws-nlb endpoint tier (TG targets == member pod IPs), NAT egress |
 | `e2e/move.sh` | replace a member onto a 4th data plane (#10): declared swap + operator-driven evacuation |
-| `e2e/update.sh` | the version ladder (#42, ADR-0040): one 3-member quorum rolled 4.20 → 4.22 → 5.0 → 5.1 under one continuous writer through the NLB — in-place patch acts on the respin rungs (claim retention/adoption, member IDs unchanged), replacement acts on the minor rungs (join-first, `-a/-b` suffix flip, placement unchanged), the S1 gap path (Dataplane deletion → re-selection onto the spare), the R1 single-voter and R3 three-member conservative-wins witnesses (patch-delivered + line-crossing must REPLACE, #46), the admission matrix, and a verify-equivalent tail (zero quorums/claims/volumes, no EBS orphans, fleet NLB gone). The AWS port of `harness/e2e/update.sh` |
+| `e2e/update.sh` | the version ladder (#42, ADR-0040): one 3-member quorum rolled 4.20 → 4.22 → 5.0 → 5.1 under one continuous writer through the NLB — in-place patch acts on the respin rungs (claim retention/adoption, member IDs unchanged), replacement acts on the minor rungs (join-first, `-a/-b` suffix flip, placement unchanged), the S1 gap path (Dataplane deletion → re-selection onto the spare), the R1 single-voter and R3 three-member conservative-wins witnesses (patch-delivered + line-crossing must REPLACE, #46), the admission matrix, and a verify-equivalent tail (zero quorums/claims/volumes, no EBS orphans, every pool NLB gone). The AWS port of `harness/e2e/update.sh` |
 | `e2e/readvertise.sh` | delete the NodeClaim hosting a PVC member (#8, ADR-0036): the member re-advertises on its replacement node's new IP in the same zone, the SAN check on, zero data loss |
 | `lbc.sh` | the per-plane AWS Load Balancer Controller (helm + scoped IRSA) and the control operator's NLB-lifecycle role (#35, ADR-0031) |
 | `sts.sh` | STS data-plane access (#18, ADR-0035): the fleet `<fleet>-dp-admin` role and its directional trust, one EKS access entry per plane mapped to group `etcd-multicluster-control`, the control ClusterRole/binding on every plane, the `sts:AssumeRole` grant on the control operator's mgmt IRSA role, and `decommission-static` for the retired `quorum-control` identity (SA/ClusterRole/binding/token per plane, `<dp>-kubeconfig` on mgmt) |
-| `nlb.sh` | READ-ONLY fleet-VIP helpers (ADR-0031): `dns`, `status`, `tg`, `wait`. The control operator owns the NLB, target groups and listeners; the planes' LBCs own target membership |
+| `nlb.sh` | READ-ONLY fleet-VIP helpers (ADR-0031, ADR-0043): `pool` (each pool NLB's name, state and listener count), `dns <quorum>` (from `status.endpoint`), `slot <quorum>` (the pool NLB and port of the listener tagged with the quorum), `status`, `tg`, `wait`. The control operator owns the NLB pool, target groups and listeners; the planes' LBCs own target membership |
+| `e2e/pool.sh` | the NLB pool (#36, ADR-0043), run with the operator at `ENDPOINT_PORT_RANGE=2379-2381`: seven one-member quorums span `eqo-vip-0/1/2` with 3/3/1 listeners, freed slots are reused at exactly the freed ports, and an NLB is deleted with its last listener |
+| `perf/` | the density and throughput runs (110 quorums over the pool; waves of in-place rolls) — separate from the regression chain, see [`perf/README.md`](perf/README.md) |
 | `e2e/failover.sh` | kill a follower's etcd and measure, through the shared NLB, how long new connections can still hit it (#17's 5000 ms bound); prints the exposure window for ADR-0029/0031 |
 | `e2e/prober.sh` | in-pod prober for `failover.sh`: sequential fresh-connection PUTs, one line per attempt with the serving member |
 | `registry.sh` | ECR repos, multi-arch operator/VIP images, mirrored `origin-etcd` operand |
-| `deploy.sh` | cert-manager, per-plane LBC + IRSA, the `etcd-gp3` StorageClass per plane, operators from ECR, STS data-plane access (`sts.sh`), Dataplane objects (STS auth + the gp3 claim template) |
+| `deploy.sh` | cert-manager, per-plane LBC + IRSA, the `etcd-gp3` StorageClass per plane, operators from ECR, STS data-plane access (`sts.sh`), Dataplane objects (STS auth + the gp3 claim template). The control operator is deployed with `--endpoint-port-range=${ENDPOINT_PORT_RANGE:-2379-2428}`, `--max-concurrent-reconciles=${MAX_CONCURRENT_RECONCILES:-8}`, `--dataplane-qps=50`, `--dataplane-burst=100`, requests 250m/256Mi and no limits (R2 of #36/#37/#43); `lbc.sh` takes an optional `LBC_TGB_CONCURRENCY` for the LBC's TargetGroupBinding workers |
 | `e2e/*.sh` | selective launch / operate / stop checks of an EtcdCluster on the fleet, plus the shared-NLB multi-quorum suite |
 
-### The fleet VIP (one shared NLB, operator-owned, ADR-0031)
+### The fleet VIP (an operator-owned NLB pool, ADR-0031, ADR-0043)
 
 The endpoint tier is first-class in the control operator. A quorum
-declares `endpoint.provider: aws-nlb` (with a listener port and **no
-host**); the operator creates/ensures ONE internal fleet NLB in the
-dedicated VIP VPC, one target group and TCP listener per quorum, and
-publishes the consumer URL in `status.endpoint`
+declares `endpoint.provider: aws-nlb` (with **no host and no port**); the
+operator creates/ensures internal NLBs in the dedicated VIP VPC — a pool
+`<fleet>-vip-0`, `-1`, … of at most 50 listeners each, the non-adjustable
+quota — one target group and TCP listener per quorum on the lowest free
+slot, and publishes the consumer URL in `status.endpoint`
 (`https://<nlb-dns>:<port>`) with `EndpointReady=True` once the listener
-has healthy targets. Members advertise `nodeIP:NodePort` in
+has healthy targets. The operator picks the port from its
+`--endpoint-port-range` (`ENDPOINT_PORT_RANGE` in `deploy.sh`, default
+`2379-2428`); the suites never set one and read it back from
+`status.endpoint`. An NLB is deleted when its last listener goes. Members advertise `nodeIP:NodePort` in
 `status.endpoints` for the peer path and for the certificates, but the
 NLB's **client** targets are member **pod IPs on 2379**, registered by
 each plane's AWS Load Balancer Controller from the `TargetGroupBinding`
@@ -46,10 +52,13 @@ endpoint tier and the anchor is failure-domain neutral (ADR-0031 D9).
 Consumer traffic to a dp1 member gains one TGW hop; dp2–dp4 paths are
 unchanged. The extra attachment costs about $36/month.
 
-`nlb.sh` is read-only now: `dns` prints the NLB's DNS name, `status <quorum>`
-prints its target table, `tg <quorum>` its target-group ARN, and
-`wait <quorum>` blocks until every target is healthy. AWS state is the
-truth the e2e suites assert against.
+`nlb.sh` is read-only now: `pool` lists the pool NLBs with their state and
+listener counts, `dns <quorum>` prints the NLB DNS name in the quorum's
+`status.endpoint`, `slot <quorum>` the NLB and port of the listener AWS holds
+tagged with the quorum (the allocator's store), `status <quorum>` prints its
+target table, `tg <quorum>` its target-group ARN, and `wait <quorum>` blocks
+until every target is healthy. AWS state is the truth the e2e suites assert
+against.
 
 Health checks are the NLB minimum: TCP, 5 s interval, 2 failures to mark
 a target unhealthy, deregistration delay 0 (ADR-0029 floor). An NLB never
@@ -412,10 +421,10 @@ serving; the operator's aws-nlb finalizer removes its listener and target
 group when the EtcdCluster is deleted.
 
 `one` is `eqo-one` on dp1; `three` is `eqo-three` on dp1/dp2/dp3. Every
-quorum declares `provider: aws-nlb` and no host: the consumer URL is
-`status.endpoint`, a listener on the operator-owned fleet NLB
-(`nlb.sh dns`), one listener port per quorum. `e2e/multi.sh` (default
-three quorums) proves the coexistence acts end to end. Failure state is
+quorum declares `provider: aws-nlb` and no host and no port: the consumer
+URL is `status.endpoint`, a listener slot the operator picked on its NLB pool
+(`nlb.sh slot`), so `one` and `three` coexist. `e2e/multi.sh` (default three
+quorums) proves the coexistence acts end to end and `e2e/pool.sh` the pool. Failure state is
 written to `harness/state/aws-deploy/`.
 
 ## Templates
@@ -442,8 +451,8 @@ VPC.
 Transit Gateway: $0.05/hr per VPC attachment plus $0.02/GB processed. The
 dedicated VIP VPC is one more attachment (about $36/month); consumer
 traffic to a dp1 member gains one TGW hop, dp2–dp4 paths are unchanged
-(ADR-0031 D9). The fleet NLB itself is about $16/month plus LCU charges
-(ADR-0030 D4).
+(ADR-0031 D9). Each pool NLB is about $16/month plus LCU charges
+(ADR-0030 D4); the pool holds zero NLBs with zero quorums.
 
 EKS: $0.10/hr per cluster. Data planes: one i4i.large each ($0.172/hr plus
 the $0.0206/hr Auto Mode fee). mgmt: whatever its built-in pools launch

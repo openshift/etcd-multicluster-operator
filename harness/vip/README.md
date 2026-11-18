@@ -92,7 +92,7 @@ every other component image.
   UBI9 appstream — `haproxy-2.8.14-3.el9_8.2.x86_64` (official Red Hat
   RPM; needs no entitlement certificates).
 - **User**: `65532` (non-root). Verified as this uid: HAProxy binds the
-  listener ports (unprivileged base 22379 and its per-quorum offsets),
+  listener ports (unprivileged: the operator's 22379-22428 range),
   reads the ConfigMap-mounted config (default mount mode 0644), creates
   its stats socket and pidfile under `/tmp`, and performs graceful `-sf`
   reloads — old master drains and exits while the new master keeps every
