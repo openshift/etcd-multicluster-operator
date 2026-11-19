@@ -197,8 +197,14 @@ EXPECTED="$(awk -v q="$TARGET" 'BEGIN {printf "%.2f", q / 30}')"
 assert "GATED: zero AWSNLBError events during the hold (delta $(( $(aws_nlb_error_events) - E0 )))" \
   test "$(aws_nlb_error_events)" -le "$E0"
 assert "GATED: zero throttled ELB outcomes during the hold (got $THROTTLED)" test "$THROTTLED" = 0
+# The standing set after the reuse act: perf_names re-read, not ALL — the
+# reuse act deleted 10 of ALL's names and created 10 new ones, so checking
+# ALL named quorums that no longer exist (#36 CP-C first run: 10 "not
+# ready" were exactly the deleted perf-002..011; all 110 live were healthy).
+mapfile -t STANDING < <(perf_names)
+assert "GATED: $TARGET quorums stand after the hold (got ${#STANDING[@]})" test "${#STANDING[@]}" = "$TARGET"
 assert "GATED: all $TARGET quorums are still EndpointReady and QuorumHealthy after the hold" \
-  test -z "$(perf_not_ready "${ALL[@]}")"
+  test -z "$(perf_not_ready "${STANDING[@]}")"
 res ""
 res "## steady state ($HOLD_S s, $TARGET quorums)"
 res "- ELB calls: $CALLS total = $RATE/s (expect about $EXPECTED/s = quorums/30), throttled $THROTTLED, errors $ERRORS"
