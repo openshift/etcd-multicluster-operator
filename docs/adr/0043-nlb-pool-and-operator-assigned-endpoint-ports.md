@@ -1,6 +1,6 @@
 # ADR-0043: NLB pool and operator-assigned endpoint ports — `spec.endpoint.port` removed, one allocator, listener tags as the store
 
-- **Status:** Proposed
+- **Status:** Accepted 2026-11-19
 - **Date:** 2026-11-18
 - **Work items:** #36 (pool), #37 (ELB call budget)
 - **Supersedes in part:**
@@ -162,8 +162,10 @@ this change, and the one an IaC NLB or HAProxy owner follows in production.
   ports), and every suite that pinned a port reads it back instead.
 - Limitations: a brand-new NLB is `provisioning` for 2-5 minutes, so the
   quorum that triggers it reports `TargetsUnhealthy` / `NoTargets` meanwhile;
-  if `CreateListener` is refused on a provisioning NLB the provider requeues
-  (unverified until the AWS regression runs). ELB names and listener tags are
+  the density run's two growth quorums (#51, #101) reached `EndpointReady`
+  once their NLB was active. A `CreateListener` refusal on a provisioning NLB
+  (the requeue path) was not witnessed as its own event — recorded, not
+  gated. ELB names and listener tags are
   keyed by the quorum name alone, so same-named quorums in two hub namespaces
   collide on `<quorum>-tg` and the `etcdcluster` tag (#54).
   Every one-member quorum lands on the first Ready plane in name order
@@ -174,8 +176,25 @@ this change, and the one an IaC NLB or HAProxy owner follows in production.
 
 ## Results
 
-Not yet measured. The AWS regression's `pool.sh` (3-port range, seven
-quorums: 3/3/1 listeners across `eqo-vip-0..2`, slot reuse, delete-on-empty)
-and the density run (110 quorums; NLB #2 at the 51st, #3 at the 101st; ELB
-calls/s and zero throttled outcomes) have not run for this ADR; this section
-is completed, and the status moved to Accepted, with their results.
+AWS fleet, us-east-2, profile `scuppett-dev`, 2026-11-19; control-operator
+`ab31b95`, image
+`sha256:022906e711d7c1811046b0876db4969ee8707a9a87bad0863365fe72127d5e88`.
+Density run: 110 one-member quorums created in batches of ten, then a 600 s
+hold. Every row is a gated assertion in `harness/aws/perf/density.sh` unless
+marked otherwise.
+
+| Claim | Bound | Measured |
+|---|---|---|
+| Listener packing | 50 listeners/NLB; NLB #2 at quorum #51, #3 at #101 | gated after every batch: `0\|50` → `0,1\|50,1` → `0,1,2\|50,50,1` → final `0,1,2\|50,50,10` |
+| Distinct endpoints | 110 distinct (NLB, port), ports inside 2379-2428 | 110/110 distinct, all in range |
+| Steady ELB load at 110 quorums | ≤10/s shared bucket; ~3.67/s expected (quorum/30 s) | **3.68/s** (2208 calls / 600 s); throttled 0, errors 0 |
+| Slot reuse after a delete | freed ports reused lowest-first; nothing rebalanced | 10 new quorums took exactly 2380-2389 on `eqo-vip-0`; no other endpoint moved; pool shape unchanged |
+| Delete-on-empty | zero pool NLBs with the last quorum | 0 `eqo-vip-*` NLBs and 0 target groups after the drain |
+| `Dataplane.status.members` at density | every Ready plane reports, sum ≥110, no per-hub list cap | every Ready plane reported; sum 110; the CRD carries no `activeClusters` |
+| `pool.sh` regression (3-port range, 7 quorums: 3/3/1, slot reuse, delete-on-empty) | green | 42/0 (CP-B leg 1) |
+| Operator consumption at 110 concurrent rolls | none (harness runs without limits) | peak 578m CPU / 61Mi; 0 restarts across all waves |
+
+Every member measured was PVC-backed (`etcd-gp3`); hostPath members were not
+exercised at this scale. The skew that piles every one-member quorum onto the
+first plane by name (#53) is what produced 110 members on one plane; the pool
+and status claims above are independent of it.

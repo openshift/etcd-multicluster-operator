@@ -47,8 +47,8 @@ superseding a decision happens through a new ADR that references it.
 | [0040](0040-version-handling-consolidated.md) | Version handling and update mechanics — one classification rule, two mechanics, as built | Accepted (two-declared-dimension model superseded by [0042](0042-measured-etcd-versions.md), #44: one measured etcd dimension, delivered is admission-only; V6's one-pass roll loop and V7's in-pass gate superseded in part by [0044](0044-in-place-step-machine-and-concurrent-reconciles.md), #43) |
 | [0041](0041-peer-address-model-pod-ip-sans.md) | Peer address model — same-plane peers connect pod-to-pod; member certificates name the pod IP | Accepted |
 | [0042](0042-measured-etcd-versions.md) | Measured etcd versions — canary preflight and pod-start stamps | Proposed (#44) |
-| [0043](0043-nlb-pool-and-operator-assigned-endpoint-ports.md) | NLB pool and operator-assigned endpoint ports — `spec.endpoint.port` removed, one allocator, listener tags as the store | Proposed (#36, #37) |
-| [0044](0044-in-place-step-machine-and-concurrent-reconciles.md) | In-place roll as a stateless step machine — one member acted on per reconcile pass, concurrent reconciles | Proposed (#43) |
+| [0043](0043-nlb-pool-and-operator-assigned-endpoint-ports.md) | NLB pool and operator-assigned endpoint ports — `spec.endpoint.port` removed, one allocator, listener tags as the store | Accepted 2026-11-19 (#36, #37) |
+| [0044](0044-in-place-step-machine-and-concurrent-reconciles.md) | In-place roll as a stateless step machine — one member acted on per reconcile pass, concurrent reconciles | Accepted 2026-11-19 (#43) |
 
 Use [`0000-template.md`](0000-template.md) for new records.
 

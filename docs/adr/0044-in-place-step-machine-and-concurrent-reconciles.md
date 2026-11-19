@@ -1,6 +1,6 @@
 # ADR-0044: In-place roll as a stateless step machine — one member acted on per reconcile pass, concurrent reconciles
 
-- **Status:** Proposed
+- **Status:** Accepted 2026-11-19
 - **Date:** 2026-11-18
 - **Work items:** #43 (one member per pass), #50 (bootstrap-list recovery,
   folded in), #47 (kind PVC in-place proof, folded in)
@@ -146,7 +146,26 @@ and fixed in control-operator `cf9c8ce`.
 
 ## Results
 
-Not yet measured. The AWS regression's update suite and the throughput run
-(waves of 10, 25, 50 and 110 quorums, plus the K=25 comparison of eight
-workers against one) have not run for this ADR; this section is completed,
-and the status moved to Accepted, with their results.
+AWS fleet, us-east-2, profile `scuppett-dev`, 2026-11-19; control-operator
+`ab31b95`, image
+`sha256:022906e711d7c1811046b0876db4969ee8707a9a87bad0863365fe72127d5e88`.
+
+| Claim | Bound | Measured |
+|---|---|---|
+| D9: a roll's progress survives in `Updating` between passes | a stale pass never rolls another pass's write back | `Updating=True` sampled concurrently on 10 / 31 / 50 / 110 quorums at K=10/25/50/110 on the final image; the three-member act's explicit `InPlaceRolling` witness read **41 (A1) and 37 (A2)** samples on the fixed image vs **0** on the pre-fix image |
+| Writer traffic through a three-member in-place roll | zero failed writes | 2556 writes, 0 failures |
+| One member per pass, concurrent quorums | every wave converges, none stuck | K=10 116 s; K=25 (31 quorums) 149 s; K=50 244 s; K=110 563 s; **0 stuck past 900 s** in every wave |
+| Rolls are in place, not replacement | member names unchanged, etcd member IDs identical | all 10/31/50/110 quorums; IDs identical before and after; 0 `Replacing` samples |
+| Eight workers vs one at K=25 | ≤ 0.333 | 149 s vs 747 s = **0.199** |
+| Peak concurrent `Updating=True` | — | 10 / 31 / 50 / 110 at K=10/25/50/110 |
+| Applied → EndpointReady after a wave | — | p50/max 0/0, 0/31, 0/48, 0/50 s |
+| Per-roll wall time p50/p95/max (eight workers) | — | K=10 97/115/115; K=25 129/148/148; K=50 183/225/243; K=110 338/531/562 s |
+| Operator restarts / AWSNLBError / throttled ELB outcomes | 0 / 0 / 0 | 0 / 0 / 0 in every wave |
+| Single-voter in-place rolls at density | no stranded member | 110 one-member quorums rolled in place, 0 stuck (the run-3 deadlock that `ab31b95`'s offline re-adoption fixes) |
+
+Coverage: the three-member acts and the writer ran on `etcd-gp3` PVC-backed
+members; hostPath members were not exercised on AWS at this scale. The
+three-member in-place acts last ran on leg 2's image (`cf9c8ce`); the roll and
+status code is unchanged from `cf9c8ce` to `ab31b95` — that range touches the
+API, the Dataplane controller, PKI and re-advertise — and the final image
+re-proves the one-member path at 110 concurrent rolls.
