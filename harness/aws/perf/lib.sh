@@ -223,3 +223,35 @@ bucket_quantile() {
 aws_nlb_error_events() {
   kc mgmt get events -A --field-selector reason=AWSNLBError -o json | jq '.items | length'
 }
+
+# Re-issued-certificate events (#36): a leaf found signed by another CA is
+# deleted and re-issued, with a CertificateReissued Warning. Any during a
+# fresh-quorum run means a quorum's CA split.
+cert_reissued_events() {
+  kc mgmt get events -A --field-selector reason=CertificateReissued -o json | jq '.items | length'
+}
+
+# Leftover cert-manager CA objects (#36): the operator owns the quorum CA,
+# so no perf quorum may carry a <q>-ca Certificate or a <q>-selfsigned
+# Issuer.
+cm_ca_objects() {
+  { kc mgmt -n "$QUORUM_NAMESPACE" get certificates -o name 2>/dev/null | grep -E '/perf-[0-9]+-ca$'
+    kc mgmt -n "$QUORUM_NAMESPACE" get issuers -o name 2>/dev/null | grep -E '/perf-[0-9]+-selfsigned$'
+  } | wc -l
+}
+
+# Dataplanes whose status stopped landing (#36): every Ready plane reports
+# status.members, read from the plane. A plane with no count while Ready
+# was rejected by the apiserver (the old 64-entry list did this at 65).
+dataplanes_without_count() {
+  kc mgmt get dataplanes -o json | jq -r '.items[]
+    | select(any(.status.conditions[]?; .type == "Ready" and .status == "True") and (.status.members == null))
+    | .metadata.name' | paste -sd' ' -
+}
+
+every_dataplane_counted() { [ -z "$(dataplanes_without_count)" ]; }
+
+# The plane-read member count summed over every Dataplane.
+dataplane_member_total() {
+  kc mgmt get dataplanes -o json | jq '[.items[].status.members // 0] | add // 0'
+}

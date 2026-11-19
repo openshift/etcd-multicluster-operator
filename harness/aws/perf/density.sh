@@ -147,6 +147,19 @@ done
 mapfile -t ALL < <(perf_names)
 assert "GATED: all $TARGET quorums exist (got ${#ALL[@]})" test "${#ALL[@]}" = "$TARGET"
 assert "GATED: all $TARGET are EndpointReady and QuorumHealthy" test -z "$(perf_not_ready "${ALL[@]}")"
+# The #36 CP-C findings, gated where they surfaced: one CA per quorum for
+# its lifetime (the operator owns it; no cert-manager CA object, no leaf
+# re-issued for a foreign CA), and Dataplane status keeps landing past 64
+# quorums on one plane, counting every member it hosts.
+assert "GATED: no cert-manager CA Certificate or self-signed Issuer for any perf quorum (got $(cm_ca_objects))" \
+  test "$(cm_ca_objects)" = 0
+assert "GATED: zero CertificateReissued events (a quorum's leaves all chain to its one CA; got $(cert_reissued_events))" \
+  test "$(cert_reissued_events)" = 0
+wait_for "every Ready Dataplane reports status.members" 120 every_dataplane_counted
+assert "GATED: every Ready Dataplane's status lands (no count on: '$(dataplanes_without_count)')" \
+  test -z "$(dataplanes_without_count)"
+assert "GATED: the Dataplane member counts sum to at least the $TARGET perf members (got $(dataplane_member_total))" \
+  test "$(dataplane_member_total)" -ge "$TARGET"
 assert "GATED: all $TARGET (NLB, port) endpoints are distinct" \
   test "$(endpoint_map | awk -F'\t' '{print $2}' | sort -u | wc -l)" = "$TARGET"
 assert "GATED: every published port lies in $ENDPOINT_PORT_RANGE" \
