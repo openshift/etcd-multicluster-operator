@@ -6,9 +6,10 @@
 # endpoint assertions compare against — and are idempotent: each starts
 # from a clean slate for its own cluster name.
 #
-# Endpoint tier (ADR-0031): every quorum declares `provider: aws-nlb` and
-# no host. The control operator owns the fleet NLB, the per-quorum target
-# group and listener, and the TargetGroupBinding each plane's AWS Load
+# Endpoint tier (ADR-0031, ADR-0043): every quorum declares `provider:
+# aws-nlb` and no host and no port. The control operator owns the fleet's NLB
+# pool, the per-quorum target group and listener (it picks the listener
+# port), and the TargetGroupBinding each plane's AWS Load
 # Balancer Controller reconciles into pod-IP registrations. The suites
 # therefore never create, sync or detach AWS resources; they wait on
 # EndpointReady and read the consumer URL from status.endpoint.
@@ -140,7 +141,8 @@ condition_status() { # condition_status <type> — status of an EtcdCluster cond
 # status_endpoint [quorum] — the quorum's consumer URL as the control
 # operator resolved it (https://<nlb-dns>:<port>). Consumers read this,
 # never spec.endpoint.host: with provider aws-nlb the host does not exist
-# until the operator has created the fleet NLB (ADR-0031 D1).
+# until the operator has created a pool NLB, and the port is the
+# operator's pick (ADR-0031 D1, ADR-0043).
 status_endpoint() {
   kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "${1:-$NAME}" -o jsonpath='{.status.endpoint}'
 }
@@ -156,12 +158,43 @@ wait_endpoint_ready() {
         -o jsonpath='{.status.conditions[?(@.type==\"EndpointReady\")].status}')\" = True ]"
 }
 
-# endpoint_is_fleet_nlb <quorum> <port> — status.endpoint is exactly the
-# fleet NLB's DNS name on the quorum's listener port. nlb.sh dns only
-# reads AWS state; the comparison never mutates anything.
-endpoint_is_fleet_nlb() {
-  local dns; dns="$("$NLB_SH" dns 2>/dev/null || true)"
-  [ -n "$dns" ] && [ "$(status_endpoint "$1")" = "https://$dns:$2" ]
+# ENDPOINT_PORT_RANGE — the control operator's --endpoint-port-range (#36);
+# the suites never set a port, they assert the one the operator picked lies
+# in it. harness/aws/deploy.sh deploys the same variable's value.
+ENDPOINT_PORT_RANGE="${ENDPOINT_PORT_RANGE:-2379-2428}"
+
+# port_in_range <port> — is the port inside ENDPOINT_PORT_RANGE?
+port_in_range() {
+  [ "$1" -ge "${ENDPOINT_PORT_RANGE%-*}" ] && [ "$1" -le "${ENDPOINT_PORT_RANGE#*-}" ]
+}
+
+# quorum_endpoint [quorum] [timeout-seconds] — the quorum's published
+# client URL (status.endpoint), the only place its port is read (#36).
+# Waits for it (the operator publishes in the first pass, but not before
+# the object exists); prints the URL, or fails the script on timeout.
+# Call in a plain assignment so set -e carries a failure.
+quorum_endpoint() {
+  local q="${1:-$NAME}" timeout="${2:-300}" ep deadline
+  deadline=$(( $(date +%s) + timeout ))
+  while :; do
+    ep="$(status_endpoint "$q" 2>/dev/null || true)"
+    if [ -n "$ep" ]; then printf '%s\n' "$ep"; return 0; fi
+    [ "$(date +%s)" -lt "$deadline" ] || break
+    sleep 3
+  done
+  fail "$q published no status.endpoint within ${timeout}s"
+}
+
+# endpoint_is_pool_slot <quorum> — status.endpoint is exactly the pool NLB
+# DNS name and port of the listener AWS holds TAGGED with the quorum
+# (nlb.sh slot reads the store, status.endpoint is the published view), and
+# the port lies in ENDPOINT_PORT_RANGE. Reads only; never mutates AWS.
+endpoint_is_pool_slot() {
+  local slot dns port
+  slot="$("$NLB_SH" slot "$1" 2>/dev/null || true)"
+  [ "$(printf '%s\n' "$slot" | grep -c .)" = 1 ] || return 1
+  read -r _ dns port <<< "$slot"
+  [ "$(status_endpoint "$1")" = "https://$dns:$port" ] && port_in_range "$port"
 }
 
 # nlb_targets <quorum> — the target table the NLB reports, one "ip:port"
@@ -383,8 +416,8 @@ assert_placement() {
   assert "$label: $q satisfies failureDomain ${policy:-cluster} (${PLACEMENT_REPORT:-?})" placement_ok "$q"
 }
 
-# url_ip <https://ip:port> / url_port <https://ip:port>
-url_ip()   { printf '%s' "$1" | sed -nE 's#^https://([^:]+):([0-9]+).*#\1#p'; }
+# url_host <https://host:port> / url_port <https://host:port>
+url_host() { printf '%s' "$1" | sed -nE 's#^https://([^:]+):([0-9]+).*#\1#p'; }
 url_port() { printf '%s' "$1" | sed -nE 's#^https://([^:]+):([0-9]+).*#\2#p'; }
 
 # member_endpoint <dp> <clientEndpoint|peerEndpoint> — the member's

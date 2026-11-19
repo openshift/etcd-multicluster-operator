@@ -2,10 +2,11 @@
 # VIP for the kind harness: ONE shared L4 passthrough fronting every
 # quorum — the local stand-in for an internal NLB with ip targets and one
 # listener per quorum (ADR-0010/0022/0030). It renders one
-# frontend/backend section per live EtcdCluster, using each quorum's
-# spec.endpoint.port as the bind port and its status.endpoints as
-# backends, the way a target-group controller would. Run INSIDE the
-# devcontainer.
+# frontend/backend section per live EtcdCluster that the operator has
+# published on this VIP host, binding the port of its status.endpoint (the
+# operator picks the port, #36/ADR-0043; nothing declares it) and using its
+# status.endpoints as backends, the way a target-group controller would.
+# Run INSIDE the devcontainer.
 set -euo pipefail
 source "$(dirname "$0")/../lib.sh"
 
@@ -20,19 +21,24 @@ VIP_CONFIG_TIMEOUT="${VIP_CONFIG_TIMEOUT:-120}"
 usage() { echo "usage: $0 up|down|status|apply|watch" >&2; exit 2; }
 [ $# -eq 1 ] || usage
 
-# current_quorums — one TSV line per live quorum that declares an
-# endpoint and has published member endpoints:
+# current_quorums — one TSV line per live quorum whose published
+# status.endpoint is on this VIP host and that has published member
+# endpoints:
 #   <sanitized-section-name> <endpoint-port> <endpoint1> <endpoint2> ...
-# Section names include the namespace so two quorums with the same name
-# in different namespaces cannot collide in the HAProxy config.
+# The bind port is the one in status.endpoint. A quorum that has not
+# published an endpoint yet is skipped (the endpoint step publishes first in
+# the pass, so it appears on the next 3s watch cycle). Section names include
+# the namespace so two quorums with the same name in different namespaces
+# cannot collide in the HAProxy config.
 current_quorums() {
-  kubectl --context "$MGMT" get etcdclusters -A -o json 2>/dev/null | jq -r '
+  kubectl --context "$MGMT" get etcdclusters -A -o json 2>/dev/null | jq -r --arg vip "$(vip_host)" '
     .items[]
     | select((.metadata.deletionTimestamp // null) == null)
-    | select((.spec.endpoint.host // "") != "")
     | select(((.status.endpoints // []) | length) > 0)
+    | (.status.endpoint // "" | capture("^https://(?<host>[^:/]+):(?<port>[0-9]+)$")?) as $e
+    | select($e != null and $e.host == $vip)
     | [ ((.metadata.namespace + "-" + .metadata.name) | gsub("[^A-Za-z0-9_-]"; "_")),
-        ((.spec.endpoint.port // 2379) | tostring),
+        $e.port,
         ((.status.endpoints // []) | join(" ")) ]
     | @tsv' || true
 }
@@ -54,8 +60,8 @@ render_backends() {
 }
 
 # render_sections <quorums-tsv> — one frontend/backend pair per quorum;
-# the bind port is the quorum's spec.endpoint.port, the backends are its
-# status.endpoints (per-member host:port).
+# the bind port is the one in the quorum's status.endpoint, the backends are
+# its status.endpoints (per-member host:port).
 render_sections() {
   local quorums="$1" section port endpoints
   while IFS=$'\t' read -r section port endpoints; do

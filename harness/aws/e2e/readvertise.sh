@@ -43,7 +43,6 @@ SPARE=dp4
 ALL_PLANES=(dp1 dp2 dp3 dp4)
 FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-clusterZone}")"
 NLB="$(dirname "$0")/../nlb.sh"
-ENDPOINT_PORT="${ENDPOINT_PORT:-2387}"
 # Drain + node termination + launch + kubelet join + the bootstrap file
 # reaching the pod + etcd starting and catching up.
 REJOIN_BUDGET_S=$((6 * NODE_LAUNCH_S))
@@ -67,7 +66,7 @@ done
 # No planes are named: placement is the control operator's (#42,
 # ADR-0039); the founding set is the first eligible planes in name order
 # — PLANES on this fleet.
-log "creating $NAME, ${#PLANES[@]} members (failureDomain $FAILURE_DOMAIN, listener :$ENDPOINT_PORT)"
+log "creating $NAME, ${#PLANES[@]} members (failureDomain $FAILURE_DOMAIN, port assigned by the operator)"
 kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<YAML
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
@@ -83,7 +82,6 @@ spec:
   failureDomain: $FAILURE_DOMAIN
   endpoint:
     provider: aws-nlb
-    port: $ENDPOINT_PORT
 YAML
 wait_for "$NAME QuorumHealthy=True" "$((5 * NODE_LAUNCH_S))" healthy
 wait_endpoint_ready 600
@@ -122,7 +120,7 @@ YAML
 # launch one.
 kc "$SPARE" -n "$CLIENT_NS" wait --for=condition=Ready pod/etcd-client --timeout="$((2 * NODE_LAUNCH_S))s" >/dev/null
 
-VIP="$(status_endpoint)"
+VIP="$(quorum_endpoint "$NAME")"
 etcdc() { # etcdc <endpoints> <etcdctl args...> — in the client pod, client mTLS
   local eps="$1"; shift
   kc "$SPARE" -n "$CLIENT_NS" exec etcd-client -- /usr/bin/etcdctl \

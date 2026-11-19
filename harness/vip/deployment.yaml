@@ -6,7 +6,8 @@
 # ADR-0010's durability rule; the kind suite compensates by drilling VIP
 # death). TCP mode with TCP health checks — client mTLS passes straight
 # through (ADR-0003), the VIP never terminates TLS. Listener ports are
-# the quorums' spec.endpoint.port values (22379+; the kind node's own
+# the ones the operator publishes in each quorum's status.endpoint (from
+# its --endpoint-port-range, 22379-22428 on kind; the kind node's own
 # kubelet etcd owns 2379/2380 — ADR-0016).
 apiVersion: apps/v1
 kind: Deployment

@@ -43,13 +43,12 @@ ALL_PLANES=(dp1 dp2 dp3 dp4)
 MOVER=dp1        # leaves in Act A
 FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-cluster}")"
 # The fleet NLB fronts every quorum and the control operator owns it
-# (ADR-0031): this suite declares provider aws-nlb, takes its own listener
-# port (sequential from 2379), and never creates, syncs or detaches AWS
-# resources. Each plane's LBC reconciles TargetGroupBindings into pod-IP
+# (ADR-0031): this suite declares provider aws-nlb, takes whatever listener
+# port the operator assigns (#36: it declares none), and never creates,
+# syncs or detaches AWS resources. Each plane's LBC reconciles TargetGroupBindings into pod-IP
 # registrations as members move; the finalizer removes the listener and
 # target group at teardown.
 NLB="$(dirname "$0")/../nlb.sh"
-ENDPOINT_PORT="${ENDPOINT_PORT:-2385}"
 
 plane_ready() { # plane_ready <dp>
   [ "$(kc mgmt get dataplane "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
@@ -85,7 +84,7 @@ for dp in "${ALL_PLANES[@]}"; do
   wipe_data_dir "$dp"
 done
 
-log "endpoint: provider aws-nlb, listener port $ENDPOINT_PORT (shared fleet NLB); failureDomain $FAILURE_DOMAIN"
+log "endpoint: provider aws-nlb, port assigned by the operator (pool NLB); failureDomain $FAILURE_DOMAIN"
 
 # --- launch a 3-member quorum (placement control-selected) -----------------
 # No planes are named: placement is the control operator's (#42,
@@ -108,7 +107,6 @@ spec:
   failureDomain: $FAILURE_DOMAIN
   endpoint:
     provider: aws-nlb
-    port: $ENDPOINT_PORT
 YAML
 wait_for "$NAME healthy on ${PLANES[*]}" "$((5 * NODE_LAUNCH_S))" healthy_on "${PLANES[@]}"
 assert "launched healthy on ${PLANES[*]}" healthy_on "${PLANES[@]}"
@@ -121,8 +119,9 @@ log "quorum AZs: dp1=$(member_zone dp1) dp2=$(member_zone dp2) dp3=$(member_zone
 # ready when EndpointReady reports listener + target health (ADR-0031 D1).
 wait_endpoint_ready 600
 "$NLB" wait "$NAME" >/dev/null
-assert "status.endpoint is the fleet NLB on :$ENDPOINT_PORT" \
-  endpoint_is_fleet_nlb "$NAME" "$ENDPOINT_PORT"
+ENDPOINT_AT_LAUNCH="$(quorum_endpoint "$NAME")"
+assert "status.endpoint is the pool slot AWS holds for $NAME, port in $ENDPOINT_PORT_RANGE (got $ENDPOINT_AT_LAUNCH)" \
+  endpoint_is_pool_slot "$NAME"
 assert "TG targets are the member pod IPs on :2379" tg_tracks_pods "$NAME"
 
 # --- client + continuous writer on dp4 (hosts no member yet) --------------
@@ -297,6 +296,11 @@ else
   assert "Act B: dp4 Dataplane object released and gone" dp_gone "$SPARE"
   restore_plane "$SPARE"
 fi
+
+# The consumer URL is the quorum's identity: moving and evacuating members
+# must not move the endpoint (the allocator is sticky, ADR-0043).
+assert "status.endpoint is unchanged across both acts ($ENDPOINT_AT_LAUNCH)" \
+  test "$(status_endpoint "$NAME")" = "$ENDPOINT_AT_LAUNCH"
 
 # --- writer verdict -------------------------------------------------------
 kc "$SPARE" -n "$CLIENT_NS" exec etcd-client -- pkill -f /tmp/writer.sh >/dev/null 2>&1 || true

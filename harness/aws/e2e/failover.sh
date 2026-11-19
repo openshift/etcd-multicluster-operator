@@ -42,11 +42,18 @@ mkdir -p "$OUT"
 [ "$(condition_status QuorumHealthy)" = True ] || fail "$NAME is not healthy — run launch.sh three first"
 VIP="$(status_endpoint)"
 [ -n "$VIP" ] || fail "$NAME publishes no status.endpoint — run launch.sh three first"
-VIP_HOST="$(url_ip "$VIP")"
+VIP_HOST="$(url_host "$VIP")"
 VIP_PORT="$(url_port "$VIP")"
-NLB_DNS="$("$NLB" dns)"
-assert "status.endpoint is the quorum's NLB ($VIP_HOST)" test -n "$NLB_DNS" -a "$VIP_HOST" = "$NLB_DNS"
-assert "status.endpoint port is the declared listener port" test "$VIP_PORT" = "$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o jsonpath='{.spec.endpoint.port}')"
+# The operator picked the port (#36): it is not declared anywhere, so the
+# assertions compare the published URL with what AWS holds — the listener
+# tagged with this quorum — and with the operator's configured range.
+SLOT="$("$NLB" slot "$NAME")"
+assert "status.endpoint host is the pool NLB holding the quorum's listener ($VIP_HOST)" \
+  test "$(printf '%s' "$SLOT" | awk '{print $2}')" = "$VIP_HOST"
+assert "status.endpoint port $VIP_PORT lies in the operator's range $ENDPOINT_PORT_RANGE" \
+  port_in_range "$VIP_PORT"
+assert "status.endpoint port is the port of the listener tagged with $NAME" \
+  test "$(printf '%s' "$SLOT" | awk '{print $3}')" = "$VIP_PORT"
 wait_endpoint_ready 300
 "$NLB" wait "$NAME" >/dev/null
 

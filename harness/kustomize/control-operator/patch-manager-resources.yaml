@@ -1,0 +1,14 @@
+# Harness resource posture for the control operator (R2 of #36/#37/#43):
+# requests raised and limits REMOVED so the density and throughput runs
+# read the operator's real CPU/memory instead of a throttle at 500m/128Mi.
+# JSON6902 like patch-manager-args.yaml, and the same two operations the
+# AWS deploy applies (control_operator_tuning_patch), so both fleets stay
+# in step. The product default (config/manager/manager.yaml) is
+# unchanged; the perf report recommends values (follow-up F4).
+- op: replace
+  path: /spec/template/spec/containers/0/resources/requests
+  value:
+    cpu: 250m
+    memory: 256Mi
+- op: remove
+  path: /spec/template/spec/containers/0/resources/limits

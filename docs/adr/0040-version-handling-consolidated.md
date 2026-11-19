@@ -3,6 +3,14 @@
 - **Status:** Accepted
 - **Date:** 2026-11-15
 - **Work item:** #42
+- **Superseded in part:** [ADR-0044](0044-in-place-step-machine-and-concurrent-reconciles.md)
+  (#43) — V6's loop that rolls every member inside one pass with a blocking
+  gate per member, and V7's in-pass gate: the in-place roll is now one member
+  acted on per reconcile pass, gated by one observation per pass against a
+  stateless deadline, with a watchdog before the `MembersStarting` gate.
+  V6's same-identity successor on retained data and leader-last order, and
+  V7's rollback to `status.appliedImage`, `HealthGateFailed`, returned error
+  and backoff, stand
 - **Amended by:** [ADR-0042](0042-measured-etcd-versions.md) (#44, 2026-11-15):
   the two-declared-dimension model is superseded — there is one
   **measured** etcd dimension (canary preflight + pod-start stamp), the

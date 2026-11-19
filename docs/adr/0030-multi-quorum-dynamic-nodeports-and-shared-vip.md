@@ -2,6 +2,13 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-09
+- **Superseded in part:** [ADR-0043](0043-nlb-pool-and-operator-assigned-endpoint-ports.md)
+  (#36) — D7's outcome: a collision on `spec.endpoint.host` + port no longer
+  parks the newer quorum in `PortConflict`; `spec.endpoint.port` is gone and
+  the operator re-assigns the newer quorum's port (event
+  `EndpointReassigned`). D7's rule that the older object keeps the endpoint
+  stands. D3's per-quorum bind port is now the port in `status.endpoint`,
+  not a declared one, and D4's listener port likewise
 - **Superseded in part:** [ADR-0031](0031-aws-nlb-operator-provider-lbc-targetgroupbindings.md)
   — D4's harness-owned NLB and per-target NodePort registrations for the
   **client** path (targets are now member pod IPs on 2379, registered by
@@ -147,11 +154,11 @@ assumed (D8).
   members at 12379/12380 cannot coexist with this shape; the running
   `eqo-three` fleet is rebuilt at the #7/#5 cue point. Quorums are test
   objects, so the cost is a rebuild, not a migration.
-− **Current limitation:** co-located hubs share the cluster-scoped
+− ~~**Current limitation:** co-located hubs share the cluster-scoped
   `Dataplane` objects and both write their status, so
-  `status.activeClusters` can flap. The kind two-hub act proved placement
-  and port allocation, not status ownership. Per-hub registries or a
-  single status owner is the fix; tracked as a #5 follow-up.
+  `status.activeClusters` can flap.~~ *Resolved by #36:* the status is
+  `status.members`, a count read from the plane itself, so every hub
+  writes the same value.
 − The shared VIP/NLB is a single blast domain (above). Accepted for cost.
 − The raft peer path now includes kube-proxy and conntrack (D8). The
   delta is recorded by `node-probe.sh peer-path`; the pod-IP alternative

@@ -14,7 +14,7 @@
 #                        data planes through the REAL sts profile (web
 #                        identity via the ROSA OIDC provider — no static
 #                        credentials), places a 3-member quorum on dp1-3 and
-#                        owns its own aws-nlb endpoint (eqo-rosa-vip).
+#                        owns its own aws-nlb endpoint pool (eqo-rosa-vip-0..).
 #
 # Every created object carries the label eqo.io/rosa-poc; every AWS object
 # the tag eqo:poc=rosa. teardown reverses exactly those.
@@ -215,7 +215,9 @@ preflight() {
 network() {
   # 1. ROSA node SG: let the mgmt control operator (and mgmt consumer pods)
   #    reach the member NodePorts and the VIP over the TGW. Narrower than
-  #    the fleet's 10/8 convention: only the mgmt VPC needs in.
+  #    the fleet's 10/8 convention: only the mgmt VPC needs in. The VIP port
+  #    is the operator's pick (#36): the PoC's single external quorum is the
+  #    first on the VIP host, so it takes the range's first port, 2379.
   local sg="$ROSA_NODE_SG" cidr="$MGMT_CIDR"
   for spec in "2379" "$NODEPORT_RANGE_START-$NODEPORT_RANGE_END"; do
     if awsx ec2 describe-security-groups --group-ids "$sg" --output json \
@@ -450,8 +452,8 @@ EOF
   awsx iam put-role-policy --role-name "$ROSA_CONTROL_ROLE" \
     --policy-name rosa-sts --policy-document "file://$ROSA_STATE/rosa-sts-policy.json" >/dev/null
 
-  # Policy 2: NLB lifecycle for the PoC's own NLB (eqo-rosa-vip), the same
-  # scope lbc.sh grants the mgmt control role for eqo-vip.
+  # Policy 2: NLB lifecycle for the PoC's own NLB pool (eqo-rosa-vip-<n>,
+  # #36), the same scope lbc.sh grants the mgmt control role for eqo-vip-*.
   cat > "$ROSA_STATE/rosa-nlb-policy.json" <<EOF
 {
   "Version": "2012-10-17",
@@ -472,8 +474,8 @@ EOF
         "elasticloadbalancing:DeleteTargetGroup"
       ],
       "Resource": [
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:loadbalancer/net/$ROSA_NLB_NAME/*",
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:listener/net/$ROSA_NLB_NAME/*",
+        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:loadbalancer/net/$ROSA_NLB_NAME-*/*",
+        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:listener/net/$ROSA_NLB_NAME-*/*",
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/$FLEET-*",
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/*-tg/*"
       ]
@@ -489,8 +491,8 @@ EOF
       "Effect": "Allow",
       "Action": ["elasticloadbalancing:AddTags", "elasticloadbalancing:RemoveTags"],
       "Resource": [
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:loadbalancer/net/$ROSA_NLB_NAME/*",
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:listener/net/$ROSA_NLB_NAME/*",
+        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:loadbalancer/net/$ROSA_NLB_NAME-*/*",
+        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:listener/net/$ROSA_NLB_NAME-*/*",
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/$FLEET-*",
         "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/*-tg/*"
       ]
@@ -666,7 +668,8 @@ vip() {
       ;;
     sync)
       # Render one frontend/backend pair per live mgmt quorum that declares
-      # an external endpoint (mirrors harness/vip/vip.sh for the ROSA side).
+      # an external endpoint, binding the port the operator published in
+      # status.endpoint (#36; mirrors harness/vip/vip.sh for the ROSA side).
       local sections="" name_ port endpoints host sport
       while IFS=$'\t' read -r name_ port endpoints; do
         [ -n "$name_" ] || continue
@@ -679,9 +682,10 @@ vip() {
         .items[]
         | select((.metadata.deletionTimestamp // null) == null)
         | select((.spec.endpoint.host // "") != "")
+        | select((.status.endpoint // "") != "")
         | select(((.status.endpoints // []) | length) > 0)
         | [ ((.metadata.namespace + "-" + .metadata.name) | gsub("[^A-Za-z0-9_-]"; "_")),
-            ((.spec.endpoint.port // 2379) | tostring),
+            (.status.endpoint | sub("^.*:"; "")),
             ((.status.endpoints // []) | join(" ")) ]
         | @tsv' || true)
       if [ -z "$sections" ]; then
@@ -724,7 +728,7 @@ quorum_a() {
   # certificate SAN), declared at EtcdCluster creation.
   vip up
   vip_ip="$(vip_ip)"
-  log "VIP at $vip_ip:$VIP_PORT"
+  log "VIP at $vip_ip (the operator picks the quorum's port; status.endpoint carries it)"
 
   # The member pod's namespace on the plane is the EtcdCluster's name; it is
   # pre-created so its default SA can pull the operand from the internal
@@ -745,7 +749,6 @@ spec:
   endpoint:
     provider: external
     host: $vip_ip
-    port: $VIP_PORT
 EOF
   log "EtcdCluster $QUORUM_A created on mgmt (1 member, placement control-selected: $ROSA_PLANE is the fleet's only plane)"
   quorum_wait mgmt "$QUORUM_A" QuorumHealthy 900
@@ -770,7 +773,6 @@ spec:
   image: $ECR_ETCD_IMAGE_V3
   endpoint:
     provider: aws-nlb
-    port: $VIP_PORT
 EOF
   log "EtcdCluster $QUORUM_B created on ROSA (3 members, placement control-selected on dp1-3, provider aws-nlb)"
   # First aws-nlb quorum creates the NLB (~2-5 min) before targets register.
@@ -834,12 +836,13 @@ verify() {
     "rosa_cond_true etcdcluster $QUORUM_B QuorumHealthy $QUORUM_NAMESPACE"
   v "EtcdCluster $QUORUM_B EndpointReady (operator-owned NLB $ROSA_NLB_NAME)" \
     "rosa_cond_true etcdcluster $QUORUM_B EndpointReady $QUORUM_NAMESPACE"
-  v "PoC NLB $ROSA_NLB_NAME exists (distinct from the fleet eqo-vip)" \
-    "awsx elbv2 describe-load-balancers --names $ROSA_NLB_NAME --query 'LoadBalancers[0].LoadBalancerArn' --output text | grep -q arn"
+  v "PoC pool NLB $ROSA_NLB_NAME-0 exists (distinct from the fleet eqo-vip-*)" \
+    "awsx elbv2 describe-load-balancers --names $ROSA_NLB_NAME-0 --query 'LoadBalancers[0].LoadBalancerArn' --output text | grep -q arn"
 
   echo "== consumers =="
-  local a_out b_out b_ep
-  a_out="$(etcdctl_pod "kc mgmt" "$QUORUM_NAMESPACE" "$QUORUM_A" "https://$(vip_ip):$VIP_PORT" || true)"
+  local a_out b_out a_ep b_ep
+  a_ep="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_A" -o jsonpath='{.status.endpoint}')"
+  a_out="$(etcdctl_pod "kc mgmt" "$QUORUM_NAMESPACE" "$QUORUM_A" "$a_ep" || true)"
   echo "$a_out" | sed 's/^/  A /'
   if printf '%s' "$a_out" | grep -q 'is healthy'; then
     echo "PASS: part A consumer: etcdctl healthy through the VIP (mgmt -> ROSA)"; pass=$((pass+1))

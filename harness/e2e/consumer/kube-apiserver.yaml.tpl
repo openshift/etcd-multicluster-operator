@@ -4,8 +4,9 @@
 # admission, probes) instead of a hand-assembled one. Only the storage
 # surface is rewired (ADR-0022):
 #   - name kube-apiserver-quorum17
-#   - --etcd-servers: the quorum VIP, __VIP_HOST__:__VIP_PORT__ (rendered
-#     by consumer.sh from the live mgmt node IP)
+#   - --etcd-servers: the quorum VIP, __ETCD_SERVERS__ (rendered by
+#     consumer.sh from the quorum's published status.endpoint — the
+#     operator picks the port, #36)
 #   - --etcd-cafile/certfile/keyfile: the quorum client cert/key/CA,
 #     mounted from /etc/quorum-client (hostPath written by consumer.sh)
 #   - --etcd-prefix /registry-quorum17: the consumer gets its own
@@ -46,7 +47,7 @@ spec:
     - --etcd-certfile=/etc/quorum-client/tls.crt
     - --etcd-keyfile=/etc/quorum-client/tls.key
     - --etcd-prefix=/registry-quorum17
-    - --etcd-servers=https://__VIP_HOST__:__VIP_PORT__
+    - --etcd-servers=__ETCD_SERVERS__
     - --kubelet-client-certificate=/etc/kubernetes/pki/apiserver-kubelet-client.crt
     - --kubelet-client-key=/etc/kubernetes/pki/apiserver-kubelet-client.key
     - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname

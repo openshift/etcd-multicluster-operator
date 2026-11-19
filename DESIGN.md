@@ -87,7 +87,7 @@ Raft peer traffic never flows through the hub.
 | **Member Agent Gateway** | Control-plane cluster | Terminates outbound agent connections (mTLS, per-cluster SPIFFE-style identity); routes projected CRs down, status/telemetry up |
 | **Member Agent** | Each member cluster | Registers with hub; applies projected state locally (StatefulSet, PVC, Service, Secrets); runs connectivity probes; reports status |
 | **Placement Resolver** | Control-plane cluster (in operator) | Provider plugin resolving `EtcdCluster` placement intent to concrete scheduling constraints — see §6 |
-| **PKI / CA Controller** | Control-plane cluster | Per-quorum CA; issues peer + client certs with correct SANs (stable member endpoints); staged rotation |
+| **PKI / CA Controller** | Control-plane cluster | Per-quorum CA created once by the operator and never regenerated (ADR-0015 amended, #36); cert-manager's CA Issuer issues peer + client certs with correct SANs (stable member endpoints), each checked to chain to the quorum CA before adoption; staged rotation |
 | **Connectivity Prober** | Member cluster (sidecar) | Continuous RTT mesh + TLS handshake checks to peers; feeds tuning derivation and `QuorumHealthy` conditions |
 | **Operand pod** | Member cluster | etcd + lifecycle sidecar (wrapper: validation/init), backup-restore sidecar (snapshot to object store, defrag, member ops) — modeled on etcd-druid |
 | **Overlay Controller** | Control-plane cluster (on-prem only) | Orchestrates WireGuard mesh between members when the underlay cannot route between cluster CIDRs; measures and reports its latency penalty |
@@ -325,10 +325,10 @@ bundle must span CA rotations.
 | Layer | Choice |
 |---|---|
 | Load balancing | **Client-side** (etcd clientv3 balancer) across all member endpoints; L4 NLB passthrough per endpoint; cross-zone LB disabled |
-| Endpoint shape | One stable fleet VIP per quorum listener (shared NLB, ADR-0030/0031); members advertise `nodeIP:NodePort`, while the NLB's client targets are member pod IPs on 2379; member replacement retargets the target group through TargetGroupBindings, never the apiserver config |
+| Endpoint shape | One stable fleet VIP per quorum listener (an NLB in the operator's pool, ADR-0031/0043; the operator picks the listener port and publishes it in `status.endpoint`); members advertise `nodeIP:NodePort`, while the NLB's client targets are member pod IPs on 2379; member replacement retargets the target group through TargetGroupBindings, never the apiserver config |
 | TLS | etcd client mTLS end-to-end; member serving certs carry the client-facing DNS names as SANs; LB is a dumb TCP pipe |
 | HyperShift wiring | Operator creates/renews the `etcd-client` clientSecret in each hosted-CP namespace; dual-CA bundles during rotation |
-| Scale path | One shared NLB for the fleet (ADR-0030/0031) with one listener port and target group per quorum endpoint, pod-IP targets on 2379 registered by the per-plane LBCs, and `traffic-port` health checks; membership is bounded by ports and resources, not by one NLB per quorum |
+| Scale path | An operator-owned NLB pool (`<name>-0..N`, ADR-0043): up to 50 listeners per NLB (the non-adjustable quota), one operator-assigned listener port and target group per quorum, lowest free slot reused first, a new NLB at the 51st quorum and each NLB deleted with its last listener; pod-IP targets on 2379 registered by the per-plane LBCs, `traffic-port` health checks; steady state costs one ELB call per quorum pass |
 
 **Endpoint cardinality (RESOLVED, from `hostedcluster_types.go`):**
 `UnmanagedEtcdSpec.Endpoint` is a **single string** (`^https://` pattern,

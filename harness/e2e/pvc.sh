@@ -6,10 +6,12 @@
 # so the kind registry stays template-free outside this run. It proves
 # every member is PVC-backed end to end — Bound claim, provisioned PV,
 # pod mount, unpinned pod, Local traffic policy, and the projected
-# Member carrying the template with an empty dataDir — then exercises one
-# replace act to prove create-time stamping on a member that did not
-# exist when the quorum formed, and asserts the claims are deleted with
-# their members. Self-contained: creates and removes its own quorum.
+# Member carrying the template with an empty dataDir — then exercises an
+# in-place act (#47: a patch-class move; every claim is retained and
+# adopted by its successor Member, no snapshot apply) and one replace act
+# to prove create-time stamping on a member that did not exist when the
+# quorum formed, and asserts the claims are deleted with their members.
+# Self-contained: creates and removes its own quorum.
 set -euo pipefail
 # The helper path is resolved at runtime, as in every suite here.
 # shellcheck source=lib.sh disable=SC1091
@@ -192,10 +194,13 @@ wait_for "QuorumHealthy=True" 420 bash -c "
 # --- assertions: every member is PVC-backed end to end --------------------
 CERTDIR="$(client_cert_dir)"
 ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
-EXPECTED_PORT="$(quorum_endpoint_port 0)"
-assert "spec.endpoint.port follows the suite's quorum index ($EXPECTED_PORT)" \
-  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-      -o jsonpath='{.spec.endpoint.port}')\" = '$EXPECTED_PORT' ]"
+# The spec declares no port (#36, ADR-0043): the operator's pick is
+# published in status.endpoint.
+ENDPOINT="$(quorum_endpoint "$QUORUM_NAMESPACE" "$QUORUM_NAME")"
+assert "status.endpoint is on the VIP host $(vip_host) (got $ENDPOINT)" \
+  test "$(url_host "$ENDPOINT")" = "$(vip_host)"
+assert "status.endpoint port is in $VIP_PORT_FIRST-$VIP_PORT_LAST and unique among live quorums (got $(url_port "$ENDPOINT"))" \
+  endpoint_port_ok "$QUORUM_NAMESPACE" "$QUORUM_NAME"
 
 # Placement is the control operator's (#42, ADR-0039): the member set is
 # read from status.placement.current; a member's name carries the -a/-b
@@ -233,6 +238,154 @@ assert "all 3 endpoints healthy (got $healthy_count)" test "$healthy_count" -eq 
 etcd_client "$CERTDIR" "$ENDPOINTS" put e2e-pvc "ok-$$" >/dev/null
 roundtrip="$(etcd_client "$CERTDIR" "$ENDPOINTS" get e2e-pvc --print-value-only)"
 assert "put/get roundtrip over mTLS (got '$roundtrip')" test "$roundtrip" = "ok-$$"
+
+# --- in-place act (#47, ADR-0040): a patch-class move on PVC-backed members --
+# The kind proof of the claim-retention contract, ahead of the AWS gp3 run.
+# The move is declared on the 4.20 RESPIN reference of the SAME digest
+# (delivered 4.20.0 -> 4.20.19; ADR-0038 ND7): the measured etcd line does
+# not change, so the control operator restarts every member IN PLACE — it
+# deletes the Member, the member operator RETAINS its data claim (the
+# retained-for marker, set while the Member is gone and cleared on
+# adoption), and the successor Member of the same name ADOPTS that claim and
+# replays its own WAL. Retention is therefore witnessed in its end state:
+# the claim keeps its name AND its UID (never recreated), is controlled by
+# the successor's UID (not the predecessor's), carries no retained-for
+# marker, and the member IDs and logs show a WAL replay, not a snapshot.
+# The writer rides the VIP (the one stable endpoint) and may fail at most 3
+# puts per member restart window.
+curl -sf -o /dev/null \
+  -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json' \
+  "http://$(registry_api):5000/v2/etcd-operand-respin/manifests/$ETCD_IMAGE_V0_DIGEST" \
+  || fail "respin $ETCD_IMAGE_V0_DIGEST not published — run 'make images' first (harness/registry.sh respin)"
+IP_IMAGE="$ETCD_IMAGE_V0_RESPIN"
+IP_DELIVERED="$ETCD_DELIVERED_PATCH"
+IP_RETAINED_ANN="etcd-multicluster.managed.openshift.io/retained-for"
+
+# inplace_snapshot — "<member> <member-uid> <claim> <claim-uid> <claim-owner-uid>"
+# per settled member, sorted. The two UIDs witness the successor (a NEW
+# Member object) and the retention (the SAME claim object).
+inplace_snapshot() {
+  local dp member claim
+  while read -r dp member; do
+    [ -n "$member" ] || continue
+    claim="$member-data"
+    printf '%s %s %s %s %s\n' "$member" \
+      "$(dpk "$dp" get member "$member" -o jsonpath='{.metadata.uid}')" \
+      "$claim" \
+      "$(dpk "$dp" get pvc "$claim" -o jsonpath='{.metadata.uid}')" \
+      "$(dpk "$dp" get pvc "$claim" -o json \
+          | jq -r '[.metadata.ownerReferences[]? | select(.kind == "Member") | .uid] | first // "-"')"
+  done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME") | sort
+}
+# snap_col <snapshot> <n> — one column of a snapshot, in member order
+snap_col() { awk -v n="$2" '{print $n}' <<< "$1"; }
+# changed_per_member <before> <after> <n> — column n differs for EVERY member
+# (same member order: the names are the sort key)
+changed_per_member() {
+  local b a
+  [ "$(snap_col "$1" 1)" = "$(snap_col "$2" 1)" ] || return 1
+  [ -n "$(snap_col "$1" "$3")" ] || return 1
+  while read -r b a; do [ "$b" != "$a" ] || return 1; done \
+    < <(paste -d' ' <(snap_col "$1" "$3") <(snap_col "$2" "$3"))
+}
+# unchanged_per_member <before> <after> <n> — column n is identical for every member
+unchanged_per_member() {
+  [ -n "$(snap_col "$1" "$3")" ] && [ "$(snap_col "$1" "$3")" = "$(snap_col "$2" "$3")" ]
+}
+# adopted_by_successor <after> — every claim's controlling owner is the
+# successor Member (the member UID in column 2), not a predecessor
+adopted_by_successor() {
+  local mu owner
+  [ -n "$1" ] || return 1
+  while read -r _ mu _ _ owner; do [ "$mu" = "$owner" ] || return 1; done <<< "$1"
+}
+# claims_unmarked <plane-member lines> — no claim still carries retained-for
+claims_unmarked() {
+  local dp member
+  while read -r dp member; do
+    [ -n "$member" ] || continue
+    dpk "$dp" get pvc "$member-data" -o json \
+      | jq -e --arg a "$IP_RETAINED_ANN" '(.metadata.annotations // {}) | has($a) | not' >/dev/null || return 1
+  done <<< "$1"
+}
+no_snapshot_in_logs() { # <since> — a WAL replay, never a peer snapshot (the update.sh negative witness)
+  local dp member hits
+  while read -r dp member; do
+    [ -n "$member" ] || continue
+    hits="$(dpk "$dp" logs "$member" -c etcd --since-time="$1" 2>/dev/null \
+      | grep -ciE 'fetching snapshot|recovering from snapshot|snapshot received' || true)"
+    [ "$hits" = 0 ] || return 1
+  done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
+}
+ids_of() { etcd_client "$CERTDIR" "$ENDPOINTS" member list -w json | jq -r '.members[].ID' | sort | paste -sd, -; }
+
+IP_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+IP_BEFORE="$(inplace_snapshot)"
+IP_BEFORE_IDS="$(ids_of)"
+IP_BEFORE_PLANES="$(placement_planes "$QUORUM_NAMESPACE" "$QUORUM_NAME" | tr ' ' '\n' | sort | paste -sd, -)"
+IP_MEMBERS="$(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")"
+assert "before the move the snapshot holds one row per member (3)" \
+  test "$(printf '%s\n' "$IP_BEFORE" | grep -c . || true)" = 3
+
+IP_RESULTS="$(mktemp /tmp/quorum-pvc-inplace-writer-XXXXXX.results)"
+"$(dirname "$0")/writer.sh" "$CERTDIR" "$ENDPOINT" "$IP_RESULTS" &
+IP_WRITER_PID=$!
+trap 'kill -TERM "${IP_WRITER_PID:-}" 2>/dev/null || true; unpatch_planes' EXIT
+log "in-place act: declaring ${IP_IMAGE##*@} (respin) / delivered $IP_DELIVERED; writer on the VIP started (pid $IP_WRITER_PID)"
+sleep 5 # a few acknowledged writes before the move
+kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
+  -p "{\"spec\":{\"image\":\"$IP_IMAGE\",\"deliveredVersion\":\"$IP_DELIVERED\"}}" >/dev/null
+wait_for "appliedImage and appliedVersion advanced to the respin / $IP_DELIVERED" 900 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.appliedImage}')\" = '$IP_IMAGE' ] &&
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.appliedVersion}')\" = '$IP_DELIVERED' ]"
+wait_for "QuorumHealthy=True after the in-place move" 300 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+ENDPOINTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" -o jsonpath='{.status.endpoints[*]}')"
+
+IP_AFTER="$(inplace_snapshot)"
+assert "in-place: appliedImage advanced to the respin reference" \
+  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.appliedImage}')\" = '$IP_IMAGE' ]"
+assert "in-place: appliedVersion advanced to $IP_DELIVERED" \
+  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.appliedVersion}')\" = '$IP_DELIVERED' ]"
+assert "in-place: every Member was replaced by a successor (same name, new UID)" \
+  changed_per_member "$IP_BEFORE" "$IP_AFTER" 2
+assert "in-place: every data claim kept its NAME (retained, <member>-data)" \
+  unchanged_per_member "$IP_BEFORE" "$IP_AFTER" 3
+assert "in-place: every data claim kept its UID (the same claim object, never recreated)" \
+  unchanged_per_member "$IP_BEFORE" "$IP_AFTER" 4
+assert "in-place: every claim is ADOPTED by the successor Member (controller owner is the new UID)" \
+  adopted_by_successor "$IP_AFTER"
+assert "in-place: no claim still carries the retained-for marker (adoption cleared it)" \
+  claims_unmarked "$IP_MEMBERS"
+assert "in-place: member IDs unchanged (a restart, not a replacement)" \
+  test -n "$IP_BEFORE_IDS" -a "$IP_BEFORE_IDS" = "$(ids_of)"
+assert "in-place: status.placement planes unchanged (no move)" \
+  test "$IP_BEFORE_PLANES" = "$(placement_planes "$QUORUM_NAMESPACE" "$QUORUM_NAME" | tr ' ' '\n' | sort | paste -sd, -)"
+assert "in-place: every member replayed its own WAL (no snapshot apply in any member log)" \
+  no_snapshot_in_logs "$IP_SINCE"
+assert_placement "after the in-place move"
+
+kill -TERM "$IP_WRITER_PID" 2>/dev/null || true
+wait "$IP_WRITER_PID" 2>/dev/null || true
+IP_WRITER_PID=""
+trap unpatch_planes EXIT
+IP_WRITES="$(grep -o 'writes=[0-9]*' "$IP_RESULTS" | cut -d= -f2 || true)"
+IP_FAILURES="$(grep -c write-failure "$IP_RESULTS" || true)"
+IP_LAST="$(grep -o 'last=[0-9]*' "$IP_RESULTS" | cut -d= -f2 || true)"
+log "in-place writer finished: writes=${IP_WRITES:-0} failures=${IP_FAILURES:-0} last=${IP_LAST:-?}"
+assert "in-place: the writer made progress through the roll (${IP_WRITES:-0} writes)" \
+  test "${IP_WRITES:-0}" -gt 20
+assert "in-place: writer failures bounded, at most 3 per member restart window (got ${IP_FAILURES:-0} over 3 windows)" \
+  test "${IP_FAILURES:-0}" -le 9
+IP_FINAL="$(etcd_client "$CERTDIR" "$ENDPOINTS" get counter --print-value-only)"
+assert "in-place: data durable across the roll (counter '$IP_FINAL' >= last acknowledged '${IP_LAST:-?}')" \
+  test "${IP_FINAL:-0}" -ge "${IP_LAST:-0}"
+rm -f "$IP_RESULTS"
 
 # --- replace act: a member created after the template rollout -------------
 # The move is a Dataplane deletion (#42, ADR-0039): the finalizer

@@ -84,7 +84,7 @@
 # schema — the field is gone, not merely rejected — and dataplanes absent
 # the same way) and a verify-equivalent tail: every suite quorum deleted,
 # zero claims/volumes left on the planes, no available EBS orphans, no
-# canary pods left anywhere, and the fleet NLB gone with its last
+# canary pods left anywhere, and every pool NLB gone with its last
 # listener. AWS is never mutated by the harness: nlb.sh and the EC2 reads
 # are read-only truth (ADR-0031); the operator and its finalizers do all
 # deleting.
@@ -106,19 +106,17 @@ ALL_PLANES=(dp1 dp2 dp3 dp4)
 MEMBER_COUNT=3
 FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-cluster}")"
 NLB="$(dirname "$0")/../nlb.sh"
-ENDPOINT_PORT="${ENDPOINT_PORT:-2379}"
 # Time budgets: every replacement may launch a Karpenter node on its
 # plane (NODE_LAUNCH_S) before the successor's pod is scheduled, adopted
 # and gated; a 3-member roll does that once per member.
 INPLACE_BUDGET=$((MEMBER_COUNT * (NODE_LAUNCH_S + 600)))
 REPLACE_BUDGET=$((MEMBER_COUNT * (NODE_LAUNCH_S + 800)))
-# Scratch quorums and their NLB listener ports (the main quorum keeps
-# 2379; move.sh's 2385 and multi's own ports are never live at the same
-# time — this suite runs last in the chain and tears everything down).
+# Scratch quorums (witnesses R1 and R3). None of the quorums declares a
+# port (#36, ADR-0043): the operator assigns each its own slot on the NLB
+# pool, so the main quorum and both scratch quorums coexist without the
+# hand-pinned 2379/2381/2383 this suite used to need.
 R1=eqo-update-r1
-R1_PORT=2381
 R3=eqo-update-r3
-R3_PORT=2383
 # Synthetic patch declarations (ADR-0040 V11): each patch-level act
 # declares the next patch number; the image content never changes.
 PATCH_V0_A="$ETCD_DELIVERED_PATCH" # 4.20.19 — onto the 4.20 respin (A1)
@@ -815,7 +813,7 @@ l0_sampler_stop() {
 
 # --- scratch quorums (R1/R3 witnesses) ---------------------------------------
 
-create_scratch_quorum() { # <name> <listener-port> [members]
+create_scratch_quorum() { # <name> [members]
   # No planes are named (ADR-0039): a fresh 1-member quorum lands on the
   # first Ready plane in name order — dp1, shared with the main quorum,
   # which is exactly what the R1 witness wants (the fleet's other planes
@@ -831,13 +829,12 @@ metadata:
   labels:
     harness-quorum: "true"
 spec:
-  members: ${3:-1}
+  members: ${2:-1}
   image: $IMG_V0
   deliveredVersion: "$ETCD_DELIVERED_V0"
   failureDomain: $FAILURE_DOMAIN
   endpoint:
     provider: aws-nlb
-    port: $2
 EOF
   wait_for "$1 QuorumHealthy=True" "$((5 * NODE_LAUNCH_S))" bash -c "
     [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $1 \
@@ -957,7 +954,7 @@ if [ -n "$standing" ]; then
   done <<< "$standing"
 fi
 
-log "creating $NAME at the ladder's bottom rung (4.20 / etcd $ETCD_VERSION_V0 / delivered $ETCD_DELIVERED_V0), listener :$ENDPOINT_PORT"
+log "creating $NAME at the ladder's bottom rung (4.20 / etcd $ETCD_VERSION_V0 / delivered $ETCD_DELIVERED_V0), port assigned by the operator"
 kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<YAML
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
@@ -973,7 +970,6 @@ spec:
   failureDomain: $FAILURE_DOMAIN
   endpoint:
     provider: aws-nlb
-    port: $ENDPOINT_PORT
 YAML
 wait_healthy "$((5 * NODE_LAUNCH_S))"
 wait_applied "$IMG_V0" "$ETCD_DELIVERED_V0" 300
@@ -1009,8 +1005,8 @@ done < <(placement_members_q "$NAME")
 assert_all_report "bottom" "$ETCD_VERSION_V0"
 assert "[bottom] member list has exactly $MEMBER_COUNT voter(s), no learners" \
   bash -c "echo '$(voters_json)' | jq -e '(.members | length) == $MEMBER_COUNT and ([.members[] | select(.isLearner)] | length) == 0' >/dev/null"
-assert "[bottom] status.endpoint is the fleet NLB on :$ENDPOINT_PORT (got $(status_endpoint))" \
-  endpoint_is_fleet_nlb "$NAME" "$ENDPOINT_PORT"
+assert "[bottom] status.endpoint is the pool slot AWS holds for $NAME, port in $ENDPOINT_PORT_RANGE (got $(quorum_endpoint "$NAME"))" \
+  endpoint_is_pool_slot "$NAME"
 assert "[bottom] TG targets are the member pod IPs on :2379" tg_tracks_pods "$NAME"
 
 # cert_sans <secret> — the serving certificate's IP SANs, one per line
@@ -1537,7 +1533,7 @@ assert "no lost writes: last acknowledged counter durable (got '$FINAL', >= '${L
 # R1: conservative-wins witness on a second 1-member quorum.
 # ============================================================================
 log "act R1: 1-member quorum $R1 at 4.20 (control-selected plane, shared with $NAME)"
-create_scratch_quorum "$R1" "$R1_PORT"
+create_scratch_quorum "$R1"
 R1_PLANE="$(q_field "$R1" '{.status.placement.current[0].name}')"
 R1_MEMBER="$(q_field "$R1" '{.status.placement.current[0].member}')"
 R1_BEFORE_ID="$(etcdc "$R1" member list -w json | jq -r '.members[0].ID')"
@@ -1589,7 +1585,7 @@ delete_scratch_quorum "$R1"
 # nothing); one between replacements is the defect.
 # ============================================================================
 log "act R3: 3-member quorum $R3 at 4.20 (control-selected planes, shared with $NAME)"
-create_scratch_quorum "$R3" "$R3_PORT" "$MEMBER_COUNT"
+create_scratch_quorum "$R3" "$MEMBER_COUNT"
 wait_for "$R3 EndpointReady=True (its NLB listener serves)" 600 bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $R3 \
       -o jsonpath='{.status.conditions[?(@.type==\"EndpointReady\")].status}')\" = True ]"
@@ -1671,7 +1667,7 @@ delete_scratch_quorum "$R3"
 # AWS chain has no destroy suite after it), so the fleet ends as it began
 # — zero harness quorums, zero claims or volumes on the planes, no
 # available EBS orphans (the CSI driver's async deletion gets a budget),
-# and the fleet NLB gone with its last listener (the operator deletes it;
+# and every pool NLB gone with its last listener (the operator deletes it;
 # the harness only reads AWS state).
 # ============================================================================
 assert "top-rung state reached before teardown (appliedImage is the 5.1 ECR digest pin)" \
@@ -1718,13 +1714,11 @@ no_orphan_volumes() { [ -z "$(orphan_volumes)" ]; }
 wait_for "no available EBS volumes tagged for member claims" 600 no_orphan_volumes
 assert "no available EBS orphans tagged kubernetes.io/created-for/pvc/name (got $(orphan_volumes | paste -sd, -))" \
   no_orphan_volumes
-# The control operator deletes the fleet NLB when its last listener goes
-# (ADR-0031 D2): with every suite quorum deleted it must be gone.
-nlb_gone() {
-  [ -z "$(awsx elbv2 describe-load-balancers --names "$FLEET-vip" \
-    --query 'LoadBalancers[0].LoadBalancerArn' --output text 2>/dev/null || true)" ]
-}
-wait_for "the fleet NLB is gone with its last listener" 300 nlb_gone
-assert "the fleet NLB is gone (the operator deleted it with the last listener)" nlb_gone
+# The control operator deletes a pool NLB when its last listener goes
+# (ADR-0031 D2, ADR-0043): with every suite quorum deleted the whole pool
+# (<fleet>-vip-*) must be gone, not just NLB #0.
+nlb_gone() { [ "$("$NLB" pool | grep -c .)" = 0 ]; }
+wait_for "every pool NLB is gone with its last listener" 300 nlb_gone
+assert "no pool NLB remains (the operator deleted each with its last listener; got $("$NLB" pool | paste -sd';' -))" nlb_gone
 
 finish

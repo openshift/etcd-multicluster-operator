@@ -5,8 +5,8 @@
 #
 # Shape (2-3 quorums on dp1-dp3, spare dp4):
 #   1. K quorums created sequentially, each with its own endpoint listener
-#      port on the operator-owned fleet NLB (sequential from 2379; first
-#      keeps 2379), its own CA/namespace/NodePorts. Every member port is
+#      slot on the operator-owned NLB pool (the operator picks the lowest
+#      free port; the suite declares none), its own CA/namespace/NodePorts. Every member port is
 #      distinct on every plane — the plane's API server is the allocator.
 #   2. Lifecycle isolation: writers on the other quorums while q1's
 #      member pod is killed and heals in place, then q1 is deleted; zero
@@ -38,8 +38,9 @@
 # each decides its zones from its own members. The dynamic member pool
 # (MEMBER_DYNAMIC_MAX_NODES) is sized for K quorums per plane.
 #
-# Usage: multi.sh        (QUORUM_COUNT=2|3, BASE_PORT=2379 overrides,
-#                         FAILURE_DOMAIN=cluster|clusterZone)
+# Usage: multi.sh        (QUORUM_COUNT=2|3, FAILURE_DOMAIN=cluster|clusterZone)
+# No port is set anywhere (#36, ADR-0043): the operator assigns each quorum
+# a slot on the NLB pool and the suite reads it back from status.endpoint.
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
@@ -49,7 +50,6 @@ FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-cluster}")"
 NLB="$(dirname "$0")/../nlb.sh"
 QUORUM_COUNT="${QUORUM_COUNT:-3}"
 QUORUM_PREFIX="${QUORUM_PREFIX:-awsq}"
-BASE_PORT="${BASE_PORT:-2379}"
 PLANES=(dp1 dp2 dp3)
 SPARE=dp4
 ALL_PLANES=(dp1 dp2 dp3 dp4)
@@ -58,10 +58,9 @@ OUT="$ROOT/harness/state/aws-deploy/multi"
 mkdir -p "$OUT"
 TMP="$(mktemp -d)"
 
-QUORUMS=(); PORTS=()
+QUORUMS=()
 for i in $(seq 0 $((QUORUM_COUNT - 1))); do
   QUORUMS+=("$QUORUM_PREFIX$((i + 1))")
-  PORTS+=("$((BASE_PORT + 2 * i))")
 done
 
 cleanup() {
@@ -76,7 +75,6 @@ trap cleanup EXIT
 
 quorum_json()  { kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$1" -o json 2>/dev/null; }
 endpoints_of() { kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$1" -o jsonpath='{.status.endpoints[*]}'; }
-port_of()      { kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$1" -o jsonpath='{.spec.endpoint.port}'; }
 healthy()      { [ "$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$1" \
                     -o jsonpath='{.status.conditions[?(@.type=="QuorumHealthy")].status}' 2>/dev/null)" = True ]; }
 
@@ -84,20 +82,24 @@ wait_healthy() { # q timeout
   wait_for "$1 QuorumHealthy=True" "$2" healthy "$1"
 }
 
-# listener_count — how many listeners the fleet NLB fronts on THIS suite's
-# ports. eqo-three legitimately shares the fleet NLB when the multi suite
-# runs at the cue point, so the raw listener total is QUORUM_COUNT + 1;
-# only the suite's own ports are asserted (found at the #5 AWS cue point).
-listener_count() {
-  local filter port
-  filter=""
-  for port in "${PORTS[@]}"; do
-    filter="${filter:+$filter || }Port==\`$port\`"
+# tagged_listener_count — how many of THIS suite's quorums hold a listener
+# AWS has tagged with them, anywhere in the NLB pool (nlb.sh slot reads the
+# tags, the allocator's store). eqo-three legitimately shares the pool when
+# the multi suite runs at the cue point, so only the suite's own quorums are
+# counted, never the raw listener total.
+tagged_listener_count() {
+  local q n=0
+  for q in "${QUORUMS[@]}"; do
+    if [ -n "$("$NLB" slot "$q")" ]; then n=$((n + 1)); fi
   done
-  awsx elbv2 describe-listeners --load-balancer-arn \
-    "$(awsx elbv2 describe-load-balancers --names "$FLEET-vip" \
-        --query 'LoadBalancers[0].LoadBalancerArn' --output text)" \
-    --query "length(Listeners[?$filter])" --output text
+  echo "$n"
+}
+
+# distinct_endpoint_count — distinct status.endpoint values across the
+# suite's quorums: one (NLB, port) slot each, so it must equal QUORUM_COUNT.
+distinct_endpoint_count() {
+  local q
+  for q in "${QUORUMS[@]}"; do status_endpoint "$q"; echo; done | grep -v '^$' | sort -u | wc -l
 }
 
 # wait_planes <q> <planes...> — converge on the requested member placement
@@ -126,8 +128,8 @@ wait_writer() {
   wait_for "$1 writer producing" 300 writer_producing "$1"
 }
 
-create_quorum() { # q port
-  local q="$1" port="$2"
+create_quorum() { # q
+  local q="$1"
   # The aws e2e lib's single-quorum helpers (wipe_data_dir et al.) key off
   # the global NAME; set it so the fresh-run wipe path works (found at the
   # #5 AWS cue point: "NAME: unbound variable" rerunning over leftovers).
@@ -163,7 +165,6 @@ spec:
   failureDomain: $FAILURE_DOMAIN
   endpoint:
     provider: aws-nlb
-    port: $port
 YAML
   # Each member pod is scheduled pending: the plane launches a node on demand
   # (about NODE_LAUNCH_S, in parallel across planes) before the quorum forms.
@@ -172,7 +173,7 @@ YAML
   # target group being healthy (ADR-0031 D1); the LBC owns the targets.
   wait_endpoint_ready 600 "$q"
   "$NLB" wait "$q" >/dev/null
-  log "$q healthy; listener :$port ready and targets healthy"
+  log "$q healthy; endpoint $(quorum_endpoint "$q") ready and targets healthy"
 }
 
 delete_quorum() { # q
@@ -330,22 +331,20 @@ nodeports_distinct() {
 # --- Act 1: create K quorums through the shared NLB -----------------------
 act_create() {
   local i q dp
-  # nlb.sh only reads. The control operator creates the fleet NLB for the
-  # first aws-nlb quorum and deletes it with the last (ADR-0031), so on a
-  # fleet with no standing quorum it exists only after create_quorum.
-  log "quorums: ${QUORUMS[*]} ports: ${PORTS[*]}"
-  for i in "${!QUORUMS[@]}"; do
-    create_quorum "${QUORUMS[$i]}" "${PORTS[$i]}"
+  # nlb.sh only reads. The control operator creates pool NLB #0 for the
+  # first aws-nlb quorum and deletes each pool NLB with its last listener
+  # (ADR-0031, ADR-0043), so on a fleet with no standing quorum the pool
+  # exists only after create_quorum.
+  log "quorums: ${QUORUMS[*]} (ports assigned by the operator)"
+  for q in "${QUORUMS[@]}"; do
+    create_quorum "$q"
   done
-  wait_for "the control operator created the fleet NLB" 600 \
-    bash -c "[ -n \"\$('$NLB' dns 2>/dev/null)\" ]"
-  NLB_DNS="$("$NLB" dns)"
-  log "fleet NLB: $NLB_DNS"
-  for i in "${!QUORUMS[@]}"; do
-    q="${QUORUMS[$i]}"
-    assert "$q declares endpoint port ${PORTS[$i]}" test "$(port_of "$q")" = "${PORTS[$i]}"
-    assert "$q status.endpoint is $NLB_DNS:${PORTS[$i]}" \
-      endpoint_is_fleet_nlb "$q" "${PORTS[$i]}"
+  wait_for "the control operator created a pool NLB" 600 \
+    bash -c "[ -n \"\$('$NLB' pool 2>/dev/null)\" ]"
+  log "NLB pool: $("$NLB" pool | paste -sd';' -)"
+  for q in "${QUORUMS[@]}"; do
+    assert "$q status.endpoint is the pool slot AWS holds for it, port in $ENDPOINT_PORT_RANGE (got $(status_endpoint "$q"))" \
+      endpoint_is_pool_slot "$q"
     assert "$q is healthy with 3 members" bash -c "
       [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $q \
           -o jsonpath='{.status.memberStatuses[*].dataPlane}' | wc -w)\" = 3 ]"
@@ -353,8 +352,10 @@ act_create() {
     assert_placement "launch ($FAILURE_DOMAIN)" "$q"
   done
   for dp in "${PLANES[@]}"; do nodeports_distinct "$dp"; done
-  assert "the NLB fronts $QUORUM_COUNT listeners (got $(listener_count))" \
-    test "$(listener_count)" = "$QUORUM_COUNT"
+  assert "the pool holds a tagged listener for each of the $QUORUM_COUNT quorums (got $(tagged_listener_count))" \
+    test "$(tagged_listener_count)" = "$QUORUM_COUNT"
+  assert "the $QUORUM_COUNT quorums publish $QUORUM_COUNT distinct endpoints (got $(distinct_endpoint_count))" \
+    test "$(distinct_endpoint_count)" = "$QUORUM_COUNT"
   client_setup
 }
 

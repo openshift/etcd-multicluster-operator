@@ -151,6 +151,39 @@ aws_nlb_args_patch() {
 - op: add
   path: /spec/template/spec/containers/0/args/-
   value: --aws-nlb-subnets=$subnets
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --endpoint-port-range=${ENDPOINT_PORT_RANGE:-2379-2428}
+YAML
+}
+
+# control_operator_tuning_patch <file> — JSON6902 patch for the control
+# operator's throughput flags and resource posture (#43, ADR-0044; R2 of
+# #36/#37/#43). The flags mirror the kind overlay
+# (harness/kustomize/control-operator/patch-manager-args.yaml);
+# MAX_CONCURRENT_RECONCILES is overridable so the perf A/B can redeploy
+# the operator step alone at 1 worker. Requests are raised and limits
+# REMOVED so the density run reads the operator's real CPU/memory; the
+# kind resources patch carries the same two operations.
+control_operator_tuning_patch() {
+  local file="$1"
+  cat > "$file" <<YAML
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --max-concurrent-reconciles=${MAX_CONCURRENT_RECONCILES:-8}
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --dataplane-qps=50
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --dataplane-burst=100
+- op: replace
+  path: /spec/template/spec/containers/0/resources/requests
+  value:
+    cpu: 250m
+    memory: 256Mi
+- op: remove
+  path: /spec/template/spec/containers/0/resources/limits
 YAML
 }
 
@@ -253,6 +286,17 @@ operators() {
     dir="$(overlay "member-operator-$dp" member-operator "$IMAGE_MEMBER_OPERATOR")"
     prune_legacy_operators kc "$dp"
     kc "$dp" apply -k "$dir" >/dev/null
+    # Under high-density churn (110 quorums) a long-running member-operator
+    # pod rotates its kubelet container log past the startup line, failing
+    # fips-check.sh when deploy.sh operators re-runs unchanged. Restart only
+    # when the startup line has scrolled off, keeping fips-check.sh strict.
+    if ! kc "$dp" -n etcd-multicluster-member-operator logs \
+        deployment/etcd-multicluster-member-operator-controller-manager \
+        -c manager --tail=-1 2>/dev/null | grep -qm1 'FIPS 140-3 mode'; then
+      log "member operator log on $dp rotated past startup; restarting so fips-check reads a fresh startup line"
+      kc "$dp" -n etcd-multicluster-member-operator rollout restart \
+        deployment/etcd-multicluster-member-operator-controller-manager >/dev/null
+    fi
     kc "$dp" -n etcd-multicluster-member-operator rollout status \
       deployment/etcd-multicluster-member-operator-controller-manager --timeout=300s >/dev/null
     assert_single_operator etcd-multicluster-member-operator kc "$dp"
@@ -280,9 +324,11 @@ operators() {
   # before any Dataplane moves to the sts profile: the operator fails
   # fast at startup when an sts Dataplane has no resolvable role.
   aws_sts_args_patch "$DEPLOY_DIR/control-operator-aws-sts-args.yaml"
+  control_operator_tuning_patch "$DEPLOY_DIR/control-operator-tuning.yaml"
   dir="$(overlay control-operator control-operator "$IMAGE_CONTROL_OPERATOR" \
           "$DEPLOY_DIR/control-operator-aws-nlb-args.yaml" \
-          "$DEPLOY_DIR/control-operator-aws-sts-args.yaml")"
+          "$DEPLOY_DIR/control-operator-aws-sts-args.yaml" \
+          "$DEPLOY_DIR/control-operator-tuning.yaml")"
   prune_legacy_operators kc mgmt
   kc mgmt apply -k "$dir" >/dev/null
   # No --max-members-per-node patch: the per-node density cap is retired —
@@ -300,6 +346,13 @@ operators() {
       etcd-multicluster-operator-controller-manager --type=json \
       -p="[{\"op\":\"remove\",\"path\":\"/spec/template/spec/containers/0/args/$density_idx\"}]" >/dev/null
     log "dropped the retired --max-members-per-node=0 flag from the control operator"
+  fi
+  if ! kc mgmt -n etcd-multicluster-operator logs \
+      deployment/etcd-multicluster-operator-controller-manager \
+      -c manager --tail=-1 2>/dev/null | grep -qm1 'FIPS 140-3 mode'; then
+    log "control operator log on mgmt rotated past startup; restarting so fips-check reads a fresh startup line"
+    kc mgmt -n etcd-multicluster-operator rollout restart \
+      deployment/etcd-multicluster-operator-controller-manager >/dev/null
   fi
   kc mgmt -n etcd-multicluster-operator rollout status \
     deployment/etcd-multicluster-operator-controller-manager --timeout=300s >/dev/null
@@ -386,7 +439,7 @@ dataplanes() {
 # The sweep never touches anything outside the fleet's own CRD surface:
 # namespaces named after a quorum on every plane, member claims/volumes
 # inside them, `available` EBS volumes tagged kubernetes.io/created-for/
-# pvc/name (the CSI driver's residue), and the fleet NLB's listener and
+# pvc/name (the CSI driver's residue), and the pool NLBs' listeners and
 # target groups. Target groups are enumerated BEFORE the listener goes:
 # describe-target-groups --load-balancer-arn only returns the groups a
 # live listener still references.
@@ -406,7 +459,7 @@ fleet_reset() {
   count_lines() { printf '%s\n' "$1" | grep -c . || true; }
   echo "PLAN — the following will be deleted:"
   echo "  EtcdClusters (mgmt, every namespace — their finalizers retire the"
-  echo "  NLB listener/target group, the per-quorum namespaces and the member PVCs):"
+  echo "  NLB listeners/target groups, the per-quorum namespaces and the member PVCs):"
   echo "    $(count_lines "$clusters") object(s)"
   printf '%s\n' "$clusters" | sed 's/^/    /'
   echo "  Members (data planes):"
@@ -416,8 +469,8 @@ fleet_reset() {
   echo "    validating webhook configurations"
   echo "  Residue (swept only if the CRDs are already gone or the finalizers"
   echo "  left something behind): quorum namespaces, member PVCs/PVs, available"
-  echo "  EBS volumes tagged kubernetes.io/created-for/pvc/name, the fleet"
-  echo "  NLB's listener and target groups"
+  echo "  EBS volumes tagged kubernetes.io/created-for/pvc/name, the pool"
+  echo "  NLBs ($NLB_NAME-*): listeners, target groups and the empty NLBs"
 
   # --- phase 1: quorum CRs first, with the operators still running --------
   if kc mgmt get crd etcdclusters.etcd-multicluster.managed.openshift.io >/dev/null 2>&1; then
@@ -542,20 +595,22 @@ sweep_residue() {
       --query 'Volumes[?State==`available`].VolumeId' --output text 2>/dev/null \
       | tr ' \t' '\n\n' | grep . || true)
 
-  # The fleet NLB's listener and target groups. Target groups are
-  # enumerated BEFORE the listener is deleted: describe-target-groups
-  # --load-balancer-arn only returns the groups a live listener
-  # references, so the reverse order would hide them.
-  lb="$(awsx elbv2 describe-load-balancers --names "$NLB_NAME" \
-    --query 'LoadBalancers[0].LoadBalancerArn' --output text 2>/dev/null || true)"
-  if [ -n "$lb" ] && [ "$lb" != None ]; then
+  # Every pool NLB's listeners and target groups (#36: the operator fronts
+  # quorums with a pool <aws-nlb-name>-0..N, so the sweep covers $NLB_NAME-*,
+  # not one named NLB). Target groups are enumerated BEFORE the listeners
+  # are deleted: describe-target-groups --load-balancer-arn only returns
+  # the groups a live listener references, so the reverse order would hide
+  # them. A pool NLB left empty is deleted too: only the operator's delete
+  # path removes an empty NLB, and with the CRs gone nothing will.
+  while read -r lb; do
+    [ -n "$lb" ] && [ "$lb" != None ] || continue
     tgs="$(awsx elbv2 describe-target-groups --load-balancer-arn "$lb" \
       --query 'TargetGroups[].TargetGroupArn' --output text 2>/dev/null \
       | tr ' \t' '\n\n' | grep . || true)"
     while read -r listener; do
       [ -n "$listener" ] && [ "$listener" != None ] || continue
       found=1
-      log "RESIDUE: deleting the fleet NLB's listener $listener"
+      log "RESIDUE: deleting the pool NLB's listener $listener"
       awsx elbv2 delete-listener --listener-arn "$listener" >/dev/null 2>&1 || true
     done < <(awsx elbv2 describe-listeners --load-balancer-arn "$lb" \
       --query 'Listeners[].ListenerArn' --output text 2>/dev/null \
@@ -563,10 +618,15 @@ sweep_residue() {
     while read -r tg; do
       [ -n "$tg" ] && [ "$tg" != None ] || continue
       found=1
-      log "RESIDUE: deleting the fleet NLB's target group $tg"
+      log "RESIDUE: deleting the pool NLB's target group $tg"
       awsx elbv2 delete-target-group --target-group-arn "$tg" >/dev/null 2>&1 || true
     done < <(printf '%s\n' "$tgs")
-  fi
+    found=1
+    log "RESIDUE: deleting the pool NLB $lb"
+    awsx elbv2 delete-load-balancer --load-balancer-arn "$lb" >/dev/null 2>&1 || true
+  done < <(awsx elbv2 describe-load-balancers \
+      --query "LoadBalancers[?starts_with(LoadBalancerName, '$NLB_NAME-')].LoadBalancerArn" \
+      --output text 2>/dev/null | tr ' \t' '\n\n' | grep . || true)
 
   if [ "$found" = 0 ]; then
     log "no residue: the finalizers cleaned everything (the CRDs went last)"

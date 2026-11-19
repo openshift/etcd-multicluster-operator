@@ -18,3 +18,7 @@ patches:
     target:
       kind: Deployment
       name: controller-manager
+  - path: patch-manager-resources.yaml
+    target:
+      kind: Deployment
+      name: controller-manager

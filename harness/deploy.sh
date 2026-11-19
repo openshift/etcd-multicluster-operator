@@ -152,11 +152,11 @@ vip() {
   # the operand image/version/delivered rung come from the ladder pin map
   # in lib.sh (#16/#42) — then bring up the VIP and its retarget watch
   # loop (ADR-0022).
-  sed -e "s/__VIP_HOST__/$(node_ip mgmt)/" -e "s/__VIP_PORT__/$(quorum_endpoint_port 0)/" \
+  sed -e "s/__VIP_HOST__/$(node_ip mgmt)/" \
       -e "s|__ETCD_IMAGE_V0__|$ETCD_IMAGE_V0|" -e "s/__ETCD_VERSION_V0__/$ETCD_VERSION_V0/" \
       -e "s/__ETCD_DELIVERED_V0__/$ETCD_DELIVERED_V0/" \
     "$ROOT/harness/manifests/cluster1.yaml.tpl" > "$ROOT/harness/state/cluster1.yaml"
-  log "cluster1 rendered to harness/state/cluster1.yaml (endpoint $(vip_url "$(quorum_endpoint_port 0)"))"
+  log "cluster1 rendered to harness/state/cluster1.yaml (VIP host $(vip_host); the operator picks the port)"
   "$ROOT/harness/vip/vip.sh" up
   if [ -f "$VIP_WATCH_PIDFILE" ] && kill -0 "$(cat "$VIP_WATCH_PIDFILE")" 2>/dev/null \
      && grep -q "vip.sh" "/proc/$(cat "$VIP_WATCH_PIDFILE")/cmdline" 2>/dev/null; then

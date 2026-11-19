@@ -34,17 +34,18 @@ if cluster_exists; then
 fi
 for dp in "${PLANES[@]}"; do wipe_data_dir "$dp"; done
 
-# The client endpoint is declared, never resolved by the harness. With
-# provider aws-nlb the control operator owns the fleet NLB, this quorum's
-# target group and listener, and renders one TargetGroupBinding per
-# member; each plane's AWS Load Balancer Controller reconciles those into
-# pod-IP registrations (ADR-0031 D1-D3). spec.endpoint.host is omitted:
-# the operator publishes the consumer URL in status.endpoint once the NLB
-# exists, and that DNS name lands on every member serving certificate as
-# a SAN. Ports are sequential from 2379; the first quorum keeps 2379.
+# The client endpoint is the operator's, never the harness's. With
+# provider aws-nlb the control operator owns the fleet's NLB pool, this
+# quorum's target group and listener, and renders one TargetGroupBinding
+# per member; each plane's AWS Load Balancer Controller reconciles those
+# into pod-IP registrations (ADR-0031 D1-D3). Neither spec.endpoint.host nor
+# a port is declared (#36, ADR-0043): the operator picks the slot (lowest
+# free port on the lowest NLB with room) and publishes the consumer URL in
+# status.endpoint, and that DNS name lands on every member serving
+# certificate as a SAN. `launch one` and `launch three` coexist: they no
+# longer fight over 2379.
 NLB="$(dirname "$0")/../nlb.sh"
-ENDPOINT_PORT="${ENDPOINT_PORT:-2379}"
-log "endpoint: provider aws-nlb, listener port $ENDPOINT_PORT"
+log "endpoint: provider aws-nlb, port assigned by the operator"
 
 # No planes are named in the spec: placement is the control operator's,
 # selected from the Ready Dataplanes and reported in
@@ -70,7 +71,6 @@ spec:
   failureDomain: $FAILURE_DOMAIN
   endpoint:
     provider: aws-nlb
-    port: $ENDPOINT_PORT
 YAML
 
 # Every member pod is created pending: each plane launches its node on
@@ -87,7 +87,8 @@ log "healthy $(( $(date +%s) - START ))s after apply"
 # mutates the fleet).
 wait_endpoint_ready 600
 "$NLB" wait "$NAME" >/dev/null
-log "endpoint $(status_endpoint) healthy $(( $(date +%s) - START ))s after apply"
+ENDPOINT="$(quorum_endpoint "$NAME")"
+log "endpoint $ENDPOINT healthy $(( $(date +%s) - START ))s after apply"
 
 # --- assertions -----------------------------------------------------------
 N="${#PLANES[@]}"
@@ -187,8 +188,8 @@ assert "status.endpoints ports are all in the NodePort range ($NODEPORT_RANGE_ST
     [ \"\$p\" -ge $NODEPORT_RANGE_START ] && [ \"\$p\" -le $NODEPORT_RANGE_END ] || exit 1
   done"
 assert "EndpointReady=True" test "$(condition_status EndpointReady)" = True
-assert "status.endpoint is the fleet NLB on :$ENDPOINT_PORT (got $(status_endpoint))" \
-  endpoint_is_fleet_nlb "$NAME" "$ENDPOINT_PORT"
+assert "status.endpoint is the pool slot AWS holds for $NAME, port in $ENDPOINT_PORT_RANGE (got $ENDPOINT)" \
+  endpoint_is_pool_slot "$NAME"
 assert "spec.endpoint.host is empty for provider aws-nlb (resolved in status only)" bash -c "
   [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.spec.endpoint.host}')\" ]"

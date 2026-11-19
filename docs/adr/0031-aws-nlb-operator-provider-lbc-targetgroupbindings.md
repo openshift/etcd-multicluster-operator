@@ -2,6 +2,13 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-10
+- **Superseded in part:** [ADR-0043](0043-nlb-pool-and-operator-assigned-endpoint-ports.md)
+  (#36, #37) — D1's declared listener port and its `PortConflict` failure
+  reason (the operator assigns the port and a collision is re-assigned);
+  D2's single fleet NLB (the operator ensures a pool `<base>-0..N`); D4's
+  `--aws-nlb-name` (now the pool base) and flag set; D7's single-NLB harness
+  reads (`nlb.sh` gains `pool` and `slot`); and D11's pool path, which
+  ADR-0043 builds. D11's shard-by-operator path stands.
 - **Supersedes in part:**
   - [ADR-0010](0010-single-vip-endpoint-placement.md) — its placement
     wording ("member cluster VPCs or a dedicated shared-services VPC") is
