@@ -286,6 +286,17 @@ operators() {
     dir="$(overlay "member-operator-$dp" member-operator "$IMAGE_MEMBER_OPERATOR")"
     prune_legacy_operators kc "$dp"
     kc "$dp" apply -k "$dir" >/dev/null
+    # Under high-density churn (110 quorums) a long-running member-operator
+    # pod rotates its kubelet container log past the startup line, failing
+    # fips-check.sh when deploy.sh operators re-runs unchanged. Restart only
+    # when the startup line has scrolled off, keeping fips-check.sh strict.
+    if ! kc "$dp" -n etcd-multicluster-member-operator logs \
+        deployment/etcd-multicluster-member-operator-controller-manager \
+        -c manager --tail=-1 2>/dev/null | grep -qm1 'FIPS 140-3 mode'; then
+      log "member operator log on $dp rotated past startup; restarting so fips-check reads a fresh startup line"
+      kc "$dp" -n etcd-multicluster-member-operator rollout restart \
+        deployment/etcd-multicluster-member-operator-controller-manager >/dev/null
+    fi
     kc "$dp" -n etcd-multicluster-member-operator rollout status \
       deployment/etcd-multicluster-member-operator-controller-manager --timeout=300s >/dev/null
     assert_single_operator etcd-multicluster-member-operator kc "$dp"
@@ -335,6 +346,13 @@ operators() {
       etcd-multicluster-operator-controller-manager --type=json \
       -p="[{\"op\":\"remove\",\"path\":\"/spec/template/spec/containers/0/args/$density_idx\"}]" >/dev/null
     log "dropped the retired --max-members-per-node=0 flag from the control operator"
+  fi
+  if ! kc mgmt -n etcd-multicluster-operator logs \
+      deployment/etcd-multicluster-operator-controller-manager \
+      -c manager --tail=-1 2>/dev/null | grep -qm1 'FIPS 140-3 mode'; then
+    log "control operator log on mgmt rotated past startup; restarting so fips-check reads a fresh startup line"
+    kc mgmt -n etcd-multicluster-operator rollout restart \
+      deployment/etcd-multicluster-operator-controller-manager >/dev/null
   fi
   kc mgmt -n etcd-multicluster-operator rollout status \
     deployment/etcd-multicluster-operator-controller-manager --timeout=300s >/dev/null

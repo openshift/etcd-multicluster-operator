@@ -163,4 +163,100 @@ assert "write failures bounded across the member's outage (${FAILURES:-unknown})
 FINAL="$(etcd_client "$CERTDIR" "$(eps)" get counter --print-value-only)"
 assert "no acknowledged write lost (counter '$FINAL' >= last acknowledged '${LAST:-?}')" test "$FINAL" -ge "${LAST:-0}"
 
+# --- Act 2: single-voter offline re-adoption + lag peer-URL repair (#36, ADR-0036 D11) ---
+# When a single-voter member's node IP changes, its lone pod stops at
+# AwaitingReadvertise before starting etcd, so MemberList cannot answer.
+# Control must adopt the new IP offline first so the pod starts, then repair
+# the lagging peer URL in raft on the next pass.
+SOLO="readv-solo"
+cleanup_solo() {
+  kill -TERM "$WRITER_PID" 2>/dev/null || true
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$SOLO" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+}
+trap cleanup_solo EXIT
+kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$SOLO" --ignore-not-found >/dev/null 2>&1 || true
+wait_for "no prior $SOLO" 120 bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$SOLO' 2>/dev/null"
+
+log "Act 2: creating single-voter quorum $SOLO"
+sed "s/name: $QUORUM_NAME/name: $SOLO/; s/members: 3/members: 1/" "$ROOT/harness/state/cluster1.yaml" \
+  | kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f - >/dev/null
+wait_for "$SOLO QuorumHealthy=True" 300 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $SOLO \
+      -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+
+SOLO_PLANE="$(placement_planes "$QUORUM_NAMESPACE" "$SOLO")"
+SOLO_MEMBER="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$SOLO" \
+  -o jsonpath="{.status.placement.current[?(@.name==\"$SOLO_PLANE\")].member}")"
+SCTX="$(kctx "$SOLO_PLANE")"
+SNODE="${SOLO_PLANE}${KIND_NODE_SUFFIX}"
+SOLO_CERT="$(QUORUM_NAME="$SOLO" client_cert_dir)"
+solo_eps() { kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$SOLO" -o jsonpath='{.status.endpoints[*]}'; }
+SOLO_OLD_IP="$(kubectl --context "$SCTX" -n "$SOLO" get member "$SOLO_MEMBER" -o jsonpath='{.spec.advertisement.address}')"
+SOLO_PEER_PORT="$(kubectl --context "$SCTX" -n "$SOLO" get member "$SOLO_MEMBER" -o jsonpath='{.status.peerNodePort}')"
+SOLO_OLD_ID="$(etcd_client "$SOLO_CERT" "$(solo_eps)" member list -w json | jq -r --arg n "$SOLO_MEMBER" '.members[] | select(.name == $n) | .ID')"
+etcd_client "$SOLO_CERT" "$(solo_eps)" put solo-marker "solo-before-$$" >/dev/null
+
+log "Act 2: restarting $SNODE onto a new IP ($SOLO_MEMBER is the lone voter — MemberList cannot answer while down)"
+podman stop "$SNODE" >/dev/null
+podman start "$SNODE" >/dev/null
+SOLO_NEW_IP="$(node_ip "$SOLO_PLANE")"
+if [ "$SOLO_NEW_IP" = "$SOLO_OLD_IP" ]; then
+  FORCED_SOLO="$(free_ip)" || fail "no free address on $KIND_NETWORK for $SNODE"
+  podman stop "$SNODE" >/dev/null
+  podman network disconnect "$KIND_NETWORK" "$SNODE"
+  podman network connect --ip "$FORCED_SOLO" "$KIND_NETWORK" "$SNODE"
+  podman start "$SNODE" >/dev/null
+  SOLO_NEW_IP="$(node_ip "$SOLO_PLANE")"
+fi
+[ "$SOLO_NEW_IP" != "$SOLO_OLD_IP" ] || fail "could not give $SNODE a new IP (still $SOLO_OLD_IP)"
+log "Act 2: $SNODE $SOLO_OLD_IP -> $SOLO_NEW_IP"
+
+wait_for "$SOLO_PLANE kubeconfig rewritten" 120 "$(dirname "$0")/../clusters.sh" create
+wait_for "$SOLO_PLANE apiserver back" 300 kubectl --context "$SCTX" get --raw /readyz
+"$(dirname "$0")/../deploy.sh" rbac >/dev/null 2>&1
+
+solo_adopted() {
+  [ "$(kubectl --context "$SCTX" -n "$SOLO" get member "$SOLO_MEMBER" -o jsonpath='{.spec.advertisement.address}' 2>/dev/null)" = "$SOLO_NEW_IP" ]
+}
+solo_pod_ready() {
+  [ "$(kubectl --context "$SCTX" -n "$SOLO" get member "$SOLO_MEMBER" -o jsonpath='{.status.conditions[?(@.type=="PodRunning")].status}' 2>/dev/null)" = True ]
+}
+solo_healthy() {
+  [ "$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$SOLO" -o jsonpath='{.status.conditions[?(@.type=="QuorumHealthy")].status}' 2>/dev/null)" = True ] &&
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$SOLO" -o jsonpath='{.status.endpoints[*]}' 2>/dev/null | grep -q "$SOLO_NEW_IP"
+}
+solo_peer_url_repaired() {
+  etcd_client "$SOLO_CERT" "$(solo_eps)" member list -w json 2>/dev/null \
+    | jq -e --arg n "$SOLO_MEMBER" --arg u "https://$SOLO_NEW_IP:$SOLO_PEER_PORT" \
+        '.members[] | select(.name == $n) | .peerURLs | index($u) != null' >/dev/null
+}
+solo_same_id() {
+  [ "$(printf '%s\n' "$SOLO_AFTER" | jq -r --arg n "$SOLO_MEMBER" '.members[] | select(.name == $n) | .ID')" = "$SOLO_OLD_ID" ]
+}
+solo_cert_ok() {
+  cert_sans "$SCTX" "$SOLO" "$SOLO_MEMBER-tls" | grep -qx "$SOLO_NEW_IP"
+}
+solo_data_ok() {
+  etcd_client "$SOLO_CERT" "$(solo_eps)" get solo-marker --print-value-only | grep -q "solo-before-$$"
+}
+
+wait_for "[solo] $SOLO_MEMBER adopted $SOLO_NEW_IP offline (without MemberList)" "$REJOIN_BUDGET_S" solo_adopted
+wait_for "[solo] $SOLO_MEMBER pod Running and Ready on $SOLO_NEW_IP" "$REJOIN_BUDGET_S" solo_pod_ready
+wait_for "[solo] $SOLO QuorumHealthy=True on $SOLO_NEW_IP" "$REJOIN_BUDGET_S" solo_healthy
+wait_for "[solo] lagging raft peer URL repaired to https://$SOLO_NEW_IP:$SOLO_PEER_PORT" 120 solo_peer_url_repaired
+
+SOLO_AFTER="$(etcd_client "$SOLO_CERT" "$(solo_eps)" member list -w json)"
+assert "[solo] $SOLO_MEMBER advertises $SOLO_NEW_IP (spec, status and pod agree)" \
+  member_address_ok "$SOLO_PLANE" "$SOLO" "$SOLO_MEMBER"
+assert "[solo] same etcd member ID ($SOLO_OLD_ID)" solo_same_id
+assert "[solo] serving certificate covers $SOLO_NEW_IP" solo_cert_ok
+assert "[solo] data preserved across offline re-adoption" solo_data_ok
+
+kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$SOLO" >/dev/null
+wait_for "$SOLO removed" 180 bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$SOLO' 2>/dev/null"
+# If $SOLO shared a plane with $QUORUM_NAME, wait for $QUORUM_NAME to settle back on $SOLO_NEW_IP too.
+wait_for "$QUORUM_NAME QuorumHealthy=True after Act 2" "$REJOIN_BUDGET_S" bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+
 finish
