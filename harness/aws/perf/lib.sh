@@ -116,6 +116,8 @@ METRICS_MODE=none
 METRICS_PF_PID=""
 METRICS_PORT="${METRICS_PORT:-18443}"
 METRICS_SA=eqo-perf-metrics
+METRICS_TRIES="${METRICS_TRIES:-6}"
+METRICS_PF_LOG="${METRICS_PF_LOG:-${TMPDIR:-/tmp}/eqo-perf-metrics-pf.log}"
 
 operator_pod() {
   kc mgmt -n "$OPERATOR_NS" get pods -o name 2>/dev/null \
@@ -132,9 +134,30 @@ metrics_forward() {
   curl -sk --max-time 20 -H "Authorization: Bearer $METRICS_TOKEN" "https://127.0.0.1:$METRICS_PORT/metrics"
 }
 
-# metrics_start — pick the scrape path; returns 0 when metrics are readable
+# metrics_port_busy <port> — a listener already answers on 127.0.0.1:<port>
+metrics_port_busy() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
+# metrics_pick_port — the first local port at/above METRICS_PORT with no
+# listener: the previous suite's forward can linger after its kill and kubectl
+# port-forward does not reuse a bound address
+metrics_pick_port() {
+  local p
+  for ((p = METRICS_PORT; p < METRICS_PORT + 20; p++)); do
+    if ! metrics_port_busy "$p"; then printf '%s' "$p"; return 0; fi
+  done
+  return 1
+}
+
+# metrics_start — pick the scrape path; returns 0 when metrics are readable.
+# The forward leg is retried and re-ports: the first attempt can lose the bind
+# to the previous suite's dying forward or fail its token request while the API
+# is loaded, and one transient miss must not leave the throttle gate
+# unmeasured (CP-C run 3: attempt 1 failed 1 s after density's forward was
+# killed; the same path read fine by hand minutes later).
 metrics_start() {
-  local pod
+  local pod attempt port
   if metrics_raw 2>/dev/null | grep -q '^workqueue_depth'; then
     METRICS_MODE=raw; log "metrics: apiserver pod proxy works"; return 0
   fi
@@ -148,20 +171,41 @@ metrics_start() {
     --clusterrole=etcd-multicluster-operator-metrics-reader \
     --serviceaccount="$OPERATOR_NS:$METRICS_SA" --dry-run=client -o yaml \
     | kc mgmt apply -f - >/dev/null
-  METRICS_TOKEN="$(kc mgmt -n "$OPERATOR_NS" create token "$METRICS_SA" --duration=4h)"
-  kc mgmt -n "$OPERATOR_NS" port-forward "pod/$pod" "$METRICS_PORT:8443" >/dev/null 2>&1 &
-  METRICS_PF_PID=$!
-  sleep 3
-  if metrics_forward 2>/dev/null | grep -q '^workqueue_depth'; then
-    METRICS_MODE=forward; log "metrics: port-forward with a metrics-reader token works"; return 0
-  fi
-  metrics_stop
-  log "metrics: neither the pod proxy nor a port-forward could read the operator's metrics"
+  for ((attempt = 1; attempt <= METRICS_TRIES; attempt++)); do
+    port="$(metrics_pick_port)" || { log "metrics: no free local port in ${METRICS_PORT}+20"; return 1; }
+    METRICS_PORT="$port"
+    METRICS_TOKEN="$(kc mgmt -n "$OPERATOR_NS" create token "$METRICS_SA" --duration=4h 2>/dev/null || true)"
+    if [ -z "$METRICS_TOKEN" ]; then
+      log "metrics: attempt $attempt: create token failed"
+      sleep 5; continue
+    fi
+    : > "$METRICS_PF_LOG"
+    kc mgmt -n "$OPERATOR_NS" port-forward "pod/$pod" "$METRICS_PORT:8443" >>"$METRICS_PF_LOG" 2>&1 &
+    METRICS_PF_PID=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+      metrics_port_busy "$METRICS_PORT" && break
+      kill -0 "$METRICS_PF_PID" 2>/dev/null || break
+      sleep 1
+    done
+    if metrics_forward 2>/dev/null | grep -q '^workqueue_depth'; then
+      METRICS_MODE=forward
+      log "metrics: port-forward with a metrics-reader token works (port $METRICS_PORT, attempt $attempt)"
+      return 0
+    fi
+    log "metrics: attempt $attempt on port $METRICS_PORT unreadable ($(tail -2 "$METRICS_PF_LOG" 2>/dev/null | paste -sd'; ' -))"
+    metrics_stop
+    METRICS_PORT=$((METRICS_PORT + 1))
+    sleep 5
+  done
+  log "metrics: neither the pod proxy nor a port-forward could read the operator's metrics after $METRICS_TRIES attempts"
   return 1
 }
 
 metrics_stop() {
-  if [ -n "$METRICS_PF_PID" ]; then kill "$METRICS_PF_PID" 2>/dev/null || true; fi
+  if [ -n "$METRICS_PF_PID" ]; then
+    kill "$METRICS_PF_PID" 2>/dev/null || true
+    wait "$METRICS_PF_PID" 2>/dev/null || true
+  fi
   METRICS_PF_PID=""
   METRICS_MODE=none
 }

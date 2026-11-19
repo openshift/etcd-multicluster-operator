@@ -184,6 +184,13 @@ pctl() { # <file-of-numbers> <p> — the p-th percentile (nearest rank)
 metrics_start || true
 assert "the operator's metrics are readable (mode $METRICS_MODE): the throttle gate cannot pass unmeasured" \
   test "$METRICS_MODE" != none
+if [ "$METRICS_MODE" = none ]; then
+  # Every wave's throttle data would be unmeasured, and a measured rerun is
+  # required anyway: stop here rather than spend an hour on waves that cannot
+  # prove the property.
+  log "metrics unreadable: stopping before the waves (the throttle gate must be measured)"
+  finish
+fi
 mapfile -t ONE < <(one_member_names)
 MAXK="$(tr ',' '\n' <<< "$WAVES" | sort -n | tail -1 || true)"
 [ "${#ONE[@]}" -ge "$MAXK" ] || fail "need $MAXK one-member perf quorums, found ${#ONE[@]}: run density.sh first"
