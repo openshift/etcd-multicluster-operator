@@ -42,8 +42,12 @@ used everywhere — kind, resource, Go types, field names.
   `EtcdCluster.spec.failureDomain`.*
 - `status.conditions` reports `Ready` (the kubeconfig resolves and the
   plane answers with a control-plane node), `Evacuating` and
-  `EvacuationBlocked`; `status.activeClusters` lists the `EtcdCluster`s
-  (as `namespace/name`) currently placed on it.
+  `EvacuationBlocked`; `status.members` counts the etcd `Member`s the
+  plane hosts, read from the plane itself across every hub. *(Amended by
+  #36: it replaced `status.activeClusters`, a per-hub list of
+  `namespace/name` capped at 64 entries — at 70 one-member quorums on one
+  plane the list overflowed and every Dataplane status write was rejected,
+  and two hubs sharing the plane wrote two different lists.)*
 
 **References, not embedding.** `EtcdCluster.spec.dataplanes` is a list
 of `DataplaneReference`, a dedicated struct holding the Dataplane's

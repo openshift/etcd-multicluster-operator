@@ -87,7 +87,7 @@ Raft peer traffic never flows through the hub.
 | **Member Agent Gateway** | Control-plane cluster | Terminates outbound agent connections (mTLS, per-cluster SPIFFE-style identity); routes projected CRs down, status/telemetry up |
 | **Member Agent** | Each member cluster | Registers with hub; applies projected state locally (StatefulSet, PVC, Service, Secrets); runs connectivity probes; reports status |
 | **Placement Resolver** | Control-plane cluster (in operator) | Provider plugin resolving `EtcdCluster` placement intent to concrete scheduling constraints — see §6 |
-| **PKI / CA Controller** | Control-plane cluster | Per-quorum CA; issues peer + client certs with correct SANs (stable member endpoints); staged rotation |
+| **PKI / CA Controller** | Control-plane cluster | Per-quorum CA created once by the operator and never regenerated (ADR-0015 amended, #36); cert-manager's CA Issuer issues peer + client certs with correct SANs (stable member endpoints), each checked to chain to the quorum CA before adoption; staged rotation |
 | **Connectivity Prober** | Member cluster (sidecar) | Continuous RTT mesh + TLS handshake checks to peers; feeds tuning derivation and `QuorumHealthy` conditions |
 | **Operand pod** | Member cluster | etcd + lifecycle sidecar (wrapper: validation/init), backup-restore sidecar (snapshot to object store, defrag, member ops) — modeled on etcd-druid |
 | **Overlay Controller** | Control-plane cluster (on-prem only) | Orchestrates WireGuard mesh between members when the underlay cannot route between cluster CIDRs; measures and reports its latency penalty |
