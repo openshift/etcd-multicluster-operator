@@ -62,14 +62,8 @@ not.** The cluster ARN, the VPC and its three subnets, the public
 allowlist, the TGW attachment, and the Dataplane's Ready state.
 
 **`verify.sh` and a live quorum.** The SG checks and the mgmt→API
-checks always run. The member path reads every live member's
-advertised ports from `status.endpoints` (never a fixed port): each
-member Service must publish exactly the status NodePorts with
-`externalTrafficPolicy: Local` (every member, whatever its backing —
-ADR-0036 D12), kube-proxy must have a ready EndpointSlice, every
-member's data claim must be Bound on the `etcd-gp3` class and mounted
-at `/var/lib/etcd-member`, and every other member node must reach one
-member on both its client and peer NodePorts over the TGW. With no
-live quorum those rows are reported as skipped — nothing is guessed —
-so the file is green before a quorum exists and gains rows as one is
-launched.
+checks always run; the member-path rows are read live from
+`status.endpoints` and are reported as skipped when no quorum exists
+— nothing is guessed — so verification is green before a quorum is
+launched and gains rows as one is. The checks themselves are
+`mco-verify-fleet`'s Steps 5–8 (or `scripts/aws/verify.sh`).
