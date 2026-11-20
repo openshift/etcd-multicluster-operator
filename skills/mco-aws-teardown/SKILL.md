@@ -75,14 +75,16 @@ CI equivalent: `scripts/aws/fleet.sh status`
 
 ### Step 2: enumerate the keep-set (read-only)
 Command:
-    aws ec2 describe-vpcs --profile "$AWS_PROFILE" --region "$AWS_REGION" \
-      --query 'Vpcs[?!not_null(Tags[?Key==`eqo:fleet`].Value)] | [?!not_null(Tags[?Key==`Name`].Value)] | length(Vpcs[?IsDefault==`false`])' --output text \
-      | sed 's/^/VPCs not tagged for any fleet: /'
+    aws ec2 describe-vpcs --profile "$AWS_PROFILE" --region "$AWS_REGION" --output json \
+      | jq -r '[.Vpcs[] | select(.IsDefault != true)
+                | select(((.Tags // []) | any(.Key == "eqo:fleet")) | not)] as $f
+               | ($f | length), ($f.[].VpcId)' \
+      | sed '1s/^/VPCs not tagged for any fleet: /' | sed '1!s/^/  /'
     aws cloudformation list-stacks \
       --stack-status-filter CREATE_IN_PROGRESS CREATE_COMPLETE UPDATE_IN_PROGRESS UPDATE_COMPLETE UPDATE_ROLLBACK_IN_PROGRESS UPDATE_ROLLBACK_COMPLETE REVIEW_IN_PROGRESS IMPORT_IN_PROGRESS IMPORT_COMPLETE ROLLBACK_IN_PROGRESS ROLLBACK_COMPLETE \
       --query 'StackSummaries[].StackName' --output text --profile "$AWS_PROFILE" --region "$AWS_REGION" \
       | tr '\t' '\n' | grep -vE "^($FLEET-|eksctl-$FLEET-)" | grep -c . \
-      | sed 's/^/CFN stacks not this fleet'"'"'s: /'
+      | sed 's/^/CFN stacks outside the fleet names: /'
     aws iam list-open-id-connect-providers --query 'OpenIDConnectProviderArns[].Arn' --output text \
       --profile "$AWS_PROFILE" --region "$AWS_REGION" | tr '\t' '\n' | grep -c . \
       | sed 's/^/OIDC providers in the account (NONE may be pattern-deleted): /'
@@ -91,8 +93,8 @@ Command:
       | sed 's/^/account-standard Auto Mode roles (kept): /'
     aws ecr describe-repositories --query 'repositories[].repositoryName' --output text \
       --profile "$AWS_PROFILE" --region "$AWS_REGION" | tr '\t' '\n' | grep -cv "^$ECR_PREFIX-" \
-      | sed 's/^/ECR repositories not this fleet'"'"'s prefix: /'
-Expect: five count lines: foreign VPCs, foreign stacks, the account's OIDC providers, the Auto Mode roles, foreign ECR repositories
+      | sed 's/^/ECR repositories outside the fleet prefix: /'
+Expect: a VPC count line followed by one foreign VPC id per line, then four more count lines: foreign stacks, the account's OIDC providers, the Auto Mode roles, foreign ECR repositories
 Success: the keep-set is enumerated and non-zero in a shared account — every later delete is scoped to the fleet's names, its tag or its prefix, and NONE of these counts' members is ever touched; ROSA/OpenShift clusters never appear in `aws eks list-clusters` at all, which is why the keep-set is built from VPC/CFN/EC2 inventory, not the EKS API
 On failure: stop — a query failure here means the read path is broken; fix that before anything deletes
 Idempotent: yes (read-only)
