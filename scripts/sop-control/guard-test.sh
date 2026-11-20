@@ -206,6 +206,21 @@ allow@@teardown@@scripts/aws/network.sh destroy fleet
 allow@@teardown@@scripts/aws/fleet.sh park
 allow@@teardown@@eksctl delete cluster --name fleet-mgmt
 allow@@teardown@@kubectl --kubeconfig /tmp/k --context ctx1 delete pod p1
+# --- "$( )" opens a fresh quoting context (#45 C3) ---------------------------
+# A double quote inside a single-quoted script inside "$( ... )" (the
+# skills' sed-reading of shell variables) must not desync the blanker:
+# tokens AFTER it in the same command are still classified. Without the
+# fix, the destructive verbs below were blanked as quoted text.
+block@@build@@v="$(sed -n 's/^VAR="\([^"]*\)".*$/\1/p' scripts/lib.sh)" && aws iam delete-role --role-name r1
+block@@build@@v="$(sed -n 's/^VAR="\([^"]*\)".*$/\1/p' scripts/lib.sh)" && kubectl --kubeconfig /tmp/k --context ctx1 delete pod p1
+allow@@build@@v="$(sed -n 's/^VAR="\([^"]*\)".*$/\1/p' scripts/lib.sh)" && aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION"
+allow@@build@@v="$(grep -m1 '^VAR=' scripts/lib.sh | cut -d'"' -f2)" && aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION"
+block@@build@@v="$(grep -m1 '^VAR=' scripts/lib.sh | cut -d'"' -f2)" && aws ec2 terminate-instances --instance-ids i-1
+# nested substitution and arithmetic stay balanced
+allow@@build@@n="$(seq 1 $((5 * 3 / 2)))" && aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION"
+block@@build@@n="$(seq 1 $((5 * 3 / 2)))" && aws ec2 deregister-image --image-id ami-1
+# a case statement's ")" never pops the (empty) stack
+allow@@build@@case "$X" in one) n=1 ;; three) n=3 ;; esac && aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION"
 CASES
 
 # --- multi-line commands (the table is line-based; these are programmatic) --

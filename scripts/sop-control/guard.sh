@@ -40,7 +40,9 @@
 #
 # Rules match INVOCATIONS, never substrings: quoted string bodies are
 # blanked (position-preserving, so flag values map back to the raw
-# text) before tokenizing, and commands are split at shell boundaries
+# text; a "$( )" substitution opens a fresh quoting context whose
+# parens stay visible, so a quote inside a nested script cannot desync
+# the blanker) before tokenizing, and commands are split at shell boundaries
 # (; & | ( ) ` newline) into segments whose program token is
 # classified — shell keywords (if/then/do/...) and wrappers
 # (env/sudo/nohup) are transparent, so a command after `&&`, `;`,
@@ -83,14 +85,30 @@ fi
 
 # Everything else: invocation-shape matching on the blanked command.
 guard_awk="$(cat <<'AWK'
-function blank(s,  i, c, q, o) {
-  o = ""; q = ""
+# blank — blank quoted bodies, position-preserving. A "$( )" command
+# substitution opens a FRESH quoting context (its parens stay visible so
+# the tokenizer still splits the subshell into its own segment): without
+# the stack, a double quote inside a single-quoted script inside
+# "$( ... )" — the skills' sed-reading of shell variables, e.g.
+# "$(sed -n 's/^VAR="\([^"]*\)".*$/\1/p' file)" — closes the outer
+# double quote early and every later token in the SAME command is
+# blanked as quoted text, hiding a destructive verb behind it (found by
+# bite-testing the quorum-lifecycle skill's replay: its build-mode
+# delete was invisible). "case x in a) ... esac" parens never pop: the
+# stack only opens on "$(".
+function blank(s,  i, c, q, o, save, n) {
+  o = ""; q = ""; n = 0
   for (i = 1; i <= length(s); i++) {
     c = substr(s, i, 1)
     if (q != "") {
-      if (c == q) { q = ""; o = o c } else { o = o "x" }
+      if (q == "\"" && c == "$" && substr(s, i + 1, 1) == "(") {
+        save[++n] = q; q = ""; o = o "$("; i++
+      } else if (c == q) { q = ""; o = o c } else { o = o "x" }
     } else {
-      if (c == "'" || c == "\"") { q = c; o = o c } else { o = o c }
+      if (c == "$" && substr(s, i + 1, 1) == "(") { save[++n] = ""; o = o "$("; i++ }
+      else if (c == ")" && n > 0) { q = save[n--]; o = o c }
+      else if (c == "'" || c == "\"") { q = c; o = o c }
+      else { o = o c }
     }
   }
   return o
