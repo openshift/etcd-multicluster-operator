@@ -88,62 +88,9 @@ flags are the #35 follow-up.
 
 ## Runbook: destroy → apply one data plane
 
-Rebuild one data plane in place. This is the drill that proves the fleet's
-rebuild path and the way to replace a plane that has drifted. It touches
-one cluster and nothing else: the VPC, its subnets, the bastion and the
-TGW attachment survive, so only the cluster-generated identities change.
-
-1. **Retire the Dataplane object** on mgmt — first confirm no EtcdCluster
-   names the plane (`kubectl --kubeconfig state/aws/<fleet>.<region>/kubeconfig
-   --context eqo-mgmt get etcdclusters -A -o yaml`, look for `dp4` under
-   `spec.dataplanes`), then delete `dataplane dp4` and wait for it to go.
-   If a cluster did use the plane, the delete is held by the finalizer
-   until the operator has evacuated the member (ADR-0027) — do it before
-   step 2, while the plane is still reachable. In this drill no EtcdCluster
-   used dp4, so the delete returned immediately.
-2. **Destroy the cluster**: `scripts/aws/clusters.sh destroy dp4`. It
-   deletes the `eqo-member` NodePool, then the eksctl CloudFormation
-   stack. Measured on 2026-11-09: **3m27s**.
-3. **Create it again**: `scripts/aws/clusters.sh create dp4`. Reuses the
-   VPC and subnets from `params.env`, creates the cluster, the node access
-   entry, the `eqo-member` NodeClass + NodePool, writes the context.
-   Measured: **11m25s** (the control-plane wait dominates; the cluster
-   stack itself completed at about 11 minutes).
-4. **Re-wire the Kubernetes side**: `scripts/aws/deploy.sh rbac &&
-   scripts/aws/deploy.sh operators && scripts/aws/deploy.sh dataplanes`.
-   This recreates dp4's EKS access entry and control RBAC (`sts.sh up`),
-   rolls the member operator, and waits for `Dataplane dp4 Ready` over
-   the STS client. Measured (pre-#18 static-token path): **66s**
-   (16:54:03 → 16:55:09).
-5. **Check the paths**: `scripts/aws/verify.sh` — read the caveat below
-   first if any EtcdCluster is live.
-
-**`EKS_ADMIN_CIDRS` must include the operator's current egress IP.**
-`clusters.sh create` writes the new cluster's public-endpoint allowlist
-from `EKS_ADMIN_CIDRS` plus the five bastion Elastic IPs, and the harness
-on the host reaches that endpoint from its own address. If the egress IP
-changed since the fleet was built, every `kubectl` against the new cluster
-is refused until `EKS_ADMIN_CIDRS` names it. The 2026-11-09 rebuild ran
-with `EKS_ADMIN_CIDRS="136.56.26.9/32 66.187.232.65/32"` and produced the
-same seven-CIDR allowlist as before.
-
-**What changes.** Cluster `createdAt`, endpoint DNS name, cluster security
-group, the node, and the Dataplane object's uid. **What does not.** The
-cluster ARN, the VPC and its three subnets, the public allowlist, the TGW
-attachment, and the Dataplane's Ready state.
-
-**`verify.sh` and a live quorum.** The SG checks and the mgmt→API checks
-always run. The member path reads every live member's advertised ports
-from `status.endpoints` (never a fixed port): each member Service must
-publish exactly the status NodePorts with the policy its backing requires
-(`Local` for hostPath members, `Cluster` for PVC members — ADR-0032),
-kube-proxy must have a ready EndpointSlice, every member's data claim
-must be Bound on the `etcd-gp3` class and mounted at
-`/var/lib/etcd-member`, and every other member node
-must reach one member on both its client and peer NodePorts over the TGW.
-With no live quorum those rows are reported as skipped — nothing is
-guessed — so the file is green before a quorum exists and gains rows as
-one is launched.
+Moved into the SOP catalog (with the site identifiers scrubbed and the
+Service-policy caveat corrected to ADR-0036 D12): see
+`skills/mco-aws-eks-cluster/references/selective-rebuild.md`.
 
 ## Layout
 
