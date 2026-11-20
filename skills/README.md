@@ -14,6 +14,29 @@ Authoring conventions live in
 catalog (Claude Code symlinks, Hermes `external_dirs`) is documented in
 the repository README's "Skills" section.
 
+## The catalog
+
+One row per skill, in fleet-layer order (the order a cold operator
+builds in). The "CI equivalent" is the repo script that automates the
+same procedure — the skill's raw steps are the operator-facing form,
+not a prerequisite for it.
+
+| Skill | Owns | CI equivalent |
+|---|---|---|
+| `mco-aws-vpc` | the network layer: one VPC + bastion/NAT per member plus the VIP VPC | `scripts/aws/network.sh` |
+| `mco-aws-tgw` | the Transit Gateway: attachments, routes, the ICMP proof | `scripts/aws/tgw.sh` |
+| `mco-aws-eks-cluster` | the EKS Auto Mode clusters and the member NodePools | `scripts/aws/clusters.sh` |
+| `mco-aws-registry` | the ECR image set: operators, operand mirror, respins, digests | `scripts/aws/registry.sh` |
+| `mco-aws-identity` | the fleet's AWS identities: IRSA, dp-admin, access entries, LBCs | `scripts/aws/sts.sh` + `scripts/aws/lbc.sh` |
+| `mco-launch-eks` | the operators and Dataplanes on the fleet (deploy) | `scripts/aws/deploy.sh` |
+| `mco-verify-fleet` | the fleet's paths and policies, as raw read-only queries | `scripts/aws/verify.sh` |
+| `mco-quorum-lifecycle` | one EtcdCluster's lifecycle with raw kubectl (the pilot) | `launch/operate/stop` suites |
+| `mco-suite-run` | the e2e chain (smoke / merge-batch / explicit suites) | `harness/aws/e2e/run.sh` |
+| `mco-local-gates` | the local gates: test, api-lint, lint, meta-test, image-gate, fips-check | `make` targets |
+| `mco-launch-kind` | the kind fleet in the devcontainer (lab bring-up and reset) | `make` kind targets |
+| `mco-launch-openshift` | the ROSA proof: preflight and verify with raw `oc` | `scripts/openshift/rosa.sh` |
+| `mco-aws-teardown` | parking and tearing the fleet down (scripted and raw) | `scripts/aws/fleet.sh` |
+
 ## The contract (six sections, every skill)
 
 | Section | Holds |
