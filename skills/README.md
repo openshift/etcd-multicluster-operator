@@ -1,0 +1,86 @@
+# skills/ — the fleet SOP catalog (#45)
+
+Every harness operation that launches, verifies, exercises or tears
+down the fleet has a skill here: a step-by-step SOP a careful junior
+operator (human, CI runner, or agent) can follow literally, with raw
+commands first — the wrapper scripts are the CI equivalent, cited per
+step, not a prerequisite. Skills are versioned with the code they
+describe: a change to a `scripts/aws/` verb updates its skill in the
+same MR.
+
+Authoring conventions live in
+`skills/_template/SKILL.md`; the gate that enforces them is
+`harness/skills-gate.sh` (in `make lint`). How agents discover the
+catalog (Claude Code symlinks, Hermes `external_dirs`) is documented in
+the repository README's "Skills" section.
+
+## The contract (six sections, every skill)
+
+| Section | Holds |
+|---|---|
+| **Inputs** | What the skill runs against — always the site binding + shape, sourced (Step 0), never a named profile/region/fleet |
+| **Preconditions** | Checks the executor can run and judge itself before anything mutating happens |
+| **Procedure** | Numbered `### Step N` blocks in the mandatory format below |
+| **Verification** | The converged end state, as read-back queries against live APIs |
+| **Failure taxonomy** | product defect / harness-shape defect / flake / environment blip, and what the executor may fix vs. must raise |
+| **Blast radius** | Exactly which resources the skill may create or destroy, and what it must never touch |
+
+## The step format (mandatory, gate-checked)
+
+```
+### Step N: <one purpose>
+Command:
+    <one command; every aws call carries --profile "$AWS_PROFILE" --region "$AWS_REGION";
+     every kubectl names --kubeconfig "$KCFG" --context "$FLEET-<c>">
+Expect: <output shape>
+Success: <converged end-state check, a read-back query; never an exit code alone>
+On failure: retry once | stop | escalate: <exact report line>
+Idempotent: yes|no (<why>)
+CI equivalent: <harness verb> (when one exists)
+```
+
+Rules the gate enforces and reviewers expect:
+
+- **One command, one purpose.** No compound chains a weaker executor
+  must decompose; a bounded `until`/`for` loop around one action is one
+  command.
+- **Success is a read-back**, never the command's exit code alone —
+  raw steps bypass the wrapper's waits, so an exit-code criterion lets
+  the executor race convergence.
+- **Every `On failure:` is `retry once`, `stop`, or `escalate:`** with
+  the exact line to report. Never "continue and see".
+- **Idempotency is stated**, because the supervisor re-runs a failed
+  skill from Step 1.
+
+## Portability (acceptance 4)
+
+Skills are account-agnostic: every identifier comes from the sourced
+binding and shape — `AWS_PROFILE`, `AWS_REGION`, `FLEET`,
+`EKS_ADMIN_CIDRS`, `AWS_CLUSTERS`, `VPC_CIDR`, … — and examples use
+`<placeholders>`. No account ids, region names, profile names, fleet
+names or physical zone ids in the text. `harness/portability-gate.sh`
+(in `make lint`, via `skills-gate.sh`) fails the build on any of them.
+
+## Step 0, in every skill
+
+```
+set -a
+source "${MCO_SITE_ENV:-scripts/aws/site.env}"
+source scripts/aws/params.env
+set +a
+```
+
+Run from the repository root. `set -a` exports the binding so it
+reaches subshells and SSM Run Command documents. The state directory
+is `$ROOT/state/aws/$FLEET.$AWS_REGION` (created by `scripts/aws/lib.sh`;
+a skill that needs it sources that library instead of guessing).
+
+## Control runs (how these are proven)
+
+`scripts/sop-control/run.sh <skill>` launches a headless control-model
+session that follows one skill exactly, stopping on the first failed
+`Success:` check (`SOP-STOP: <step> <reason>`; `SOP-DONE: <skill>` only
+when every step held). `scripts/sop-control/steps.sh <log>` renders the
+run's steps for per-step judging against `scripts/sop-control/judge.md`.
+Destructive steps run only with `--mode teardown` — the guard blocks
+delete/destroy/detach verbs otherwise.
