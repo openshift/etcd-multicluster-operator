@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deploy the operators onto the AWS fleet (#7). Run on the HOST, after
-# registry.sh has pushed the images (it writes state/aws-images.env).
+# registry.sh has pushed the images (it writes the binding's images.env).
 #
 #   scripts/aws/deploy.sh cert-manager   cert-manager on mgmt
 #   scripts/aws/deploy.sh rbac           STS data-plane access on each plane:
@@ -39,7 +39,7 @@
 # control operator's NLB-lifecycle role (#35, ADR-0031). The other EKS/CFN
 # calls here are read-only; no NLB, target group or listener is created by
 # this script (the control operator owns those at reconcile time). Image
-# references come from aws-images.env as digests.
+# references come from the binding's images.env as digests.
 #
 # Data-plane access is AWS-native (#18, ADR-0035). The control operator's
 # mgmt IRSA role assumes the fleet's data-plane administration role

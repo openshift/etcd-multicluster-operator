@@ -20,7 +20,7 @@
 # pod's zone. The pool carries no taints or member labels: members, the
 # plane's operator and its Load Balancer Controller run on ordinary
 # workers. Kubeconfig contexts (<fleet>-<cluster>) go to
-# state/aws/kubeconfig, separate from the kind harness.
+# the binding's state dir kubeconfig, separate from the kind harness.
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"
 

@@ -9,7 +9,7 @@
 #   scripts/aws/registry.sh respin     copy the mirrored rungs into the
 #                                      respin repository (same digests)
 #   scripts/aws/registry.sh digests    print the pushed digests (and write
-#                                      state/aws-images.env)
+#                                      the binding's images.env)
 #   scripts/aws/registry.sh all        repos, login, build, mirror,
 #                                      respin, digests
 #

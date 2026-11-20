@@ -35,8 +35,15 @@ for _v in AWS_PROFILE AWS_REGION FLEET EKS_ADMIN_CIDRS; do
 done
 unset _v
 
-AWS_STATE_DIR="$ROOT/state/aws"
+# Run state keyed by binding (#45, Task 0.2): a second fleet (or the same
+# fleet in a second region) gets its own kubeconfig, eksctl configs and
+# rendered IAM documents instead of overwriting the first one's.
+AWS_STATE_DIR="$ROOT/state/aws/$FLEET.$AWS_REGION"
 mkdir -p "$AWS_STATE_DIR"
+# Resolved image digests (registry.sh digests writes them; sourced by
+# deploy.sh and the e2e/perf libs, which source this file).
+# shellcheck disable=SC2034
+AWS_IMAGES_ENV="$AWS_STATE_DIR/images.env"
 
 # Progress goes to stderr so subcommands that print data (render, status)
 # keep stdout clean.

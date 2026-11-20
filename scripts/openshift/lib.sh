@@ -37,9 +37,10 @@ ACCOUNT_ID="${ACCOUNT_ID:-$(aws --profile "$AWS_PROFILE" --region "$AWS_REGION" 
 export KUBECONFIG="${HOME}/.kube/config"
 rc() { oc --context "$ROSA_CONTEXT" "$@"; }
 
-# kc <member> <args...> — kubectl against one fleet cluster.
+# kc <member> <args...> — kubectl against one fleet cluster. The kubeconfig
+# is the binding's (state keyed by fleet.region, #45 Task 0.2).
 kc() { local c="$1"; shift; kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" "$@"; }
-KCFG="$ROOT/state/aws/kubeconfig"
+KCFG="$AWS_STATE_DIR/kubeconfig"
 [ -f "$KCFG" ] || fail "no fleet kubeconfig at $KCFG"
 
 # rosa_images — source the resolved ROSA-side image refs.

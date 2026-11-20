@@ -92,7 +92,7 @@ one cluster and nothing else: the VPC, its subnets, the bastion and the
 TGW attachment survive, so only the cluster-generated identities change.
 
 1. **Retire the Dataplane object** on mgmt — first confirm no EtcdCluster
-   names the plane (`kubectl --kubeconfig state/aws/kubeconfig
+   names the plane (`kubectl --kubeconfig state/aws/<fleet>.<region>/kubeconfig
    --context eqo-mgmt get etcdclusters -A -o yaml`, look for `dp4` under
    `spec.dataplanes`), then delete `dataplane dp4` and wait for it to go.
    If a cluster did use the plane, the delete is held by the finalizer
@@ -266,9 +266,10 @@ them by name from another VPC needs Route 53 Resolver forwarding, which
 the fleet does not set up.
 
 Kubeconfig contexts `eqo-mgmt`, `eqo-dp1`… are written to
-`state/aws/kubeconfig`, separate from the kind harness:
+`state/aws/<fleet>.<region>/kubeconfig` (keyed by binding), separate
+from the kind harness:
 
-    kubectl --kubeconfig state/aws/kubeconfig --context eqo-dp1 get nodes
+    kubectl --kubeconfig state/aws/<fleet>.<region>/kubeconfig --context <fleet>-dp1 get nodes
 
 ### Data-plane node storage (measured, `node-probe.sh dp1`)
 
@@ -335,8 +336,9 @@ than emulating). The three `origin-etcd` ladder digests from
 `scripts/lib.sh` are copied with `skopeo copy --all --preserve-digests`,
 so each ECR copy has the same digest as the pin (the upstream operand is
 amd64-only, which is all the data planes need). The resulting digest
-references are written to `state/aws-images.env`, which
-`deploy.sh` and the e2e scripts read; nothing is baked into manifests.
+references are written to the binding's `images.env` (under
+`state/aws/<fleet>.<region>/`), which `deploy.sh` and the e2e scripts
+read; nothing is baked into manifests.
 Nodes pull with the node role through the NAT instance.
 
 **Credentials.** Data-plane access is AWS-native (#18, ADR-0035). The

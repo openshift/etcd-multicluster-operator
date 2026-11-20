@@ -125,10 +125,10 @@ PATCH_V1_A="4.22.19"               # onto the 4.22 respin (A4)
 PATCH_R1="4.20.21"                 # the R1 witness's conservative-wins write
 PATCH_R3="$PATCH_R1"               # R3: the same write on a 3-member quorum
 
-# The ladder's ECR mirrors (registry.sh mirror; aws-images.env carries the
+# The ladder's ECR mirrors (registry.sh mirror; the binding's images.env carries the
 # digest references) and the respin references (registry.sh respin — the
 # same digests under the respin repository, re-pointed at ECR by the lib).
-IMG_V0="${ECR_ETCD_IMAGE_V0:?aws-images.env predates #42 — run scripts/aws/registry.sh all}"
+IMG_V0="${ECR_ETCD_IMAGE_V0:?images.env predates #42 — run scripts/aws/registry.sh all}"
 IMG_V1="${ECR_ETCD_IMAGE_V1:?}"
 IMG_V2="${ECR_ETCD_IMAGE_V2:?}"
 IMG_V3="${ECR_ETCD_IMAGE_V3:?}"
