@@ -9,7 +9,10 @@
 # persist between the model's Bash tool calls, but Claude Code sources
 # CLAUDE_ENV_FILE before EVERY command (binding variables and bash
 # arrays included), and the generated env file re-anchors the working
-# directory to the repo root each time. An empty --region would
+# directory to the repo root each time. AWS_STATE_DIR travels with it
+# (lib.sh derives it from the binding; the env file exports it so
+# kubectl/helm steps can name --kubeconfig "$AWS_STATE_DIR/kubeconfig").
+# An empty --region would
 # otherwise make aws silently fall back to the profile default region
 # — the plan's one trap.
 #
@@ -83,6 +86,7 @@ set -a
 source "$SITE_ENV_ABS"
 source "$AWS_DIR/params.env"
 set +a
+export AWS_STATE_DIR="$AWS_STATE_DIR"
 export MCO_CONTROL_MODE="$MODE"
 cd "$ROOT"
 EOF

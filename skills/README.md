@@ -81,10 +81,14 @@ steps: the control runner (`scripts/sop-control/run.sh`) loads it once
 via `CLAUDE_ENV_FILE` (sourced before every command, with the repo
 root as the working directory), and a human operator loads it once in
 their own shell — `set -a; source scripts/aws/site.env; source
-scripts/aws/params.env; set +a` from the repository root — before
-starting. That one-liner is the only place sourcing is described. The
-state directory is `$ROOT/state/aws/$FLEET.$AWS_REGION` (created by
-`scripts/aws/lib.sh`).
+scripts/aws/params.env; set +a; export
+AWS_STATE_DIR="$PWD/state/aws/$FLEET.$AWS_REGION"` from the repository
+root — before starting. That one-liner is the only place sourcing is
+described. The state directory `$AWS_STATE_DIR` is
+`state/aws/$FLEET.$AWS_REGION` under the repository root (created by
+`scripts/aws/lib.sh`; the one-liner and the control runner's env file
+both export it, so steps may name `$AWS_STATE_DIR/kubeconfig` and
+`$AWS_STATE_DIR/images.env` directly).
 
 ## Control runs (how these are proven)
 

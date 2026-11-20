@@ -46,7 +46,7 @@ Command:
     printf '%s %s %s %s\n' "$AWS_PROFILE" "$AWS_REGION" "$FLEET" "${#AWS_CLUSTERS[@]}"
 Expect: one line: `<profile> <region> <fleet> <member-count>`
 Success: all four fields are non-empty and the member count matches the shape (`AWS_CLUSTERS` in scripts/aws/params.env) — `$TGW_NAME` (used throughout) derives from `$FLEET` in the shape
-On failure: stop — the binding is not loaded. Under the control runner that means CLAUDE_ENV_FILE is not set; a human operator loads it once in their own shell with `set -a; source scripts/aws/site.env; source scripts/aws/params.env; set +a` (from the repository root) and re-runs this step
+On failure: stop — the binding is not loaded. Under the control runner that means CLAUDE_ENV_FILE is not set; a human operator loads it once in their own shell with `set -a; source scripts/aws/site.env; source scripts/aws/params.env; set +a; export AWS_STATE_DIR="$PWD/state/aws/$FLEET.$AWS_REGION"` (from the repository root) and re-runs this step
 Idempotent: yes (read-only)
 CI equivalent: `scripts/aws/lib.sh` sourcing the binding before params.env
 
