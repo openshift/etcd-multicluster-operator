@@ -82,12 +82,18 @@
 # Plus the admission matrix (delivered backwards, pre-release shape,
 # declaration-ahead-of-delivery, etcdVersion absent from the served CRD
 # schema — the field is gone, not merely rejected — and dataplanes absent
-# the same way) and a verify-equivalent tail: every suite quorum deleted,
-# zero claims/volumes left on the planes, no available EBS orphans, no
-# canary pods left anywhere, and every pool NLB gone with its last
-# listener. AWS is never mutated by the harness: nlb.sh and the EC2 reads
-# are read-only truth (ADR-0031); the operator and its finalizers do all
-# deleting.
+# the same way) and the shared zero-state tail (#39, assert_fleet_zero in
+# lib.sh): every suite quorum deleted, zero claims/volumes left on the
+# planes, no available EBS orphans, no canary pods left anywhere, and
+# every pool NLB gone with its last listener. AWS is never mutated by the
+# harness: nlb.sh and the EC2 reads are read-only truth (ADR-0031); the
+# operator and its finalizers do all deleting.
+#
+# L0 (#52): on EKS Auto Mode the empty-version window cannot be held open
+# mechanically — cordon does not hold, and Karpenter launches a
+# replacement node — so this suite RECORDS the L0 samples opportunistically
+# and gates nothing on them; the kind act (harness/e2e/update.sh) is the
+# gating evidence. See the L0 block below.
 #
 # Preconditions: scripts/aws/registry.sh all (rungs, respins, operators)
 # and scripts/aws/deploy.sh all (this branch's CRDs and operators), with
@@ -102,7 +108,6 @@ source "$(dirname "$0")/lib.sh"
 NAME=eqo-update
 # shellcheck disable=SC2034 # read by the sourced lib's dump_state
 PLANES=(dp1 dp2 dp3)
-ALL_PLANES=(dp1 dp2 dp3 dp4)
 MEMBER_COUNT=3
 FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-cluster}")"
 NLB="$(dirname "$0")/../../../scripts/aws/nlb.sh"
@@ -636,7 +641,7 @@ t0_snapshot() {
 # every plane under the dp-admin identity, and that it cleans up.
 canary_pods() {
   local dp found=""
-  for dp in "${ALL_PLANES[@]}"; do
+  for dp in "${DATA_PLANES[@]}"; do
     found+="$(kc "$dp" -n "$NAME" get pods \
       -l etcd-multicluster.managed.openshift.io/canary=etcd-version -o name 2>/dev/null || true)"
   done
@@ -848,7 +853,7 @@ delete_scratch_quorum() { # <name>
     --ignore-not-found --wait=false >/dev/null 2>&1 || true
   wait_for "$1 EtcdCluster removed" 600 bash -c "
     ! kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n '$QUORUM_NAMESPACE' get etcdcluster '$1' 2>/dev/null"
-  for dp in "${ALL_PLANES[@]}"; do
+  for dp in "${DATA_PLANES[@]}"; do
     wait_for "namespace $1 gone on $dp" 600 bash -c "
       ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace '$1' 2>/dev/null"
   done
@@ -911,7 +916,7 @@ for ref in "$IMG_V0_RESPIN" "$IMG_V1_RESPIN"; do
     || fail "respin $ref not published — run 'scripts/aws/registry.sh all' first"
 done
 log "respin references published in ECR"
-for dp in "${ALL_PLANES[@]}"; do
+for dp in "${DATA_PLANES[@]}"; do
   wait_for "Dataplane $dp Ready" 180 bash -c "
     [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt get dataplane '$dp' \
         -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"
@@ -935,24 +940,12 @@ fi
 
 # ============================================================================
 # Clean slate: the main quorum at the ladder's bottom rung, 4.20 / etcd
-# 3.5.26. Harness-owned standing quorums (earlier suites in the chain)
-# are deleted; foreign quorums are never touched (harness-quorum label).
+# 3.5.26. Every harness-owned standing quorum (earlier suites in the
+# chain) is deleted with the operators live, so their finalizers retire
+# the NLB listeners/target groups, the namespaces and the member PVCs;
+# foreign quorums are never touched (#39: the shared helper).
 # ============================================================================
-standing="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdclusters -l "$HARNESS_QUORUM_LABEL" -o name 2>/dev/null | grep . || true)"
-if [ -n "$standing" ]; then
-  log "deleting standing harness EtcdClusters: $(echo "$standing" | tr '\n' ' ')"
-  # shellcheck disable=SC2086 # one object name per word
-  kc mgmt -n "$QUORUM_NAMESPACE" delete $standing --wait=false >/dev/null
-  wait_for "standing harness EtcdClusters removed" 600 bash -c "
-    [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdclusters -l harness-quorum=true -o name 2>/dev/null)\" ]"
-  while read -r _standing; do
-    case "$_standing" in etcdcluster/*) _standing="${_standing#etcdcluster/}" ;; *) continue ;; esac
-    for dp in "${ALL_PLANES[@]}"; do
-      wait_for "namespace $_standing gone on $dp" 600 bash -c "
-        ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace '$_standing' 2>/dev/null"
-    done
-  done <<< "$standing"
-fi
+clear_harness_quorums
 
 log "creating $NAME at the ladder's bottom rung (4.20 / etcd $ETCD_VERSION_V0 / delivered $ETCD_DELIVERED_V0), port assigned by the operator"
 kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<YAML
@@ -1686,39 +1679,9 @@ log "tail: deleting $NAME (the suite leaves the fleet with zero harness quorums)
 delete_scratch_quorum "$NAME"
 kc "$CLIENT_DP" delete namespace "$CLIENT_NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
 
-assert "no harness EtcdCluster remains on the fleet" bash -c "
-  [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdclusters -l harness-quorum=true -o name 2>/dev/null)\" ]"
-# The etcd-version canary (#44, ADR-0042) carries no owner reference, so
-# its cleanup is the controller's own: nothing may outlive the quorums.
-assert "no etcd-version canary pod remains on any plane" test -z "$(canary_pods)"
-for dp in "${ALL_PLANES[@]}"; do
-  assert "no PVCs remain on $dp" \
-    bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pvc -A --no-headers 2>/dev/null | grep -q ."
-  # A member claim's PV is deleted asynchronously once the claim goes
-  # (the CSI driver's delete is not instantaneous); give it the same
-  # bounded drain the EBS volume check below allows before asserting.
-  wait_for "no PVs remain on $dp" 300 bash -c \
-    "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pv --no-headers 2>/dev/null | grep -q ."
-  assert "no PVs remain on $dp" \
-    bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pv --no-headers 2>/dev/null | grep -q ."
-done
-# The CSI driver deletes a member claim's EBS volume asynchronously once
-# the PV goes; give it a budget, then assert none is left behind.
-orphan_volumes() {
-  awsx ec2 describe-volumes \
-    --filters "Name=tag:kubernetes.io/created-for/pvc/name,Values=*" \
-    --query 'Volumes[?State==`available`].VolumeId' --output text 2>/dev/null \
-    | tr ' \t' '\n\n' | grep . || true
-}
-no_orphan_volumes() { [ -z "$(orphan_volumes)" ]; }
-wait_for "no available EBS volumes tagged for member claims" 600 no_orphan_volumes
-assert "no available EBS orphans tagged kubernetes.io/created-for/pvc/name (got $(orphan_volumes | paste -sd, -))" \
-  no_orphan_volumes
-# The control operator deletes a pool NLB when its last listener goes
-# (ADR-0031 D2, ADR-0043): with every suite quorum deleted the whole pool
-# (<fleet>-vip-*) must be gone, not just NLB #0.
-nlb_gone() { [ "$("$NLB" pool | grep -c .)" = 0 ]; }
-wait_for "every pool NLB is gone with its last listener" 300 nlb_gone
-assert "no pool NLB remains (the operator deleted each with its last listener; got $("$NLB" pool | paste -sd';' -))" nlb_gone
+# The verify-equivalent zero state (#39): one shared helper, not a suite
+# tail per copy — no harness quorum, no canary, no claims/volumes, no EBS
+# orphans, no pool NLB.
+assert_fleet_zero
 
 finish

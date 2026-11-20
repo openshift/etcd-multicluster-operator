@@ -95,6 +95,7 @@ profile() {
 
 E2E_FAILURES=0
 E2E_PASSES=0
+E2E_NOTES=0
 assert() { # assert <description> <command...> — print PASS/FAIL, count
   local desc="$1"; shift
   if "$@" >/dev/null 2>&1; then
@@ -102,6 +103,12 @@ assert() { # assert <description> <command...> — print PASS/FAIL, count
   else
     printf 'FAIL  %s\n' "$desc"; E2E_FAILURES=$((E2E_FAILURES + 1))
   fi
+}
+# note <description> — record a witnessed quantity that gates nothing
+# (#52: a kind-only witness's AWS samples are recorded, not asserted; the
+# kind act carries the gate). Printed like an assert but never counted.
+note() {
+  printf 'NOTE  %s\n' "$1"; E2E_NOTES=$((E2E_NOTES + 1))
 }
 
 finish() { # finish — summary; exit nonzero if any assertion failed
@@ -541,4 +548,71 @@ clear_harness_quorums() {
 wipe_data_dir() {
   host_pod "$1" "eqo-wipe-$NAME" \
     "rm -rf /host-kubelet/${DATA_ROOT#/var/lib/kubelet/}/${NAME:?} && echo wiped" >/dev/null
+}
+
+# --- the fleet's zero state (#39) -------------------------------------------
+# One definition of "the chain left nothing behind", shared by the creator
+# suites' tails, the chain runner's EXIT trap and fleet.sh park: no harness
+# quorum, no canary pod, no member claim/volume on any plane, no available
+# EBS orphan and no pool NLB. The query strings and helpers live HERE only
+# (harness/zero-state-gate.sh, in make lint, fails on any re-inlining).
+# Fleet-wide, not label-scoped: it is the CHAIN's zero state — a foreign
+# quorum legitimately holding a pool NLB and member claims fails it by
+# design, so run it on a fleet the harness owns.
+
+no_harness_quorums() {
+  [ -z "$(kc mgmt get etcdclusters -A -l "$HARNESS_QUORUM_LABEL" -o name 2>/dev/null)" ]
+}
+
+# no_canary_pods — the etcd-version canary (#44, ADR-0042) carries no owner
+# reference, so nothing may outlive the quorums: fleet-wide, every plane,
+# every namespace (a suite's own namespace-scoped canary checks stay in the
+# suite; this is the zero-state form).
+no_canary_pods() {
+  local dp found=""
+  for dp in "${DATA_PLANES[@]}"; do
+    found+="$(kc "$dp" get pods -A \
+      -l etcd-multicluster.managed.openshift.io/canary=etcd-version -o name 2>/dev/null || true)"
+  done
+  [ -z "$found" ]
+}
+
+# no_orphan_volumes — the CSI driver deletes a member claim's EBS volume
+# asynchronously once the PV goes; this is the "none left available" check
+# (the wait that precedes it budgets the drain).
+no_orphan_volumes() {
+  [ -z "$(awsx ec2 describe-volumes \
+    --filters "Name=tag:kubernetes.io/created-for/pvc/name,Values=*" \
+    --query 'Volumes[?State==`available`].VolumeId' --output text 2>/dev/null \
+    | tr ' \t' '\n\n' | grep . || true)" ]
+}
+
+# pool_empty — the control operator deletes a pool NLB with its last
+# listener (ADR-0031 D2, ADR-0043); with every quorum deleted the whole
+# pool (<fleet>-vip-*) must be gone, not just NLB #0.
+pool_empty() { [ -z "$("$NLB_SH" pool 2>/dev/null)" ]; }
+
+# assert_fleet_zero — assert the zero state (assertions via assert, the
+# async drains via wait_for). Callers: the creator suites' tails, the
+# chain runner's EXIT trap (#39: the chain owns teardown even on a
+# mid-run stop) and fleet.sh park's assert step.
+assert_fleet_zero() {
+  local dp
+  assert "no harness EtcdCluster remains on the fleet" no_harness_quorums
+  assert "no etcd-version canary pod remains on any plane" no_canary_pods
+  for dp in "${DATA_PLANES[@]}"; do
+    assert "no PVCs remain on $dp" bash -c "
+      ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pvc -A --no-headers 2>/dev/null | grep -q ."
+    # A member claim's PV is deleted asynchronously once the claim goes
+    # (the CSI driver's delete is not instantaneous); budget the drain
+    # before asserting.
+    wait_for "no PVs remain on $dp" 300 bash -c \
+      "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pv --no-headers 2>/dev/null | grep -q ."
+    assert "no PVs remain on $dp" bash -c \
+      "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pv --no-headers 2>/dev/null | grep -q ."
+  done
+  wait_for "no available EBS volumes tagged for member claims" 600 no_orphan_volumes
+  assert "no available EBS orphans tagged kubernetes.io/created-for/pvc/name" no_orphan_volumes
+  wait_for "every pool NLB is gone with its last listener" 300 pool_empty
+  assert "no pool NLB remains (the operator deleted each with its last listener)" pool_empty
 }
