@@ -6,9 +6,9 @@ questions with live evidence and records everything that had to change.
 
 ## What runs where
 
-- **Part A — ROSA as a data plane.** The ROSA HCP cluster
-  (`api.dev.dyee.p3.openshiftapps.com`, us-east-2, same AWS account as the
-  fleet, VPC `10.0.0.0/16` attached to the fleet Transit Gateway) registers
+- **Part A — ROSA as a data plane.** The ROSA HCP cluster (site binding
+  in `scripts/openshift/site.env`; same AWS account as the fleet, its VPC
+  attached to the fleet Transit Gateway) registers
   as `Dataplane/rosa` on the EKS mgmt cluster and hosts a **1-member
   quorum** (`rosa-one`) managed from mgmt, on a `gp3-csi` PVC, fronted by
   the harness HAProxy VIP running on ROSA (provider `external`).

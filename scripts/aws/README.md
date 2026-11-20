@@ -317,7 +317,7 @@ NLB lives in the VIP VPC, so it must be gone — the control operator
 deletes it when its last listener is — before that VPC can be deleted.
 
 Reach a bastion with
-`aws ssm start-session --profile scuppett-dev --region us-east-2 --target <instance>`
+`aws ssm start-session --profile "$AWS_PROFILE" --region "$AWS_REGION" --target <instance>`
 (the `SsmSessionCommand` output of each bastion stack).
 
 ## Images, deploy and selective tests
@@ -327,7 +327,7 @@ Reach a bastion with
     harness/aws/e2e/run.sh one three         # launch -> operate -> stop, per profile
     harness/aws/e2e/launch.sh three          # or any single step
 
-**Images.** `registry.sh` creates four ECR repositories in us-east-2
+**Images.** `registry.sh` creates four ECR repositories in the binding region
 (`etcd-multicluster-control-operator`, `-member-operator`, `-vip`, and
 `-origin-etcd` for the operand). The operators and VIP are built for
 `linux/amd64,linux/arm64` — mgmt is Graviton, the data planes are i4i —

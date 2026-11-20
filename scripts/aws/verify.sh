@@ -56,7 +56,8 @@
 #      the mgmt role carrying sts-assume-role).
 #   5. failure-domain policy plumbing (#8, ADR-0036): the dp-admin role
 #      allows ec2:DescribeSubnets; every Dataplane carries the three
-#      hydrated zones (use2-az1..3) of its VPC; every plane runs exactly
+#      hydrated zones of its VPC (derived from its private subnets,
+#      region-agnostic); every plane runs exactly
 #      one member NodePool, dynamic (no replicas) with no zone requirement,
 #      and no static or anchor pool or anchor-labelled node remains; the
 #      control operator no longer carries the retired
@@ -586,15 +587,25 @@ dp_admin_describe_subnets_ok() {
   [[ "$actions" == *" ec2:DescribeSubnets "* && "$actions" == *" eks:DescribeCluster "* ]]
 }
 
-# dataplane_zones_ok <dp> — status.zones holds exactly the VPC's three
-# zones, by physical id use2-az1..3, each with a name and a subnet
+# dataplane_zones_ok <dp> — status.zones holds exactly the zones the
+# plane's VPC registers, by physical id, each with a name and a subnet.
+# The expected ids are derived from the VPC stack's private subnets
+# (vpc.yaml registers the first VPC_AZ_COUNT AZs of the region), never
+# from a region literal — the fleet is binding-portable (#45, Task 0.3).
 dataplane_zones_ok() {
-  local dp="$1" ids names bare
+  local dp="$1" ids want names bare
   ids="$(kc "$MGMT" get dataplane "$dp" -o jsonpath='{.status.zones[*].id}' 2>/dev/null || true)"
+  want="$(awsx ec2 describe-subnets \
+    --subnet-ids "$(stack_output "$(vpc_stack "$dp")" PrivateSubnetIds)" \
+    --query 'Subnets[].AvailabilityZoneId' --output text | tr '\t' '\n' | sort | paste -sd' ' -)"
   names="$(kc "$MGMT" get dataplane "$dp" -o jsonpath='{.status.zones[*].name}' 2>/dev/null || true)"
   bare="$(kc "$MGMT" get dataplane "$dp" -o json 2>/dev/null \
     | jq '[.status.zones[]? | select((.name // "") == "" or ((.subnets // []) | length) == 0)] | length' || true)"
-  [ "$ids" = "use2-az1 use2-az2 use2-az3" ] && [ "$(printf '%s\n' "${names// /$'\n'}" | wc -l)" -eq 3 ] \
+  # Both id sets sorted: physical zone-id equality, set-wise; one name
+  # per zone; no zone entry missing its name or subnets.
+  [ -n "$ids" ] \
+    && [ "$(printf '%s\n' "$ids" | tr ' ' '\n' | sort | paste -sd' ' -)" = "$want" ] \
+    && [ "$(printf '%s\n' "$names" | tr ' ' '\n' | grep -c . || true)" = "$(printf '%s\n' "$want" | tr ' ' '\n' | grep -c . || true)" ] \
     && [ "${bare:-1}" -eq 0 ]
 }
 
@@ -624,7 +635,7 @@ control_no_density_flag_ok() {
 check "mgmt: $DP_ADMIN_ROLE policy allows ec2:DescribeSubnets and eks:DescribeCluster" \
   dp_admin_describe_subnets_ok
 for c in "${DPS[@]}"; do
-  check "$c: Dataplane status.zones hydrated (use2-az1, use2-az2, use2-az3 with names and subnets)" \
+  check "$c: Dataplane status.zones hydrated (the VPC's zone ids, with names and subnets)" \
     dataplane_zones_ok "$c"
   check "$c: one member NodePool ($MEMBER_DYNAMIC_POOL), dynamic, no zone requirement; no static or anchor pool, no anchor-labelled node" \
     member_pools_ok "$c"
