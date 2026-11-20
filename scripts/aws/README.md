@@ -12,6 +12,7 @@ fleet *shape*: CIDRs, instance types, versions, pool caps. With no
 
 | Script | What it owns |
 |---|---|
+| `preflight.sh` | pre-flight for a build (#45): identity, tool versions, AZ/instance/version support, Auto Mode roles, quota arithmetic (used + fleet need <= quota), fleet-name collisions against untagged `$FLEET-*` resources, egress-vs-allowlist WARN |
 | `network.sh` | one VPC + one bastion/NAT instance per fleet member, plus the cluster-less VIP VPC that hosts the fleet NLB |
 | `tgw.sh` | the fleet Transit Gateway and each VPC's attachment + routes |
 | `clusters.sh` | one EKS Auto Mode cluster per fleet member |
