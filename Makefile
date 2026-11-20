@@ -183,6 +183,7 @@ lint: dev-up
 	@$(call in-dev) harness/path-gate.sh
 	@$(call in-dev) harness/iam-neutrality.sh
 	@$(call in-dev) harness/portability-gate.sh
+	@$(call in-dev) harness/skills-gate.sh
 
 meta-test: dev-up
 	@$(call in-dev) harness/meta-test.sh
