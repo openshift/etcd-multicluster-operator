@@ -143,6 +143,18 @@ block@@build@@if [ -f x ]; then aws iam delete-role --role-name r1; fi
 block@@build@@eksctl delete cluster --name fleet-mgmt
 block@@build@@kubectl --kubeconfig /tmp/k --context ctx1 delete pod p1
 block@@build@@helm --kubeconfig /tmp/k --kube-context ctx1 uninstall my-release
+# --- #45 C2: the verify skill's probe-namespace cleanup exception ----------
+allow@@build@@kubectl --kubeconfig /tmp/k --context ctx1 delete namespace eqo-verify --ignore-not-found --wait=false
+allow@@build@@kubectl --kubeconfig "$KCFG" --context "$FLEET-mgmt" delete namespace eqo-probe --ignore-not-found
+allow@@build@@kubectl --kubeconfig /tmp/k --context ctx1 delete namespace eqo-verify eqo-probe
+allow@@build@@kubectl --kubeconfig /tmp/k --context ctx1 -n default delete namespace eqo-verify
+block@@build@@kubectl --kubeconfig /tmp/k --context ctx1 delete namespace kube-system
+block@@build@@kubectl --kubeconfig /tmp/k --context ctx1 delete namespace eqo-verify-evil
+block@@build@@kubectl --kubeconfig /tmp/k --context ctx1 delete ns eqo-verify
+block@@build@@kubectl --kubeconfig /tmp/k --context ctx1 delete namespace eqo-verify other-ns
+block@@build@@kubectl --kubeconfig /tmp/k --context ctx1 delete namespace eqo-verify --all
+block@@build@@kubectl --kubeconfig /tmp/k --context ctx1 delete pod eqo-verify
+block@@build@@kubectl --kubeconfig /tmp/k --context ctx1 delete namespace
 block@@build@@scripts/aws/tgw.sh down
 block@@build@@scripts/aws/network.sh destroy fleet
 block@@build@@scripts/aws/fleet.sh park

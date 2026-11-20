@@ -27,9 +27,16 @@
 #     - scripts/aws/*.sh invoked with down|destroy|park|detach or a
 #       *-down verb (runner-down, mgmt-role-down)
 #     - helm uninstall (helm's delete)
-#     exactly ONE build-mode exception: aws ec2
-#     revoke-security-group-ingress with --security-group-rule-ids (the
-#     TGW skill's temporary-ICMP cleanup, revoked by rule id).
+#     exactly TWO build-mode exceptions:
+#     - aws ec2 revoke-security-group-ingress with
+#       --security-group-rule-ids (the TGW skill's temporary-ICMP
+#       cleanup, revoked by rule id)
+#     - kubectl/oc `delete namespace eqo-verify|eqo-probe` (the verify
+#       skill's probe cleanup: exactly the harness's own probe
+#       namespaces, every positional checked — a probe pod left behind
+#       holds a paid node on a zero-scale plane, so the cleanup must
+#       run in build mode; any other namespace, resource type or extra
+#       name in the same command is still blocked).
 #
 # Rules match INVOCATIONS, never substrings: quoted string bodies are
 # blanked (position-preserving, so flag values map back to the raw
@@ -121,6 +128,28 @@ function firstsub(   j, t) {
   }
   return ""
 }
+# probe_ns_delete — the invocation is kubectl/oc `delete namespace
+# eqo-verify|eqo-probe [flags]`: every positional after the verb is the
+# resource type or a name, and ALL of them must be exactly `namespace`,
+# `eqo-verify` or `eqo-probe` (so `delete namespace eqo-verify other`
+# is blocked, and `ns` shorthand is blocked — the skill spells it out).
+function probe_ns_delete(   j, t, skip, np, ok) {
+  ok = 1; np = 0; skip = 0
+  for (j = 1; j <= nt; j++) {
+    t = toks[j]
+    if (skip) { skip = 0; continue }
+    if (t ~ /^-/) {
+      if (t == "--all") ok = 0 # a nameless delete is never the cleanup
+      if (t ~ /^(-n|--kubeconfig|--context|--kube-context|--namespace|--cluster|--request-timeout)(=|$)/ \
+          && t !~ /=/) skip = 1
+      continue
+    }
+    np++
+    if (np == 1) continue # the verb; the caller checked it is delete
+    if (t != "namespace" && t != "eqo-verify" && t != "eqo-probe") ok = 0
+  }
+  return (np >= 3 && ok)
+}
 function applyrules(p,   j, t, haskc, hasctx, hasruleids, verb) {
   if (p == "aws" || p == "eksctl" || p == "kubectl" || p == "oc" || p == "helm" || p ~ /^awsscript:/) {
     if (region == "" || profile == "")
@@ -164,8 +193,10 @@ function applyrules(p,   j, t, haskc, hasctx, hasruleids, verb) {
     if (!haskc || !hasctx)
       viol(p " must name an explicit --kubeconfig AND --context (no ambient cluster)")
     verb = firstsub()
-    if (!teardown && verb ~ /^(delete|remove|destroy)([a-z-]|$)/)
-      viol("kubectl " verb " is a destructive verb and this run is in build mode")
+    if (!teardown && verb ~ /^(delete|remove|destroy)([a-z-]|$)/) {
+      if (!(verb == "delete" && probe_ns_delete()))
+        viol("kubectl " verb " is a destructive verb and this run is in build mode")
+    }
   } else if (p == "helm") {
     haskc = 0; hasctx = 0
     for (j = 1; j <= nt; j++) {
