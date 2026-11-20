@@ -824,10 +824,13 @@ dp_admin_describe_subnets_ok() {
 # (vpc.yaml registers the first VPC_AZ_COUNT AZs of the region), never
 # from a region literal — the fleet is binding-portable (#45, Task 0.3).
 dataplane_zones_ok() {
-  local dp="$1" ids want names bare
+  local dp="$1" ids want names bare subnets
   ids="$(kc "$MGMT" get dataplane "$dp" -o jsonpath='{.status.zones[*].id}' 2>/dev/null || true)"
+  # The stack output is comma-joined; --subnet-ids takes one id per word.
+  IFS=, read -r -a subnets <<< "$(stack_output "$(vpc_stack "$dp")" PrivateSubnetIds)"
+  [ "${#subnets[@]}" -gt 0 ] || return 1
   want="$(awsx ec2 describe-subnets \
-    --subnet-ids "$(stack_output "$(vpc_stack "$dp")" PrivateSubnetIds)" \
+    --subnet-ids "${subnets[@]}" \
     --query 'Subnets[].AvailabilityZoneId' --output text | tr '\t' '\n' | sort | paste -sd' ' -)"
   names="$(kc "$MGMT" get dataplane "$dp" -o jsonpath='{.status.zones[*].name}' 2>/dev/null || true)"
   bare="$(kc "$MGMT" get dataplane "$dp" -o json 2>/dev/null \
