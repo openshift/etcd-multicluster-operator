@@ -184,6 +184,7 @@ lint: dev-up
 	@$(call in-dev) harness/iam-neutrality.sh
 	@$(call in-dev) harness/portability-gate.sh
 	@$(call in-dev) harness/skills-gate.sh
+	@$(call in-dev) scripts/sop-control/guard-test.sh
 
 meta-test: dev-up
 	@$(call in-dev) harness/meta-test.sh

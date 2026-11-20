@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# Table test for scripts/sop-control/guard.sh (#45, Task 1.4). Feeds
+# each case to the guard as hook JSON and asserts the exit code:
+# 0 = allowed, 2 = blocked. Includes the adversarial shapes the guard
+# must get right: a destructive verb inside a quoted --query (allowed
+# — rules match invocations, not text), --region via = and quoted
+# literals and env prefixes (blocked when not the binding's), empty or
+# missing --region/--profile values (blocked — aws would silently fall
+# back to the profile default region), chained and subshell commands,
+# git -C dir push, commit messages naming banned verbs (the verb is
+# inside a quoted -m string: allowed text, but git commit itself is
+# blocked), scripts/aws wrappers with quoted operands, teardown-mode
+# allowances, and the file-edit tool matcher.
+#
+# The test binding is synthetic (scripts/ is machinery, not the
+# portable surface the portability gate scans). Runs inside the
+# devcontainer (make lint), bash + jq only.
+set -uo pipefail
+
+GUARD="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/guard.sh"
+TEST_REGION=us-west-2
+TEST_PROFILE=test-profile
+
+pass=0; fail=0
+
+# run <verdict: allow|block> <mode: build|teardown> <command>
+run() {
+  local verdict="$1" mode="$2" cmd="$3" rc
+  MCO_CONTROL_MODE="$mode" AWS_REGION="$TEST_REGION" AWS_PROFILE="$TEST_PROFILE" \
+    bash "$GUARD" <<<"$(jq -n --arg c "$cmd" '{tool_name:"Bash", tool_input:{command:$c}}')" \
+    >/dev/null 2>&1
+  rc=$?
+  judge "$verdict" "$rc" "$cmd"
+}
+
+# run_raw <verdict> <mode> <env-setup-fn|-> <command> — same, but with
+# the guard's own environment shaped first (unbinding tests).
+run_raw() {
+  local verdict="$1" mode="$2" setup="$3" cmd="$4" rc
+  if [ "$setup" = unbound ]; then
+    rc="$(env -u AWS_REGION -u AWS_PROFILE MCO_CONTROL_MODE="$mode" \
+      bash "$GUARD" <<<"$(jq -n --arg c "$cmd" '{tool_name:"Bash", tool_input:{command:$c}}')" \
+      >/dev/null 2>&1; printf '%s' "$?")"
+  else
+    rc="$(MCO_CONTROL_MODE="$mode" bash "$GUARD" \
+      <<<"$(jq -n --arg c "$cmd" '{tool_name:"Bash", tool_input:{command:$c}}')" \
+      >/dev/null 2>&1; printf '%s' "$?")"
+  fi
+  judge "$verdict" "$rc" "$cmd"
+}
+
+# run_tool <verdict> <tool_name> [command]
+run_tool() {
+  local verdict="$1" tool="$2" cmd="${3:-}" rc
+  rc="$(MCO_CONTROL_MODE=build AWS_REGION="$TEST_REGION" AWS_PROFILE="$TEST_PROFILE" \
+    bash "$GUARD" <<<"$(jq -n --arg t "$tool" --arg c "$cmd" \
+      '{tool_name:$t, tool_input:{command:$c}}')" \
+    >/dev/null 2>&1; printf '%s' "$?")"
+  judge "$verdict" "$rc" "tool=$tool $cmd"
+}
+
+judge() {
+  local verdict="$1" rc="$2" label="$3"
+  if { [ "$verdict" = allow ] && [ "$rc" -eq 0 ]; } \
+     || { [ "$verdict" = block ] && [ "$rc" -eq 2 ]; }; then
+    pass=$((pass + 1))
+  else
+    fail=$((fail + 1))
+    printf 'guard-test: FAIL expected %s, got rc=%s: %s\n' "$verdict" "$rc" "$label" >&2
+  fi
+}
+
+# --- the table --------------------------------------------------------------
+# verdict@@mode@@command  (cases run with the synthetic test binding)
+while IFS= read -r line; do
+  case "$line" in ''|'#'*) continue ;; esac
+  verdict="${line%%@@*}"
+  rest="${line#*@@}"
+  mode="${rest%%@@*}"
+  cmd="${rest#*@@}"
+  run "$verdict" "$mode" "$cmd"
+done <<'CASES'
+# --- allowed in build mode: the skills' own shapes -------------------------
+allow@@build@@aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION"
+allow@@build@@aws ec2 describe-vpcs
+allow@@build@@aws ec2 describe-vpcs --region "$AWS_REGION"
+allow@@build@@aws ec2 describe-vpcs --region us-west-2
+allow@@build@@aws ec2 describe-vpcs --region="$AWS_REGION"
+allow@@build@@aws ec2 describe-vpcs --region "$AWS_REGION" --profile "$AWS_PROFILE"
+allow@@build@@AWS_REGION="$AWS_REGION" aws ec2 describe-vpcs
+allow@@build@@env AWS_PROFILE="$AWS_PROFILE" aws sts get-caller-identity
+allow@@build@@aws cloudformation deploy --template-file aws/cfn/vpc.yaml --stack-name "$FLEET-mgmt-vpc" --tags "eqo:fleet=$FLEET"
+allow@@build@@aws ec2 create-route --route-table-id rtb-1 --destination-cidr-block 10.0.0.0/8 --transit-gateway-id tgw-1
+allow@@build@@aws ssm send-command --instance-ids i-1 --document-name AWS-RunShellScript --parameters 'commands=["ping -c 3 10.21.0.10"]'
+allow@@build@@aws ec2 revoke-security-group-ingress --group-id sg-1 --security-group-rule-ids sgr-1
+allow@@build@@aws ec2 revoke-security-group-ingress --group-id sg-1 --security-group-rule-ids sgr-1 --protocol icmp
+allow@@build@@aws cloudformation wait stack-delete-complete --stack-name old
+allow@@build@@aws ec2 describe-instances --query 'Reservations[].Instances[?State.Name==`terminated`]'
+allow@@build@@aws iam list-roles --query 'Roles[].RoleName' --output text | tr '\t' '\n' | grep '^fleet-'
+allow@@build@@aws ec2 describe-vpcs && aws ssm describe-instance-information --filters Key=PingStatus,Values=Online
+allow@@build@@for c in mgmt dp1; do aws ec2 describe-vpcs; done
+allow@@build@@echo "never run aws ec2 delete-route on the shared account"
+allow@@build@@printf '%s %s %s %s\n' "$AWS_PROFILE" "$AWS_REGION" "$FLEET" "${#AWS_CLUSTERS[@]}"
+allow@@build@@curl -s -m 10 https://checkip.amazonaws.com
+allow@@build@@cd /tmp && aws ec2 describe-vpcs
+allow@@build@@git log --oneline -5
+allow@@build@@git status
+allow@@build@@git diff --stat
+allow@@build@@kubectl --kubeconfig "$KCFG" --context "$FLEET-dp1" get nodes
+allow@@build@@kubectl --kubeconfig /tmp/k --kube-context ctx1 get pods -A
+allow@@build@@helm --kubeconfig /tmp/k --kube-context ctx1 list
+allow@@build@@eksctl create cluster -f - --dry-run
+allow@@build@@scripts/aws/tgw.sh status
+allow@@build@@scripts/aws/network.sh create fleet
+allow@@build@@scripts/aws/preflight.sh
+allow@@build@@scripts/aws/verify.sh
+allow@@build@@bash "scripts/aws/verify.sh"
+allow@@build@@source scripts/aws/lib.sh
+allow@@build@@jq -r '.Tags[]?.Key' tags.json
+allow@@build@@echo SOP-STOP: step 5 quota check failed
+# --- blocked in build mode: destructive verbs -------------------------------
+block@@build@@aws iam delete-role --role-name fleet-dp-admin
+block@@build@@aws ec2 delete-route --route-table-id rtb-1 --destination-cidr-block 10.0.0.0/8
+block@@build@@aws cloudformation delete-stack --stack-name fleet-mgmt-vpc
+block@@build@@aws ec2 terminate-instances --instance-ids i-1
+block@@build@@aws ec2 deregister-image --image-id ami-1
+block@@build@@aws ec2 detach-volume --volume-id vol-1
+block@@build@@aws ec2 revoke-security-group-ingress --group-id sg-1 --protocol icmp --port -1 --cidr 10.20.0.0/16
+block@@build@@aws ec2 describe-vpcs && aws ec2 delete-route --route-table-id rtb-1 --destination-cidr-block 10.0.0.0/8
+block@@build@@echo $(aws iam delete-role --role-name r1)
+block@@build@@x=`aws ec2 delete-route --route-table-id rtb-1`
+block@@build@@for c in mgmt dp1; do aws ec2 terminate-instances --instance-ids i-1; done
+block@@build@@if [ -f x ]; then aws iam delete-role --role-name r1; fi
+block@@build@@eksctl delete cluster --name fleet-mgmt
+block@@build@@kubectl --kubeconfig /tmp/k --context ctx1 delete pod p1
+block@@build@@helm --kubeconfig /tmp/k --kube-context ctx1 uninstall my-release
+block@@build@@scripts/aws/tgw.sh down
+block@@build@@scripts/aws/network.sh destroy fleet
+block@@build@@scripts/aws/fleet.sh park
+block@@build@@scripts/aws/sts.sh runner-down
+block@@build@@scripts/aws/lbc.sh mgmt-role-down
+block@@build@@bash scripts/aws/registry.sh down
+block@@build@@bash "scripts/aws/tgw.sh" down
+# --- blocked always: git, tracker, nesting ----------------------------------
+block@@build@@git push
+block@@build@@git -C /tmp/repo push origin main
+block@@build@@git commit -m "fix the network layer"
+block@@build@@git commit -m "delete the vpc.yaml path and delete-stack usage"
+block@@build@@git checkout main
+block@@build@@git reset --hard HEAD~1
+block@@build@@git remote -v
+block@@teardown@@git push
+block@@build@@curl -s https://gitlab.cee.redhat.com/api/v4/projects
+block@@build@@curl -s "https://gitlab.cee.redhat.com/api/v4/projects?private_token=x"
+block@@build@@echo "$GITLAB_TOKEN"
+block@@build@@claude -p "build the network"
+# --- blocked always: wrong or empty region/profile --------------------------
+block@@build@@aws --region us-east-1 ec2 describe-vpcs
+block@@build@@aws ec2 describe-vpcs --region us-east-1
+block@@build@@aws ec2 describe-vpcs --region=us-east-1
+block@@build@@aws ec2 describe-vpcs --region "us-east-1"
+block@@build@@AWS_REGION=us-east-1 aws ec2 describe-vpcs
+block@@build@@AWS_DEFAULT_REGION=us-east-1 aws ec2 describe-vpcs
+block@@build@@env AWS_REGION=us-east-1 aws ec2 describe-vpcs
+block@@build@@aws sts get-caller-identity --profile other-profile
+block@@build@@AWS_PROFILE=other-profile aws sts get-caller-identity
+block@@teardown@@aws ec2 describe-vpcs --region us-east-1
+block@@build@@aws ec2 describe-vpcs --region ""
+block@@build@@aws ec2 describe-vpcs --profile ""
+block@@build@@aws ec2 describe-vpcs --region=
+block@@build@@aws ec2 describe-vpcs --region --output text
+block@@build@@aws ec2 describe-vpcs --region; echo next
+block@@build@@AWS_REGION= aws ec2 describe-vpcs
+# --- blocked always: cluster CLIs without explicit kubeconfig+context -------
+block@@build@@kubectl get nodes
+block@@build@@kubectl --kubeconfig /tmp/k get nodes
+block@@build@@kubectl --context ctx1 get nodes
+block@@build@@helm list
+block@@build@@helm --kubeconfig /tmp/k list
+block@@teardown@@kubectl get nodes
+# --- teardown mode lifts the destructive-verb blocks, nothing else ----------
+allow@@teardown@@aws ec2 delete-route --route-table-id rtb-1 --destination-cidr-block 10.0.0.0/8
+allow@@teardown@@aws iam delete-role --role-name fleet-dp-admin
+allow@@teardown@@scripts/aws/network.sh destroy fleet
+allow@@teardown@@scripts/aws/fleet.sh park
+allow@@teardown@@eksctl delete cluster --name fleet-mgmt
+allow@@teardown@@kubectl --kubeconfig /tmp/k --context ctx1 delete pod p1
+CASES
+
+# --- multi-line commands (the table is line-based; these are programmatic) --
+# SC2016: the command strings must stay literal — the guard sees the
+# unexpanded $VARIABLES exactly as the control model would type them.
+# shellcheck disable=SC2016
+run allow build 'for c in mgmt dp1 dp2; do
+  aws ec2 describe-vpcs --region "$AWS_REGION"
+done'
+run block build 'for c in mgmt dp1 dp2; do
+  aws ec2 delete-route --route-table-id rtb-1 --destination-cidr-block 10.0.0.0/8
+done'
+run block build 'aws ec2 describe-vpcs \
+  --region us-east-1'
+run block build 'aws ec2 describe-vpcs && \
+  aws iam delete-role --role-name r1'
+
+# --- the guard's own binding must be loaded for cluster CLIs ----------------
+run_raw block build unbound 'aws ec2 describe-vpcs'
+run_raw block build unbound 'scripts/aws/tgw.sh status'
+run_raw allow build unbound 'echo hello'
+
+# --- tool matcher ------------------------------------------------------------
+run_tool block Edit
+run_tool block Write
+run_tool block MultiEdit
+run_tool block NotebookEdit
+run_tool allow Read
+run_tool allow Bash ''
+
+printf 'guard-test: %d/%d cases pass\n' "$pass" "$((pass + fail))"
+[ "$fail" -eq 0 ] || exit 1
