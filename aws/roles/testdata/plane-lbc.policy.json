@@ -1,0 +1,37 @@
+{
+  "Statement": [
+    {
+      "Action": [
+        "elasticloadbalancing:RegisterTargets",
+        "elasticloadbalancing:DeregisterTargets"
+      ],
+      "Effect": "Allow",
+      "Resource": [
+        "arn:aws:elasticloadbalancing:us-west-2:123456789012:targetgroup/eqofleet-*",
+        "arn:aws:elasticloadbalancing:us-west-2:123456789012:targetgroup/*-tg/*"
+      ],
+      "Sid": "TargetGroupMembership"
+    },
+    {
+      "Action": [
+        "elasticloadbalancing:DescribeTargetGroups",
+        "elasticloadbalancing:DescribeTargetHealth"
+      ],
+      "Effect": "Allow",
+      "Resource": "*",
+      "Sid": "TargetGroupReadAll"
+    },
+    {
+      "Action": [
+        "ec2:DescribeVpcs",
+        "ec2:DescribeSecurityGroups",
+        "ec2:DescribeInstances",
+        "ec2:DescribeTags"
+      ],
+      "Effect": "Allow",
+      "Resource": "*",
+      "Sid": "VpcLookup"
+    }
+  ],
+  "Version": "2012-10-17"
+}

@@ -181,6 +181,7 @@ perf-smoke: dev-up
 lint: dev-up
 	@$(call in-dev) harness/lint-pipelines.sh
 	@$(call in-dev) harness/path-gate.sh
+	@$(call in-dev) harness/iam-neutrality.sh
 
 meta-test: dev-up
 	@$(call in-dev) harness/meta-test.sh

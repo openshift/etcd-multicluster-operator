@@ -44,14 +44,26 @@
 #                                          left in place; render first)
 #   scripts/aws/sts.sh status              role, trust pin, access entries,
 #                                          control RBAC and mgmt policy
+#   scripts/aws/sts.sh runner-up            create the environment
+#                                          harness-runner role (#45, D4)
+#                                          from aws/roles/ templates and
+#                                          print the ~/.aws/config profile
+#                                          stanza for it
+#   scripts/aws/sts.sh runner-down          delete the harness-runner role
+#   scripts/aws/sts.sh runner-render        the runner role's documents and
+#                                          commands, offline
 #   scripts/aws/sts.sh render [plane...]   print the trust/policy documents
 #                                          and commands, changing nothing;
 #                                          works offline (set AWS_ACCOUNT_ID
 #                                          and OIDC_PROVIDER_ARN for exact
 #                                          output)
 #
-# Generated trust/policy documents are written under
-# state/aws/sts/ for audit; they are run state, never checked in.
+# Generated trust/policy documents are written under the binding's state
+# dir (sts/) for audit; they are run state, never checked in. The IAM
+# documents themselves are versioned templates (#45, R3), rendered by
+# scripts/aws/iam-render.sh: the product roles live in the submodules
+# (control-operator/config/aws/iam/, member-operator/config/aws/) and
+# the environment harness-runner role in aws/roles/.
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
 source "$(dirname "$0")/../lib.sh"     # log, fail
@@ -64,6 +76,7 @@ usage() {
   cat >&2 <<EOF
 usage: $0 up|down|render|decommission-static [plane...]
        $0 mgmt-policy
+       $0 runner-up|runner-down|runner-render
        $0 status
 planes: ${AWS_CLUSTERS[*]} minus mgmt (default: every data plane)
 EOF
@@ -73,7 +86,7 @@ EOF
 CMD="$1"; shift
 case "$CMD" in
   up|down|render|decommission-static) ;;
-  mgmt-policy|status) [ $# -eq 0 ] || usage ;;
+  mgmt-policy|status|runner-up|runner-down|runner-render) [ $# -eq 0 ] || usage ;;
   *) usage ;;
 esac
 
@@ -102,8 +115,18 @@ QUORUM_SA="quorum-control"
 MGMT_ROLE="$FLEET-mgmt-control-operator"
 DP_ADMIN_POLICY="etcd-dataplane-admin"
 MGMT_POLICY="sts-assume-role"
+# The environment harness-runner role (#45, D4): the identity the final
+# e2e chain runs under; least privilege per aws/roles/harness-runner.*.
+RUNNER_ROLE="$FLEET-harness-runner"
+RUNNER_POLICY="harness-runner"
 DRY=0
 ACCOUNT_ID=""
+# Versioned IAM templates (#45, R3): the product documents live in the
+# submodules, the environment ones beside the fleet's other AWS
+# artifacts. iam-render.sh substitutes the closed placeholder set.
+IAM_RENDER="$AWS_DIR/iam-render.sh"
+TPL_CONTROL="$ROOT/control-operator/config/aws/iam"
+TPL_ROLES="$ROOT/aws/roles"
 
 cluster_name()   { echo "$FLEET-$1"; }
 ctx_name()       { echo "$FLEET-$1"; }
@@ -180,103 +203,60 @@ oidc_provider_arn() {
     "$ACCOUNT_ID" "$AWS_REGION" "$id"
 }
 
-# dp_admin_trust_json <sub> <provider-arn> — the dp-admin role's trust
-# document. Two statements, one identity (ADR-0035 D1):
-#   1. the edge the operator actually uses: sts:AssumeRole from the mgmt
-#      IRSA role, whose own trust is pinned to <sub> (lbc.sh);
-#   2. the D10 pin shape: the mgmt OIDC provider with the exact
-#      control-operator subject, so the identity is stated, not implied
-#      by a role name.
-dp_admin_trust_json() {
-  local sub="$1" provider="$2" key mgmt
-  case "$provider" in
-    *oidc-provider/*) key="${provider##*oidc-provider/}" ;;
-    *)                key="<oidc-issuer-key>" ;;
+# oidc_issuer_key <provider-arn> — the trust condition key: the provider
+# ARN after oidc-provider/ (or the render-mode placeholder when the
+# provider is one).
+oidc_issuer_key() {
+  case "$1" in
+    *oidc-provider/*) printf '%s' "${1##*oidc-provider/}" ;;
+    *)                printf '%s' '<oidc-issuer-key>' ;;
   esac
-  mgmt="$(iam_role_arn "$(mgmt_role_name)")"
-  cat <<JSON
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "ControlOperatorAssumeRole",
-      "Effect": "Allow",
-      "Principal": {"AWS": "$mgmt"},
-      "Action": "sts:AssumeRole"
-    },
-    {
-      "Sid": "ControlOperatorWebIdentityPin",
-      "Effect": "Allow",
-      "Principal": {"Federated": "$provider"},
-      "Action": "sts:AssumeRoleWithWebIdentity",
-      "Condition": {
-        "StringEquals": {
-          "$key:sub": "$sub",
-          "$key:aud": "sts.amazonaws.com"
-        }
-      }
-    }
-  ]
-}
-JSON
 }
 
-# dp_admin_policy_json <plane...> — D2: endpoint/CA discovery, plus (#8,
+# dp_admin_trust_text — the dp-admin role's trust document, rendered from
+# the versioned template (#45, R3). Two statements, one identity
+# (ADR-0035 D1): the edge the operator actually uses (sts:AssumeRole
+# from the mgmt IRSA role, whose own trust is pinned to the control
+# subject) and the D10 pin shape (the mgmt OIDC provider with the exact
+# control-operator subject, so the identity is stated, not implied by a
+# role name).
+dp_admin_trust_text() {
+  local sub="$1" provider="$2"
+  "$IAM_RENDER" "$TPL_CONTROL/dataplane-admin.trust.json.tpl" \
+    "CONTROL_ROLE_ARN=$(iam_role_arn "$(mgmt_role_name)")" \
+    "OIDC_PROVIDER_ARN=$provider" \
+    "OIDC_ISSUER=$(oidc_issuer_key "$provider")" \
+    "CONTROL_SERVICE_ACCOUNT_SUBJECT=$sub"
+}
+
+# dp_admin_policy_text <plane...> — D2: endpoint/CA discovery, plus (#8,
 # ADR-0036) ec2:DescribeSubnets so the control operator can resolve each
 # plane's registered subnets (DescribeCluster resourcesVpcConfig) to their
-# availability zones and hydrate Dataplane.status.zones. One policy listing
-# every fleet cluster ARN (single role for the fleet). EC2 Describe* calls
-# support no resource-level scoping, so that statement is Resource "*".
-dp_admin_policy_json() {
-  local c sep=""
-  cat <<JSON
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "DescribeFleetClusters",
-      "Effect": "Allow",
-      "Action": "eks:DescribeCluster",
-      "Resource": [
-JSON
-  for c in "$@"; do
-    if [ -n "$sep" ]; then printf ',\n'; fi
-    printf '        "arn:aws:eks:%s:%s:cluster/%s"' \
-      "$AWS_REGION" "$ACCOUNT_ID" "$(cluster_name "$c")"
-    sep=1
-  done
-  cat <<JSON
-
-      ]
-    },
-    {
-      "Sid": "DescribePlaneSubnets",
-      "Effect": "Allow",
-      "Action": "ec2:DescribeSubnets",
-      "Resource": "*"
-    }
-  ]
-}
-JSON
+# availability zones and hydrate Dataplane.status.zones. One policy
+# listing every fleet cluster ARN (single role for the fleet). EC2
+# Describe* calls support no resource-level scoping, so that statement
+# is Resource "*". The template's DATAPLANE_CLUSTER_ARNS slot expands
+# into the JSON array built here — laid out with the statement's own
+# indentation, so the rendered document is byte-identical to the
+# pre-template heredoc (a value the Go reference renderer accepts too:
+# it only requires the list to unmarshal as an array of strings).
+dp_admin_policy_text() {
+  local c arns
+  arns="$(printf '%s\n' "$@" | jq -R -s -r \
+    --arg region "$AWS_REGION" --arg account "$ACCOUNT_ID" --arg prefix "$FLEET" \
+    'split("\n")[:-1]
+     | map("arn:aws:eks:" + $region + ":" + $account + ":cluster/" + $prefix + "-" + .)
+     | "[\n" + (map("        \"" + . + "\"") | join(",\n")) + "\n      ]"')"
+  "$IAM_RENDER" "$TPL_CONTROL/dataplane-admin.policy.json.tpl" \
+    "DATAPLANE_CLUSTER_ARNS=$arns"
 }
 
-# mgmt_policy_json — sts:AssumeRole on the dp-admin role, attached to the
+# mgmt_policy_text — sts:AssumeRole on the dp-admin role, attached to the
 # control operator's existing mgmt IRSA role. It does not touch that
 # role's NLB policy (lbc.sh owns nlb-lifecycle).
-mgmt_policy_json() {
-  cat <<JSON
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "AssumeDataplaneAdmin",
-      "Effect": "Allow",
-      "Action": "sts:AssumeRole",
-      "Resource": "$(iam_role_arn "$(dp_admin_name)")"
-    }
-  ]
-}
-JSON
+mgmt_policy_text() {
+  "$IAM_RENDER" "$TPL_CONTROL/control-operator-assume-dataplane.policy.json.tpl" \
+    "DATAPLANE_ADMIN_ROLE_ARN=$(iam_role_arn "$(dp_admin_name)")"
 }
 
 # check_json <file> — the generated documents must parse; a broken heredoc
@@ -407,8 +387,8 @@ up() {
   sub="system:serviceaccount:$CONTROL_NS:$CONTROL_SA"
   arn="$(iam_role_arn "$role")"
 
-  trust_text="$(dp_admin_trust_json "$sub" "$provider")"
-  policy_text="$(dp_admin_policy_json "${PLANES[@]}")"
+  trust_text="$(dp_admin_trust_text "$sub" "$provider")"
+  policy_text="$(dp_admin_policy_text "${PLANES[@]}")"
 
   if [ "$DRY" = 1 ]; then
     printf '\n## dp-admin: trust policy (%s)\n%s\n' "$role" "$trust_text"
@@ -436,7 +416,7 @@ mgmt_policy() {
   local doc_text doc arn
   arn="$(iam_role_arn "$(dp_admin_name)")"
   doc="$DOCS_DIR/mgmt-$MGMT_POLICY.json"
-  doc_text="$(mgmt_policy_json)"
+  doc_text="$(mgmt_policy_text)"
 
   if [ "$DRY" = 1 ]; then
     printf '\n## mgmt: %s inline policy on %s\n%s\n' \
@@ -451,6 +431,66 @@ mgmt_policy() {
   aws_run iam put-role-policy --role-name "$(mgmt_role_name)" \
     --policy-name "$MGMT_POLICY" --policy-document "file://$doc"
   [ "$DRY" = 1 ] || log "mgmt: $(mgmt_role_name) may now assume $arn"
+}
+
+# runner_up — create the environment harness-runner role (#45, D4) from
+# the versioned templates in aws/roles/, and print the ~/.aws/config
+# profile stanza the final e2e chain runs under (L4). The role is
+# account-root-trusting; the profile assumes it from the binding's own
+# profile via source_profile.
+runner_up() {
+  local role trust_doc policy_doc trust_text policy_text
+  role="$RUNNER_ROLE"
+  trust_doc="$DOCS_DIR/harness-runner-trust.json"
+  policy_doc="$DOCS_DIR/harness-runner-policy.json"
+  trust_text="$("$IAM_RENDER" "$TPL_ROLES/harness-runner.trust.json.tpl" \
+    "ACCOUNT_ID=$ACCOUNT_ID")"
+  policy_text="$("$IAM_RENDER" "$TPL_ROLES/harness-runner.policy.json.tpl" \
+    "AWS_REGION=$AWS_REGION" "ACCOUNT_ID=$ACCOUNT_ID" \
+    "RESOURCE_PREFIX=$FLEET" "ECR_REPOSITORY_PREFIX=$ECR_PREFIX")"
+
+  if [ "$DRY" = 1 ]; then
+    printf '\n## runner: trust policy (%s)\n%s\n' "$role" "$trust_text"
+    printf '\n## runner: fleet-operations policy\n%s\n' "$policy_text"
+    printf '\n## runner: commands\n'
+  else
+    printf '%s\n' "$trust_text" > "$trust_doc"
+    printf '%s\n' "$policy_text" > "$policy_doc"
+    check_json "$trust_doc"
+    check_json "$policy_doc"
+  fi
+
+  ensure_role "$role" "$trust_doc" "$RUNNER_POLICY" "$policy_doc"
+  printf '\n## runner: ~/.aws/config profile stanza (final e2e runs under it, #45 L4)\n'
+  cat <<EOF
+[profile $role]
+role_arn = arn:aws:iam::$ACCOUNT_ID:role/$role
+source_profile = $AWS_PROFILE
+EOF
+  [ "$DRY" = 1 ] || log "runner: $role ready; add the stanza above to ~/.aws/config to use it"
+}
+
+# runner_down — remove the harness-runner role and its inline policy.
+# Nothing else depends on it; the profile stanza in ~/.aws/config is the
+# user's own to remove.
+runner_down() {
+  local role
+  role="$RUNNER_ROLE"
+  if [ "$DRY" = 1 ] || awsx iam get-role --role-name "$role" >/dev/null 2>&1; then
+    aws_run iam delete-role-policy --role-name "$role" \
+      --policy-name "$RUNNER_POLICY"
+    aws_run iam delete-role --role-name "$role"
+    log "IAM role $role removed"
+  else
+    log "no IAM role $role"
+  fi
+}
+
+# runner_render — the offline render of the runner role's documents and
+# commands (mirrors `render`, which stays the dp-admin/mgmt render; the
+# DRY switch is set with `render` in the mode case below).
+runner_render() {
+  runner_up
 }
 
 # control_rbac_present <plane> — ClusterRole and group binding applied
@@ -530,7 +570,7 @@ status() {
 }
 
 case "$CMD" in
-  render) DRY=1 ;;
+  render|runner-render) DRY=1 ;;
 esac
 
 if [ "$DRY" = 1 ]; then
@@ -553,6 +593,9 @@ case "$CMD" in
   down)                down ;;
   mgmt-policy)         mgmt_policy ;;
   decommission-static) decommission_static ;;
+  runner-up)           runner_up ;;
+  runner-down)         runner_down ;;
+  runner-render)       runner_render ;;
   status)              status ;;
   render)              up; mgmt_policy; decommission_static ;;
   *)                   usage ;;

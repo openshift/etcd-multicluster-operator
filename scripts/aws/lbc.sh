@@ -30,6 +30,9 @@
 #                                        role and inline policy
 #   scripts/aws/lbc.sh mgmt-role         mgmt OIDC + control-operator IAM role
 #                                        and ServiceAccount annotation
+#   scripts/aws/lbc.sh mgmt-role-down    delete the control-operator role and
+#                                        both its inline policies (fleet.sh
+#                                        down; #45 Task 0.6)
 #   scripts/aws/lbc.sh status            LBC release and IAM role per plane,
 #                                        plus the mgmt role/annotation
 #   scripts/aws/lbc.sh render [plane...] print the eksctl/helm/IAM commands and
@@ -39,9 +42,14 @@
 # Optional: LBC_TGB_CONCURRENCY=<n> sets the chart's
 # targetgroupbindingMaxConcurrentReconciles on `up` (unset = chart default 3).
 #
-# Kubeconfig contexts are <fleet>-<plane> in state/aws/kubeconfig
-# (clusters.sh). Generated policy documents are written under
-# state/aws/lbc/ for audit; they are run state, never checked in.
+# Every IAM document is a versioned template (#45, R3) rendered by
+# scripts/aws/iam-render.sh: the plane role's in aws/roles/, the mgmt
+# role's in the control-operator submodule (whose coverage test renders
+# them too).
+#
+# Kubeconfig contexts are <fleet>-<plane> in the binding's state dir
+# kubeconfig (clusters.sh). Generated policy documents are written under
+# state lbc/ for audit; they are run state, never checked in.
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
 source "$(dirname "$0")/../lib.sh"     # log, fail, wait_for
@@ -54,6 +62,7 @@ usage() {
   cat >&2 <<EOF
 usage: $0 up|down|render [plane...]
        $0 mgmt-role
+       $0 mgmt-role-down
        $0 status
 planes: ${AWS_CLUSTERS[*]} minus mgmt (default: every data plane)
 EOF
@@ -63,7 +72,7 @@ EOF
 CMD="$1"; shift
 case "$CMD" in
   up|down|render) ;;
-  mgmt-role|status) [ $# -eq 0 ] || usage ;;
+  mgmt-role|mgmt-role-down|status) [ $# -eq 0 ] || usage ;;
   *) usage ;;
 esac
 
@@ -95,6 +104,13 @@ ctx_name()      { echo "$FLEET-$1"; }
 plane_role()    { echo "$FLEET-$1-lbc"; }
 mgmt_role_name() { echo "$FLEET-mgmt-control-operator"; }
 iam_role_arn()  { printf 'arn:aws:iam::%s:role/%s' "$ACCOUNT_ID" "$1"; }
+
+# Versioned IAM templates (#45, R3): the control operator's documents
+# live in the submodule, the plane LBC's beside the fleet's other AWS
+# artifacts. iam-render.sh substitutes the closed placeholder set.
+IAM_RENDER="$AWS_DIR/iam-render.sh"
+TPL_CONTROL="$ROOT/control-operator/config/aws/iam"
+TPL_ROLES="$ROOT/aws/roles"
 
 # show <command...> — print a command without running it (render mode)
 show() { printf '+ %s\n' "$*"; }
@@ -135,32 +151,28 @@ oidc_provider_arn() {
     "$ACCOUNT_ID" "$AWS_REGION" "$id"
 }
 
-# trust_json <sub> <provider-arn> — IRSA assume-role trust policy for one
-# ServiceAccount subject
-trust_json() {
-  local sub="$1" provider="$2" key
-  key="${provider##*oidc-provider/}"
-  cat <<JSON
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Principal": {"Federated": "$provider"},
-      "Action": "sts:AssumeRoleWithWebIdentity",
-      "Condition": {
-        "StringEquals": {
-          "$key:sub": "$sub",
-          "$key:aud": "sts.amazonaws.com"
-        }
-      }
-    }
-  ]
-}
-JSON
+# plane_trust_text <sub> <provider-arn> — IRSA assume-role trust policy
+# for the plane LBC's ServiceAccount subject, rendered from the versioned
+# template in aws/roles/ (#45, R3). The condition key is the provider ARN
+# after oidc-provider/.
+plane_trust_text() {
+  "$IAM_RENDER" "$TPL_ROLES/plane-lbc.trust.json.tpl" \
+    "OIDC_PROVIDER_ARN=$2" \
+    "OIDC_ISSUER=${2##*oidc-provider/}" \
+    "LBC_SERVICE_ACCOUNT_SUBJECT=$1"
 }
 
-# plane_policy_json <plane> — D6: target-group membership only. The
+# mgmt_trust_text <sub> <provider-arn> — the control operator's IRSA
+# trust, rendered from the versioned template in the control-operator
+# submodule (#45, R3).
+mgmt_trust_text() {
+  "$IAM_RENDER" "$TPL_CONTROL/control-operator.trust.json.tpl" \
+    "OIDC_PROVIDER_ARN=$2" \
+    "OIDC_ISSUER=${2##*oidc-provider/}" \
+    "CONTROL_SERVICE_ACCOUNT_SUBJECT=$1"
+}
+
+# plane_policy_text <plane> — D6: target-group membership only. The
 # control operator names quorum target groups <quorum>-tg (not
 # fleet-prefixed), so the mutation scope carries both <fleet>-* (D6's
 # literal wording, and any fleet-prefixed group) and *-tg/* (the names
@@ -172,101 +184,22 @@ JSON
 # calls do not evaluate against target-group ARN resources — a scoped
 # statement yields AccessDenied and every TGB create is denied at
 # admission (gate-found at the #35 AWS cue point: zero targets, zero
-# members, MembersReady=False/ProjectionFailed).
-plane_policy_json() {
-  cat <<JSON
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "TargetGroupMembership",
-      "Effect": "Allow",
-      "Action": [
-        "elasticloadbalancing:RegisterTargets",
-        "elasticloadbalancing:DeregisterTargets"
-      ],
-      "Resource": [
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/$FLEET-*",
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/*-tg/*"
-      ]
-    },
-    {
-      "Sid": "TargetGroupReadAll",
-      "Effect": "Allow",
-      "Action": [
-        "elasticloadbalancing:DescribeTargetGroups",
-        "elasticloadbalancing:DescribeTargetHealth"
-      ],
-      "Resource": "*"
-    },
-    {
-      "Sid": "VpcLookup",
-      "Effect": "Allow",
-      "Action": [
-        "ec2:DescribeVpcs",
-        "ec2:DescribeSecurityGroups",
-        "ec2:DescribeInstances",
-        "ec2:DescribeTags"
-      ],
-      "Resource": "*"
-    }
-  ]
-}
-JSON
+# members, MembersReady=False/ProjectionFailed). Versioned in
+# aws/roles/plane-lbc.policy.json.tpl since #45.
+plane_policy_text() {
+  "$IAM_RENDER" "$TPL_ROLES/plane-lbc.policy.json.tpl" \
+    "AWS_REGION=$AWS_REGION" "ACCOUNT_ID=$ACCOUNT_ID" \
+    "RESOURCE_PREFIX=$FLEET"
 }
 
-# mgmt_policy_json — D5: endpoint-tier lifecycle only. Register/Deregister
-# are intentionally absent; they belong to the plane LBC roles.
-mgmt_policy_json() {
-  cat <<JSON
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "FleetEndpointLifecycle",
-      "Effect": "Allow",
-      "Action": [
-        "elasticloadbalancing:CreateLoadBalancer",
-        "elasticloadbalancing:ModifyLoadBalancerAttributes",
-        "elasticloadbalancing:DeleteLoadBalancer",
-        "elasticloadbalancing:CreateListener",
-        "elasticloadbalancing:ModifyListener",
-        "elasticloadbalancing:DeleteListener",
-        "elasticloadbalancing:CreateTargetGroup",
-        "elasticloadbalancing:ModifyTargetGroup",
-        "elasticloadbalancing:ModifyTargetGroupAttributes",
-        "elasticloadbalancing:DeleteTargetGroup"
-      ],
-      "Resource": [
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:loadbalancer/net/$NLB_NAME-*/*",
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:listener/net/$NLB_NAME-*/*",
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/$FLEET-*",
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/*-tg/*"
-      ]
-    },
-    {
-      "Sid": "EndpointInspection",
-      "Effect": "Allow",
-      "Action": "elasticloadbalancing:Describe*",
-      "Resource": "*"
-    },
-    {
-      "Sid": "EndpointTags",
-      "Effect": "Allow",
-      "Action": [
-        "elasticloadbalancing:AddTags",
-        "elasticloadbalancing:RemoveTags"
-      ],
-      "Resource": [
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:loadbalancer/net/$NLB_NAME-*/*",
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:listener/net/$NLB_NAME-*/*",
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/$FLEET-*",
-        "arn:aws:elasticloadbalancing:$AWS_REGION:$ACCOUNT_ID:targetgroup/*-tg/*"
-      ]
-    }
-  ]
-}
-JSON
+# mgmt_policy_text — D5: endpoint-tier lifecycle only. Register/Deregister
+# are intentionally absent; they belong to the plane LBC roles. Versioned
+# in the control-operator submodule since #45 (R3: the operator's own
+# coverage test renders it).
+mgmt_policy_text() {
+  "$IAM_RENDER" "$TPL_CONTROL/control-operator-nlb.policy.json.tpl" \
+    "AWS_REGION=$AWS_REGION" "ACCOUNT_ID=$ACCOUNT_ID" \
+    "RESOURCE_PREFIX=$FLEET" "NLB_NAME=$NLB_NAME"
 }
 
 # check_json <file> — the generated policy documents must parse; a broken
@@ -348,8 +281,8 @@ plane_up() {
   sub="system:serviceaccount:$LBC_NAMESPACE:$LBC_SA"
   arn="$(iam_role_arn "$role")"
 
-  trust_json "$sub" "$provider" > "$trust_doc"
-  plane_policy_json > "$policy_doc"
+  plane_trust_text "$sub" "$provider" > "$trust_doc"
+  plane_policy_text > "$policy_doc"
   check_json "$trust_doc"
   check_json "$policy_doc"
 
@@ -390,8 +323,8 @@ mgmt_role() {
   sub="system:serviceaccount:$CONTROL_NS:$CONTROL_SA"
   arn="$(iam_role_arn "$role")"
 
-  trust_json "$sub" "$provider" > "$trust_doc"
-  mgmt_policy_json > "$policy_doc"
+  mgmt_trust_text "$sub" "$provider" > "$trust_doc"
+  mgmt_policy_text > "$policy_doc"
   check_json "$trust_doc"
   check_json "$policy_doc"
 
@@ -428,6 +361,31 @@ mgmt_role() {
     "eks.amazonaws.com/role-arn=$arn" --overwrite >/dev/null
   log "mgmt: control-operator SA $CONTROL_NS/$CONTROL_SA -> $arn"
   log "mgmt: restart the operator after a first-time annotation so IRSA is injected"
+}
+
+# mgmt_role_down — remove the control operator's mgmt IRSA role and BOTH
+# its inline policies: nlb-lifecycle (this script) and sts-assume-role
+# (sts.sh mgmt-policy; the role cannot be deleted while any policy is
+# attached). fleet.sh down owns the call (#45, Task 0.6); the ServiceAccount
+# annotation it leaves behind dies with the mgmt cluster.
+mgmt_role_down() {
+  local role
+  role="$(mgmt_role_name)"
+  if [ "$DRY" = 1 ] || awsx iam get-role --role-name "$role" >/dev/null 2>&1; then
+    local policy
+    for policy in nlb-lifecycle sts-assume-role; do
+      if [ "$DRY" = 1 ] || awsx iam get-role-policy --role-name "$role" \
+          --policy-name "$policy" >/dev/null 2>&1; then
+        aws_run iam delete-role-policy --role-name "$role" --policy-name "$policy"
+      else
+        log "mgmt: no $policy policy on $role"
+      fi
+    done
+    aws_run iam delete-role --role-name "$role"
+    log "IAM role $role removed (with nlb-lifecycle and sts-assume-role)"
+  else
+    log "no IAM role $role"
+  fi
 }
 
 down() {
@@ -496,10 +454,11 @@ ACCOUNT_ID="$(awsx sts get-caller-identity --query Account --output text)"
 mkdir -p "$DOCS_DIR"
 
 case "$CMD" in
-  up)        up ;;
-  down)      down ;;
-  mgmt-role) mgmt_role ;;
-  status)    status ;;
-  render)    DRY=1; up; mgmt_role ;;
-  *)         usage ;;
+  up)              up ;;
+  down)            down ;;
+  mgmt-role)       mgmt_role ;;
+  mgmt-role-down)  mgmt_role_down ;;
+  status)          status ;;
+  render)          DRY=1; up; mgmt_role ;;
+  *)               usage ;;
 esac
