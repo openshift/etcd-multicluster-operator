@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Shared helpers for the e2e suites (create/update/destroy). Suites run
 # inside the devcontainer against the kind fleet (ADR-0013).
-source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/lib.sh"
 
 # Safety net for callers that forget, not the enforcement mechanism
 # (#1); the meta-test plus the pipeline lint are the guarantee.
@@ -219,7 +219,7 @@ CONSUMER_NAME="kube-apiserver-quorum17"
 CONSUMER_PORT=6444
 CONSUMER_MANIFEST_DIR="/etc/kubernetes/manifests"         # on the mgmt node
 CONSUMER_CERT_DIR="/etc/quorum-client"                    # on the mgmt node
-CONSUMER_RENDERED="$ROOT/harness/state/$CONSUMER_NAME.yaml" # gitignored
+CONSUMER_RENDERED="$ROOT/state/$CONSUMER_NAME.yaml" # gitignored
 MGMT_NODE="mgmt${KIND_NODE_SUFFIX}"
 ORACLE_BIN="$ROOT/harness/e2e/consumer/oracle/oracle"
 # Safety bound for one oracle run (an act is churn + waits + soak); the

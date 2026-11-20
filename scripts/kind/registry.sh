@@ -6,9 +6,9 @@
 # NB: the registry MUST be created attached to the kind network — rootless
 # podman's pasta default cannot join bridge networks. It is (re)created if
 # it exists without a kind-network attachment; registry storage is
-# ephemeral, so re-run `harness/images.sh` after recreation.
+# ephemeral, so re-run `scripts/kind/images.sh` after recreation.
 set -euo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/../lib.sh"
 
 usage() { echo "usage: $0 up|down|respin" >&2; exit 2; }
 [ $# -eq 1 ] || usage
@@ -21,7 +21,7 @@ registry_networks() {
 up() {
   # The kind network exists only once a cluster has been created.
   podman network inspect "$KIND_NETWORK" >/dev/null 2>&1 \
-    || fail "kind network '$KIND_NETWORK' does not exist yet — run 'harness/clusters.sh create' first"
+    || fail "kind network '$KIND_NETWORK' does not exist yet — run 'scripts/kind/clusters.sh create' first"
 
   if podman container inspect "$REGISTRY_NAME" >/dev/null 2>&1; then
     if ! registry_networks | grep -qw "$KIND_NETWORK"; then
@@ -83,7 +83,7 @@ respin() {
   # network instead (lib.sh registry_api, #42).
   local reg_ip
   reg_ip="$(registry_api)"
-  [ -n "$reg_ip" ] || fail "registry $REGISTRY_NAME has no kind-network IP — run 'harness/registry.sh up' first"
+  [ -n "$reg_ip" ] || fail "registry $REGISTRY_NAME has no kind-network IP — run 'scripts/kind/registry.sh up' first"
   local repo d digest tag
   repo="$reg_ip:5000/${ETCD_RESPIN_REPO#*/}"
   for d in "$ETCD_IMAGE_V0_DIGEST" "$ETCD_IMAGE_V1_DIGEST"; do

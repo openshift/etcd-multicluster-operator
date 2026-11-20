@@ -3,7 +3,7 @@
 # clusters.sh create (and, for the member-path checks, after a quorum is
 # launched).
 #
-#   harness/aws/verify.sh
+#   scripts/aws/verify.sh
 #
 # Proves the paths the operators and members need:
 #   0. every cluster security group admits the whole NodePort range

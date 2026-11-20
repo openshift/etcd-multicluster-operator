@@ -1,8 +1,8 @@
 # Harness overlay for the data-plane (member) operator: the operator repo's
 # default kustomization with the harness registry image. Applied to each
-# data-plane cluster by harness/deploy.sh.
+# data-plane cluster by scripts/kind/deploy.sh.
 resources:
-  - ../../../member-operator/config/default
+  - ../../member-operator/config/default
 
 images:
   - name: controller

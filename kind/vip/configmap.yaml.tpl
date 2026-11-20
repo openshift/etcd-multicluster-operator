@@ -1,4 +1,4 @@
-# The shared VIP's HAProxy config, rendered by harness/vip/vip.sh: one
+# The shared VIP's HAProxy config, rendered by scripts/kind/vip.sh: one
 # frontend/backend section per quorum (haproxy.cfg.tpl plus server lines
 # from each quorum's status.endpoints) injected as __HAPROXY_CFG__. The
 # deployment mounts this ConfigMap at /etc/haproxy and reloads on change,

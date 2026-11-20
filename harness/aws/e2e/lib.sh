@@ -21,17 +21,17 @@
 # its pod reaches the quorum across the Transit Gateway like a consumer.
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
-source "$(dirname "${BASH_SOURCE[0]}")/../../lib.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/lib.sh"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
-source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/aws/lib.sh"
 set -euo pipefail
 
 KCFG="$AWS_STATE_DIR/kubeconfig"
 [ -f "$KCFG" ] || fail "no fleet kubeconfig at $KCFG"
 # shellcheck source=/dev/null
 source "$AWS_IMAGES_ENV"
-OPERAND="${ECR_ETCD_IMAGE_V3:?run harness/aws/registry.sh digests}"
+OPERAND="${ECR_ETCD_IMAGE_V3:?run scripts/aws/registry.sh digests}"
 # Version of the operand rung mirrored as ECR_ETCD_IMAGE_V3 (lib.sh ladder).
 # These are shared with every script that sources this library; unused here
 # alone.
@@ -57,7 +57,7 @@ CLIENT_NS=eqo-e2e-client
 # cleanup always names the exact objects a suite created.
 HARNESS_QUORUM_LABEL="harness-quorum=true"
 DATA_ROOT="$MEMBER_DATA_ROOT"
-NLB_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/nlb.sh"
+NLB_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/scripts/aws/nlb.sh"
 
 kc() { local c="$1"; shift; kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" "$@"; }
 
@@ -114,7 +114,7 @@ finish() { # finish — summary; exit nonzero if any assertion failed
 
 # dump_state — cluster state for a failed run, under state/aws-deploy
 dump_state() {
-  local out="$ROOT/harness/state/aws-deploy/failure-${NAME:-e2e}.txt" c
+  local out="$ROOT/state/aws-deploy/failure-${NAME:-e2e}.txt" c
   {
     echo "### mgmt ###"
     # Harness-owned quorums only (#18 steer): foreign quorums on the
@@ -160,7 +160,7 @@ wait_endpoint_ready() {
 
 # ENDPOINT_PORT_RANGE — the control operator's --endpoint-port-range (#36);
 # the suites never set a port, they assert the one the operator picked lies
-# in it. harness/aws/deploy.sh deploys the same variable's value.
+# in it. scripts/aws/deploy.sh deploys the same variable's value.
 ENDPOINT_PORT_RANGE="${ENDPOINT_PORT_RANGE:-2379-2428}"
 
 # port_in_range <port> — is the port inside ENDPOINT_PORT_RANGE?

@@ -15,7 +15,7 @@ set -euo pipefail
 
 PERF_LABEL="perf-suite=true"
 PERF_PREFIX="${PERF_PREFIX:-perf}"
-PERF_OUT="${PERF_OUT:-$ROOT/harness/state/aws-deploy/perf}"
+PERF_OUT="${PERF_OUT:-$ROOT/state/aws-deploy/perf}"
 mkdir -p "$PERF_OUT"
 OPERATOR_NS=etcd-multicluster-operator
 OPERATOR_DEPLOY=etcd-multicluster-operator-controller-manager
@@ -23,7 +23,7 @@ OPERATOR_DEPLOY=etcd-multicluster-operator-controller-manager
 # The 4.20 bottom rung and its respin reference of the SAME digest: the
 # throughput waves are patch-class moves between the two (update.sh's A1/A2
 # shape), so every roll is in place and nothing changes content.
-IMG_V0="${ECR_ETCD_IMAGE_V0:?aws-images.env predates #42 — run harness/aws/registry.sh all}"
+IMG_V0="${ECR_ETCD_IMAGE_V0:?aws-images.env predates #42 — run scripts/aws/registry.sh all}"
 # shellcheck disable=SC2034 # read by throughput.sh
 IMG_V0_RESPIN="$ETCD_RESPIN_REPO@$ETCD_IMAGE_V0_DIGEST"
 

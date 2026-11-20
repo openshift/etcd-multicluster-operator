@@ -1,4 +1,4 @@
-# harness/aws — AWS test fleet
+# scripts/aws — AWS test fleet
 
 Real-cloud fleet for the latency spike (#2) and the real-cloud e2e (#7),
 in **us-east-2**. These scripts run on the **host** with the
@@ -86,28 +86,28 @@ one cluster and nothing else: the VPC, its subnets, the bastion and the
 TGW attachment survive, so only the cluster-generated identities change.
 
 1. **Retire the Dataplane object** on mgmt — first confirm no EtcdCluster
-   names the plane (`kubectl --kubeconfig harness/state/aws/kubeconfig
+   names the plane (`kubectl --kubeconfig state/aws/kubeconfig
    --context eqo-mgmt get etcdclusters -A -o yaml`, look for `dp4` under
    `spec.dataplanes`), then delete `dataplane dp4` and wait for it to go.
    If a cluster did use the plane, the delete is held by the finalizer
    until the operator has evacuated the member (ADR-0027) — do it before
    step 2, while the plane is still reachable. In this drill no EtcdCluster
    used dp4, so the delete returned immediately.
-2. **Destroy the cluster**: `harness/aws/clusters.sh destroy dp4`. It
+2. **Destroy the cluster**: `scripts/aws/clusters.sh destroy dp4`. It
    deletes the `eqo-member` NodePool, then the eksctl CloudFormation
    stack. Measured on 2026-11-09: **3m27s**.
-3. **Create it again**: `harness/aws/clusters.sh create dp4`. Reuses the
+3. **Create it again**: `scripts/aws/clusters.sh create dp4`. Reuses the
    VPC and subnets from `params.env`, creates the cluster, the node access
    entry, the `eqo-member` NodeClass + NodePool, writes the context.
    Measured: **11m25s** (the control-plane wait dominates; the cluster
    stack itself completed at about 11 minutes).
-4. **Re-wire the Kubernetes side**: `harness/aws/deploy.sh rbac &&
-   harness/aws/deploy.sh operators && harness/aws/deploy.sh dataplanes`.
+4. **Re-wire the Kubernetes side**: `scripts/aws/deploy.sh rbac &&
+   scripts/aws/deploy.sh operators && scripts/aws/deploy.sh dataplanes`.
    This recreates dp4's EKS access entry and control RBAC (`sts.sh up`),
    rolls the member operator, and waits for `Dataplane dp4 Ready` over
    the STS client. Measured (pre-#18 static-token path): **66s**
    (16:54:03 → 16:55:09).
-5. **Check the paths**: `harness/aws/verify.sh` — read the caveat below
+5. **Check the paths**: `scripts/aws/verify.sh` — read the caveat below
    first if any EtcdCluster is live.
 
 **`EKS_ADMIN_CIDRS` must include the operator's current egress IP.**
@@ -163,20 +163,20 @@ the VPC's three private route tables.
 
 ## Usage
 
-    harness/aws/network.sh create            # all members, idempotent
-    harness/aws/network.sh create dp1 dp2    # selected members
-    harness/aws/network.sh create vip        # the cluster-less VIP VPC (NLB only)
-    harness/aws/network.sh status            # stacks, bastion state, NAT routes
-    harness/aws/network.sh destroy dp4       # bastion stack, then VPC stack
-    harness/aws/network.sh destroy vip       # the VIP VPC stack only
+    scripts/aws/network.sh create            # all members, idempotent
+    scripts/aws/network.sh create dp1 dp2    # selected members
+    scripts/aws/network.sh create vip        # the cluster-less VIP VPC (NLB only)
+    scripts/aws/network.sh status            # stacks, bastion state, NAT routes
+    scripts/aws/network.sh destroy dp4       # bastion stack, then VPC stack
+    scripts/aws/network.sh destroy vip       # the VIP VPC stack only
 
-    harness/aws/tgw.sh up                    # create the TGW (idempotent)
-    harness/aws/tgw.sh attach fleet          # every fleet VPC that exists
-    harness/aws/tgw.sh attach vip            # the VIP VPC's attachment + routes
-    harness/aws/tgw.sh attach dp1 vpc-0abc   # members by name, any VPC by ID
-    harness/aws/tgw.sh status                # attachments, routes, TGW table
-    harness/aws/tgw.sh detach vpc-0abc       # routes first, then attachment
-    harness/aws/tgw.sh down                  # detach everything, delete TGW
+    scripts/aws/tgw.sh up                    # create the TGW (idempotent)
+    scripts/aws/tgw.sh attach fleet          # every fleet VPC that exists
+    scripts/aws/tgw.sh attach vip            # the VIP VPC's attachment + routes
+    scripts/aws/tgw.sh attach dp1 vpc-0abc   # members by name, any VPC by ID
+    scripts/aws/tgw.sh status                # attachments, routes, TGW table
+    scripts/aws/tgw.sh detach vpc-0abc       # routes first, then attachment
+    scripts/aws/tgw.sh down                  # detach everything, delete TGW
 
 `network.sh status` checks that every private route table's default route
 targets that VPC's bastion (`NAT ok`).
@@ -190,21 +190,21 @@ otherwise untouched; `attach` refuses to replace an existing
 `FLEET_SUMMARY_CIDR` route that points elsewhere. The attachment takes one
 subnet per AZ, preferring subnets with no internet-gateway route.
 
-    harness/aws/clusters.sh create           # all members (mgmt, dp1-dp4)
-    harness/aws/clusters.sh create dp1       # one member
-    harness/aws/clusters.sh render dp1       # print the eksctl config only
-    harness/aws/clusters.sh status           # cluster status + nodes
-    harness/aws/clusters.sh kubeconfig       # rewrite all contexts
-    harness/aws/clusters.sh destroy dp4      # member NodePool, then cluster
-    harness/aws/node-probe.sh dp1            # data path, SELinux, fsync
-    harness/aws/node-probe.sh dp1 peer-path  # D8: peer RTT/commit vs ADR-0028 baseline
-    harness/aws/node-probe.sh dp1 density    # K members on this node: fsync/commit table
-    harness/aws/verify.sh                    # connectivity PASS/FAIL checks
+    scripts/aws/clusters.sh create           # all members (mgmt, dp1-dp4)
+    scripts/aws/clusters.sh create dp1       # one member
+    scripts/aws/clusters.sh render dp1       # print the eksctl config only
+    scripts/aws/clusters.sh status           # cluster status + nodes
+    scripts/aws/clusters.sh kubeconfig       # rewrite all contexts
+    scripts/aws/clusters.sh destroy dp4      # member NodePool, then cluster
+    scripts/aws/node-probe.sh dp1            # data path, SELinux, fsync
+    scripts/aws/node-probe.sh dp1 peer-path  # D8: peer RTT/commit vs ADR-0028 baseline
+    scripts/aws/node-probe.sh dp1 density    # K members on this node: fsync/commit table
+    scripts/aws/verify.sh                    # connectivity PASS/FAIL checks
 
-    harness/aws/lbc.sh up                    # per-plane AWS Load Balancer Controller + IRSA
-    harness/aws/lbc.sh mgmt-role             # control operator's NLB-lifecycle IRSA role
-    harness/aws/lbc.sh status                # LBC release and role per plane + mgmt role
-    harness/aws/lbc.sh render dp1            # print the helm/eksctl/IAM commands only
+    scripts/aws/lbc.sh up                    # per-plane AWS Load Balancer Controller + IRSA
+    scripts/aws/lbc.sh mgmt-role             # control operator's NLB-lifecycle IRSA role
+    scripts/aws/lbc.sh status                # LBC release and role per plane + mgmt role
+    scripts/aws/lbc.sh render dp1            # print the helm/eksctl/IAM commands only
 
 ## EKS
 
@@ -260,9 +260,9 @@ them by name from another VPC needs Route 53 Resolver forwarding, which
 the fleet does not set up.
 
 Kubeconfig contexts `eqo-mgmt`, `eqo-dp1`… are written to
-`harness/state/aws/kubeconfig`, separate from the kind harness:
+`state/aws/kubeconfig`, separate from the kind harness:
 
-    kubectl --kubeconfig harness/state/aws/kubeconfig --context eqo-dp1 get nodes
+    kubectl --kubeconfig state/aws/kubeconfig --context eqo-dp1 get nodes
 
 ### Data-plane node storage (measured, `node-probe.sh dp1`)
 
@@ -315,8 +315,8 @@ Reach a bastion with
 
 ## Images, deploy and selective tests
 
-    harness/aws/registry.sh all              # repos, login, multi-arch build + push, operand mirror, digests
-    harness/aws/deploy.sh all                # cert-manager, STS access, operators, Dataplanes
+    scripts/aws/registry.sh all              # repos, login, multi-arch build + push, operand mirror, digests
+    scripts/aws/deploy.sh all                # cert-manager, STS access, operators, Dataplanes
     harness/aws/e2e/run.sh one three         # launch -> operate -> stop, per profile
     harness/aws/e2e/launch.sh three          # or any single step
 
@@ -326,10 +326,10 @@ Reach a bastion with
 `linux/amd64,linux/arm64` — mgmt is Graviton, the data planes are i4i —
 as a manifest list (the builder stage cross-compiles on the host rather
 than emulating). The three `origin-etcd` ladder digests from
-`harness/lib.sh` are copied with `skopeo copy --all --preserve-digests`,
+`scripts/lib.sh` are copied with `skopeo copy --all --preserve-digests`,
 so each ECR copy has the same digest as the pin (the upstream operand is
 amd64-only, which is all the data planes need). The resulting digest
-references are written to `harness/state/aws-images.env`, which
+references are written to `state/aws-images.env`, which
 `deploy.sh` and the e2e scripts read; nothing is baked into manifests.
 Nodes pull with the node role through the NAT instance.
 
@@ -346,7 +346,7 @@ and no `<dp>-kubeconfig` Secret exist on mgmt for the AWS planes. The
 assumed role is the operator's `--aws-sts-role-arn` flag;
 `spec.sts.roleARN` is the optional per-plane override. Every AWS
 Dataplane uses this profile; the kind harness keeps
-`harness/manifests/dp-rbac.yaml`.
+`kind/manifests/dp-rbac.yaml`.
 
 **Selective tests** (`e2e/`, minutes each, idempotent, Kubernetes objects
 only). The AWS fleet is shared, so every quorum the tests create carries
@@ -425,7 +425,7 @@ quorum declares `provider: aws-nlb` and no host and no port: the consumer
 URL is `status.endpoint`, a listener slot the operator picked on its NLB pool
 (`nlb.sh slot`), so `one` and `three` coexist. `e2e/multi.sh` (default three
 quorums) proves the coexistence acts end to end and `e2e/pool.sh` the pool. Failure state is
-written to `harness/state/aws-deploy/`.
+written to `state/aws-deploy/`.
 
 ## Templates
 

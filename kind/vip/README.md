@@ -33,7 +33,7 @@ local stand-in, and the `external` path is untouched.
   host: the bind port is the one in that URL. No quorum declares a port
   (#36, ADR-0043) — the control operator picks each from its
   `--endpoint-port-range` (kind: `22379-22428`, set in
-  `harness/kustomize/control-operator/patch-manager-args.yaml`; production
+  `kustomize/control-operator/patch-manager-args.yaml`; production
   profiles use `2379-2428`) and publishes it, so neighbouring quorums
   cannot collide and a freed port is reused. A quorum with no published
   endpoint yet is skipped until the next watch cycle. An `external` VIP
@@ -77,12 +77,12 @@ local stand-in, and the `external` path is untouched.
   `status.endpoints` (the way a target-group controller retargets an NLB)
   and skips no-op applies; `watch` runs `apply` every 3s, pidfile-guarded
   against double starts. Run inside the devcontainer (`make vip-up` /
-  `vip-down` / `vip-status`); `harness/deploy.sh` brings it up and starts
-  the watch loop, `harness/clusters.sh destroy` stops it.
+  `vip-down` / `vip-status`); `scripts/kind/deploy.sh` brings it up and starts
+  the watch loop, `scripts/kind/clusters.sh destroy` stops it.
 
 ## Image
 
-Built in-harness (`make images`, `harness/images.sh`) and pushed to the
+Built in-harness (`make images`, `scripts/kind/images.sh`) and pushed to the
 local kind registry as `kind-registry:5000/etcd-quorum-vip:dev`, like
 every other component image.
 

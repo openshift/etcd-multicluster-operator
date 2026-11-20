@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Shared library for the etcd-multicluster-operator harness (ADR-0013).
-# Source this from every harness/*.sh and harness/e2e/*.sh script.
+# Source this from every scripts/**/*.sh script, the suite libs under
+# harness/ (e2e, aws/e2e) and harness/fips-check.sh.
 
 # Safety net for callers that forget, not the enforcement mechanism:
 # sourcing this turns pipefail (and friends) on for the caller's shell.
@@ -87,7 +88,7 @@ ETCD_DELIVERED_V3="5.1.0"  # origin-etcd:5.1  (measured 2026-11-14)
 # upstream (4.22 and 4.22.0 are the same digest, likewise 5.0/5.1), so a
 # live patch-level move is declared on a RESPIN reference — the same
 # digest under a second repository name, published by
-# `harness/registry.sh respin` (kind) and `harness/aws/registry.sh
+# `scripts/kind/registry.sh respin` (kind) and `scripts/aws/registry.sh
 # respin` (ECR, where ETCD_RESPIN_REPO is re-pointed by the aws libs).
 ETCD_DELIVERED_PATCH="4.20.19" # synthetic, declared on the 4.20 respin image
 ETCD_RESPIN_REPO="$REGISTRY_PULL_HOST/etcd-operand-respin"
@@ -114,13 +115,13 @@ VIP_NAMESPACE="${VIP_NAMESPACE:-$QUORUM_NAMESPACE}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ARTIFACTS_DIR="${ARTIFACTS_DIR:-$ROOT/e2e-artifacts}"
-VIP_STATE="$ROOT/harness/state/vip-configmap.yaml" # last applied VIP config
-VIP_WATCH_PIDFILE="$ROOT/harness/state/vip-watch.pid"
-VIP_WATCH_LOG="$ROOT/harness/state/vip-watch.log"
+VIP_STATE="$ROOT/state/vip-configmap.yaml" # last applied VIP config
+VIP_WATCH_PIDFILE="$ROOT/state/vip-watch.pid"
+VIP_WATCH_LOG="$ROOT/state/vip-watch.log"
 
 # Kubeconfig state lives in the workspace so it survives devcontainer
 # recreation; the Makefile exports the same path.
-export KUBECONFIG="${KUBECONFIG:-$ROOT/harness/state/kubeconfig}"
+export KUBECONFIG="${KUBECONFIG:-$ROOT/state/kubeconfig}"
 mkdir -p "$(dirname "$KUBECONFIG")"
 
 log()  { printf '[%s] %s\n' "$(basename "$0")" "$*"; }

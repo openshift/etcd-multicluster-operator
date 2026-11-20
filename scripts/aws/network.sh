@@ -2,11 +2,11 @@
 # AWS test fleet network (#7, #35): one VPC + one bastion/NAT instance per
 # fleet member, plus the cluster-less VIP VPC that hosts the fleet NLB,
 # from the vendored cuppett/aws-cloudformation-examples templates
-# (harness/aws/cfn/). Run on the HOST.
+# (aws/cfn/). Run on the HOST.
 #
-#   harness/aws/network.sh create  [vpc...]   default: all of AWS_CLUSTERS
-#   harness/aws/network.sh destroy [vpc...]
-#   harness/aws/network.sh status
+#   scripts/aws/network.sh create  [vpc...]   default: all of AWS_CLUSTERS
+#   scripts/aws/network.sh destroy [vpc...]
+#   scripts/aws/network.sh status
 #
 # Each cluster gets two stacks: <fleet>-<cluster>-vpc (vpc.yaml, NAT
 # gateways off) and <fleet>-<cluster>-bastion (bastion.yaml in NAT-instance
@@ -55,7 +55,7 @@ create_one() {
 
   log "$c: deploying $vs (${VPC_CIDR[$c]})"
   awsx cloudformation deploy --no-fail-on-empty-changeset \
-    --template-file "$AWS_DIR/cfn/vpc.yaml" --stack-name "$vs" \
+    --template-file "$ROOT/aws/cfn/vpc.yaml" --stack-name "$vs" \
     --tags "eqo:fleet=$FLEET" "eqo:cluster=$c" \
     --parameter-overrides \
       "VpcCidr=${VPC_CIDR[$c]}" \
@@ -81,7 +81,7 @@ create_one() {
 
   log "$c: deploying $bs (NAT instance for $rtbs)"
   awsx cloudformation deploy --no-fail-on-empty-changeset \
-    --template-file "$AWS_DIR/cfn/bastion.yaml" --stack-name "$bs" \
+    --template-file "$ROOT/aws/cfn/bastion.yaml" --stack-name "$bs" \
     --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND \
     --tags "eqo:fleet=$FLEET" "eqo:cluster=$c" \
     --parameter-overrides \

@@ -7,9 +7,9 @@
 # THREE-port range, so each pool NLB holds 3 listeners and the pool spills
 # at the 4th and 7th quorum without 50 of them):
 #
-#   ENDPOINT_PORT_RANGE=2379-2381 harness/aws/deploy.sh operators   # operator step
+#   ENDPOINT_PORT_RANGE=2379-2381 scripts/aws/deploy.sh operators   # operator step
 #   ENDPOINT_PORT_RANGE=2379-2381 harness/aws/e2e/pool.sh
-#   harness/aws/deploy.sh operators                                 # restore
+#   scripts/aws/deploy.sh operators                                 # restore
 #
 # Acts:
 #   1. seven harness-labelled one-member quorums are created; the pool must
@@ -36,7 +36,7 @@ set -euo pipefail
 # shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
 
-NLB="$(dirname "$0")/../nlb.sh"
+NLB="$(dirname "$0")/../../scripts/aws/nlb.sh"
 PREFIX="${QUORUM_PREFIX:-awspool}"
 POOL_BASE="$FLEET-vip"
 QUORUMS=("${PREFIX}1" "${PREFIX}2" "${PREFIX}3" "${PREFIX}4" "${PREFIX}5" "${PREFIX}6" "${PREFIX}7")

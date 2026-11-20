@@ -11,18 +11,18 @@
 # the fleet; these verbs read AWS state (and the published status.endpoint),
 # which stay the truth the AWS e2e suites assert on:
 #
-#   harness/aws/nlb.sh pool               one line per pool NLB:
+#   scripts/aws/nlb.sh pool               one line per pool NLB:
 #                                         <name> <state> <listeners>
-#   harness/aws/nlb.sh dns <quorum>       the NLB DNS name in the quorum's
+#   scripts/aws/nlb.sh dns <quorum>       the NLB DNS name in the quorum's
 #                                         status.endpoint
-#   harness/aws/nlb.sh slot <quorum>      "<nlb-name> <dns> <port>" of the
+#   scripts/aws/nlb.sh slot <quorum>      "<nlb-name> <dns> <port>" of the
 #                                         listener TAGGED with the quorum —
 #                                         what AWS holds, independent of
 #                                         what status.endpoint publishes
-#   harness/aws/nlb.sh tg <quorum>        the quorum's target-group ARN
-#   harness/aws/nlb.sh status <quorum>    target health table
+#   scripts/aws/nlb.sh tg <quorum>        the quorum's target-group ARN
+#   scripts/aws/nlb.sh status <quorum>    target health table
 #                                         (id, port, zone, state, reason)
-#   harness/aws/nlb.sh wait <quorum>      until every target of that quorum
+#   scripts/aws/nlb.sh wait <quorum>      until every target of that quorum
 #                                         is healthy
 #
 # <quorum> is the EtcdCluster name. The operator names target groups

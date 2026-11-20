@@ -1,6 +1,6 @@
 # The harness fleet's Dataplane registry (ADR-0027): dp1..dp3 host
 # cluster1; dp4 is the spare that evacuation and replacement land on.
-# Applied by harness/deploy.sh (the dataplanes step), after the control
+# Applied by scripts/kind/deploy.sh (the dataplanes step), after the control
 # operator has installed the CRD. The kubeconfig Secrets named here are
 # provisioned by the rbac step. Zones are observed into status.zones on
 # STS planes; kind planes report none, so the kind suites exercise

@@ -3,7 +3,7 @@
 # (ADR-0013). Run INSIDE the devcontainer so kubeconfigs land in its ~/.kube
 # and the apiserver addresses are rewritten to node IPs reachable from it.
 set -euo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/../lib.sh"
 
 usage() { echo "usage: $0 create|destroy|status" >&2; exit 2; }
 [ $# -eq 1 ] || usage
@@ -59,7 +59,7 @@ create() {
       log "cluster $c already exists"
     else
       local cfg; cfg="$(mktemp /tmp/kind-${c}-XXXXXX.yaml)"
-      sed "s/__NAME__/$c/" "$ROOT/harness/kind/cluster.yaml.tpl" > "$cfg"
+      sed "s/__NAME__/$c/" "$ROOT/kind/cluster.yaml.tpl" > "$cfg"
       kind create cluster --config "$cfg" --wait 180s
       rm -f "$cfg"
     fi

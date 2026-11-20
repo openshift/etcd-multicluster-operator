@@ -3,7 +3,7 @@
 # quorum-control identity + kubeconfig Secrets on mgmt, and both operators
 # on their clusters. Run INSIDE the devcontainer.
 set -euo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/../lib.sh"
 
 usage() { echo "usage: $0 all|cert-manager|rbac|operators|vip | dataplanes [dp...]" >&2; exit 2; }
 [ $# -ge 1 ] || usage
@@ -31,7 +31,7 @@ rbac() {
   for dp in "${DATA_PLANES[@]}"; do
     local ctx; ctx="$(kctx "$dp")"
     kubectl --context "$ctx" create namespace "$QUORUM_NAMESPACE" >/dev/null 2>&1 || true
-    kubectl --context "$ctx" apply -f "$ROOT/harness/manifests/dp-rbac.yaml" >/dev/null
+    kubectl --context "$ctx" apply -f "$ROOT/kind/manifests/dp-rbac.yaml" >/dev/null
 
     # Long-lived SA token (harness scope; see ADR-0014 production notes).
     wait_for "SA token on $dp" 60 \
@@ -81,7 +81,7 @@ operators() {
     local ctx; ctx="$(kctx "$dp")"
     prune_legacy_operators kubectl --context "$ctx"
     kubectl --context "$ctx" create namespace etcd-multicluster-member-operator >/dev/null 2>&1 || true
-    kubectl --context "$ctx" apply -k "$ROOT/harness/kustomize/member-operator" >/dev/null
+    kubectl --context "$ctx" apply -k "$ROOT/kustomize/member-operator" >/dev/null
     kubectl --context "$ctx" -n etcd-multicluster-member-operator rollout restart \
       deployment/etcd-multicluster-member-operator-controller-manager >/dev/null
     kubectl --context "$ctx" -n etcd-multicluster-member-operator rollout status \
@@ -103,7 +103,7 @@ operators() {
 
   prune_legacy_operators kubectl --context "$MGMT_CTX"
   kubectl --context "$MGMT_CTX" create namespace etcd-multicluster-operator >/dev/null 2>&1 || true
-  kubectl --context "$MGMT_CTX" apply -k "$ROOT/harness/kustomize/control-operator" >/dev/null
+  kubectl --context "$MGMT_CTX" apply -k "$ROOT/kustomize/control-operator" >/dev/null
   kubectl --context "$MGMT_CTX" -n etcd-multicluster-operator rollout restart \
     deployment/etcd-multicluster-operator-controller-manager >/dev/null
   kubectl --context "$MGMT_CTX" -n etcd-multicluster-operator rollout status \
@@ -138,7 +138,7 @@ dataplanes() { # dataplanes [dp...] — register the named planes (default: all)
     # seconds can hit the apiserver's 10s webhook timeout (seen on every
     # clean-slate deploy in the #8 run), so admission is retried.
     wait_for "Dataplane $dp admitted" 120 kubectl --context "$MGMT_CTX" apply \
-      -f "$ROOT/harness/manifests/dataplanes.yaml" -l "harness-dataplane=$dp"
+      -f "$ROOT/kind/manifests/dataplanes.yaml" -l "harness-dataplane=$dp"
     wait_for "Dataplane $dp Ready" 120 bash -c "
       [ \"\$(kubectl --context $MGMT_CTX get dataplane $dp \
           -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"
@@ -155,14 +155,14 @@ vip() {
   sed -e "s/__VIP_HOST__/$(node_ip mgmt)/" \
       -e "s|__ETCD_IMAGE_V0__|$ETCD_IMAGE_V0|" -e "s/__ETCD_VERSION_V0__/$ETCD_VERSION_V0/" \
       -e "s/__ETCD_DELIVERED_V0__/$ETCD_DELIVERED_V0/" \
-    "$ROOT/harness/manifests/cluster1.yaml.tpl" > "$ROOT/harness/state/cluster1.yaml"
-  log "cluster1 rendered to harness/state/cluster1.yaml (VIP host $(vip_host); the operator picks the port)"
-  "$ROOT/harness/vip/vip.sh" up
+    "$ROOT/kind/manifests/cluster1.yaml.tpl" > "$ROOT/state/cluster1.yaml"
+  log "cluster1 rendered to state/cluster1.yaml (VIP host $(vip_host); the operator picks the port)"
+  "$ROOT/scripts/kind/vip.sh" up
   if [ -f "$VIP_WATCH_PIDFILE" ] && kill -0 "$(cat "$VIP_WATCH_PIDFILE")" 2>/dev/null \
      && grep -q "vip.sh" "/proc/$(cat "$VIP_WATCH_PIDFILE")/cmdline" 2>/dev/null; then
     log "VIP watch loop already running (pid $(cat "$VIP_WATCH_PIDFILE"))"
   else
-    nohup "$ROOT/harness/vip/vip.sh" watch >> "$VIP_WATCH_LOG" 2>&1 &
+    nohup "$ROOT/scripts/kind/vip.sh" watch >> "$VIP_WATCH_LOG" 2>&1 &
     log "VIP watch loop started (pid $!)"
   fi
 }

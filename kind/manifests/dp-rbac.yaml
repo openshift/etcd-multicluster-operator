@@ -1,5 +1,5 @@
 # Identity and permissions the control operator uses on each data plane
-# (ADR-0014). Applied by harness/deploy.sh to dp1-3. The token Secret is
+# (ADR-0014). Applied by scripts/kind/deploy.sh to dp1-3. The token Secret is
 # long-lived (harness scope; production narrows this and uses short-lived
 # credentials — recorded in the ADR).
 apiVersion: v1

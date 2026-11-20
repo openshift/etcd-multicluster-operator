@@ -47,14 +47,14 @@ set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-cluster}")"
 
-NLB="$(dirname "$0")/../nlb.sh"
+NLB="$(dirname "$0")/../../scripts/aws/nlb.sh"
 QUORUM_COUNT="${QUORUM_COUNT:-3}"
 QUORUM_PREFIX="${QUORUM_PREFIX:-awsq}"
 PLANES=(dp1 dp2 dp3)
 SPARE=dp4
 ALL_PLANES=(dp1 dp2 dp3 dp4)
 WRITER_NS="eqo-multi-client"
-OUT="$ROOT/harness/state/aws-deploy/multi"
+OUT="$ROOT/state/aws-deploy/multi"
 mkdir -p "$OUT"
 TMP="$(mktemp -d)"
 

@@ -20,16 +20,16 @@
 # entry -> group -> ClusterRole chain (ADR-0035 D2/D3).
 #
 # Verbs:
-#   harness/aws/sts.sh up [plane...]       dp-admin role + trust/policy,
+#   scripts/aws/sts.sh up [plane...]       dp-admin role + trust/policy,
 #                                          one access entry per plane, the
 #                                          control ClusterRole/binding on
 #                                          every plane (default: every data
 #                                          plane)
-#   harness/aws/sts.sh mgmt-policy         inline sts-assume-role policy on
+#   scripts/aws/sts.sh mgmt-policy         inline sts-assume-role policy on
 #                                          the existing control-operator mgmt
 #                                          IRSA role (lbc.sh mgmt-role). Run
 #                                          after that role exists.
-#   harness/aws/sts.sh decommission-static [plane...]
+#   scripts/aws/sts.sh decommission-static [plane...]
 #                                          remove the retired static control
 #                                          identity: the quorum-control
 #                                          ServiceAccount/ClusterRole/binding
@@ -39,19 +39,19 @@
 #                                          control RBAC, STS resources, or any
 #                                          EtcdCluster/Dataplane/Member. Safe
 #                                          to re-run, and absences are skipped.
-#   harness/aws/sts.sh down [plane...]     delete the access entries and the
+#   scripts/aws/sts.sh down [plane...]     delete the access entries and the
 #                                          dp-admin role (the mgmt policy is
 #                                          left in place; render first)
-#   harness/aws/sts.sh status              role, trust pin, access entries,
+#   scripts/aws/sts.sh status              role, trust pin, access entries,
 #                                          control RBAC and mgmt policy
-#   harness/aws/sts.sh render [plane...]   print the trust/policy documents
+#   scripts/aws/sts.sh render [plane...]   print the trust/policy documents
 #                                          and commands, changing nothing;
 #                                          works offline (set AWS_ACCOUNT_ID
 #                                          and OIDC_PROVIDER_ARN for exact
 #                                          output)
 #
 # Generated trust/policy documents are written under
-# harness/state/aws/sts/ for audit; they are run state, never checked in.
+# state/aws/sts/ for audit; they are run state, never checked in.
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
 source "$(dirname "$0")/../lib.sh"     # log, fail
@@ -444,7 +444,7 @@ mgmt_policy() {
     printf '\n## mgmt: commands\n'
   else
     awsx iam get-role --role-name "$(mgmt_role_name)" >/dev/null 2>&1 \
-      || fail "no IAM role $(mgmt_role_name) — run harness/aws/lbc.sh mgmt-role first"
+      || fail "no IAM role $(mgmt_role_name) — run scripts/aws/lbc.sh mgmt-role first"
     printf '%s\n' "$doc_text" > "$doc"
     check_json "$doc"
   fi

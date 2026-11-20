@@ -25,7 +25,7 @@ PODMAN_SOCKET := $(shell $(PODMAN) info --format '{{.Host.RemoteSocket.Path}}' 2
                  || echo "$(XDG_RUNTIME_DIR)/podman/podman.sock")
 
 # Kubeconfig state lives in the workspace (survives devcontainer recreation)
-KUBECONFIG := $(DEV_WORK)/harness/state/kubeconfig
+KUBECONFIG := $(DEV_WORK)/state/kubeconfig
 
 # Run a command inside the devcontainer (creates it if needed).
 # NB: `podman container inspect` — plain `inspect` also matches images.
@@ -80,35 +80,35 @@ dev-down:
 	$(PODMAN) rm -f $(DEV_NAME) >/dev/null 2>&1 || true
 
 verify-env: dev-up
-	@$(call in-dev) harness/verify-env.sh
+	@$(call in-dev) scripts/kind/verify-env.sh
 
 clusters-up: dev-up
-	@$(call in-dev) harness/clusters.sh create
-	@$(call in-dev) harness/registry.sh up
+	@$(call in-dev) scripts/kind/clusters.sh create
+	@$(call in-dev) scripts/kind/registry.sh up
 
 clusters-down: dev-up
-	@$(call in-dev) harness/clusters.sh destroy
+	@$(call in-dev) scripts/kind/clusters.sh destroy
 
 clusters-status: dev-up
-	@$(call in-dev) harness/clusters.sh status
+	@$(call in-dev) scripts/kind/clusters.sh status
 
 registry-up: dev-up
-	@$(call in-dev) harness/registry.sh up
+	@$(call in-dev) scripts/kind/registry.sh up
 
 images: dev-up
-	@$(call in-dev) harness/images.sh all
+	@$(call in-dev) scripts/kind/images.sh all
 
 deploy: dev-up
-	@$(call in-dev) harness/deploy.sh all
+	@$(call in-dev) scripts/kind/deploy.sh all
 
 vip-up: dev-up
-	@$(call in-dev) harness/vip/vip.sh up
+	@$(call in-dev) scripts/kind/vip.sh up
 
 vip-down: dev-up
-	@$(call in-dev) harness/vip/vip.sh down
+	@$(call in-dev) scripts/kind/vip.sh down
 
 vip-status: dev-up
-	@$(call in-dev) harness/vip/vip.sh status
+	@$(call in-dev) scripts/kind/vip.sh status
 
 e2e-create: dev-up
 	@$(call in-dev) harness/e2e/create.sh

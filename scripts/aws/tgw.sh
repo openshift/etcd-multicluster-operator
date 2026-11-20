@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # AWS test fleet Transit Gateway (#7). Run on the HOST.
 #
-#   harness/aws/tgw.sh up                  create the TGW (idempotent)
-#   harness/aws/tgw.sh attach <target>...  attach VPCs and add routes
-#   harness/aws/tgw.sh detach <target>...  remove routes and attachments
-#   harness/aws/tgw.sh down                detach everything, delete the TGW
-#   harness/aws/tgw.sh status
+#   scripts/aws/tgw.sh up                  create the TGW (idempotent)
+#   scripts/aws/tgw.sh attach <target>...  attach VPCs and add routes
+#   scripts/aws/tgw.sh detach <target>...  remove routes and attachments
+#   scripts/aws/tgw.sh down                detach everything, delete the TGW
+#   scripts/aws/tgw.sh status
 #
 # A <target> is a fleet VPC name (mgmt, dp1, ..., or vip for the
 # cluster-less VIP VPC that hosts the fleet NLB), "fleet" for every VPC

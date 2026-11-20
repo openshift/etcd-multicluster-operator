@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
 # ECR images for the AWS fleet (#7). Run on the HOST.
 #
-#   harness/aws/registry.sh repos      create the ECR repositories (idempotent)
-#   harness/aws/registry.sh login      podman login to the account's ECR
-#   harness/aws/registry.sh build [control-operator|member-operator|vip ...]
+#   scripts/aws/registry.sh repos      create the ECR repositories (idempotent)
+#   scripts/aws/registry.sh login      podman login to the account's ECR
+#   scripts/aws/registry.sh build [control-operator|member-operator|vip ...]
 #                                      multi-arch build + push (default: all)
-#   harness/aws/registry.sh mirror     copy the origin-etcd ladder into ECR
-#   harness/aws/registry.sh respin     copy the mirrored rungs into the
+#   scripts/aws/registry.sh mirror     copy the origin-etcd ladder into ECR
+#   scripts/aws/registry.sh respin     copy the mirrored rungs into the
 #                                      respin repository (same digests)
-#   harness/aws/registry.sh digests    print the pushed digests (and write
-#                                      harness/state/aws-images.env)
-#   harness/aws/registry.sh all        repos, login, build, mirror,
+#   scripts/aws/registry.sh digests    print the pushed digests (and write
+#                                      state/aws-images.env)
+#   scripts/aws/registry.sh all        repos, login, build, mirror,
 #                                      respin, digests
 #
 # Only creates and pushes: it never deletes a repository or an image.
 # The operators and the VIP are built for IMAGE_PLATFORMS (mgmt is arm64,
 # the data planes amd64) as a manifest list and pushed with `podman
 # manifest push --all`. The operand keeps the digests pinned in
-# harness/lib.sh: `skopeo copy --all --preserve-digests` makes the ECR
+# scripts/lib.sh: `skopeo copy --all --preserve-digests` makes the ECR
 # copy addressable by the very same digest — and the respin copy (the
 # same digest under a second repository name, #42 ADR-0038 ND7) keeps it
 # again, because a respin is a new reference, never new content.
@@ -37,7 +37,7 @@ source_dir() {
   case "$1" in
     control-operator) echo "$ROOT/control-operator" ;;
     member-operator)  echo "$ROOT/member-operator" ;;
-    vip)              echo "$ROOT/harness/vip" ;;
+    vip)              echo "$ROOT/kind/vip" ;;
     *) fail "unknown component $1 (${ECR_COMPONENTS[*]})" ;;
   esac
 }
@@ -186,7 +186,7 @@ digests() {
   reg="$(ecr_registry)"
   out="$(mktemp)"
   {
-    echo "# Written by harness/aws/registry.sh digests — do not edit."
+    echo "# Written by scripts/aws/registry.sh digests — do not edit."
     echo "ECR_REGISTRY=$reg"
     for c in "${ECR_COMPONENTS[@]}"; do
       printf 'IMAGE_%s=%s/%s@%s\n' "$(echo "$c" | tr 'a-z-' 'A-Z_')" \

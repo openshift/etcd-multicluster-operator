@@ -24,7 +24,7 @@ ACCOUNT_ID="${ACCOUNT_ID:-$(aws --profile "$AWS_PROFILE" --region "$AWS_REGION" 
 [ -n "$ACCOUNT_ID" ] || fail "cannot resolve the AWS account ID"
 
 # rc <args...> — oc against the ROSA cluster (explicit context).
-# harness/lib.sh exports KUBECONFIG to the KIND fleet's state file, which
+# scripts/lib.sh exports KUBECONFIG to the KIND fleet's state file, which
 # hides the ROSA context from oc; this harness talks to the fleet through
 # kc() (--kubeconfig, explicit) and to ROSA through oc, so the user's own
 # kubeconfig is the right one for oc.
@@ -33,7 +33,7 @@ rc() { oc --context "$ROSA_CONTEXT" "$@"; }
 
 # kc <member> <args...> — kubectl against one fleet cluster.
 kc() { local c="$1"; shift; kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" "$@"; }
-KCFG="$ROOT/harness/state/aws/kubeconfig"
+KCFG="$ROOT/state/aws/kubeconfig"
 [ -f "$KCFG" ] || fail "no fleet kubeconfig at $KCFG"
 
 # rosa_images — source the resolved ROSA-side image refs.
@@ -49,7 +49,7 @@ rosa_registry() { echo "image-registry.openshift-image-registry.svc.cluster.loca
 # rosa_role_arn — the PoC control role's ARN.
 rosa_role_arn() { printf 'arn:aws:iam::%s:role/%s' "$ACCOUNT_ID" "$ROSA_CONTROL_ROLE"; }
 
-# iam_role_arn / dp_admin_name — the same helpers harness/aws/{lbc,sts}.sh
+# iam_role_arn / dp_admin_name — the same helpers scripts/aws/{lbc,sts}.sh
 # define (not sourced here: those are verb scripts, not libraries).
 iam_role_arn()  { printf 'arn:aws:iam::%s:role/%s' "$ACCOUNT_ID" "$1"; }
 dp_admin_name() { echo "$DP_ADMIN_ROLE"; }
@@ -64,7 +64,7 @@ oidc_issuer_host_rosa() { echo "oidc.op1.openshiftapps.com/2b8liop09i0i1o80l7ksp
 # overlay_rosa <name> <operator-dir> <image> [patch...] — render a kustomize
 # overlay for an operator's default config with its manager image swapped to
 # the ROSA internal-registry copy, plus optional JSON6902 Deployment patches
-# (mirrors harness/aws/deploy.sh's overlay()).
+# (mirrors scripts/aws/deploy.sh's overlay()).
 overlay_rosa() {
   local name="$1" base="$2" image="$3"; shift 3
   local dir="$ROSA_STATE/kustomize/$name"
@@ -88,7 +88,7 @@ YAML
   echo "$dir"
 }
 
-ROSA_STATE="$ROOT/harness/state/rosa"
+ROSA_STATE="$ROOT/state/rosa"
 mkdir -p "$ROSA_STATE"
 
 # wait_for predicates run as `bash -c` strings in CHILD shells, which cannot

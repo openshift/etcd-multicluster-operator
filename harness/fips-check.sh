@@ -25,7 +25,7 @@ if [ $# -gt 0 ]; then
   TARGETS=("$@")
 else
   # shellcheck source-path=SCRIPTDIR
-  source "$(dirname "$0")/lib.sh"
+  source "$(dirname "$0")/../scripts/lib.sh"
   TARGETS=()
   for dp in "${DATA_PLANES[@]}"; do
     TARGETS+=("$(kctx "$dp"):etcd-multicluster-member-operator:etcd-multicluster-member-operator-controller-manager")

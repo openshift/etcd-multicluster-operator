@@ -11,7 +11,7 @@
 #   RECORDS the intervention. An intervention is a finding to fix in
 #   the project codebase, never acceptable steady state.
 #
-#   Every intervention is appended to harness/state/watchdog.log.
+#   Every intervention is appended to state/watchdog.log.
 #   `watchdog.sh --report` prints the log and exits NONZERO if any
 #   interventions occurred, so an automated run that leaned on the
 #   watchdog fails loudly at the end instead of passing silently.
@@ -24,7 +24,7 @@
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
-INTERVENTIONS="$ROOT/harness/state/watchdog.log"
+INTERVENTIONS="$ROOT/state/watchdog.log"
 
 case "${1:-}" in
   --report)

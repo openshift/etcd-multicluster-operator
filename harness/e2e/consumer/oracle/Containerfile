@@ -4,7 +4,7 @@
 # VIP image. images.sh builds the binary with the devcontainer's pinned
 # Go toolchain before `podman build`, so there is no build stage and no
 # toolchain ships in the image. Built and pushed to the local kind
-# registry by harness/images.sh (kind-registry:5000/etcd-quorum-oracle:dev).
+# registry by scripts/kind/images.sh (kind-registry:5000/etcd-quorum-oracle:dev).
 FROM registry.access.redhat.com/ubi9/ubi@sha256:1963e00991088221a3405be7eb315a3dbc0be0f1f7440f0bd537d481cf33c83e
 
 COPY oracle /usr/local/bin/oracle

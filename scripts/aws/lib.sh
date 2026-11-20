@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Shared library for the AWS test fleet scripts (#7). Source this from
-# every harness/aws/*.sh script.
+# every scripts/aws/*.sh script.
 #
 # These scripts run on the HOST, not in the devcontainer: they need the
 # host's AWS CLI credentials (the scuppett-dev profile), and nothing in
@@ -14,7 +14,7 @@ ROOT="$(cd "$AWS_DIR/../.." && pwd)"
 # shellcheck source-path=SCRIPTDIR source=params.env
 source "$AWS_DIR/params.env"
 
-AWS_STATE_DIR="$ROOT/harness/state/aws"
+AWS_STATE_DIR="$ROOT/state/aws"
 mkdir -p "$AWS_STATE_DIR"
 
 # Progress goes to stderr so subcommands that print data (render, status)

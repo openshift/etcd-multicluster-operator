@@ -23,25 +23,25 @@
 #     plane LBCs.
 #
 # Verbs:
-#   harness/aws/lbc.sh up [plane...]     OIDC provider association, IAM role,
+#   scripts/aws/lbc.sh up [plane...]     OIDC provider association, IAM role,
 #                                        helm upgrade --install (default: every
 #                                        data plane)
-#   harness/aws/lbc.sh down [plane...]   helm uninstall + delete the plane's
+#   scripts/aws/lbc.sh down [plane...]   helm uninstall + delete the plane's
 #                                        role and inline policy
-#   harness/aws/lbc.sh mgmt-role         mgmt OIDC + control-operator IAM role
+#   scripts/aws/lbc.sh mgmt-role         mgmt OIDC + control-operator IAM role
 #                                        and ServiceAccount annotation
-#   harness/aws/lbc.sh status            LBC release and IAM role per plane,
+#   scripts/aws/lbc.sh status            LBC release and IAM role per plane,
 #                                        plus the mgmt role/annotation
-#   harness/aws/lbc.sh render [plane...] print the eksctl/helm/IAM commands and
+#   scripts/aws/lbc.sh render [plane...] print the eksctl/helm/IAM commands and
 #                                        the policy JSON, changing nothing
 #                                        (mirrors clusters.sh render)
 #
 # Optional: LBC_TGB_CONCURRENCY=<n> sets the chart's
 # targetgroupbindingMaxConcurrentReconciles on `up` (unset = chart default 3).
 #
-# Kubeconfig contexts are <fleet>-<plane> in harness/state/aws/kubeconfig
+# Kubeconfig contexts are <fleet>-<plane> in state/aws/kubeconfig
 # (clusters.sh). Generated policy documents are written under
-# harness/state/aws/lbc/ for audit; they are run state, never checked in.
+# state/aws/lbc/ for audit; they are run state, never checked in.
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
 source "$(dirname "$0")/../lib.sh"     # log, fail, wait_for

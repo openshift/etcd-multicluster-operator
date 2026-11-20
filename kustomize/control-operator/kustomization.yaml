@@ -1,8 +1,8 @@
 # Harness overlay for the control (management) operator: the operator
 # repo's default kustomization with the harness registry image. Applied to
-# the mgmt cluster by harness/deploy.sh.
+# the mgmt cluster by scripts/kind/deploy.sh.
 resources:
-  - ../../../control-operator/config/default
+  - ../../control-operator/config/default
 
 images:
   - name: controller

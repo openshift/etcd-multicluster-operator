@@ -1,5 +1,5 @@
 # Merge patch stamped into every AWS Dataplane's spec (#13, ADR-0032).
-# The shared Dataplane registry (harness/manifests/dataplanes.yaml) stays
+# The shared Dataplane registry (kind/manifests/dataplanes.yaml) stays
 # template-free because kind members are hostPath-backed — the dev fast
 # path; the AWS fleet uses gp3. `data` is the only claim honored today;
 # `wal` is reserved (#15). Members created on a plane receive the template

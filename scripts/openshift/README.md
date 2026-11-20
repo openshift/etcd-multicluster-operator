@@ -20,8 +20,8 @@ questions with live evidence and records everything that had to change.
   provider `aws-nlb`) — a *separate* NLB from the fleet's `eqo-vip`, because
   two control operators must never co-own one NLB.
 
-Run on the host: `harness/openshift/rosa.sh <verb>` (see usage). State lands
-in `harness/state/rosa/` (gitignored).
+Run on the host: `scripts/openshift/rosa.sh <verb>` (see usage). State lands
+in `state/rosa/` (gitignored).
 
 ## What needed to change (the accounting)
 
@@ -34,8 +34,8 @@ in `harness/state/rosa/` (gitignored).
 | 5 | `dp-rbac.yaml` (the kind profile's control identity: SA + ClusterRole + long-lived token Secret) applied on ROSA; kubeconfig Secret on mgmt | both | profile | **The PoC's one real deviation**: mgmt→ROSA uses the `kubeconfigSecret` profile because OpenShift has no EKS access entries. Long-lived SA tokens are the kind profile's documented harness posture (ADR-0014), not a product answer for OpenShift. |
 | 6 | IAM role `eqo-rosa-control`: web-identity trust on the ROSA OIDC provider (already registered by ROSA with `sts.amazonaws.com` audience) + `sts:AssumeRole` on `eqo-dp-admin` + the NLB lifecycle policy scoped to `eqo-rosa-vip` | AWS, additive | identity | IRSA's mechanism transplanted to OpenShift: projected SA token + `AWS_ROLE_ARN`/`AWS_WEB_IDENTITY_TOKEN_FILE`. No static credentials anywhere. |
 | 7 | `eqo-dp-admin` trust: appended a second statement allowing `eqo-rosa-control` | AWS, additive | identity | The mgmt IRSA pin (sts.sh `trust_pinned`) is preserved verbatim; teardown removes only the appended statement. |
-| 8 | Control-operator Deployment patches: AWS flags (`--aws-region`, `--aws-sts-role-arn`, `--aws-nlb-*` for `eqo-rosa-vip`) + projected token volume + web-identity env | ROSA, kustomize overlay | deploy | Same overlay pattern as `harness/aws/deploy.sh`; zero operator-code changes. |
-| 9 | VIP (`harness/vip/deployment.yaml` render): nodeSelector/tolerations dropped, internal-registry image, `hostnetwork-v2` SCC granted to the namespace default SA | ROSA | deploy | The kind VIP shape on OpenShift. |
+| 8 | Control-operator Deployment patches: AWS flags (`--aws-region`, `--aws-sts-role-arn`, `--aws-nlb-*` for `eqo-rosa-vip`) + projected token volume + web-identity env | ROSA, kustomize overlay | deploy | Same overlay pattern as `scripts/aws/deploy.sh`; zero operator-code changes. |
+| 9 | VIP (`kind/vip/deployment.yaml` render): nodeSelector/tolerations dropped, internal-registry image, `hostnetwork-v2` SCC granted to the namespace default SA | ROSA | deploy | The kind VIP shape on OpenShift. |
 | 10 | Member pod admits under the default `restricted-v2` SCC (no custom SCC, no `anyuid`) | — | **no change** | The PVC-backed member pod carries no securityContext and needs none on OpenShift: PSA on new namespaces is audit/warn only, and the SCC assigns UID/fsGroup. The hostPath cleaner (root + hostPath) never runs on PVC-backed members. |
 
 **Operator code changes: none.** Both operators run the exact `main` images
@@ -63,7 +63,7 @@ needed and the EKS fleet's standing deployment is untouched.
 
 ## Kind / EKS regression
 
-All changes are additive under `harness/openshift/`; no existing harness
+All changes are additive under `scripts/openshift/`; no existing harness
 file, manifest, Makefile target or operator source is modified, so the kind
 and EKS profiles are unchanged by construction. Verified by:
 - kind: `make e2e` (full gate) on the devcontainer — see below for results.
@@ -100,7 +100,7 @@ not a product gap; the fleet's mgmt-side Dataplanes carry the templates).
 ### Kind / EKS regression
 
 - **Diff discipline:** `git diff origin/main` is empty except
-  `harness/openshift/` (4 files, 1176 insertions); no existing harness
+  `scripts/openshift/` (4 files, 1176 insertions); no existing harness
   file, manifest, Makefile target or operator source is modified, and the
   submodule pointers are main's. The kind and EKS profiles cannot see this
   branch's changes by construction.

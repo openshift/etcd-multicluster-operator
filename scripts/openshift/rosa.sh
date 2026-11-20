@@ -20,16 +20,16 @@
 # the tag eqo:poc=rosa. teardown reverses exactly those.
 #
 # Run on the HOST:
-#   harness/openshift/rosa.sh preflight
-#   harness/openshift/rosa.sh network
-#   harness/openshift/rosa.sh images
-#   harness/openshift/rosa.sh member            # part A infra
-#   harness/openshift/rosa.sh iam-control       # part B IAM
-#   harness/openshift/rosa.sh control           # part B infra
-#   harness/openshift/rosa.sh quorum-a
-#   harness/openshift/rosa.sh quorum-b
-#   harness/openshift/rosa.sh verify
-#   harness/openshift/rosa.sh teardown
+#   scripts/openshift/rosa.sh preflight
+#   scripts/openshift/rosa.sh network
+#   scripts/openshift/rosa.sh images
+#   scripts/openshift/rosa.sh member            # part A infra
+#   scripts/openshift/rosa.sh iam-control       # part B IAM
+#   scripts/openshift/rosa.sh control           # part B infra
+#   scripts/openshift/rosa.sh quorum-a
+#   scripts/openshift/rosa.sh quorum-b
+#   scripts/openshift/rosa.sh verify
+#   scripts/openshift/rosa.sh teardown
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 source "$(dirname "$0")/lib.sh"
@@ -204,7 +204,7 @@ preflight() {
     || fail "ROSA OIDC provider is not registered in IAM"
   log "ROSA OIDC provider registered (clientIDs include sts.amazonaws.com)"
 
-  [ -f "$AWS_IMAGES_ENV" ] || fail "no $AWS_IMAGES_ENV — run harness/aws/registry.sh digests"
+  [ -f "$AWS_IMAGES_ENV" ] || fail "no $AWS_IMAGES_ENV — run scripts/aws/registry.sh digests"
   source "$AWS_IMAGES_ENV"
   log "images: control ${IMAGE_CONTROL_OPERATOR##*@} member ${IMAGE_MEMBER_OPERATOR##*@}"
   log "cert-manager on ROSA: $(rc -n cert-manager get deployment cert-manager -o jsonpath='{.status.readyReplicas}/{.status.replicas}') ready"
@@ -303,7 +303,7 @@ images() {
   chmod 600 "$ROSA_STATE/puller-token"
 
   cat > "$ROSA_IMAGES_ENV" <<EOF
-# Written by harness/openshift/rosa.sh images — do not edit.
+# Written by scripts/openshift/rosa.sh images — do not edit.
 ROSA_IMAGE_MEMBER_OPERATOR=$(rosa_registry)/$POC_IMAGE_NS/member-operator:main
 ROSA_IMAGE_CONTROL_OPERATOR=$(rosa_registry)/$POC_IMAGE_NS/control-operator:main
 ROSA_IMAGE_VIP=$(rosa_registry)/$POC_IMAGE_NS/vip:main
@@ -333,7 +333,7 @@ member() {
   # 2. control identity on ROSA (the kind profile's dp-rbac: SA + ClusterRole
   #    + long-lived token Secret in the shared etcd-multicluster namespace).
   ensure_ns etcd-multicluster
-  rc -n etcd-multicluster apply -f "$ROOT/harness/manifests/dp-rbac.yaml" >/dev/null
+  rc -n etcd-multicluster apply -f "$ROOT/kind/manifests/dp-rbac.yaml" >/dev/null
   wait_for "quorum-control token on ROSA" 60 \
     bash -c "[ -n \"\$(rc -n etcd-multicluster get secret quorum-control-token -o jsonpath='{.data.token}')\" ]"
   token="$(rc -n etcd-multicluster get secret quorum-control-token -o jsonpath='{.data.token}' | base64 -d)"
@@ -597,7 +597,7 @@ YAML
 
   # Dataplanes dp1-4 on ROSA: the REAL sts profile, in the fleet's standing
   # shape — the gp3 volumeClaimTemplates the mgmt-side Dataplanes carry
-  # (harness/aws/deploy.sh's dataplanes step), so members land on etcd-gp3
+  # (scripts/aws/deploy.sh's dataplanes step), so members land on etcd-gp3
   # PVCs, not the hostPath default. The planes' access entries map the
   # assumed eqo-dp-admin role to the control group; the ROSA control
   # reaches the public endpoints through the ROSA bastion EIP (network
@@ -648,7 +648,7 @@ vip() {
       # The ConfigMap must exist before the Deployment: the pod mounts it,
       # and the populated config only arrives with the first `vip sync`.
       # Seed it with the empty template (no sections yet).
-      sed "s/__SECTIONS__//" "$ROOT/harness/vip/haproxy.cfg.tpl" > "$ROSA_STATE/haproxy.cfg"
+      sed "s/__SECTIONS__//" "$ROOT/kind/vip/haproxy.cfg.tpl" > "$ROSA_STATE/haproxy.cfg"
       if ! rc -n "$ns" get configmap "$cm" >/dev/null 2>&1; then
         rc -n "$ns" create configmap "$cm" \
           --from-file=haproxy.cfg="$ROSA_STATE/haproxy.cfg" >/dev/null
@@ -657,7 +657,7 @@ vip() {
           -e "s/__VIP_CONFIGMAP__/$cm/g" \
           -e "s|kind-registry:5000/etcd-quorum-vip:dev|$ROSA_IMAGE_VIP|" \
           -e '/nodeSelector:/,+1d' -e '/tolerations:/,+3d' \
-          "$ROOT/harness/vip/deployment.yaml" > "$ROSA_STATE/vip-deployment.yaml"
+          "$ROOT/kind/vip/deployment.yaml" > "$ROSA_STATE/vip-deployment.yaml"
       rc apply -f "$ROSA_STATE/vip-deployment.yaml" >/dev/null
       rc -n "$ns" rollout status "deployment/$name" --timeout=180s >/dev/null
       log "VIP up on ROSA node $(vip_node)"
@@ -669,7 +669,7 @@ vip() {
     sync)
       # Render one frontend/backend pair per live mgmt quorum that declares
       # an external endpoint, binding the port the operator published in
-      # status.endpoint (#36; mirrors harness/vip/vip.sh for the ROSA side).
+      # status.endpoint (#36; mirrors scripts/kind/vip.sh for the ROSA side).
       local sections="" name_ port endpoints host sport
       while IFS=$'\t' read -r name_ port endpoints; do
         [ -n "$name_" ] || continue
@@ -696,7 +696,7 @@ vip() {
       # the rendered section pairs (a literal placeholder left in place
       # makes haproxy -c reject the whole config and the pod's watch loop
       # silently never reloads).
-      sed '/__SECTIONS__/d' "$ROOT/harness/vip/haproxy.cfg.tpl" > "$ROSA_STATE/haproxy.cfg"
+      sed '/__SECTIONS__/d' "$ROOT/kind/vip/haproxy.cfg.tpl" > "$ROSA_STATE/haproxy.cfg"
       printf '%s' "$sections" >> "$ROSA_STATE/haproxy.cfg"
       rc -n "$ns" create configmap "$cm" \
         --from-file=haproxy.cfg="$ROSA_STATE/haproxy.cfg" \

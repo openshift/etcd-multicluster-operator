@@ -1,7 +1,7 @@
 # The fleet's gp3 StorageClass (#13, ADR-0032). EKS Auto Mode ships no
 # StorageClass, so the fleet must own one: the EBS CSI add-on it runs
 # (ebs.csi.eks.amazonaws.com) is what serves the claims members create.
-# Applied to every data plane by harness/aws/deploy.sh (operators step),
+# Applied to every data plane by scripts/aws/deploy.sh (operators step),
 # in the same loop as the member operator and before any member exists, so
 # a member placed after the rollout can bind its data claim.
 #

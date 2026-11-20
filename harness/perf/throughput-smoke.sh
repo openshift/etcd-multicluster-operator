@@ -107,7 +107,7 @@ delete_all() {
 curl -sf -o /dev/null \
   -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json' \
   "http://$(registry_api):5000/v2/etcd-operand-respin/manifests/$ETCD_IMAGE_V0_DIGEST" \
-  || fail "respin $ETCD_IMAGE_V0_DIGEST not published — run 'make images' first (harness/registry.sh respin)"
+  || fail "respin $ETCD_IMAGE_V0_DIGEST not published — run 'make images' first (scripts/kind/registry.sh respin)"
 if [ -n "$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdclusters -l "$LABEL" -o name 2>/dev/null)" ]; then
   log "removing smoke quorums from a previous run"
   delete_all

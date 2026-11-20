@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # AWS test fleet EKS clusters (#7), EKS Auto Mode. Run on the HOST.
 #
-#   harness/aws/clusters.sh create  [cluster...]   default: all of AWS_CLUSTERS
-#   harness/aws/clusters.sh destroy [cluster...]
-#   harness/aws/clusters.sh render  [cluster...]   print eksctl configs
-#   harness/aws/clusters.sh kubeconfig             (re)write all contexts
-#   harness/aws/clusters.sh status
-#   harness/aws/clusters.sh member-pools [plane...]  converge the member
+#   scripts/aws/clusters.sh create  [cluster...]   default: all of AWS_CLUSTERS
+#   scripts/aws/clusters.sh destroy [cluster...]
+#   scripts/aws/clusters.sh render  [cluster...]   print eksctl configs
+#   scripts/aws/clusters.sh kubeconfig             (re)write all contexts
+#   scripts/aws/clusters.sh status
+#   scripts/aws/clusters.sh member-pools [plane...]  converge the member
 #                                    NodeClass + the dynamic NodePool in place,
 #                                    retiring any static anchor pools (#8)
 #
@@ -20,7 +20,7 @@
 # pod's zone. The pool carries no taints or member labels: members, the
 # plane's operator and its Load Balancer Controller run on ordinary
 # workers. Kubeconfig contexts (<fleet>-<cluster>) go to
-# harness/state/aws/kubeconfig, separate from the kind harness.
+# state/aws/kubeconfig, separate from the kind harness.
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"
 

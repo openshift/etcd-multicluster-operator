@@ -33,7 +33,7 @@ shape at 8 quorums on kind: it proves the mechanics for free before AWS.
    `throughput.sh --waves 25 --label w1`, then `throughput.sh --ab w8 w1`.
 7. `density.sh --drain`; restore the dp1 cap to 8; stop the sampler.
 
-Everything lands under `PERF_OUT` (default `harness/state/aws-deploy/perf`):
+Everything lands under `PERF_OUT` (default `state/aws-deploy/perf`):
 `density.md`, `throughput.md`, `throughput-results.tsv`, one
 `throughput-<label>-K<k>.csv` per wave and the sampler's CSVs.
 

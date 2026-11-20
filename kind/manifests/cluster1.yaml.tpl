@@ -2,7 +2,7 @@
 # the VIP on the mgmt node (ADR-0022). deploy.sh substitutes the live
 # mgmt node IP for the placeholder token — the checked-in
 # control-operator/ sample cannot carry a dynamic address — into
-# harness/state/cluster1.yaml (gitignored), which e2e/create.sh applies.
+# state/cluster1.yaml (gitignored), which e2e/create.sh applies.
 # No port is declared (#36, ADR-0043): the operator picks it from its
 # --endpoint-port-range (22379-22428 on kind, because the kind node's own
 # kubelet etcd owns 2379, ADR-0016) and publishes it in status.endpoint.
@@ -13,7 +13,7 @@ metadata:
   namespace: etcd-multicluster
 spec:
   members: 3
-  # Bottom rung of the origin-etcd ladder (harness/lib.sh, #16/#42);
+  # Bottom rung of the origin-etcd ladder (scripts/lib.sh, #16/#42);
   # the update suite rolls up from here. 4.20 runs etcd 3.5.26 — the
   # real 3.5 -> 3.6 WAL line crossing one minor lower (ADR-0038).
   # Digest-pinned; the operator MEASURES the etcd line by executing the
@@ -30,5 +30,5 @@ spec:
   failureDomain: cluster
   # No planes are named: placement is the control operator's, selected
   # from the Ready Dataplanes and reported in status.placement.current
-  # (#42, ADR-0039). harness/manifests/dataplanes.yaml registers the
+  # (#42, ADR-0039). kind/manifests/dataplanes.yaml registers the
   # fleet's planes; this spec says how many members, not where they run.

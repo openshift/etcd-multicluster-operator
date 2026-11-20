@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
 # Deploy the operators onto the AWS fleet (#7). Run on the HOST, after
-# registry.sh has pushed the images (it writes harness/state/aws-images.env).
+# registry.sh has pushed the images (it writes state/aws-images.env).
 #
-#   harness/aws/deploy.sh cert-manager   cert-manager on mgmt
-#   harness/aws/deploy.sh rbac           STS data-plane access on each plane:
+#   scripts/aws/deploy.sh cert-manager   cert-manager on mgmt
+#   scripts/aws/deploy.sh rbac           STS data-plane access on each plane:
 #                                        dp-admin role, EKS access entries,
 #                                        control RBAC, mgmt assume-role policy
-#   harness/aws/deploy.sh operators      member operators (data planes), the
+#   scripts/aws/deploy.sh operators      member operators (data planes), the
 #                                        per-plane LBC, and the control
 #                                        operator (mgmt), from ECR
-#   harness/aws/deploy.sh fleet-reset    destroy the fleet's whole CRD
+#   scripts/aws/deploy.sh fleet-reset    destroy the fleet's whole CRD
 #                                        surface (every EtcdCluster and
 #                                        Member with the operators still
 #                                        live, then the three CRDs and
 #                                        their webhook configurations) and
 #                                        sweep any residue; requires
 #                                        --confirm-fleet-reset
-#   harness/aws/deploy.sh dataplanes     Dataplane objects, wait for Ready
-#   harness/aws/deploy.sh all            all of the above (except
+#   scripts/aws/deploy.sh dataplanes     Dataplane objects, wait for Ready
+#   scripts/aws/deploy.sh all            all of the above (except
 #                                        fleet-reset), in order
 #
 # Fleet reset, no migration (#42, Steve 2026-11-14): nothing has been
@@ -34,7 +34,7 @@
 # order) the reset sweeps the residue itself and says so.
 #
 # Applies Kubernetes objects inside the fleet clusters and installs the
-# control-plane IRSA identities: operators() runs harness/aws/lbc.sh to
+# control-plane IRSA identities: operators() runs scripts/aws/lbc.sh to
 # deploy the per-plane AWS Load Balancer Controller and to create the
 # control operator's NLB-lifecycle role (#35, ADR-0031). The other EKS/CFN
 # calls here are read-only; no NLB, target group or listener is created by
@@ -43,7 +43,7 @@
 #
 # Data-plane access is AWS-native (#18, ADR-0035). The control operator's
 # mgmt IRSA role assumes the fleet's data-plane administration role
-# (<fleet>-dp-admin, owned by harness/aws/sts.sh) and reaches each plane's
+# (<fleet>-dp-admin, owned by scripts/aws/sts.sh) and reaches each plane's
 # public API endpoint through an EKS access entry mapped to the
 # member-operator repo's control ClusterRole. No static ServiceAccount and
 # no kubeconfig Secret exists on mgmt for the AWS planes.
@@ -65,7 +65,7 @@ else
 fi
 
 KCFG="$AWS_STATE_DIR/kubeconfig"
-DEPLOY_DIR="$ROOT/harness/state/aws-deploy"
+DEPLOY_DIR="$ROOT/state/aws-deploy"
 mkdir -p "$DEPLOY_DIR"
 MGMT_CTX="$FLEET-mgmt"
 # The fleet NLB lives in the dedicated, cluster-less VIP VPC and its
@@ -88,7 +88,7 @@ kc() { local c="$1"; shift; kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" "
 [ -f "$KCFG" ] || fail "no fleet kubeconfig at $KCFG"
 
 load_images() {
-  [ -f "$AWS_IMAGES_ENV" ] || fail "no $AWS_IMAGES_ENV — run harness/aws/registry.sh all first"
+  [ -f "$AWS_IMAGES_ENV" ] || fail "no $AWS_IMAGES_ENV — run scripts/aws/registry.sh all first"
   # shellcheck source=/dev/null
   source "$AWS_IMAGES_ENV"
   local v
@@ -160,7 +160,7 @@ YAML
 # control_operator_tuning_patch <file> — JSON6902 patch for the control
 # operator's throughput flags and resource posture (#43, ADR-0044; R2 of
 # #36/#37/#43). The flags mirror the kind overlay
-# (harness/kustomize/control-operator/patch-manager-args.yaml);
+# (kustomize/control-operator/patch-manager-args.yaml);
 # MAX_CONCURRENT_RECONCILES is overridable so the perf A/B can redeploy
 # the operator step alone at 1 worker. Requests are raised and limits
 # REMOVED so the density run reads the operator's real CPU/memory; the
@@ -236,7 +236,7 @@ rbac() {
   # also creates and annotates the control-operator ServiceAccount
   # (ADR-0031 D5). operators() repeats this idempotently so the
   # `operators` step stays self-sufficient.
-  "$ROOT/harness/aws/lbc.sh" mgmt-role
+  "$ROOT/scripts/aws/lbc.sh" mgmt-role
 
   # AWS-native data-plane access (#18, ADR-0035): one fleet dp-admin
   # role, one access entry per plane, the control ClusterRole/binding on
@@ -244,8 +244,8 @@ rbac() {
   # decommission-static deliberately does NOT run here: it belongs after
   # the dataplanes step flips the Dataplane CRs to spec.sts, so an
   # aborted deploy never leaves the fleet with neither auth profile.
-  "$ROOT/harness/aws/sts.sh" up "${DPS[@]}"
-  "$ROOT/harness/aws/sts.sh" mgmt-policy
+  "$ROOT/scripts/aws/sts.sh" up "${DPS[@]}"
+  "$ROOT/scripts/aws/sts.sh" mgmt-policy
   # Conversion is update-in-place: restart the standing operator so it
   # rebuilds its data-plane clients. A reconcile blip is acceptable.
   if kc mgmt -n etcd-multicluster-operator get deployment \
@@ -275,14 +275,14 @@ operators() {
   # Per-plane AWS Load Balancer Controller (#35, ADR-0031): each plane's
   # LBC reconciles TargetGroupBindings into target registrations, so it
   # must be live before any quorum declares provider aws-nlb.
-  "$ROOT/harness/aws/lbc.sh" up "${DPS[@]}"
+  "$ROOT/scripts/aws/lbc.sh" up "${DPS[@]}"
 
   for dp in "${DPS[@]}"; do
     # Storage first (#13, ADR-0032): EKS Auto Mode ships no StorageClass,
     # and a member placed on this plane claims gp3. Applied in the same
     # step as the member operator because that is the step that makes a
     # plane able to host members; it is idempotent, so a re-run is safe.
-    kc "$dp" apply -f "$ROOT/harness/aws/manifests/storage-class.yaml" >/dev/null
+    kc "$dp" apply -f "$ROOT/aws/manifests/storage-class.yaml" >/dev/null
     dir="$(overlay "member-operator-$dp" member-operator "$IMAGE_MEMBER_OPERATOR")"
     prune_legacy_operators kc "$dp"
     kc "$dp" apply -k "$dir" >/dev/null
@@ -317,7 +317,7 @@ operators() {
   # its Deployment is applied (ADR-0031 D5). rbac() converges the same
   # role first; both calls are idempotent, and keeping this one leaves
   # the `operators` step self-sufficient.
-  "$ROOT/harness/aws/lbc.sh" mgmt-role
+  "$ROOT/scripts/aws/lbc.sh" mgmt-role
 
   aws_nlb_args_patch "$DEPLOY_DIR/control-operator-aws-nlb-args.yaml"
   # The STS assume-role flag (#18, ADR-0035) must be on the Deployment
@@ -392,7 +392,7 @@ dataplanes() {
     # and the exactly-one-of webhook rejects it (observed in the #8 rollout).
     # Existing planes are converged by the merge patches below.
     if ! kc mgmt get dataplane "$dp" >/dev/null 2>&1; then
-      kc mgmt apply -f "$ROOT/harness/manifests/dataplanes.yaml" \
+      kc mgmt apply -f "$ROOT/kind/manifests/dataplanes.yaml" \
         -l "harness-dataplane=$dp" >/dev/null
     fi
     # Stamp the gp3 claim template into the plane's Dataplane (#13,
@@ -401,7 +401,7 @@ dataplanes() {
     # on this plane from now on run on PVCs, existing members keep the
     # backing they were born with (immutable for life).
     kc mgmt patch dataplane "$dp" --type=merge \
-      --patch-file "$ROOT/harness/aws/manifests/dataplane-volume-templates.yaml" >/dev/null
+      --patch-file "$ROOT/aws/manifests/dataplane-volume-templates.yaml" >/dev/null
     # Swap the auth profile to STS (#18, ADR-0035). A JSON merge patch:
     # an explicit null removes the shared registry's kubeconfigSecret (a
     # struct field strategic merge cannot delete) and sts replaces it in
@@ -412,7 +412,7 @@ dataplanes() {
     # --aws-sts-role-arn, not this spec.
     sts_patch="$DEPLOY_DIR/dataplane-sts-$dp.yaml"
     sed "s/__FLEET__/$FLEET/g" \
-      "$ROOT/harness/aws/manifests/dataplane-sts-$dp.yaml.tpl" > "$sts_patch"
+      "$ROOT/aws/manifests/dataplane-sts-$dp.yaml.tpl" > "$sts_patch"
     kc mgmt patch dataplane "$dp" --type=merge --patch-file "$sts_patch" >/dev/null
     wait_for "Dataplane $dp Ready" 180 bash -c "
       [ \"\$(kubectl --kubeconfig '$KCFG' --context $MGMT_CTX get dataplane $dp \
@@ -424,7 +424,7 @@ dataplanes() {
   # reconciling through STS (#18, ADR-0035): running it earlier leaves an
   # aborted deploy with neither auth profile (observed 2026-11-11, when
   # the operator errored on dp-kubeconfig Secrets already removed).
-  "$ROOT/harness/aws/sts.sh" decommission-static "${DPS[@]}"
+  "$ROOT/scripts/aws/sts.sh" decommission-static "${DPS[@]}"
 }
 
 # fleet_reset — the AWS half of the no-migration reset (#42). Gated

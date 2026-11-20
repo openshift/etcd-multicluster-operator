@@ -12,7 +12,7 @@ source "$(dirname "$0")/../lib.sh"
 
 MGMT="$(kctx mgmt)"
 # VIP_NAME, VIP_CONFIGMAP and VIP_NAMESPACE are the shared fleet-level
-# object names, defined once in harness/lib.sh (ADR-0030).
+# object names, defined once in scripts/lib.sh (ADR-0030).
 
 # How long a ConfigMap change may take to reach the pod's mounted file:
 # kubelet-bound, and on kind this is routinely several seconds.
@@ -79,7 +79,7 @@ render_sections() {
 render_cfg() {
   awk -v sections="$1" \
     '{ if ($0 == "__SECTIONS__") printf "%s", sections; else print }' \
-    "$ROOT/harness/vip/haproxy.cfg.tpl"
+    "$ROOT/kind/vip/haproxy.cfg.tpl"
 }
 
 # render_configmap <sections-text> — the ConfigMap carrying the rendered
@@ -91,7 +91,7 @@ render_configmap() {
   sed -e "s/__VIP_NAME__/$VIP_NAME/g" \
       -e "s/__VIP_CONFIGMAP__/$VIP_CONFIGMAP/g" \
       -e "s/__VIP_NAMESPACE__/$VIP_NAMESPACE/g" \
-      "$ROOT/harness/vip/configmap.yaml.tpl" \
+      "$ROOT/kind/vip/configmap.yaml.tpl" \
     | awk -v cfg="$cfg" '
         { if ($0 == "__HAPROXY_CFG__") {
             n = split(cfg, lines, "\n")
@@ -107,7 +107,7 @@ render_deployment() {
   sed -e "s/__VIP_NAME__/$VIP_NAME/g" \
       -e "s/__VIP_CONFIGMAP__/$VIP_CONFIGMAP/g" \
       -e "s/__VIP_NAMESPACE__/$VIP_NAMESPACE/g" \
-      "$ROOT/harness/vip/deployment.yaml"
+      "$ROOT/kind/vip/deployment.yaml"
 }
 
 # vip_haproxy_pid — the running HAProxy master's pid, from inside the

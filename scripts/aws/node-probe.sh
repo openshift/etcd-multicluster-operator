@@ -3,7 +3,7 @@
 # plus the two #5 measurement modes (ADR-0030). Run on the HOST against a
 # cluster built by clusters.sh.
 #
-#   harness/aws/node-probe.sh <cluster> [storage|peer-path|density]
+#   scripts/aws/node-probe.sh <cluster> [storage|peer-path|density]
 #
 # storage (default): starts one hostNetwork probe pod — root, hostPath
 # under MEMBER_DATA_ROOT, the operand's base image — on the cluster's

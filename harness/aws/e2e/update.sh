@@ -89,8 +89,8 @@
 # are read-only truth (ADR-0031); the operator and its finalizers do all
 # deleting.
 #
-# Preconditions: harness/aws/registry.sh all (rungs, respins, operators)
-# and harness/aws/deploy.sh all (this branch's CRDs and operators), with
+# Preconditions: scripts/aws/registry.sh all (rungs, respins, operators)
+# and scripts/aws/deploy.sh all (this branch's CRDs and operators), with
 # every Dataplane Ready.
 #
 # Usage: update.sh        (no arguments; builds its own quorums)
@@ -105,7 +105,7 @@ PLANES=(dp1 dp2 dp3)
 ALL_PLANES=(dp1 dp2 dp3 dp4)
 MEMBER_COUNT=3
 FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-cluster}")"
-NLB="$(dirname "$0")/../nlb.sh"
+NLB="$(dirname "$0")/../../scripts/aws/nlb.sh"
 # Time budgets: every replacement may launch a Karpenter node on its
 # plane (NODE_LAUNCH_S) before the successor's pod is scheduled, adopted
 # and gated; a 3-member roll does that once per member.
@@ -128,7 +128,7 @@ PATCH_R3="$PATCH_R1"               # R3: the same write on a 3-member quorum
 # The ladder's ECR mirrors (registry.sh mirror; aws-images.env carries the
 # digest references) and the respin references (registry.sh respin — the
 # same digests under the respin repository, re-pointed at ECR by the lib).
-IMG_V0="${ECR_ETCD_IMAGE_V0:?aws-images.env predates #42 — run harness/aws/registry.sh all}"
+IMG_V0="${ECR_ETCD_IMAGE_V0:?aws-images.env predates #42 — run scripts/aws/registry.sh all}"
 IMG_V1="${ECR_ETCD_IMAGE_V1:?}"
 IMG_V2="${ECR_ETCD_IMAGE_V2:?}"
 IMG_V3="${ECR_ETCD_IMAGE_V3:?}"
@@ -908,7 +908,7 @@ YAML
 creds="AWS:$(awsx ecr get-login-password)"
 for ref in "$IMG_V0_RESPIN" "$IMG_V1_RESPIN"; do
   skopeo inspect --raw --creds "$creds" "docker://$ref" >/dev/null 2>&1 \
-    || fail "respin $ref not published — run 'harness/aws/registry.sh all' first"
+    || fail "respin $ref not published — run 'scripts/aws/registry.sh all' first"
 done
 log "respin references published in ECR"
 for dp in "${ALL_PLANES[@]}"; do

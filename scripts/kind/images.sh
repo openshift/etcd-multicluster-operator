@@ -6,7 +6,7 @@
 # name — ARE published here (#42, ADR-0038 ND7): `all` fills the local
 # registry with everything the update suite references.
 set -euo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/../lib.sh"
 
 usage() { echo "usage: $0 all|operators|vip|oracle|respin" >&2; exit 2; }
 [ $# -eq 1 ] || usage
@@ -38,9 +38,9 @@ build_operators() {
 build_vip() {
   # The kind-harness VIP image (ADR-0022): HAProxy L4 passthrough on a
   # digest-pinned UBI9 base — built in-harness because Red Hat publishes
-  # no standalone UBI HAProxy container (harness/vip/README.md).
+  # no standalone UBI HAProxy container (kind/vip/README.md).
   local image="etcd-quorum-vip"
-  podman build -t "${REGISTRY_PULL_HOST}/${image}:dev" "$ROOT/harness/vip"
+  podman build -t "${REGISTRY_PULL_HOST}/${image}:dev" "$ROOT/kind/vip"
   podman tag "${REGISTRY_PULL_HOST}/${image}:dev" "${REGISTRY_PUSH_HOST}/${image}:dev"
   podman push --tls-verify=false "${REGISTRY_PUSH_HOST}/${image}:dev" >/dev/null
   log "pushed ${REGISTRY_PULL_HOST}/${image}:dev"

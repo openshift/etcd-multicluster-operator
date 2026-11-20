@@ -3,7 +3,7 @@
 # socket and has every pinned tool. Run INSIDE the devcontainer:
 #   make verify-env
 set -euo pipefail
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/../lib.sh"
 
 failures=0
 check() { # check <label> <command...>
