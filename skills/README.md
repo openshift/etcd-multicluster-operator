@@ -113,6 +113,12 @@ described. The state directory `$AWS_STATE_DIR` is
 both export it, so steps may name `$AWS_STATE_DIR/kubeconfig` and
 `$AWS_STATE_DIR/images.env` directly).
 
+A skill whose steps never touch AWS (the kind lab, the local gates)
+has no binding to confirm: its Step 0 confirms the devcontainer
+instead — `podman container inspect eqo-dev` reporting `running` with
+its bind-mount source equal to the checkout being worked — because
+that is the state its steps actually depend on.
+
 ## Reading AWS CLI text output (found live, three stops)
 
 `--output text` is a table, not a string. Three live runs stopped on
