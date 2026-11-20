@@ -129,14 +129,27 @@ Command:
       else
         echo "FAIL mgmt -> $c API by name"
       fi
-      pip="$(aws ec2 describe-network-interfaces --profile "$AWS_PROFILE" --region "$AWS_REGION" \
-        --filters "Name=description,Values=Amazon EKS $FLEET-$c" \
-        --query 'NetworkInterfaces[0].PrivateIpAddress' --output text)"
-      if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$ns" exec client \
-           -- curl -sk -m 10 -o /dev/null --resolve "$host:443:$pip" "$ep/version" 2>/dev/null; then
-        echo "PASS mgmt -> $c API private endpoint $pip over TGW"
+      # EKS rotates its control-plane ENIs (old and new coexist for a while,
+      # and a fresh one may not answer yet): probe every in-use ENI, retry
+      # each, and pass when one answers over the TGW.
+      pips="$(aws ec2 describe-network-interfaces --profile "$AWS_PROFILE" --region "$AWS_REGION" \
+        --filters "Name=description,Values=Amazon EKS $FLEET-$c" "Name=status,Values=in-use" \
+        --query 'NetworkInterfaces[].PrivateIpAddress' --output text | tr '\t\n' '  ')"
+      ok=""; tried=0
+      for pip in $pips; do
+        tried=$((tried+1))
+        for _ in 1 2 3; do
+          if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$ns" exec client \
+               -- curl -sk -m 10 -o /dev/null --resolve "$host:443:$pip" "$ep/version" 2>/dev/null; then
+            ok="$pip"; break 2
+          fi
+          sleep 5
+        done
+      done
+      if [ -n "$ok" ]; then
+        echo "PASS mgmt -> $c API private endpoint $ok over TGW ($tried of $(echo $pips | wc -w) ENIs tried)"
       else
-        echo "FAIL mgmt -> $c API private endpoint $pip"
+        echo "FAIL mgmt -> $c API private endpoint: none of [$pips] answered over TGW"
       fi
     done
 Expect: the namespace/label/apply/wait output, then per data plane two PASS (or FAIL) lines

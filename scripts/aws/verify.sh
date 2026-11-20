@@ -340,16 +340,34 @@ done
 run_pod "$MGMT" client false "" 'exec sleep infinity'
 # A TLS answer from the API server (any HTTP status, here 401/403) proves
 # the path; curl -f is deliberately not used.
+# api_private_any <endpoint> <host> <ip>...: true when any ip answers the
+# data-plane API from the mgmt client pod (three tries each).
+api_private_any() {
+  local ep="$1" host="$2" ip try; shift 2
+  for ip in "$@"; do
+    for try in 1 2 3; do
+      if kc "$MGMT" -n "$NS" exec client -- curl -sk -m 10 -o /dev/null \
+           --resolve "$host:443:$ip" "$ep/version" 2>/dev/null; then
+        return 0
+      fi
+      sleep 5
+    done
+  done
+  return 1
+}
+
 for c in "${DPS[@]}"; do
   ep="$(awsx eks describe-cluster --name "$FLEET-$c" --query cluster.endpoint --output text)"
   host="${ep#https://}"
   check "mgmt -> $c API by name (public endpoint via NAT)" \
     kc "$MGMT" -n "$NS" exec client -- curl -sk -m 10 -o /dev/null "$ep/version"
-  pip="$(awsx ec2 describe-network-interfaces \
-    --filters "Name=description,Values=Amazon EKS $FLEET-$c" \
-    --query 'NetworkInterfaces[0].PrivateIpAddress' --output text)"
-  check "mgmt -> $c API private endpoint $pip over TGW" \
-    kc "$MGMT" -n "$NS" exec client -- curl -sk -m 10 -o /dev/null --resolve "$host:443:$pip" "$ep/version"
+  # EKS rotates its control-plane ENIs (old and new coexist; a fresh one may
+  # not answer yet): pass when any in-use ENI answers over the TGW (#45 L2).
+  read -r -a pips <<<"$(awsx ec2 describe-network-interfaces \
+    --filters "Name=description,Values=Amazon EKS $FLEET-$c" "Name=status,Values=in-use" \
+    --query 'NetworkInterfaces[].PrivateIpAddress' --output text | tr '\t\n' '  ')"
+  check "mgmt -> $c API private endpoint over TGW (one of: ${pips[*]})" \
+    api_private_any "$ep" "$host" "${pips[@]}"
 done
 
 # --- 2. member paths from the live status.endpoints -----------------------
