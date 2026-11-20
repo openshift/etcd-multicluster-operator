@@ -10,12 +10,15 @@
 #                                        per-plane LBC, and the control
 #                                        operator (mgmt), from ECR
 #   scripts/aws/deploy.sh fleet-reset    destroy the fleet's whole CRD
-#                                        surface (every EtcdCluster and
-#                                        Member with the operators still
-#                                        live, then the three CRDs and
-#                                        their webhook configurations) and
-#                                        sweep any residue; requires
-#                                        --confirm-fleet-reset
+#                                        surface (#57 order: every
+#                                        EtcdCluster and Member with the
+#                                        operators still live, then both
+#                                        operators to 0, then the
+#                                        validating webhooks, then the
+#                                        trivially-complete Dataplane
+#                                        finalizers, then the CRDs
+#                                        waited) and sweep any residue;
+#                                        requires --confirm-fleet-reset
 #   scripts/aws/deploy.sh dataplanes     Dataplane objects, wait for Ready
 #   scripts/aws/deploy.sh all            all of the above (except
 #                                        fleet-reset), in order
@@ -26,12 +29,19 @@
 # On KIND the reset is `make clusters-down && make clusters-up` (the
 # registry is recreated too, so `make images` follows): a rebuilt fleet
 # has no stale CRD, which is why nothing here scripts it. On AWS the
-# order matters for residue, not compatibility: the quorum CRs are
+# order matters for residue, not compatibility (#57): the quorum CRs are
 # deleted while the CURRENT operators still run, so their finalizers
 # retire the operator-owned NLB listener/target group, the per-quorum
-# namespaces and the member PVCs; only then do the CRDs go. CRD deletion
-# skips finalizers, so when the CRDs are already gone (the inverted
-# order) the reset sweeps the residue itself and says so.
+# namespaces and the member PVCs; then both operators scale to 0 (a live
+# reconciler would re-add what the reset strips); then the Fail-policy
+# validating webhook configurations go (a webhook with no endpoints
+# rejects every finalizer strip and CRD delete); then the Dataplane
+# finalizers of planes that are trivially complete are stripped — a
+# plane that still hosts Members or member pods is a non-trivial
+# evacuation and FAILS the reset by name; then the CRDs go, waited with
+# a bounded timeout. CRD deletion skips finalizers, so when the CRDs are
+# already gone (the inverted order) the reset sweeps the residue itself
+# and says so.
 #
 # Applies Kubernetes objects inside the fleet clusters and installs the
 # control-plane IRSA identities: operators() runs scripts/aws/lbc.sh to
@@ -427,14 +437,93 @@ dataplanes() {
   "$ROOT/scripts/aws/sts.sh" decommission-static "${DPS[@]}"
 }
 
+# scale_operators_zero (#57) — both operators' Deployments to 0 replicas
+# (mgmt control, every plane member) and wait for the pods to leave: the
+# finalizers already did their cleanup (fleet_reset phase 1), and a live
+# reconciler would re-add what the reset strips next.
+scale_operators_zero() {
+  local dp
+  log "scaling the control operator to 0 (mgmt)"
+  kc mgmt -n etcd-multicluster-operator scale deployment \
+    etcd-multicluster-operator-controller-manager --replicas=0 >/dev/null
+  wait_for "control operator pod gone on mgmt" 300 bash -c "
+    [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $MGMT_CTX -n etcd-multicluster-operator \
+        get pods -l control-plane=controller-manager -o name 2>/dev/null)\" ]"
+  for dp in "${DPS[@]}"; do
+    log "scaling the member operator to 0 ($dp)"
+    kc "$dp" -n etcd-multicluster-member-operator scale deployment \
+      etcd-multicluster-member-operator-controller-manager --replicas=0 >/dev/null
+    wait_for "member operator pod gone on $dp" 300 bash -c "
+      [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n etcd-multicluster-member-operator \
+          get pods -l control-plane=controller-manager -o name 2>/dev/null)\" ]"
+  done
+}
+
+# delete_webhook_configurations (#57) — AFTER the scale-down: both
+# operators' validating webhooks fail closed, so with their endpoints
+# gone every finalizer strip and CRD delete would be rejected.
+delete_webhook_configurations() {
+  local dp
+  kc mgmt delete validatingwebhookconfiguration \
+    etcd-multicluster-operator-validating-webhook-configuration \
+    --ignore-not-found >/dev/null 2>&1 || true
+  for dp in "${DPS[@]}"; do
+    kc "$dp" delete validatingwebhookconfiguration \
+      etcd-multicluster-member-operator-validating-webhook-configuration \
+      --ignore-not-found >/dev/null 2>&1 || true
+  done
+  log "validating webhook configurations deleted (operators at 0)"
+}
+
+# strip_dataplane_finalizers (#57) — a Dataplane whose plane hosts no
+# Member object and no member pod is trivially complete: strip its
+# finalizers so the CRD delete does not hang on them. Anything else is a
+# non-trivial evacuation in flight and FAILS the reset by name — never
+# strip a plane that still drains.
+strip_dataplane_finalizers() {
+  local dp members pods
+  for dp in "${DPS[@]}"; do
+    members="$(kc "$dp" get members -A --no-headers 2>/dev/null | grep -c . || true)"
+    pods="$(kc "$dp" get pods -A -l app.kubernetes.io/name=etcd-member --no-headers 2>/dev/null | grep -c . || true)"
+    if [ "${members:-0}" -gt 0 ] || [ "${pods:-0}" -gt 0 ]; then
+      fail "fleet-reset: data plane $dp still hosts ${members} Member(s) and ${pods} member pod(s) — a non-trivial evacuation is in place, its Dataplane finalizers are never stripped; let the quorum deletion finish (or investigate) and re-run"
+    fi
+    if kc mgmt get dataplane "$dp" >/dev/null 2>&1; then
+      log "$dp: plane empty — stripping Dataplane finalizers"
+      kc mgmt patch dataplane "$dp" --type=merge \
+        -p '{"metadata":{"finalizers":[]}}' >/dev/null
+    else
+      log "$dp: no Dataplane object"
+    fi
+  done
+}
+
+# delete_crds (#57) — the three CRDs, waited with a bounded timeout:
+# with the webhooks gone and the trivial finalizers stripped this
+# converges, and a hang must fail the reset instead of looking done.
+delete_crds() {
+  local crd group
+  for crd in etcdclusters members dataplanes; do
+    for group in mgmt "${DPS[@]}"; do
+      if ! kc "$group" delete crd "${crd}.etcd-multicluster.managed.openshift.io" \
+          --ignore-not-found --wait=true --timeout=600s >/dev/null 2>&1; then
+        fail "fleet-reset: CRD ${crd}.etcd-multicluster.managed.openshift.io did not delete within 600s on $group — a finalizer holds it; investigate before re-running"
+      fi
+    done
+  done
+  log "the three CRDs deleted (waited, bounded 600s each)"
+}
+
 # fleet_reset — the AWS half of the no-migration reset (#42). Gated
 # behind --confirm-fleet-reset because it destroys every quorum CR on
 # the fleet. Phase 1 runs while the CURRENT operators are still live:
 # their finalizers are the cleanup engine (the operator-owned NLB
 # listener/target group, the per-quorum namespaces on the planes, the
-# member PVCs). Only then do the CRDs and their webhook configurations
-# go. Phase 2 sweeps the residue CRD deletion would have skipped and
-# reports it — it is a no-op when phase 1 ran in order.
+# member PVCs). Phase 2 (#57) stops the operators, deletes the
+# Fail-policy webhooks, strips the trivially-complete Dataplane
+# finalizers and deletes the CRDs waited. Phase 3 sweeps the residue
+# CRD deletion would have skipped and reports it — it is a no-op when
+# the earlier phases ran in order.
 #
 # The sweep never touches anything outside the fleet's own CRD surface:
 # namespaces named after a quorum on every plane, member claims/volumes
@@ -464,9 +553,14 @@ fleet_reset() {
   printf '%s\n' "$clusters" | sed 's/^/    /'
   echo "  Members (data planes):"
   echo "    $(count_lines "$members") object(s)"
+  echo "  Operators: both Deployments scaled to 0 (mgmt control, every plane"
+  echo "  member), AFTER the quorum deletion, BEFORE anything below"
+  echo "  Validating webhook configurations: both operators' (Fail-policy —"
+  echo "  they must go before any finalizer strip or CRD delete)"
+  echo "  Dataplane finalizers: stripped on every plane that hosts no Member"
+  echo "  and no member pod; a plane that still does FAILS the reset by name"
   echo "  CRDs: etcdclusters, members, dataplanes"
-  echo "    (etcd-multicluster.managed.openshift.io) and both operators'"
-  echo "    validating webhook configurations"
+  echo "    (etcd-multicluster.managed.openshift.io), waited (bounded 600s each)"
   echo "  Residue (swept only if the CRDs are already gone or the finalizers"
   echo "  left something behind): quorum namespaces, member PVCs/PVs, available"
   echo "  EBS volumes tagged kubernetes.io/created-for/pvc/name, the pool"
@@ -499,27 +593,21 @@ fleet_reset() {
       fi
     done
 
-    log "deleting the three CRDs and their webhook configurations"
-    for crd in etcdclusters members dataplanes; do
-      for group in mgmt "${DPS[@]}"; do
-        kc "$group" delete crd "${crd}.etcd-multicluster.managed.openshift.io" \
-          --ignore-not-found >/dev/null 2>&1 || true
-      done
-    done
-    kc mgmt delete validatingwebhookconfiguration \
-      etcd-multicluster-operator-validating-webhook-configuration \
-      --ignore-not-found >/dev/null 2>&1 || true
-    for dp in "${DPS[@]}"; do
-      kc "$dp" delete validatingwebhookconfiguration \
-        etcd-multicluster-member-operator-validating-webhook-configuration \
-        --ignore-not-found >/dev/null 2>&1 || true
-    done
-    log "CRDs and webhook configurations deleted; run '$0 all' to install this branch's"
+    # --- phase 2 (#57): operators to zero, webhooks, finalizers, CRDs ------
+    # Scale-down first (a live reconciler would re-add what is stripped),
+    # webhooks next (Fail-policy: no endpoints means every strip and CRD
+    # delete is rejected), then the trivially-complete Dataplane
+    # finalizers, then the CRDs themselves, waited.
+    scale_operators_zero
+    delete_webhook_configurations
+    strip_dataplane_finalizers
+    delete_crds
+    log "operators at 0, webhooks and CRDs gone; run '$0 all' to install this branch's"
   else
     log "the etcdclusters CRD is already gone — inverted order; sweeping the residue CRD deletion skipped"
   fi
 
-  # --- phase 2: the residue sweep (a no-op when phase 1 ran in order) -----
+  # --- phase 3: the residue sweep (a no-op when the phases ran in order) ---
   sweep_residue
 }
 
