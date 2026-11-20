@@ -524,8 +524,10 @@ Command:
     done
     for spec in "trust RESOURCE_POLICY" "nlb-lifecycle IDENTITY_POLICY" "sts-assume-role IDENTITY_POLICY"; do
       label="${spec%% *}"; ptype="${spec#* }"
+      rtype=""; [ "$ptype" = RESOURCE_POLICY ] && rtype=AWS::IAM::AssumeRolePolicyDocument
       case "$label" in trust) doc="$trust" ;; nlb-lifecycle) doc="$nlb" ;; sts-assume-role) doc="$assume" ;; esac
       found="$(aws accessanalyzer validate-policy --policy-document "$doc" --policy-type "$ptype" \
+        ${rtype:+--validate-policy-resource-type "$rtype"} \
         --query 'findings' --output json --profile "$AWS_PROFILE" --region "$AWS_REGION")"
       n="$(printf '%s' "$found" | jq '[.[]? | select(.findingType == "ERROR" or .findingType == "SECURITY_WARNING")] | length')"
       [ "$n" = 0 ] && echo "PASS mgmt: $role $label passes Access Analyzer" || echo "FAIL mgmt: $role $label analyzer findings"
@@ -595,8 +597,10 @@ Command:
         && echo "PASS $c: LBC role targetgroup-membership == rendered" || echo "FAIL $c: LBC role targetgroup-membership != rendered"
       for spec in "trust RESOURCE_POLICY" "policy IDENTITY_POLICY"; do
         kind="${spec%% *}"; ptype="${spec#* }"
+        rtype=""; [ "$ptype" = RESOURCE_POLICY ] && rtype=AWS::IAM::AssumeRolePolicyDocument
         case "$kind" in trust) doc="$ttrust" ;; policy) doc="$tpolicy" ;; esac
         found="$(aws accessanalyzer validate-policy --policy-document "$doc" --policy-type "$ptype" \
+        ${rtype:+--validate-policy-resource-type "$rtype"} \
           --query 'findings' --output json --profile "$AWS_PROFILE" --region "$AWS_REGION")"
         n="$(printf '%s' "$found" | jq '[.[]? | select(.findingType == "ERROR" or .findingType == "SECURITY_WARNING")] | length')"
         [ "$n" = 0 ] && echo "PASS $c: LBC role $kind passes Access Analyzer" || echo "FAIL $c: LBC role $kind analyzer findings"

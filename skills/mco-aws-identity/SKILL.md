@@ -364,12 +364,14 @@ Command:
       "DATAPLANE_ADMIN_ROLE_ARN=arn:aws:iam::$account:role/$DP_ADMIN_ROLE")"
     for spec in "trust RESOURCE_POLICY" "nlb-lifecycle IDENTITY_POLICY" "sts-assume-role IDENTITY_POLICY"; do
       label="${spec%% *}"; ptype="${spec#* }"
+      rtype=""; [ "$ptype" = RESOURCE_POLICY ] && rtype=AWS::IAM::AssumeRolePolicyDocument
       case "$label" in
         trust) doc="$trust" ;;
         nlb-lifecycle) doc="$nlb" ;;
         sts-assume-role) doc="$assume" ;;
       esac
       found="$(aws accessanalyzer validate-policy --policy-document "$doc" --policy-type "$ptype" \
+        ${rtype:+--validate-policy-resource-type "$rtype"} \
         --query 'findings' --output json --profile "$AWS_PROFILE" --region "$AWS_REGION")"
       n="$(printf '%s' "$found" | jq '[.[]? | select(.findingType == "ERROR" or .findingType == "SECURITY_WARNING")] | length')"
       if [ "$n" = 0 ]; then echo "ok analyzer $role $label"; else echo "ANALYZER-FINDINGS $role $label"; printf '%s' "$found" | jq -c '.[] | select(.findingType == "ERROR" or .findingType == "SECURITY_WARNING")'; fi
@@ -415,8 +417,10 @@ Command:
       "DATAPLANE_CLUSTER_ARNS=$arns")"
     for spec in "trust RESOURCE_POLICY" "policy IDENTITY_POLICY"; do
       kind="${spec%% *}"; ptype="${spec#* }"
+      rtype=""; [ "$ptype" = RESOURCE_POLICY ] && rtype=AWS::IAM::AssumeRolePolicyDocument
       case "$kind" in trust) doc="$trust" ;; policy) doc="$policy" ;; esac
       found="$(aws accessanalyzer validate-policy --policy-document "$doc" --policy-type "$ptype" \
+        ${rtype:+--validate-policy-resource-type "$rtype"} \
         --query 'findings' --output json --profile "$AWS_PROFILE" --region "$AWS_REGION")"
       n="$(printf '%s' "$found" | jq '[.[]? | select(.findingType == "ERROR" or .findingType == "SECURITY_WARNING")] | length')"
       if [ "$n" = 0 ]; then echo "ok analyzer $role $kind"; else echo "ANALYZER-FINDINGS $role $kind"; printf '%s' "$found" | jq -c '.[] | select(.findingType == "ERROR" or .findingType == "SECURITY_WARNING")'; fi
@@ -451,8 +455,10 @@ Command:
         "AWS_REGION=$AWS_REGION" "ACCOUNT_ID=$account" "RESOURCE_PREFIX=$FLEET")"
       for spec in "trust RESOURCE_POLICY" "policy IDENTITY_POLICY"; do
         kind="${spec%% *}"; ptype="${spec#* }"
+        rtype=""; [ "$ptype" = RESOURCE_POLICY ] && rtype=AWS::IAM::AssumeRolePolicyDocument
         case "$kind" in trust) doc="$trust" ;; policy) doc="$policy" ;; esac
         found="$(aws accessanalyzer validate-policy --policy-document "$doc" --policy-type "$ptype" \
+        ${rtype:+--validate-policy-resource-type "$rtype"} \
           --query 'findings' --output json --profile "$AWS_PROFILE" --region "$AWS_REGION")"
         n="$(printf '%s' "$found" | jq '[.[]? | select(.findingType == "ERROR" or .findingType == "SECURITY_WARNING")] | length')"
         if [ "$n" = 0 ]; then echo "ok analyzer $role $kind"; else echo "ANALYZER-FINDINGS $role $kind"; printf '%s' "$found" | jq -c '.[] | select(.findingType == "ERROR" or .findingType == "SECURITY_WARNING")'; fi

@@ -642,9 +642,15 @@ iam_doc_ok() {
 # analyzer_clean <rendered-doc-file> <policy-type> — zero ERROR or
 # SECURITY_WARNING findings from Access Analyzer
 analyzer_clean() {
-  local found
+  local found rtype=()
+  # A role trust policy is a RESOURCE_POLICY on the role itself: without
+  # --validate-policy-resource-type the analyzer treats it as a generic
+  # resource policy and reports ERROR MISSING_RESOURCE on every trust doc
+  # (found live by #45 L2 on the first fleet whose trust docs it checked).
+  [ "$2" = RESOURCE_POLICY ] \
+    && rtype=(--validate-policy-resource-type AWS::IAM::AssumeRolePolicyDocument)
   found="$(awsx accessanalyzer validate-policy \
-    --policy-document "file://$1" --policy-type "$2" \
+    --policy-document "file://$1" --policy-type "$2" "${rtype[@]}" \
     --query 'findings' --output json 2>/dev/null || true)"
   [ "$(printf '%s' "$found" | jq '[.[]? | select(.findingType == "ERROR" or .findingType == "SECURITY_WARNING")] | length')" = 0 ]
 }
