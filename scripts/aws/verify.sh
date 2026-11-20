@@ -54,6 +54,17 @@
 #      remains (no quorum-control SA, no <dp>-kubeconfig Secret, every
 #      Dataplane on spec.sts, the operator carrying --aws-sts-role-arn,
 #      the mgmt role carrying sts-assume-role).
+#   4b. IAM policy smoke (#38): for every harness/product role (mgmt
+#      control-operator, dp-admin, every plane LBC) the live trust and
+#      inline policies equal the versioned templates rendered for this
+#      binding (canonical JSON, diff printed naming role and policy),
+#      Access Analyzer returns zero ERROR/SECURITY_WARNING findings on
+#      each rendered document, and the policy simulator answers the
+#      exact #35 ARN shapes (quorum target groups allowed, foreign
+#      denied; the pool NLB allowed, a foreign NLB denied).
+#   4c. members are IAM-free (#45, note 25321100): the member
+#      operator's ServiceAccount carries no IRSA annotation and no pod
+#      in a quorum namespace carries IRSA credentials.
 #   5. failure-domain policy plumbing (#8, ADR-0036): the dp-admin role
 #      allows ec2:DescribeSubnets; every Dataplane carries the three
 #      hydrated zones of its VPC (derived from its private subnets,
@@ -565,6 +576,202 @@ check "mgmt: $MGMT_ROLE NLB policy is scoped to the pool $FLEET-vip-*" mgmt_nlb_
 check "mgmt: control operator carries --endpoint-port-range=" control_flag_ok "--endpoint-port-range="
 check "mgmt: control operator carries --max-concurrent-reconciles=" control_flag_ok "--max-concurrent-reconciles="
 check "mgmt: control operator requests 250m/256Mi with no limits" control_resources_ok
+
+# --- 4b. IAM policy smoke (#38): live == rendered, analyzer, simulator ------
+# The versioned templates are the truth (#45, R3). For every harness or
+# product role (mgmt control-operator, dp-admin, every plane LBC): the
+# live documents must equal the render for THIS binding (canonical JSON;
+# the diff is printed naming the role and policy), Access Analyzer must
+# return zero ERROR/SECURITY_WARNING findings on each rendered doc, and
+# the policy simulator must answer the exact calls that bit #35 — real
+# ARN shapes, not just action names. These checks also run under the
+# harness-runner role (L4), whose policy grants exactly the analysis
+# actions on the fleet's roles.
+IAM_RENDER="$AWS_DIR/iam-render.sh"
+TPL_CONTROL="$ROOT/control-operator/config/aws/iam"
+TPL_ROLES="$ROOT/aws/roles"
+NLB_NAME="$FLEET-vip"
+IAM_ACCOUNT_ID="$(awsx sts get-caller-identity --query Account --output text)"
+iam_arn() { printf 'arn:aws:iam::%s:role/%s' "$IAM_ACCOUNT_ID" "$1"; }
+
+# iam_oidc <cluster> — "<provider-arn> <issuer-key>" of the cluster's OIDC
+# provider (the trust docs pin both)
+iam_oidc() {
+  local issuer id
+  issuer="$(awsx eks describe-cluster --name "$FLEET-$1" \
+    --query 'cluster.identity.oidc.issuer' --output text)"
+  [ -n "$issuer" ] && [ "$issuer" != None ] || return 1
+  id="${issuer#https://}"
+  printf 'arn:aws:iam::%s:oidc-provider/%s %s' "$IAM_ACCOUNT_ID" "$id" "$id"
+}
+
+# render_to <dest> <template> [VAR=value...] — render to a file; a failed
+# render writes an empty doc so the equality/analyzer checks FAIL loudly
+# instead of killing the run
+render_to() {
+  local dest="$1" tpl="$2"; shift 2
+  if ! "$IAM_RENDER" "$tpl" "$@" > "$dest" 2>/dev/null; then
+    : > "$dest"
+  fi
+}
+
+# iam_trust_live <role> / iam_policy_live <role> <policy> — live documents
+iam_trust_live() {
+  awsx iam get-role --role-name "$1" \
+    --query 'Role.AssumeRolePolicyDocument' --output json 2>/dev/null || true
+}
+iam_policy_live() {
+  awsx iam get-role-policy --role-name "$1" --policy-name "$2" \
+    --query PolicyDocument --output json 2>/dev/null || true
+}
+
+# iam_doc_ok <label> <role> <policy|trust> <live-json> <rendered-json> —
+# canonical equality; the diff names the role and the policy
+iam_doc_ok() {
+  if [ -n "$4" ] && [ -n "$5" ] \
+     && [ "$(printf '%s' "$4" | jq -S .)" = "$(printf '%s' "$5" | jq -S .)" ]; then
+    printf 'PASS  %s\n' "$1"
+  else
+    printf 'FAIL  %s\n' "$1"
+    printf '      live %s on %s != the rendered template (canonical diff, live vs rendered):\n' "$3" "$2"
+    diff <(printf '%s' "$4" | jq -S .) <(printf '%s' "$5" | jq -S .) | sed 's/^/      /' || true
+    failures=$((failures + 1))
+  fi
+}
+
+# analyzer_clean <rendered-doc-file> <policy-type> — zero ERROR or
+# SECURITY_WARNING findings from Access Analyzer
+analyzer_clean() {
+  local found
+  found="$(awsx accessanalyzer validate-policy \
+    --policy-document "file://$1" --policy-type "$2" \
+    --query 'findings' --output json 2>/dev/null || true)"
+  [ "$(printf '%s' "$found" | jq '[.[]? | select(.findingType == "ERROR" or .findingType == "SECURITY_WARNING")] | length')" = 0 ]
+}
+
+# simulate_ok <role-arn> <action> <resource> <expected-decision>
+simulate_ok() {
+  local got
+  got="$(awsx iam simulate-principal-policy --policy-source-arn "$1" \
+    --action-names "$2" --resource-arns "$3" \
+    --query 'EvaluationResults[0].EvalDecision' --output text 2>/dev/null || true)"
+  [ "$got" = "$4" ]
+}
+
+CONTROL_SUB="system:serviceaccount:$CONTROL_NS:$CONTROL_SA"
+LBC_SA_SUB="system:serviceaccount:kube-system:aws-load-balancer-controller"
+mkdir -p "$TMP/iam"
+
+# -- mgmt control-operator: trust + nlb-lifecycle + sts-assume-role
+read -r MGMT_PROVIDER MGMT_ISSUER <<< "$(iam_oidc mgmt)"
+render_to "$TMP/iam/mgmt-trust.json" "$TPL_CONTROL/control-operator.trust.json.tpl" \
+  "OIDC_PROVIDER_ARN=$MGMT_PROVIDER" "OIDC_ISSUER=$MGMT_ISSUER" \
+  "CONTROL_SERVICE_ACCOUNT_SUBJECT=$CONTROL_SUB"
+render_to "$TMP/iam/mgmt-nlb.json" "$TPL_CONTROL/control-operator-nlb.policy.json.tpl" \
+  "AWS_REGION=$AWS_REGION" "ACCOUNT_ID=$IAM_ACCOUNT_ID" \
+  "RESOURCE_PREFIX=$FLEET" "NLB_NAME=$NLB_NAME"
+render_to "$TMP/iam/mgmt-assume.json" "$TPL_CONTROL/control-operator-assume-dataplane.policy.json.tpl" \
+  "DATAPLANE_ADMIN_ROLE_ARN=$(iam_arn "$DP_ADMIN_ROLE")"
+iam_doc_ok "mgmt: $MGMT_ROLE trust == rendered (control-operator.trust)" \
+  "$MGMT_ROLE" trust "$(iam_trust_live "$MGMT_ROLE")" "$(cat "$TMP/iam/mgmt-trust.json")"
+iam_doc_ok "mgmt: $MGMT_ROLE nlb-lifecycle == rendered (control-operator-nlb.policy)" \
+  "$MGMT_ROLE" nlb-lifecycle "$(iam_policy_live "$MGMT_ROLE" nlb-lifecycle)" "$(cat "$TMP/iam/mgmt-nlb.json")"
+iam_doc_ok "mgmt: $MGMT_ROLE sts-assume-role == rendered (control-operator-assume-dataplane.policy)" \
+  "$MGMT_ROLE" sts-assume-role "$(iam_policy_live "$MGMT_ROLE" sts-assume-role)" "$(cat "$TMP/iam/mgmt-assume.json")"
+check "mgmt: $MGMT_ROLE trust passes Access Analyzer (zero ERROR/SECURITY_WARNING)" \
+  analyzer_clean "$TMP/iam/mgmt-trust.json" RESOURCE_POLICY
+check "mgmt: $MGMT_ROLE nlb-lifecycle passes Access Analyzer" \
+  analyzer_clean "$TMP/iam/mgmt-nlb.json" IDENTITY_POLICY
+check "mgmt: $MGMT_ROLE sts-assume-role passes Access Analyzer" \
+  analyzer_clean "$TMP/iam/mgmt-assume.json" IDENTITY_POLICY
+check "mgmt: $MGMT_ROLE CreateLoadBalancer on a $NLB_NAME-0 NLB ARN (Sid FleetEndpointLifecycle) = allowed" \
+  simulate_ok "$(iam_arn "$MGMT_ROLE")" elasticloadbalancing:CreateLoadBalancer \
+  "arn:aws:elasticloadbalancing:$AWS_REGION:$IAM_ACCOUNT_ID:loadbalancer/net/$NLB_NAME-0/0123456789abcdef" allowed
+check "mgmt: $MGMT_ROLE CreateLoadBalancer on a foreign NLB ARN = implicitDeny" \
+  simulate_ok "$(iam_arn "$MGMT_ROLE")" elasticloadbalancing:CreateLoadBalancer \
+  "arn:aws:elasticloadbalancing:$AWS_REGION:$IAM_ACCOUNT_ID:loadbalancer/net/other/0123456789abcdef" implicitDeny
+
+# -- dp-admin: trust + etcd-dataplane-admin
+DP_CLUSTER_ARNS="$(for c in "${DPS[@]}"; do
+  printf 'arn:aws:eks:%s:%s:cluster/%s-%s\n' "$AWS_REGION" "$IAM_ACCOUNT_ID" "$FLEET" "$c"
+done | jq -R -s 'split("\n")[:-1]')"
+render_to "$TMP/iam/dp-admin-trust.json" "$TPL_CONTROL/dataplane-admin.trust.json.tpl" \
+  "CONTROL_ROLE_ARN=$(iam_arn "$MGMT_ROLE")" "OIDC_PROVIDER_ARN=$MGMT_PROVIDER" \
+  "OIDC_ISSUER=$MGMT_ISSUER" "CONTROL_SERVICE_ACCOUNT_SUBJECT=$CONTROL_SUB"
+render_to "$TMP/iam/dp-admin-policy.json" "$TPL_CONTROL/dataplane-admin.policy.json.tpl" \
+  "DATAPLANE_CLUSTER_ARNS=$DP_CLUSTER_ARNS"
+iam_doc_ok "mgmt: $DP_ADMIN_ROLE trust == rendered (dataplane-admin.trust)" \
+  "$DP_ADMIN_ROLE" trust "$(iam_trust_live "$DP_ADMIN_ROLE")" "$(cat "$TMP/iam/dp-admin-trust.json")"
+iam_doc_ok "mgmt: $DP_ADMIN_ROLE etcd-dataplane-admin == rendered (dataplane-admin.policy)" \
+  "$DP_ADMIN_ROLE" etcd-dataplane-admin "$(iam_policy_live "$DP_ADMIN_ROLE" etcd-dataplane-admin)" "$(cat "$TMP/iam/dp-admin-policy.json")"
+check "mgmt: $DP_ADMIN_ROLE trust passes Access Analyzer" \
+  analyzer_clean "$TMP/iam/dp-admin-trust.json" RESOURCE_POLICY
+check "mgmt: $DP_ADMIN_ROLE etcd-dataplane-admin passes Access Analyzer" \
+  analyzer_clean "$TMP/iam/dp-admin-policy.json" IDENTITY_POLICY
+
+# -- every plane LBC: trust + targetgroup-membership, simulator per plane
+for c in "${DPS[@]}"; do
+  read -r PLANE_PROVIDER PLANE_ISSUER <<< "$(iam_oidc "$c")"
+  render_to "$TMP/iam/$c-lbc-trust.json" "$TPL_ROLES/plane-lbc.trust.json.tpl" \
+    "OIDC_PROVIDER_ARN=$PLANE_PROVIDER" "OIDC_ISSUER=$PLANE_ISSUER" \
+    "LBC_SERVICE_ACCOUNT_SUBJECT=$LBC_SA_SUB"
+  render_to "$TMP/iam/$c-lbc-policy.json" "$TPL_ROLES/plane-lbc.policy.json.tpl" \
+    "AWS_REGION=$AWS_REGION" "ACCOUNT_ID=$IAM_ACCOUNT_ID" "RESOURCE_PREFIX=$FLEET"
+  iam_doc_ok "$c: LBC role trust == rendered (plane-lbc.trust)" \
+    "$FLEET-$c-lbc" trust "$(iam_trust_live "$FLEET-$c-lbc")" "$(cat "$TMP/iam/$c-lbc-trust.json")"
+  iam_doc_ok "$c: LBC role targetgroup-membership == rendered (plane-lbc.policy)" \
+    "$FLEET-$c-lbc" targetgroup-membership "$(iam_policy_live "$FLEET-$c-lbc" targetgroup-membership)" "$(cat "$TMP/iam/$c-lbc-policy.json")"
+  check "$c: LBC role trust passes Access Analyzer" \
+    analyzer_clean "$TMP/iam/$c-lbc-trust.json" RESOURCE_POLICY
+  check "$c: LBC role targetgroup-membership passes Access Analyzer" \
+    analyzer_clean "$TMP/iam/$c-lbc-policy.json" IDENTITY_POLICY
+  check "$c: LBC role DescribeTargetGroups on * (Sid TargetGroupReadAll) = allowed" \
+    simulate_ok "$(iam_arn "$FLEET-$c-lbc")" elasticloadbalancing:DescribeTargetGroups "*" allowed
+  check "$c: LBC role RegisterTargets on a <quorum>-tg ARN (Sid TargetGroupMembership) = allowed" \
+    simulate_ok "$(iam_arn "$FLEET-$c-lbc")" elasticloadbalancing:RegisterTargets \
+    "arn:aws:elasticloadbalancing:$AWS_REGION:$IAM_ACCOUNT_ID:targetgroup/harness-quorum-tg/84cffabc12345678" allowed
+  check "$c: LBC role RegisterTargets on a foreign target group = implicitDeny" \
+    simulate_ok "$(iam_arn "$FLEET-$c-lbc")" elasticloadbalancing:RegisterTargets \
+    "arn:aws:elasticloadbalancing:$AWS_REGION:$IAM_ACCOUNT_ID:targetgroup/foreign/0123456789abcdef" implicitDeny
+done
+
+# --- 4c. members are IAM-free (#45, note 25321100) ---------------------------
+# The member operator and every member pod need ZERO IAM: the operator's
+# ServiceAccount on each plane carries no IRSA annotation, and no pod in
+# a quorum namespace carries IRSA credentials (env vars or a projected
+# sts token). Kubernetes access flows through the access entry the
+# control side owns; AWS access is none.
+MEMBER_OPERATOR_NS=etcd-multicluster-member-operator
+MEMBER_OPERATOR_SA=etcd-multicluster-member-operator-controller-manager
+member_sa_unannotated() { # <dp>
+  local ann
+  ann="$(kc "$1" -n "$MEMBER_OPERATOR_NS" get serviceaccount "$MEMBER_OPERATOR_SA" \
+    -o json 2>/dev/null | jq -r '.metadata.annotations["eks.amazonaws.com/role-arn"] // empty' || true)"
+  [ -z "$ann" ]
+}
+member_pods_iam_free() { # <dp> <quorum-namespace>
+  local bad
+  bad="$(kc "$1" -n "$2" get pods -o json 2>/dev/null | jq -r '
+    [.items[] | select(
+      ([.spec.containers[]?.env[]? | select(.name == "AWS_ROLE_ARN" or .name == "AWS_WEB_IDENTITY_TOKEN_FILE")] | length > 0)
+      or ([.spec.volumes[]? | select(
+            .name == "aws-iam-token"
+            or ([.projected.sources[]?.serviceAccountToken.audience // empty] | index("sts.amazonaws.com") != null))] | length > 0)
+    )] | length' 2>/dev/null || true)"
+  [ "${bad:-1}" = 0 ]
+}
+for c in "${DPS[@]}"; do
+  check "$c: member operator ServiceAccount carries no IRSA annotation" \
+    member_sa_unannotated "$c"
+done
+while IFS=$'\t' read -r _ns quorum; do
+  [ -n "$quorum" ] || continue
+  # The EtcdCluster name is its namespace on the data planes (e2e/lib.sh)
+  for c in "${DPS[@]}"; do
+    check "$c/$quorum: no pod in the quorum namespace carries IAM credentials" \
+      member_pods_iam_free "$c" "$quorum"
+  done
+done < <(jq -r '.items[] | [.metadata.namespace, .metadata.name] | @tsv' "$TMP/etcdclusters.json" 2>/dev/null || true)
 
 # --- 5. failure-domain policy plumbing (#8, ADR-0036) ----------------------
 # Zones are observed, not declared: the dp-admin role may resolve each
