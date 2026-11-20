@@ -26,7 +26,7 @@ persistent volumes (83 assertions).
   [`docs/adr/README.md`](docs/adr/README.md).
 - [`scripts/`](scripts/) — the harness lifecycle scripts: `kind/`
   (clusters, registry, deploy, images, VIP), `aws/` (the EKS fleet),
-  `openshift/` (ROSA), `sop-control/` (the control-run tooling).
+  `sop-control/` (the control-run tooling).
 - [`skills/`](skills/) — the fleet SOP catalog (#45): one
   `skills/<name>/SKILL.md` per harness operation, raw commands and
   read-back checks, account-agnostic (see "Skills" below).

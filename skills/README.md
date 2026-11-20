@@ -34,8 +34,10 @@ not a prerequisite for it.
 | `mco-suite-run` | the e2e chain (smoke / merge-batch / explicit suites) | `harness/aws/e2e/run.sh` |
 | `mco-local-gates` | the local gates: test, api-lint, lint, meta-test, image-gate, fips-check | `make` targets |
 | `mco-launch-kind` | the kind fleet in the devcontainer (lab bring-up and reset) | `make` kind targets |
-| `mco-launch-openshift` | the ROSA proof: preflight and verify with raw `oc` | `scripts/openshift/rosa.sh` |
 | `mco-aws-teardown` | parking and tearing the fleet down (scripted and raw) | `scripts/aws/fleet.sh` |
+
+OpenShift (ROSA or AWS IPI) is #9's scope, not this catalog's — the
+parked PoC tooling lives in `parked/openshift/`.
 
 ## The contract (six sections, every skill)
 
