@@ -426,7 +426,7 @@ Command:
     [ "$(printf '%s' "$live" | jq -S .)" = "$(printf '%s' "$trust" | jq -S .)" ] \
       && echo "ok live==rendered $role trust" || echo "DRIFT $role trust"
     live="$(aws iam get-role-policy --role-name "$role" --policy-name etcd-dataplane-admin --query PolicyDocument --output json \
-      --profile "$AWS_PROFILE" --region "$AWS_REGION)"
+      --profile "$AWS_PROFILE" --region "$AWS_REGION")"
     [ "$(printf '%s' "$live" | jq -S .)" = "$(printf '%s' "$policy" | jq -S .)" ] \
       && echo "ok live==rendered $role etcd-dataplane-admin" || echo "DRIFT $role etcd-dataplane-admin"
 Expect: two `ok analyzer` lines and two `ok live==rendered` lines
