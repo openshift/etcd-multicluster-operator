@@ -668,7 +668,7 @@ CI equivalent: `scripts/aws/verify.sh` group 4c
 Command:
     actions="$(aws iam get-role-policy --role-name "$DP_ADMIN_ROLE" --policy-name etcd-dataplane-admin \
       --query 'PolicyDocument.Statement[].Action' --output text --profile "$AWS_PROFILE" --region "$AWS_REGION" 2>/dev/null || true)"
-    actions="$(printf '%s' "$actions" | tr -s '[:space:]' ' ')"
+    actions=" $(printf '%s' "$actions" | tr -s '[:space:]' ' ') "
     [[ "$actions" == *" ec2:DescribeSubnets "* && "$actions" == *" eks:DescribeCluster "* ]] \
       && echo "PASS mgmt: $DP_ADMIN_ROLE policy allows ec2:DescribeSubnets and eks:DescribeCluster" \
       || echo "FAIL mgmt: $DP_ADMIN_ROLE policy actions ($actions)"
@@ -676,7 +676,7 @@ Command:
       subnets="$(aws cloudformation describe-stacks --profile "$AWS_PROFILE" --region "$AWS_REGION" \
         --stack-name "$FLEET-$c-vpc" \
         --query "Stacks[0].Outputs[?OutputKey=='PrivateSubnetIds'].OutputValue" --output text)"
-      want="$(aws ec2 describe-subnets --profile "$AWS_PROFILE" --region "$AWS_REGION" --subnet-ids "$subnets" \
+      want="$(aws ec2 describe-subnets --profile "$AWS_PROFILE" --region "$AWS_REGION" --subnet-ids ${subnets//,/ } \
         --query 'Subnets[].AvailabilityZoneId' --output text | tr '\t' '\n' | sort | paste -sd' ' -)"
       ids="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplane "$c" \
         -o jsonpath='{.status.zones[*].id}' 2>/dev/null || true)"

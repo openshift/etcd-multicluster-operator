@@ -158,6 +158,12 @@ while IFS= read -r hit; do
   bad "${hit#"$ROOT"/}: eksctl with -f/--config-file must not pass --region (the config carries metadata.region)"
 done < <(grep -rnE 'eksctl [a-z ]*(-f|--config-file)[ =][^#]*--region|eksctl [a-z ]*--region[^#]*(-f|--config-file)[ =]' "$SKILLS" 2>/dev/null || true)
 
+# CloudFormation list outputs are comma-joined; a quoted scalar handed to
+# --subnet-ids is one invalid id (#45 L2 verify Step 14). Split first.
+while IFS= read -r hit; do
+  bad "${hit#"$ROOT"/}: --subnet-ids takes space-separated ids; split a comma-joined output with \${var//,/ } (unquoted)"
+done < <(grep -rnE -- '--subnet-ids "\$[A-Za-z_]+"' "$SKILLS" 2>/dev/null || true)
+
 # --- every skills/<dir> is a skill under contract --------------------------
 for dir in "$SKILLS"/*/; do
   [ -d "$dir" ] || continue

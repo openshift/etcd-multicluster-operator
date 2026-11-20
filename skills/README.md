@@ -90,6 +90,25 @@ described. The state directory `$AWS_STATE_DIR` is
 both export it, so steps may name `$AWS_STATE_DIR/kubeconfig` and
 `$AWS_STATE_DIR/images.env` directly).
 
+## Reading AWS CLI text output (found live, three stops)
+
+`--output text` is a table, not a string. Three live runs stopped on
+checks that read it as one:
+
+- A nested list (`kubernetesGroups`, `Statement[].Action`) prints on
+  its **own line**; fold tabs *and* newlines (`tr '\t\n' '  '`) before
+  matching.
+- A membership match of the form `*" item "*` needs the haystack padded
+  on both ends (`" $(...) "`) — the first and last items have no
+  neighbours.
+- CloudFormation list outputs (`PrivateSubnetIds`) are **comma-joined**;
+  split them (`${subnets//,/ }`, unquoted) before passing to a
+  multi-value flag such as `--subnet-ids`. The skills gate rejects the
+  quoted form.
+
+Prefer one `--query` per scalar field (as `scripts/aws/verify.sh` does)
+over parsing a multi-field text row.
+
 ## Control runs (how these are proven)
 
 `scripts/sop-control/run.sh <skill>` launches a headless control-model
