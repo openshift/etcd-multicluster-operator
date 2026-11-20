@@ -174,9 +174,9 @@ Command:
     for m in "${AWS_CLUSTERS[@]}"; do
       case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
     done
-    AWS_PROFILE="$AWS_PROFILE" eksctl create cluster -f "$AWS_STATE_DIR/eksctl-$c.yaml" --dry-run --region "$AWS_REGION"
+    AWS_PROFILE="$AWS_PROFILE" eksctl create cluster -f "$AWS_STATE_DIR/eksctl-$c.yaml" --dry-run
 Expect: eksctl prints the fully rendered CloudFormation cluster template and exits 0
-Success: the dry run completes with no validation error — the config the operator just inspected is accepted field for field (`--profile` and `--dry-run` are mutually exclusive in eksctl, so the profile travels as an environment variable here)
+Success: the dry run completes with no validation error — the config the operator just inspected is accepted field for field (`--profile` and `--dry-run` are mutually exclusive in eksctl, so the profile travels as an environment variable here; the region comes from the config's `metadata.region` — eksctl refuses `--region` together with `-f`)
 On failure: stop — a field the config spells wrong fails here, before any billable resource exists; report the eksctl error
 Idempotent: yes (renders only, creates nothing)
 CI equivalent: none — `clusters.sh` skips the dry run; the memoir's pre-create validation
@@ -240,7 +240,7 @@ Command:
     st="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$c" \
       --query 'cluster.status' --output text 2>/dev/null || echo NONE)"
     if [ "$st" = NONE ]; then
-      eksctl create cluster -f "$AWS_STATE_DIR/eksctl-$c.yaml" --profile "$AWS_PROFILE" --region "$AWS_REGION" --write-kubeconfig=false
+      eksctl create cluster -f "$AWS_STATE_DIR/eksctl-$c.yaml" --profile "$AWS_PROFILE" --write-kubeconfig=false
     else
       echo "$c: cluster $FLEET-$c exists ($st)"
       aws eks wait cluster-active --name "$FLEET-$c" --profile "$AWS_PROFILE" --region "$AWS_REGION"
@@ -406,7 +406,7 @@ CI equivalent: `scripts/aws/clusters.sh render <c>` (the data-plane branch of `r
 Command:
     for c in "${DATA_PLANES[@]}"; do
       echo "=== $c"
-      AWS_PROFILE="$AWS_PROFILE" eksctl create cluster -f "$AWS_STATE_DIR/eksctl-$c.yaml" --dry-run --region "$AWS_REGION" >/dev/null \
+      AWS_PROFILE="$AWS_PROFILE" eksctl create cluster -f "$AWS_STATE_DIR/eksctl-$c.yaml" --dry-run >/dev/null \
         && echo "$c: dry-run ok" || echo "$c: DRY-RUN FAILED"
     done
 Expect: one `===` header and one `dry-run ok` line per data plane
@@ -471,7 +471,7 @@ Command:
         st="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$c" \
           --query 'cluster.status' --output text 2>/dev/null || echo NONE)"
         if [ "$st" = NONE ]; then
-          eksctl create cluster -f "$AWS_STATE_DIR/eksctl-$c.yaml" --profile "$AWS_PROFILE" --region "$AWS_REGION" --write-kubeconfig=false
+          eksctl create cluster -f "$AWS_STATE_DIR/eksctl-$c.yaml" --profile "$AWS_PROFILE" --write-kubeconfig=false
         else
           echo "$c: cluster $FLEET-$c exists ($st)"
           aws eks wait cluster-active --name "$FLEET-$c" --profile "$AWS_PROFILE" --region "$AWS_REGION"

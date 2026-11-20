@@ -151,6 +151,13 @@ check_skill() {
   ' "$skill")
 }
 
+# --- CLI shapes the tools reject (found live) -------------------------------
+# eksctl refuses --region together with -f/--config-file (the config's
+# metadata.region is the region); #45 L2 stopped on it at the dry run.
+while IFS= read -r hit; do
+  bad "${hit#"$ROOT"/}: eksctl with -f/--config-file must not pass --region (the config carries metadata.region)"
+done < <(grep -rnE 'eksctl [a-z ]*(-f|--config-file)[ =][^#]*--region|eksctl [a-z ]*--region[^#]*(-f|--config-file)[ =]' "$SKILLS" 2>/dev/null || true)
+
 # --- every skills/<dir> is a skill under contract --------------------------
 for dir in "$SKILLS"/*/; do
   [ -d "$dir" ] || continue
