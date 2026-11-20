@@ -440,7 +440,7 @@ Command:
     for c in "${DATA_PLANES[@]}"; do
       ae="$(aws eks describe-access-entry --cluster-name "$FLEET-$c" --principal-arn "$arn" \
         --query '[accessEntry.type,accessEntry.username,accessEntry.kubernetesGroups]' --output text \
-        --profile "$AWS_PROFILE" --region "$AWS_REGION" 2>/dev/null | tr '\t' ' ' || true)"
+        --profile "$AWS_PROFILE" --region "$AWS_REGION" 2>/dev/null | tr '\t\n' '  ' || true)"
       [ "${ae%% *}" = STANDARD ] && [[ " $ae " == *" $CONTROL_K8S_GROUP "* ]] \
         && echo "PASS $c: access entry maps $DP_ADMIN_ROLE to $CONTROL_K8S_GROUP (STANDARD)" \
         || echo "FAIL $c: access entry ($ae)"
