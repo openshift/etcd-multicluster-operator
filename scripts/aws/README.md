@@ -273,8 +273,10 @@ Reach a bastion with
 
     scripts/aws/registry.sh all              # repos, login, multi-arch build + push, operand mirror, digests
     scripts/aws/deploy.sh all                # cert-manager, STS access, operators, Dataplanes
-    harness/aws/e2e/run.sh one three         # launch -> operate -> stop, per profile
-    harness/aws/e2e/launch.sh three          # or any single step
+    harness/aws/e2e/run.sh smoke             # launch one -> operate one -> stop one
+    harness/aws/e2e/run.sh merge-batch       # the full merge-batch gate (see the script header)
+    harness/aws/e2e/run.sh launch:one operate:one stop:one   # explicit suites, in order
+    harness/aws/e2e/launch.sh three          # or any single suite by hand
 
 **Images.** `registry.sh` creates four ECR repositories in the binding region
 (`etcd-multicluster-control-operator`, `-member-operator`, `-vip`, and
@@ -339,8 +341,8 @@ a peer SAN-verification skip — the check is on, so a quorum that only forms
 with it off is a defect to report, not a configuration. The policy is
 immutable, so run the chain once per policy:
 
-    harness/aws/e2e/run.sh one three                           # failureDomain cluster
-    FAILURE_DOMAIN=clusterZone harness/aws/e2e/run.sh three    # failureDomain clusterZone
+    harness/aws/e2e/run.sh merge-batch                         # failureDomain cluster
+    FAILURE_DOMAIN=clusterZone harness/aws/e2e/run.sh launch:three operate:three failover
     FAILURE_DOMAIN=clusterZone harness/aws/e2e/move.sh         # evacuation under clusterZone
     FAILURE_DOMAIN=clusterZone harness/aws/e2e/multi.sh
     FAILURE_DOMAIN=clusterZone harness/aws/e2e/readvertise.sh  # node loss -> re-advertise
