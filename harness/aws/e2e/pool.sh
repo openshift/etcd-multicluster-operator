@@ -36,7 +36,7 @@ set -euo pipefail
 # shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
 
-NLB="$(dirname "$0")/../../scripts/aws/nlb.sh"
+NLB="$(dirname "$0")/../../../scripts/aws/nlb.sh"
 PREFIX="${QUORUM_PREFIX:-awspool}"
 POOL_BASE="$FLEET-vip"
 QUORUMS=("${PREFIX}1" "${PREFIX}2" "${PREFIX}3" "${PREFIX}4" "${PREFIX}5" "${PREFIX}6" "${PREFIX}7")

@@ -81,8 +81,8 @@ while true; do
   fi
   if [ -n "$trigger" ]; then
     wlog "INTERVENTION: $trigger — refreshing kubeconfig wiring (clusters.sh create + deploy.sh rbac)"
-    "$(dirname "$0")/clusters.sh" create >/dev/null 2>&1
-    "$(dirname "$0")/deploy.sh" rbac >/dev/null 2>&1
+    "$(dirname "$0")/kind/clusters.sh" create >/dev/null 2>&1
+    "$(dirname "$0")/kind/deploy.sh" rbac >/dev/null 2>&1
     if operator_dials_unreachable; then
       wlog "INTERVENTION: restarting control operator to clear error backoff (investigate why it was failing)"
       kubectl --context "$(kctx mgmt)" -n etcd-multicluster-operator \

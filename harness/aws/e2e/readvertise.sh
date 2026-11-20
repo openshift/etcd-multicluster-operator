@@ -42,7 +42,7 @@ PLANES=(dp1 dp2 dp3)
 SPARE=dp4
 ALL_PLANES=(dp1 dp2 dp3 dp4)
 FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-clusterZone}")"
-NLB="$(dirname "$0")/../../scripts/aws/nlb.sh"
+NLB="$(dirname "$0")/../../../scripts/aws/nlb.sh"
 # Drain + node termination + launch + kubelet join + the bootstrap file
 # reaching the pod + etcd starting and catching up.
 REJOIN_BUDGET_S=$((6 * NODE_LAUNCH_S))

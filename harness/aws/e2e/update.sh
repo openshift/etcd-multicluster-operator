@@ -105,7 +105,7 @@ PLANES=(dp1 dp2 dp3)
 ALL_PLANES=(dp1 dp2 dp3 dp4)
 MEMBER_COUNT=3
 FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-cluster}")"
-NLB="$(dirname "$0")/../../scripts/aws/nlb.sh"
+NLB="$(dirname "$0")/../../../scripts/aws/nlb.sh"
 # Time budgets: every replacement may launch a Karpenter node on its
 # plane (NODE_LAUNCH_S) before the successor's pod is scheduled, adopted
 # and gated; a 3-member roll does that once per member.

@@ -48,7 +48,7 @@ FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-cluster}")"
 # syncs or detaches AWS resources. Each plane's LBC reconciles TargetGroupBindings into pod-IP
 # registrations as members move; the finalizer removes the listener and
 # target group at teardown.
-NLB="$(dirname "$0")/../../scripts/aws/nlb.sh"
+NLB="$(dirname "$0")/../../../scripts/aws/nlb.sh"
 
 plane_ready() { # plane_ready <dp>
   [ "$(kc mgmt get dataplane "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]

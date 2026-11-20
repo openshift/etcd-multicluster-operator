@@ -47,7 +47,7 @@ set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-cluster}")"
 
-NLB="$(dirname "$0")/../../scripts/aws/nlb.sh"
+NLB="$(dirname "$0")/../../../scripts/aws/nlb.sh"
 QUORUM_COUNT="${QUORUM_COUNT:-3}"
 QUORUM_PREFIX="${QUORUM_PREFIX:-awsq}"
 PLANES=(dp1 dp2 dp3)

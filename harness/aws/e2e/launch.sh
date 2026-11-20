@@ -44,7 +44,7 @@ for dp in "${PLANES[@]}"; do wipe_data_dir "$dp"; done
 # status.endpoint, and that DNS name lands on every member serving
 # certificate as a SAN. `launch one` and `launch three` coexist: they no
 # longer fight over 2379.
-NLB="$(dirname "$0")/../../scripts/aws/nlb.sh"
+NLB="$(dirname "$0")/../../../scripts/aws/nlb.sh"
 log "endpoint: provider aws-nlb, port assigned by the operator"
 
 # No planes are named in the spec: placement is the control operator's,

@@ -24,7 +24,7 @@
 source "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/lib.sh"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
-source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/aws/lib.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/aws/lib.sh"
 set -euo pipefail
 
 KCFG="$AWS_STATE_DIR/kubeconfig"
@@ -57,7 +57,7 @@ CLIENT_NS=eqo-e2e-client
 # cleanup always names the exact objects a suite created.
 HARNESS_QUORUM_LABEL="harness-quorum=true"
 DATA_ROOT="$MEMBER_DATA_ROOT"
-NLB_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/scripts/aws/nlb.sh"
+NLB_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)/scripts/aws/nlb.sh"
 
 kc() { local c="$1"; shift; kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" "$@"; }
 

@@ -50,7 +50,7 @@ expect_fail "4b: the same script piped into tail -1 still fails the target" \
 expect_fail "4c: a failing assert() exits non-zero through finish()" \
   bash -c '
     cd "$1"
-    source harness/e2e/lib.sh
+    source "$1/harness/e2e/lib.sh"
     dump_artifacts() { :; } # Tier A is cluster-free: keep the exit
                             # attributable to the assertion count alone
     assert "deliberately failing assertion (meta-test 4c)" false

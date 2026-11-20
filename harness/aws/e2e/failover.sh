@@ -35,7 +35,7 @@ BASELINE_S="${BASELINE_S:-15}"    # clean traffic before the kill
 TAIL_S="${TAIL_S:-60}"            # traffic after the hold (recovery)
 INTERVAL_MS="${INTERVAL_MS:-200}"
 BOUND_MS=5000
-NLB="$(dirname "$0")/../../scripts/aws/nlb.sh"
+NLB="$(dirname "$0")/../../../scripts/aws/nlb.sh"
 OUT="$ROOT/state/aws-deploy/failover"
 mkdir -p "$OUT"
 
