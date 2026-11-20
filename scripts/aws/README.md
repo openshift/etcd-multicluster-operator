@@ -1,8 +1,14 @@
 # scripts/aws — AWS test fleet
 
-Real-cloud fleet for the latency spike (#2) and the real-cloud e2e (#7),
-in **us-east-2**. These scripts run on the **host** with the
-`scuppett-dev` profile, not in the devcontainer.
+Real-cloud fleet for the latency spike (#2) and the real-cloud e2e (#7).
+These scripts run on the **host**, not in the devcontainer.
+
+**Site binding (#45, D2).** Who and where — profile, region, fleet name,
+admin CIDRs — lives in `site.env` (gitignored; `site.env.example`
+documents the shape, `MCO_SITE_ENV` redirects the path), sourced by
+`lib.sh` before `params.env`. The checked-in `params.env` is only the
+fleet *shape*: CIDRs, instance types, versions, pool caps. With no
+`site.env`, every script fails with the copy-and-fill-in message.
 
 | Script | What it owns |
 |---|---|

@@ -3,7 +3,7 @@
 # every scripts/aws/*.sh script.
 #
 # These scripts run on the HOST, not in the devcontainer: they need the
-# host's AWS CLI credentials (the scuppett-dev profile), and nothing in
+# host's AWS CLI credentials (the site binding's profile), and nothing in
 # them touches podman or kind.
 
 # Safety net for callers that forget; see ADR-0023.
@@ -11,8 +11,29 @@ set -euo pipefail
 
 AWS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$AWS_DIR/../.." && pwd)"
+
+# Site binding first (#45, D2): profile, region, fleet name, admin CIDRs
+# — WHO and WHERE, as opposed to params.env's WHAT SHAPE. The binding is
+# gitignored (a private copy would let the shape drift); the example
+# documents it, and MCO_SITE_ENV redirects (tests, other checkouts).
+SITE_ENV="${MCO_SITE_ENV:-$AWS_DIR/site.env}"
+if [ ! -f "$SITE_ENV" ]; then
+  printf '[%s] FAIL: no site binding: cp scripts/aws/site.env.example scripts/aws/site.env and fill it in\n' \
+    "$(basename "$0")" >&2
+  exit 1
+fi
+# shellcheck disable=SC1090,SC1091 # the binding is site-local and gitignored
+source "$SITE_ENV"
 # shellcheck source-path=SCRIPTDIR source=params.env
 source "$AWS_DIR/params.env"
+for _v in AWS_PROFILE AWS_REGION FLEET EKS_ADMIN_CIDRS; do
+  if [ -z "${!_v:-}" ]; then
+    printf '[%s] FAIL: site binding variable %s is empty — fill in %s\n' \
+      "$(basename "$0")" "$_v" "$SITE_ENV" >&2
+    exit 1
+  fi
+done
+unset _v
 
 AWS_STATE_DIR="$ROOT/state/aws"
 mkdir -p "$AWS_STATE_DIR"

@@ -1,21 +1,27 @@
 #!/usr/bin/env bash
 # Shared helpers for the ROSA PoC (#9 ad-hoc). Sources the kind lib (log,
 # fail, wait_for, the operand ladder) and the AWS fleet lib (awsx,
-# stack_output, iam_role_arn), then defines the ROSA-side wrappers.
-# Run on the HOST: it needs oc (authenticated to the ROSA cluster),
-# kubectl with the fleet kubeconfig, the AWS CLI and skopeo.
+# stack_output, iam_role_arn — which loads the AWS site binding and the
+# fleet shape), then this PoC's own site binding and the ROSA-side
+# wrappers. Run on the HOST: it needs oc (authenticated to the ROSA
+# cluster), kubectl with the fleet kubeconfig, the AWS CLI and skopeo.
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
-source "$(dirname "${BASH_SOURCE[0]}")/../aws/params.env"
-# shellcheck source-path=SCRIPTDIR
-# shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/../aws/lib.sh"
-# shellcheck source-path=SCRIPTDIR
-# shellcheck disable=SC1091
-source "$(dirname "${BASH_SOURCE[0]}")/params.env"
+# The ROSA site binding (#45, D2): this PoC's params were entirely site
+# identifiers, so they live in a gitignored site.env; the example
+# documents the shape and MCO_OPENSHIFT_SITE_ENV redirects.
+ROSA_SITE_ENV="${MCO_OPENSHIFT_SITE_ENV:-$(dirname "${BASH_SOURCE[0]}")/site.env}"
+if [ ! -f "$ROSA_SITE_ENV" ]; then
+  printf '[%s] FAIL: no ROSA site binding: cp scripts/openshift/site.env.example scripts/openshift/site.env and fill it in\n' \
+    "$(basename "$0")" >&2
+  exit 1
+fi
+# shellcheck disable=SC1090,SC1091 # the binding is site-local and gitignored
+source "$ROSA_SITE_ENV"
 
 # Account ID for ARN composition (deploy.sh resolves the same value; the
 # libs leave it to callers).

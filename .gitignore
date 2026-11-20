@@ -7,6 +7,10 @@
 scratch/
 *.local.yaml
 
+# Site bindings (#45, D2): per-site identifiers, never checked in
+scripts/aws/site.env
+scripts/openshift/site.env
+
 # Harness artifacts
 e2e-artifacts/
 state/
