@@ -4,8 +4,12 @@
 # from the vendored cuppett/aws-cloudformation-examples templates
 # (aws/cfn/). Run on the HOST.
 #
-#   scripts/aws/network.sh create  [vpc...]   default: all of AWS_CLUSTERS
-#   scripts/aws/network.sh destroy [vpc...]
+#   scripts/aws/network.sh create  [vpc...|fleet]   default: all of
+#                                        AWS_CLUSTERS; `fleet` = every
+#                                        cluster VPC in PARALLEL (#45,
+#                                        Task 0.6 — fleet.sh up's shape)
+#   scripts/aws/network.sh destroy [vpc...|fleet]   `fleet` = every fleet
+#                                        VPC including the VIP VPC
 #   scripts/aws/network.sh status
 #
 # Each cluster gets two stacks: <fleet>-<cluster>-vpc (vpc.yaml, NAT
@@ -17,12 +21,25 @@
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"
 
-usage() { echo "usage: $0 create|destroy [vpc...] | status" >&2; exit 2; }
+usage() { echo "usage: $0 create|destroy [vpc...|fleet] | status" >&2; exit 2; }
 [ $# -ge 1 ] || usage
 cmd="$1"; shift
 
 targets=("$@")
 if [ ${#targets[@]} -eq 0 ]; then targets=("${AWS_CLUSTERS[@]}"); fi
+# The `fleet` target (#45, Task 0.6), alone: create = every CLUSTER VPC
+# in parallel (the VIP VPC is deliberately a separate, later step — it
+# has no bastion to wait for); destroy = every fleet VPC INCLUDING the
+# VIP VPC (teardown order is the reverse of creation).
+FLEET_PARALLEL=0
+if [ ${#targets[@]} -eq 1 ] && [ "${targets[0]}" = fleet ]; then
+  if [ "$cmd" = create ]; then
+    FLEET_PARALLEL=1
+    targets=("${AWS_CLUSTERS[@]}")
+  else
+    targets=("${FLEET_VPCS[@]}")
+  fi
+fi
 for c in "${targets[@]}"; do
   known_vpc_target "$c" || fail "unknown VPC '$c' (known: ${FLEET_VPCS[*]})"
 done
@@ -94,6 +111,24 @@ create_one() {
   log "$c: ready — $vpc_id, bastion $(stack_output "$bs" BastionInstanceId)"
 }
 
+# create_fleet_parallel — every cluster VPC (VPC + bastion stacks) in
+# parallel background jobs, all waited: the per-VPC creation is
+# independent, and this is the fleet.sh up shape (#45, Task 0.6). A
+# failed child is reported by which VPC it was (create_one logs the name).
+create_fleet_parallel() {
+  local c pid rc=0
+  local -a pids=()
+  for c in "${AWS_CLUSTERS[@]}"; do
+    create_one "$c" &
+    pids+=($!)
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || rc=1
+  done
+  [ "$rc" -eq 0 ] || fail "one or more cluster VPC creates failed (see the logs above)"
+  log "every cluster VPC created (parallel)"
+}
+
 destroy_one() {
   local c="$1" s
   local stacks=("$(vpc_stack "$c")")
@@ -152,7 +187,11 @@ status() {
 
 require_identity
 case "$cmd" in
-  create)  for c in "${targets[@]}"; do create_one "$c"; done ;;
+  create)  if [ "$FLEET_PARALLEL" = 1 ]; then
+             create_fleet_parallel
+           else
+             for c in "${targets[@]}"; do create_one "$c"; done
+           fi ;;
   destroy) for c in "${targets[@]}"; do destroy_one "$c"; done ;;
   status)  status ;;
   *) usage ;;

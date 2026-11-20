@@ -10,11 +10,14 @@
 #                                      respin repository (same digests)
 #   scripts/aws/registry.sh digests    print the pushed digests (and write
 #                                      the binding's images.env)
+#   scripts/aws/registry.sh down       delete the binding's repositories
+#                                      (#45, Task 0.6; fleet.sh down)
 #   scripts/aws/registry.sh all        repos, login, build, mirror,
 #                                      respin, digests
 #
-# Only creates and pushes: it never deletes a repository or an image.
-# The operators and the VIP are built for IMAGE_PLATFORMS (mgmt is arm64,
+# Creates and pushes; the only delete is `down`, which removes the
+# binding's own repositories (see below). The operators and the VIP are
+# built for IMAGE_PLATFORMS (mgmt is arm64,
 # the data planes amd64) as a manifest list and pushed with `podman
 # manifest push --all`. The operand keeps the digests pinned in
 # scripts/lib.sh: `skopeo copy --all --preserve-digests` makes the ECR
@@ -26,7 +29,7 @@ source "$(dirname "$0")/../lib.sh"
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"
 
-usage() { echo "usage: $0 repos|login|build [component...]|mirror|respin|digests|all" >&2; exit 2; }
+usage() { echo "usage: $0 repos|login|build [component...]|mirror|respin|digests|down|all" >&2; exit 2; }
 [ $# -ge 1 ] || usage
 CMD="$1"; shift
 
@@ -202,6 +205,31 @@ digests() {
   cat "$AWS_IMAGES_ENV"
 }
 
+# down — delete the binding's ECR repositories (#45, Task 0.6; fleet.sh
+# down's verb). Only repositories named $ECR_PREFIX-* AND tagged
+# eqo:fleet for THIS fleet (or carrying no fleet tag — repos the harness
+# created before it tagged): a prefix-matching repository tagged for a
+# DIFFERENT fleet belongs to that fleet and is left alone with a log
+# line. The account is shared; names are the scope, tags are the proof.
+down() {
+  local account r tagged
+  account="$(awsx sts get-caller-identity --query Account --output text)"
+  while read -r r; do
+    [ -n "$r" ] || continue
+    # shellcheck disable=SC2016 # JMESPath literal with backticks
+    tagged="$(awsx ecr list-tags-for-resource \
+      --resource-arn "arn:aws:ecr:$AWS_REGION:$account:repository/$r" \
+      --query 'Tags[?Key==`eqo:fleet`].Value' --output text 2>/dev/null || true)"
+    if [ -n "$tagged" ] && [ "$tagged" != None ] && [ "$tagged" != "$FLEET" ]; then
+      log "repository $r is tagged for fleet '$tagged' — leaving it alone"
+      continue
+    fi
+    awsx ecr delete-repository --repository-name "$r" --force >/dev/null
+    log "repository $r deleted"
+  done < <(awsx ecr describe-repositories --query 'repositories[].repositoryName' \
+             --output text | tr '\t' '\n' | grep "^$ECR_PREFIX-" || true)
+}
+
 require_identity
 case "$CMD" in
   repos)   repos ;;
@@ -210,6 +238,7 @@ case "$CMD" in
   mirror)  mirror ;;
   respin)  respin ;;
   digests) digests ;;
+  down)    down ;;
   all)     repos; login; build; mirror; respin; digests ;;
   *) usage ;;
 esac

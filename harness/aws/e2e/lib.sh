@@ -506,6 +506,35 @@ teardown_cluster() {
   # never mutate the NLB.
 }
 
+# clear_harness_quorums — delete EVERY harness-owned EtcdCluster (label
+# harness-quorum=true, any namespace) with the operators live, and wait
+# until each quorum's per-plane namespace is gone, so the finalizers
+# retire the NLB listeners/target groups, the namespaces and the member
+# PVCs (#39: the chain owns teardown; #45: fleet.sh park zeroes the
+# fleet through this before taking the planes down). Foreign quorums are
+# never touched. Lifted from update.sh's clean-slate block; the suites'
+# inline copies collapse onto this helper in #39's chunk.
+clear_harness_quorums() {
+  local standing q dp
+  standing="$(kc mgmt get etcdclusters -A -l "$HARNESS_QUORUM_LABEL" -o name 2>/dev/null | grep . || true)"
+  if [ -z "$standing" ]; then
+    log "no harness quorums to clear"
+    return 0
+  fi
+  log "deleting harness EtcdClusters: $(echo "$standing" | tr '\n' ' ')"
+  # shellcheck disable=SC2086 # one object name per word
+  kc mgmt delete $standing --wait=false >/dev/null
+  wait_for "harness EtcdClusters removed" 900 bash -c "
+    [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt get etcdclusters -A -l harness-quorum=true -o name 2>/dev/null)\" ]"
+  while read -r q; do
+    case "$q" in etcdcluster/*) q="${q#etcdcluster/}" ;; *) continue ;; esac
+    for dp in "${DATA_PLANES[@]}"; do
+      wait_for "namespace $q gone on $dp" 600 bash -c "
+        ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace '$q' 2>/dev/null"
+    done
+  done <<< "$standing"
+}
+
 # wipe_data_dir <dp> — remove this cluster's member data from the node.
 # A clean-slate step before launch and a backstop after a failed stop; the
 # member operator normally wipes it itself when the Member is deleted.
