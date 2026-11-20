@@ -47,6 +47,13 @@ Rules the gate enforces and reviewers expect:
 - **Success is a read-back**, never the command's exit code alone —
   raw steps bypass the wrapper's waits, so an exit-code criterion lets
   the executor race convergence.
+- **Steps are self-contained.** Shell state does NOT persist between
+  a control run's commands, so a Command block never sources the
+  binding and never `export`s; any value an earlier step produced (a
+  VPC id, a TGW id, a security-group rule id) is re-derived in the
+  later step by a read-only query against name or tag — never carried
+  in a shell variable. `skills-gate.sh` fails a Command block that
+  sources the binding or exports.
 - **Every `On failure:` is `retry once`, `stop`, or `escalate:`** with
   the exact line to report. Never "continue and see".
 - **Idempotency is stated**, because the supervisor re-runs a failed
@@ -61,19 +68,23 @@ binding and shape — `AWS_PROFILE`, `AWS_REGION`, `FLEET`,
 names or physical zone ids in the text. `harness/portability-gate.sh`
 (in `make lint`, via `skills-gate.sh`) fails the build on any of them.
 
-## Step 0, in every skill
+## Step 0, in every skill: confirm the binding is loaded
 
 ```
-set -a
-source "${MCO_SITE_ENV:-scripts/aws/site.env}"
-source scripts/aws/params.env
-set +a
+printf '%s %s %s %s\n' "$AWS_PROFILE" "$AWS_REGION" "$FLEET" "${#AWS_CLUSTERS[@]}"
 ```
 
-Run from the repository root. `set -a` exports the binding so it
-reaches subshells and SSM Run Command documents. The state directory
-is `$ROOT/state/aws/$FLEET.$AWS_REGION` (created by `scripts/aws/lib.sh`;
-a skill that needs it sources that library instead of guessing).
+All four fields non-empty and the member count matching the shape, or
+the skill stops. Because shell state does not persist between a
+control run's commands, no step can source the binding for later
+steps: the control runner (`scripts/sop-control/run.sh`) loads it once
+via `CLAUDE_ENV_FILE` (sourced before every command, with the repo
+root as the working directory), and a human operator loads it once in
+their own shell — `set -a; source scripts/aws/site.env; source
+scripts/aws/params.env; set +a` from the repository root — before
+starting. That one-liner is the only place sourcing is described. The
+state directory is `$ROOT/state/aws/$FLEET.$AWS_REGION` (created by
+`scripts/aws/lib.sh`).
 
 ## Control runs (how these are proven)
 

@@ -10,6 +10,10 @@
 #     "On failure:" lines;
 #   - no Success: line is only an exit-code-0 claim (a read-back is
 #     required — raw steps bypass the wrappers' waits);
+#   - no Command block sources the binding (site.env/params.env) or
+#     exports a variable: shell state does NOT persist between a
+#     control run's commands, so steps must be self-contained and
+#     re-derive earlier values by read-only query;
 #   - .claude/skills/<name> is a relative symlink to
 #     ../../skills/<name> for every skills/mco-*, and nothing in
 #     .claude/skills dangles or points elsewhere.
@@ -85,6 +89,26 @@ check_skill() {
       label = substr($0, 1, RLENGTH - 1); have[label] = 1
     }
     END { flush() }
+  ' "$skill")
+
+  # --- Command blocks are self-contained (no binding source, no export) ----
+  # Shell state does not persist between a control run's commands;
+  # a step that sources the binding or exports a variable for a later
+  # step is depending on state that will be empty when the next
+  # command runs. The human operator's one-time source (documented in
+  # the On failure line of Step 0) is prose, not a Command block.
+  while IFS= read -r line; do
+    bad "$name: $line"
+  done < <(awk '
+    /^Command:$/ { inb = 1; next }
+    inb && /^[[:space:]]/ {
+      if ($0 ~ /(source|\.)[[:space:]]+[^[:space:]]*(site\.env|params\.env)/)
+        print FILENAME ":" FNR ": Command block sources the binding (shell state does not persist between steps): " $0
+      else if ($0 ~ /^[[:space:]]*export[[:space:]]+[A-Za-z_]/)
+        print FILENAME ":" FNR ": Command block exports a variable (shell state does not persist between steps): " $0
+      next
+    }
+    { inb = 0 }
   ' "$skill")
 
   # --- Success: is never only an exit-code claim ---------------------------

@@ -19,8 +19,10 @@ create and do not skip it.
 
 ## Inputs
 
-- The site binding and fleet shape, sourced as Step 0. This skill
-  takes no other arguments.
+- The site binding and fleet shape, already loaded in the shell that
+  runs the steps (Step 0 confirms; the control runner loads them via
+  CLAUDE_ENV_FILE, a human operator sources them once in their own
+  shell). This skill takes no other arguments.
 - Shape values it relies on: `AWS_CLUSTERS`, `VPC_CIDR` (one /16 per
   member, all inside `FLEET_SUMMARY_CIDR`), `VIP_VPC_NAME`,
   `VPC_AZ_COUNT`, `VPC_SUBNET_BITS`, `VPC_ENABLE_SSM_ENDPOINTS`,
@@ -39,17 +41,14 @@ steps may continue, via the escalate-only increase step.
 
 ## Procedure
 
-### Step 0: source the site binding and fleet shape
+### Step 0: confirm the site binding is loaded
 Command:
-    set -a
-    source "${MCO_SITE_ENV:-scripts/aws/site.env}"
-    source scripts/aws/params.env
-    set +a
-Expect: no output (a missing or empty binding prints the copy-and-fill-in error and exits)
-Success: `echo "$FLEET"` prints the fleet name and `echo "${AWS_CLUSTERS[*]}"` prints every member
-On failure: stop
-Idempotent: yes (pure shell state)
-CI equivalent: `scripts/aws/lib.sh` sourcing both files
+    printf '%s %s %s %s\n' "$AWS_PROFILE" "$AWS_REGION" "$FLEET" "${#AWS_CLUSTERS[@]}"
+Expect: one line: `<profile> <region> <fleet> <member-count>`
+Success: all four fields are non-empty and the member count matches the shape (`AWS_CLUSTERS` in scripts/aws/params.env)
+On failure: stop — the binding is not loaded. Under the control runner that means CLAUDE_ENV_FILE is not set; a human operator loads it once in their own shell with `set -a; source scripts/aws/site.env; source scripts/aws/params.env; set +a` (from the repository root) and re-runs this step
+Idempotent: yes (read-only)
+CI equivalent: `scripts/aws/lib.sh` sourcing the binding before params.env
 
 ### Step 1: prove the AWS identity
 Command:
