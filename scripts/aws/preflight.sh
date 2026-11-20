@@ -81,7 +81,7 @@ else
   bad "region: $MEMBER_INSTANCE_TYPE not offered in:$missing_az (first $VPC_AZ_COUNT AZs: $first_azs)"
 fi
 
-eks_status="$(awsx eks describe-cluster-versions --name "$EKS_VERSION" \
+eks_status="$(awsx eks describe-cluster-versions --cluster-versions "$EKS_VERSION" \
   --query 'clusterVersions[0].status' --output text 2>/dev/null || echo None)"
 if [ "$eks_status" = "STANDARD_SUPPORT" ]; then
   pass "eks: version $EKS_VERSION in STANDARD_SUPPORT"
