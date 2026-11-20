@@ -9,6 +9,6 @@ scratch/
 
 # Harness artifacts
 e2e-artifacts/
-harness/state/
+state/
 harness/e2e/consumer/oracle/oracle
 *.kubeconfig
