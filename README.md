@@ -26,7 +26,10 @@ persistent volumes (83 assertions).
   [`docs/adr/README.md`](docs/adr/README.md).
 - [`scripts/`](scripts/) — the harness lifecycle scripts: `kind/`
   (clusters, registry, deploy, images, VIP), `aws/` (the EKS fleet),
-  `openshift/` (ROSA).
+  `openshift/` (ROSA), `sop-control/` (the control-run tooling).
+- [`skills/`](skills/) — the fleet SOP catalog (#45): one
+  `skills/<name>/SKILL.md` per harness operation, raw commands and
+  read-back checks, account-agnostic (see "Skills" below).
 - [`harness/`](harness/) + `Makefile` — the dev/test suites and gates
   (ADR-0013): 5 kind clusters on rootless podman, driven from a
   devcontainer.
@@ -36,6 +39,37 @@ persistent volumes (83 assertions).
   digest-pinned OKD origin-etcd image directly (#16) — there is no
   operand submodule; the tag→digest/version pin map lives in
   `scripts/lib.sh`.
+
+## Skills
+
+The fleet's runbooks are versioned SOP skills in
+[`skills/`](skills/) — one `skills/<name>/SKILL.md` per operation,
+six sections, every step carrying its command, expected output,
+read-back success check and on-failure action, so a careful junior
+operator, a CI runner or an agent can follow them literally. The
+authoring contract and the catalog index live in
+[`skills/README.md`](skills/README.md); `harness/skills-gate.sh`
+(`make lint`) enforces the format. The same files are consumed by
+two harnesses:
+
+- **Claude Code** discovers them as project skills through one
+  relative symlink per skill: `.claude/skills/<name> ->
+  ../../skills/<name>` (checked in; `make lint` fails on any missing
+  or dangling entry). The unattended control runs that prove the
+  catalog live are launched with `scripts/sop-control/run.sh <skill>`
+  — the invocation guard, the per-step log renderer and the judging
+  rubric live under `scripts/sop-control/`.
+- **Hermes** resolves them by adding this repository's `skills/`
+  root to `skills.external_dirs` (its walker recurses; read-only
+  semantics match a checkout).
+
+Both wirings follow the checkout: switching branches switches the
+skills with the branch — intended (the branch's SOPs match the
+branch's harness), not drift, so it is not reported as such. Skills
+are account-agnostic (`harness/portability-gate.sh` in `make lint`):
+they read the site binding from the operator's shell, never a named
+profile, region or fleet (`scripts/aws/site.env.example` documents
+the binding).
 
 ## MVP vertical slice — quickstart
 
