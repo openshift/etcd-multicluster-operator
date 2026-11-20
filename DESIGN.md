@@ -386,7 +386,7 @@ document. Known gaps that shaped the current implementation:
 | Backup/restore (OADP/Velero versus etcd snapshots) | #6 |
 | Persistent volumes instead of hostPath | #13 |
 | Real-infrastructure validation (EKS, OpenShift) | #2, #7, #9 |
-| Placement heuristics; five-member quorums; automatic replacement | #8, #23, #24 |
+| Placement heuristics; automatic replacement | #8, #24 |
 
 ## 16. Implementation history
 

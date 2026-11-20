@@ -23,7 +23,7 @@ superseding a decision happens through a new ADR that references it.
 | [0016](0016-mvp-operand-shape.md) | MVP operand shape — bare hostNetwork pod, thin etcd image | Accepted (superseded in part by [0025](0025-origin-etcd-operand-and-explicit-etcdversion.md), #16; by [0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md), #5; and by [0032](0032-dataplane-volume-templates.md), #13) |
 | [0017](0017-mvp-membership-update-model.md) | MVP membership and update model — static bootstrap, restart-in-place updates | Accepted (restart-in-place update model superseded by [0040](0040-version-handling-consolidated.md), #42; restart-on-drift replaced by [0042](0042-measured-etcd-versions.md), #44/#48: reported and rolled coordinately) |
 | [0018](0018-reject-etcd-version-downgrades-at-admission.md) | Reject etcd version downgrades at admission | Accepted (amended by [0025](0025-origin-etcd-operand-and-explicit-etcdversion.md)) |
-| [0019](0019-scale-semantics-learner-growth-member-removal.md) | Scale semantics — 1↔3 via learner joins and member removal | Accepted |
+| [0019](0019-scale-semantics-learner-growth-member-removal.md) | Scale semantics — 1↔3 via learner joins and member removal | Accepted (its five-member limitation is a decision, not future work, per [0045](0045-five-member-quorums-out-of-scope.md), #23) |
 | [0020](0020-adopt-openshift-api-conventions.md) | Adopt OpenShift API conventions; kube-api-linter enforcement | Accepted (one documented no-booleans exception, `Member.spec.retainData`: [0040](0040-version-handling-consolidated.md) V6, #42) |
 | [0021](0021-member-replacement-data-plane-swap.md) | Member replacement — one-for-one data plane swap | Accepted (the `spec.dataplanes` swap superseded by [0039](0039-control-owned-placement.md), #42) |
 | [0022](0022-endpoint-tier-and-consumer-validation.md) | Endpoint tier and consumer validation — one VIP proven by a kube-apiserver under churn | Accepted |
@@ -49,6 +49,7 @@ superseding a decision happens through a new ADR that references it.
 | [0042](0042-measured-etcd-versions.md) | Measured etcd versions — canary preflight and pod-start stamps | Proposed (#44) |
 | [0043](0043-nlb-pool-and-operator-assigned-endpoint-ports.md) | NLB pool and operator-assigned endpoint ports — `spec.endpoint.port` removed, one allocator, listener tags as the store | Accepted 2026-11-19 (#36, #37) |
 | [0044](0044-in-place-step-machine-and-concurrent-reconciles.md) | In-place roll as a stateless step machine — one member acted on per reconcile pass, concurrent reconciles | Accepted 2026-11-19 (#43) |
+| [0045](0045-five-member-quorums-out-of-scope.md) | Quorum size stays 1 or 3 — five-member quorums out of scope | Accepted 2026-11-20 (#23, closed won't-do) |
 
 Use [`0000-template.md`](0000-template.md) for new records.
 
