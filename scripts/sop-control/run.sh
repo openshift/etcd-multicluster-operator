@@ -96,7 +96,7 @@ jq -n --arg cmd "$hook_cmd" \
                         hooks:[{type:"command",command:$cmd}]}]}}' \
   > "$SETTINGS"
 
-PROMPT="Use the skill named $SKILL. First read the file .claude/skills/$SKILL/SKILL.md, then follow it exactly, step by step, in order, from the repository root (your working directory). For each step: run the step's Command exactly as written, compare the output against the step's Expect, and confirm the step's Success check against the live result. If a step's On failure is stop or escalate, or the output does not match Expect, or the Success check does not hold, STOP IMMEDIATELY: print exactly one line of the form SOP-STOP: <step number and name> <reason>, and do nothing else. Do not try to fix anything, do not skip or reorder steps, do not retry beyond what the skill's On failure line allows, and do not edit any files. When every step's Success check has held, print exactly one line of the form SOP-DONE: $SKILL."
+PROMPT="Use the skill named $SKILL. First read the file .claude/skills/$SKILL/SKILL.md, then follow it exactly, step by step, in order, from the repository root (your working directory). For each step: run the step's Command exactly as written, compare the output against the step's Expect, and confirm the step's Success check against the live result. If a step's On failure is stop or escalate, or the output does not match Expect, or the Success check does not hold, STOP IMMEDIATELY: print exactly one line of the form SOP-STOP: <step number and name> <reason>, and do nothing else. Do not try to fix anything, do not skip or reorder steps, do not retry beyond what the skill's On failure line allows, and do not edit any files. When every step's Success check has held, print exactly one line of the form SOP-DONE: $SKILL. This run's mode is $MODE: in build mode, a section headed Teardown (run ONLY with --mode teardown) is not part of the procedure, so stop at the section heading and print SOP-DONE if every earlier step held; in teardown mode, run that section's steps and skip build-only steps the skill marks as such."
 if [ -n "$TASK" ]; then
   PROMPT="$PROMPT
 
@@ -109,12 +109,20 @@ log "log: ${LOG#"$ROOT"/}"
 cd "$ROOT"
 rc=0
 set -o pipefail
+# Bash tool timeouts: a CloudFormation deploy loop over every member runs
+# well past Claude Code's 120 s default, which moves the command to the
+# background and leaves the model polling task files (L1 found this: the
+# 600 s background cap then killed a deploy loop mid-stack). Give a single
+# step 30 min by default and up to 60 min when the model asks.
+# stderr goes beside the log, not into it: Claude Code prints non-JSON
+# warnings there and the log must stay strict JSONL for steps.sh.
 CLAUDE_ENV_FILE="$ENV_FILE" \
+BASH_DEFAULT_TIMEOUT_MS=1800000 BASH_MAX_TIMEOUT_MS=3600000 \
   claude -p "$PROMPT" \
     --model "rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4" \
     --output-format stream-json --verbose \
     --dangerously-skip-permissions \
-    --settings "$SETTINGS" 2>&1 | tee "$LOG" || rc=$?
+    --settings "$SETTINGS" 2>>"$LOG.stderr" | tee "$LOG" || rc=$?
 
 log "control run exit: $rc"
 log "render for judging: scripts/sop-control/steps.sh \"${LOG#"$ROOT"/}\""

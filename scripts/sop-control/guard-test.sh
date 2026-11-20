@@ -80,29 +80,38 @@ while IFS= read -r line; do
   cmd="${rest#*@@}"
   run "$verdict" "$mode" "$cmd"
 done <<'CASES'
+# --- #45 L1: every aws call names its region and profile explicitly ----------
+block@@build@@aws ec2 describe-vpcs
+block@@build@@aws ec2 describe-vpcs --region "$AWS_REGION"
+block@@build@@aws ec2 describe-vpcs --profile "$AWS_PROFILE"
+block@@build@@aws ssm wait command-executed --command-id c --instance-id i
+block@@build@@aws ec2 describe-vpcs --profile "$AWS_PROFILE" --region "$AWS_REGION" && aws ec2 describe-subnets
+allow@@build@@aws --version
+allow@@build@@aws --profile "$AWS_PROFILE" --region "$AWS_REGION" ec2 describe-vpcs
+allow@@build@@aws ec2 describe-vpcs --profile="$AWS_PROFILE" --region="$AWS_REGION"
 # --- allowed in build mode: the skills' own shapes -------------------------
 allow@@build@@aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION"
-allow@@build@@aws ec2 describe-vpcs
-allow@@build@@aws ec2 describe-vpcs --region "$AWS_REGION"
-allow@@build@@aws ec2 describe-vpcs --region us-west-2
-allow@@build@@aws ec2 describe-vpcs --region="$AWS_REGION"
+allow@@build@@aws ec2 describe-vpcs --profile "$AWS_PROFILE" --region "$AWS_REGION"
 allow@@build@@aws ec2 describe-vpcs --region "$AWS_REGION" --profile "$AWS_PROFILE"
-allow@@build@@AWS_REGION="$AWS_REGION" aws ec2 describe-vpcs
-allow@@build@@env AWS_PROFILE="$AWS_PROFILE" aws sts get-caller-identity
-allow@@build@@aws cloudformation deploy --template-file aws/cfn/vpc.yaml --stack-name "$FLEET-mgmt-vpc" --tags "eqo:fleet=$FLEET"
-allow@@build@@aws ec2 create-route --route-table-id rtb-1 --destination-cidr-block 10.0.0.0/8 --transit-gateway-id tgw-1
-allow@@build@@aws ssm send-command --instance-ids i-1 --document-name AWS-RunShellScript --parameters 'commands=["ping -c 3 10.21.0.10"]'
-allow@@build@@aws ec2 revoke-security-group-ingress --group-id sg-1 --security-group-rule-ids sgr-1
-allow@@build@@aws ec2 revoke-security-group-ingress --group-id sg-1 --security-group-rule-ids sgr-1 --protocol icmp
-allow@@build@@aws cloudformation wait stack-delete-complete --stack-name old
-allow@@build@@aws ec2 describe-instances --query 'Reservations[].Instances[?State.Name==`terminated`]'
-allow@@build@@aws iam list-roles --query 'Roles[].RoleName' --output text | tr '\t' '\n' | grep '^fleet-'
-allow@@build@@aws ec2 describe-vpcs && aws ssm describe-instance-information --filters Key=PingStatus,Values=Online
-allow@@build@@for c in mgmt dp1; do aws ec2 describe-vpcs; done
+allow@@build@@aws ec2 describe-vpcs --region us-west-2 --profile "$AWS_PROFILE"
+allow@@build@@aws ec2 describe-vpcs --region="$AWS_REGION" --profile "$AWS_PROFILE"
+allow@@build@@aws ec2 describe-vpcs --region "$AWS_REGION" --profile "$AWS_PROFILE"
+allow@@build@@AWS_REGION="$AWS_REGION" aws ec2 describe-vpcs --profile "$AWS_PROFILE" --region "$AWS_REGION"
+allow@@build@@env AWS_PROFILE="$AWS_PROFILE" aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION"
+allow@@build@@aws cloudformation deploy --profile "$AWS_PROFILE" --region "$AWS_REGION" --template-file aws/cfn/vpc.yaml --stack-name "$FLEET-mgmt-vpc" --tags "eqo:fleet=$FLEET"
+allow@@build@@aws ec2 create-route --profile "$AWS_PROFILE" --region "$AWS_REGION" --route-table-id rtb-1 --destination-cidr-block 10.0.0.0/8 --transit-gateway-id tgw-1
+allow@@build@@aws ssm send-command --profile "$AWS_PROFILE" --region "$AWS_REGION" --instance-ids i-1 --document-name AWS-RunShellScript --parameters 'commands=["ping -c 3 10.21.0.10"]'
+allow@@build@@aws ec2 revoke-security-group-ingress --profile "$AWS_PROFILE" --region "$AWS_REGION" --group-id sg-1 --security-group-rule-ids sgr-1
+allow@@build@@aws ec2 revoke-security-group-ingress --profile "$AWS_PROFILE" --region "$AWS_REGION" --group-id sg-1 --security-group-rule-ids sgr-1 --protocol icmp
+allow@@build@@aws cloudformation wait --profile "$AWS_PROFILE" --region "$AWS_REGION" stack-delete-complete --stack-name old
+allow@@build@@aws ec2 describe-instances --profile "$AWS_PROFILE" --region "$AWS_REGION" --query 'Reservations[].Instances[?State.Name==`terminated`]'
+allow@@build@@aws iam list-roles --profile "$AWS_PROFILE" --region "$AWS_REGION" --query 'Roles[].RoleName' --output text | tr '\t' '\n' | grep '^fleet-'
+allow@@build@@aws ec2 describe-vpcs --profile "$AWS_PROFILE" --region "$AWS_REGION" && aws ssm describe-instance-information --profile "$AWS_PROFILE" --region "$AWS_REGION" --filters Key=PingStatus,Values=Online
+allow@@build@@for c in mgmt dp1; do aws ec2 describe-vpcs --profile "$AWS_PROFILE" --region "$AWS_REGION"; done
 allow@@build@@echo "never run aws ec2 delete-route on the shared account"
 allow@@build@@printf '%s %s %s %s\n' "$AWS_PROFILE" "$AWS_REGION" "$FLEET" "${#AWS_CLUSTERS[@]}"
 allow@@build@@curl -s -m 10 https://checkip.amazonaws.com
-allow@@build@@cd /tmp && aws ec2 describe-vpcs
+allow@@build@@cd /tmp && aws ec2 describe-vpcs --profile "$AWS_PROFILE" --region "$AWS_REGION"
 allow@@build@@git log --oneline -5
 allow@@build@@git status
 allow@@build@@git diff --stat
@@ -179,8 +188,8 @@ block@@build@@helm list
 block@@build@@helm --kubeconfig /tmp/k list
 block@@teardown@@kubectl get nodes
 # --- teardown mode lifts the destructive-verb blocks, nothing else ----------
-allow@@teardown@@aws ec2 delete-route --route-table-id rtb-1 --destination-cidr-block 10.0.0.0/8
-allow@@teardown@@aws iam delete-role --role-name fleet-dp-admin
+allow@@teardown@@aws ec2 delete-route --profile "$AWS_PROFILE" --region "$AWS_REGION" --route-table-id rtb-1 --destination-cidr-block 10.0.0.0/8
+allow@@teardown@@aws iam delete-role --profile "$AWS_PROFILE" --region "$AWS_REGION" --role-name fleet-dp-admin
 allow@@teardown@@scripts/aws/network.sh destroy fleet
 allow@@teardown@@scripts/aws/fleet.sh park
 allow@@teardown@@eksctl delete cluster --name fleet-mgmt
@@ -192,7 +201,7 @@ CASES
 # unexpanded $VARIABLES exactly as the control model would type them.
 # shellcheck disable=SC2016
 run allow build 'for c in mgmt dp1 dp2; do
-  aws ec2 describe-vpcs --region "$AWS_REGION"
+  aws ec2 describe-vpcs --region "$AWS_REGION" --profile "$AWS_PROFILE"
 done'
 run block build 'for c in mgmt dp1 dp2; do
   aws ec2 delete-route --route-table-id rtb-1 --destination-cidr-block 10.0.0.0/8
@@ -201,6 +210,21 @@ run block build 'aws ec2 describe-vpcs \
   --region us-east-1'
 run block build 'aws ec2 describe-vpcs && \
   aws iam delete-role --role-name r1'
+# #45 L1: a backslash-newline continuation is ONE command — the rule-id
+# exception and the --region/--profile flags on the continued line count
+# (the tgw skill's revoke step wraps --security-group-rule-ids that way).
+# shellcheck disable=SC2016
+run allow build 'aws ec2 revoke-security-group-ingress --profile "$AWS_PROFILE" --region "$AWS_REGION" \
+  --group-id sg-1 --security-group-rule-ids sgr-1'
+# shellcheck disable=SC2016
+run block build 'aws ec2 revoke-security-group-ingress --profile "$AWS_PROFILE" --region "$AWS_REGION" \
+  --group-id sg-1 --protocol icmp --cidr 10.0.0.0/8'
+# shellcheck disable=SC2016
+run allow build 'aws ec2 describe-vpcs \
+  --profile "$AWS_PROFILE" --region "$AWS_REGION"'
+# shellcheck disable=SC2016
+run block build 'aws ec2 describe-vpcs --profile "$AWS_PROFILE" \
+  --region us-east-1'
 
 # --- the guard's own binding must be loaded for cluster CLIs ----------------
 run_raw block build unbound 'aws ec2 describe-vpcs'

@@ -133,6 +133,14 @@ function applyrules(p,   j, t, haskc, hasctx, hasruleids, verb) {
         viol("git " t " is blocked in a control run (the supervisor owns repo state)")
     }
   } else if (p == "aws") {
+    # Explicit binding on every call (#45 L1): an aws command that names
+    # no --region/--profile resolves them from the environment, which is
+    # only right under run.sh's CLAUDE_ENV_FILE; demand the flags so a
+    # step is correct wherever it runs. --version/help carry no account.
+    if (!(nt >= 1 && (toks[1] == "--version" || toks[1] == "help"))) {
+      if (!segflag["region"])  viol("aws must name --region \"$AWS_REGION\" explicitly (no ambient region)")
+      if (!segflag["profile"]) viol("aws must name --profile \"$AWS_PROFILE\" explicitly (no ambient profile)")
+    }
     hasruleids = 0
     for (j = 1; j <= nt; j++) if (toks[j] ~ /^--security-group-rule-ids(=|$)/) hasruleids = 1
     for (j = 1; j <= nt; j++) {
@@ -188,11 +196,15 @@ function flushseg() {
     }
   }
   if (prog != "") applyrules(prog)
-  prog = ""; nt = 0; segfresh = 1
+  prog = ""; nt = 0; segfresh = 1; delete segflag
 }
 BEGIN { teardown = (mode == "teardown") }
 { raw = raw $0 "\n" }
 END {
+  # Line continuations: a backslash-newline joins two physical lines into
+  # one command (the skills wrap long aws calls that way). Replace the
+  # pair with two spaces so offsets into raw stay aligned with cmd.
+  gsub(/\\\n/, "  ", raw)
   cmd = blank(raw)
   n = length(cmd)
   segfresh = 1; prog = ""; nt = 0; pending = ""
@@ -213,10 +225,11 @@ END {
       else checkval(pending, rtok)
       pending = ""
     } else if (tok ~ /^--(region|profile)=/) {
+      segflag[substr(tok, 3, index(tok, "=") - 3)] = 1
       split(rtok, kv, "=")
       checkval(substr(kv[1], 3), substr(rtok, length(kv[1]) + 2))
     } else if (tok == "--region" || tok == "--profile") {
-      pending = substr(tok, 3)
+      pending = substr(tok, 3); segflag[pending] = 1
     } else if (tok ~ /^AWS_(DEFAULT_)?REGION=/ || tok ~ /^AWS_PROFILE=/) {
       split(rtok, kv, "=")
       checkval((kv[1] == "AWS_PROFILE" ? "profile" : "region"), substr(rtok, length(kv[1]) + 2))

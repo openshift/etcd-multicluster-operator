@@ -255,7 +255,7 @@ Command:
       --instance-ids "$prober_id" --document-name AWS-RunShellScript \
       --parameters "commands=[\"ping -c 3 -W 2 $peer_ip\"]" \
       --query 'Command.CommandId' --output text)"
-    aws ssm wait command-executed --command-id "$cid" --instance-id "$prober_id"
+    aws ssm wait command-executed --profile "$AWS_PROFILE" --region "$AWS_REGION" --command-id "$cid" --instance-id "$prober_id"
     aws ssm get-command-invocation --profile "$AWS_PROFILE" --region "$AWS_REGION" \
       --command-id "$cid" --instance-id "$prober_id" --query '[Status,StandardOutputContent]' --output text
 Expect: a line `Success` (the invocation status) followed by ping output: `3 packets transmitted, 3 received, 0% packet loss` and `rtt min/avg/max/... = ...` times around half a millisecond to a few milliseconds

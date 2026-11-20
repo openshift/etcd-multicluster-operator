@@ -33,6 +33,34 @@ bad() { printf 'skills-gate: %s\n' "$1" >&2; failures=$((failures + 1)); }
 [ -d "$SKILLS" ] || bad "no skills/ directory — the catalog is missing"
 
 # check_skill <dir> — one skills/<name>/SKILL.md against the contract
+# guard_check <skill-file> — every Command block must pass the control
+# guard (scripts/sop-control/guard.sh) in the mode its section declares:
+# build for the procedure, teardown for a "### Teardown" section. A step
+# the guard would block is a step the control model can never complete
+# (#45 L1: an `aws ssm wait` without --region/--profile). Synthetic
+# binding values: the blocks reference $AWS_REGION/$AWS_PROFILE literally.
+guard_check() {
+  local f="$1" blk step mode cmd out hook
+  while IFS= read -r -d '' blk; do
+    mode="${blk%%$'\n'*}"; blk="${blk#*$'\n'}"
+    step="${blk%%$'\n'*}"; cmd="${blk#*$'\n'}"
+    hook="$(jq -n --arg c "$cmd" '{tool_name:"Bash",tool_input:{command:$c}}')"
+    if ! out="$(AWS_REGION=gate-region-1 AWS_PROFILE=gate-profile MCO_CONTROL_MODE="$mode" \
+          bash "$ROOT/scripts/sop-control/guard.sh" <<<"$hook" 2>&1 >/dev/null)"; then
+      bad "${f#"$ROOT"/}: ${step#'### '} would be blocked by the control guard ($mode mode): ${out%%$'\n'*}"
+    fi
+  done < <(awk '
+    /^### Teardown/ { mode = "teardown" }
+    /^## / && !/^## Procedure/ { if (mode != "") mode = "build-done" }
+    /^### Step/ { step = $0 }
+    /^Command:$/ { inb = 1; buf = ""; next }
+    inb && /^    / { sub(/^    /, ""); buf = buf $0 "\n"; next }
+    inb { m = (mode == "teardown") ? "teardown" : "build"
+          if (mode != "build-done") printf "%s\n%s\n%s%c", m, step, buf, 0
+          inb = 0 }
+  ' "$f")
+}
+
 check_skill() {
   local dir="$1" name skill section line tmp
   name="$(basename "$dir")"
@@ -127,6 +155,9 @@ check_skill() {
 for dir in "$SKILLS"/*/; do
   [ -d "$dir" ] || continue
   check_skill "${dir%/}"
+  case "$(basename "$dir")" in
+    mco-*) guard_check "${dir%/}/SKILL.md" ;;
+  esac
 done
 
 # --- discovery wiring: .claude/skills symlinks ------------------------------

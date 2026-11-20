@@ -70,32 +70,38 @@ fi
 # scan_file <file> — one finding per matching line, comment lines of
 # site.env examples skipped (they carry the contract prose).
 scan_file() {
-  local file="$1" line lineno=0
-  while IFS= read -r line || [ -n "$line" ]; do
-    lineno=$((lineno + 1))
-    case "$(basename "$file")" in
-      site.env.example) [[ $line == \#* ]] && continue ;;
-    esac
-    local i pattern
-    for i in "${!PATTERNS[@]}"; do
-      pattern="${PATTERNS[$i]}"
-      if printf '%s' "$line" | grep -Eq "$pattern"; then
-        printf 'portability-gate: %s:%s: %s: %s\n' \
-          "${file#"$ROOT"/}" "$lineno" "${PATTERN_NAMES[$i]}" "$line"
-        findings=$((findings + 1))
-        break
-      fi
-    done
-    for pattern in "${EXTRA_PATTERNS[@]:-}"; do
-      [ -n "$pattern" ] || continue
-      if printf '%s' "$line" | grep -Eq "$pattern"; then
-        printf 'portability-gate: %s:%s: current binding value: %s\n' \
-          "${file#"$ROOT"/}" "$lineno" "$line"
-        findings=$((findings + 1))
-        break
-      fi
-    done
-  done < "$file"
+  # One grep per pattern per file (was one grep per line per pattern:
+  # ~100k forks per run). Same findings: one per line for the identifier
+  # patterns (the first pattern that matches wins), one per line for the
+  # binding values; site.env.example comment lines are exempt.
+  local file="$1" rel i pattern hits skipc=0
+  rel="${file#"$ROOT"/}"
+  [ "$(basename "$file")" = site.env.example ] && skipc=1
+  hits="$(for i in "${!PATTERNS[@]}"; do
+            grep -nE -- "${PATTERNS[$i]}" "$file" | sed "s/^/$i:/" || true
+          done | sort -t: -k2,2n -k1,1n | awk -F: -v skipc="$skipc" '
+            { line = $0; sub(/^[0-9]+:[0-9]+:/, "", line) }
+            skipc && line ~ /^#/ { next }
+            !seen[$2]++')"
+  if [ -n "$hits" ]; then
+    while IFS=: read -r i lineno line; do
+      printf 'portability-gate: %s:%s: %s: %s\n' "$rel" "$lineno" "${PATTERN_NAMES[$i]}" "$line"
+      findings=$((findings + 1))
+    done <<<"$hits"
+  fi
+  hits="$(for pattern in "${EXTRA_PATTERNS[@]:-}"; do
+            [ -n "$pattern" ] || continue
+            grep -nE -- "$pattern" "$file" || true
+          done | sort -t: -k1,1n | awk -F: -v skipc="$skipc" '
+            { line = $0; sub(/^[0-9]+:/, "", line) }
+            skipc && line ~ /^#/ { next }
+            !seen[$1]++')"
+  if [ -n "$hits" ]; then
+    while IFS=: read -r lineno line; do
+      printf 'portability-gate: %s:%s: current binding value: %s\n' "$rel" "$lineno" "$line"
+      findings=$((findings + 1))
+    done <<<"$hits"
+  fi
 }
 
 # --- the portable surface ----------------------------------------------------

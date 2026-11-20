@@ -289,11 +289,11 @@ Command:
       cid="$(aws ssm send-command --profile "$AWS_PROFILE" --region "$AWS_REGION" --instance-ids "$id" --document-name AWS-RunShellScript \
         --parameters 'commands=["systemctl is-active nat-instance.service","sysctl net.ipv4.ip_forward","curl -s -m 10 -o /dev/null -w \"%{http_code}\\n\" https://quay.io/v2/"]' \
         --query 'Command.CommandId' --output text)"
-      aws ssm wait command-executed --command-id "$cid" --instance-id "$id"
+      aws ssm wait command-executed --profile "$AWS_PROFILE" --region "$AWS_REGION" --command-id "$cid" --instance-id "$id"
       echo "=== $c"
       aws ssm get-command-invocation --profile "$AWS_PROFILE" --region "$AWS_REGION" --command-id "$cid" --instance-id "$id" --query '[Status,StandardOutputContent]' --output text
     done
-Expect: per member, one `===` line, then a line `Success` (the invocation status) followed by the three command outputs: `active`, `net.ipv4.ip_forward = 1`, and an HTTP status code (typically `200`)
+Expect: per member, one `===` line, then a line `Success` (the invocation status) followed by the three command outputs: `active`, `net.ipv4.ip_forward = 1`, and an HTTP status code (`401` is normal: an anonymous request to the registry API root is refused, which proves the HTTPS round trip completed)
 Success: for every member the invocation status is `Success`, `nat-instance.service` is `active`, `net.ipv4.ip_forward = 1`, and the HTTPS curl returned a status code — private nodes egress through this instance, so forwarding must be proven, not assumed
 On failure: retry once, then stop — a bastion that cannot forward blackholes every private node's egress
 Idempotent: yes (read-only probes)
