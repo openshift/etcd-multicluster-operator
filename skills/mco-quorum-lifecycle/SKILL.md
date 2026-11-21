@@ -320,15 +320,21 @@ Command:
         exec etcd-client -- /usr/bin/etcdctl --endpoints="$1" \
         --cacert=/certs/ca.crt --cert=/certs/tls.crt --key=/certs/tls.key "${@:2}"
     }
-    # A fresh pool NLB's listener can be EndpointReady (target healthy)
-    # a little before every zone's data path answers; poll the VIP's
-    # health (bounded, 24 x 5 s) before asserting anything through it.
-    ok=""
-    for _ in $(seq 1 24); do
-      if cl "$VIP" endpoint health --dial-timeout=3s --command-timeout=5s >/dev/null 2>&1; then ok=1; break; fi
-      sleep 5
+    # A fresh pool NLB is EndpointReady (target healthy) before every
+    # zone's NLB node serves: one answer can come from a ready node and
+    # the next from one that is not. Require 5 CONSECUTIVE answers
+    # (each a fresh client, so a fresh DNS pick) within 300 s before
+    # asserting anything through the VIP.
+    streak=0
+    for _ in $(seq 1 60); do
+      if cl "$VIP" endpoint health --dial-timeout=3s --command-timeout=5s >/dev/null 2>&1; then
+        streak=$((streak + 1)); [ "$streak" -ge 5 ] && break
+      else
+        streak=0
+      fi
+      sleep 3
     done
-    [ -n "$ok" ] && echo "VIP answers endpoint health" || echo "VIP never answered endpoint health within 120s"
+    [ "$streak" -ge 5 ] && echo "VIP answers endpoint health (5 consecutive)" || echo "VIP never answered 5 times in a row within 300s"
     cl "$VIP" put "$KEY" "$VAL"
     echo "get through the VIP: $(cl "$VIP" get "$KEY" --print-value-only)"
     echo "voters over the endpoint list: $(cl "$EPS_CSV" member list -w json | jq '.members | length')"

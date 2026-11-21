@@ -87,12 +87,20 @@ no_cert()  { ! kc "$CLIENT_DP" -n "$CLIENT_NS" exec etcd-client -- /usr/bin/etcd
 plain_http() { ! kc "$CLIENT_DP" -n "$CLIENT_NS" exec etcd-client -- /usr/bin/etcdctl \
                --endpoints="${VIP/https:/http:}" --command-timeout=5s get "$KEY"; }
 
-# A fresh pool NLB's listener can be EndpointReady (its target healthy) a
-# little before every zone's data path answers: wait for the VIP to answer
-# before asserting through it (#45 L3: the race launch.sh -> operate.sh's
+# A fresh pool NLB is EndpointReady (its target healthy) before every
+# zone's NLB node serves: wait for the VIP to answer steadily before
+# asserting through it (#45 L3: the race launch.sh -> operate.sh's
 # gap used to hide).
-vip_health() { cl "$VIP" endpoint health --dial-timeout=3s --command-timeout=5s; }
-wait_for "the published status.endpoint answers endpoint health" 120 vip_health
+# One answer can come from a ready NLB node and the next from one that is
+# not: require 5 consecutive answers (fresh client each, fresh DNS pick).
+vip_steady() {
+  local _
+  for _ in 1 2 3 4 5; do
+    cl "$VIP" endpoint health --dial-timeout=3s --command-timeout=5s || return 1
+    sleep 1
+  done
+}
+wait_for "the published status.endpoint answers 5 times in a row" 300 vip_steady
 
 # The published consumer URL, not the member list, is what a hosted
 # kube-apiserver is wired to; exercise it through the same L4 VIP.
