@@ -148,16 +148,31 @@ tgw_attach_step()  { "$AWS_DIR/tgw.sh" attach fleet; }
 clusters_step() {
   local c pid rc=0
   local -a pids=()
+  local -a failed=()
+  local i
   "$AWS_DIR/clusters.sh" create mgmt
+  # Staggered starts: four eksctl processes refreshing the same `aws login`
+  # session at once drew a 429 from Signin CreateOAuth2Token, and dp2's
+  # eksctl died mid-wait while its stack went on to CREATE_COMPLETE (#45 L6,
+  # cycle 1/2 up).
   for c in "${DPS[@]}"; do
     "$AWS_DIR/clusters.sh" create "$c" &
     pids+=($!)
+    sleep 20
   done
-  for pid in "${pids[@]}"; do
-    wait "$pid" || rc=1
+  for i in "${!pids[@]}"; do
+    wait "${pids[$i]}" || failed+=("${DPS[$i]}")
   done
-  [ "$rc" -eq 0 ] || fail "one or more data-plane cluster creates failed (see the logs above)"
-  log "every cluster created (mgmt first, data planes parallel)"
+  # One serial retry per failed plane: create_one is idempotent (an existing
+  # cluster is waited ACTIVE, then its kubeconfig/SG/access-entry/pool steps
+  # run), so a transient client-side failure converges here instead of
+  # failing the whole up.
+  for c in "${failed[@]}"; do
+    log "$c: create failed in the parallel pass — one serial retry (idempotent)"
+    "$AWS_DIR/clusters.sh" create "$c" || rc=1
+  done
+  [ "$rc" -eq 0 ] || fail "one or more data-plane cluster creates failed after a retry (see the logs above)"
+  log "every cluster created (mgmt first, data planes parallel${failed[*]:+; retried: ${failed[*]}})"
 }
 registry_step()    { "$AWS_DIR/registry.sh" all; }
 deploy_step()      { "$AWS_DIR/deploy.sh" all; }
