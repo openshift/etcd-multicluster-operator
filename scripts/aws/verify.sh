@@ -86,11 +86,12 @@ source "$(dirname "$0")/../lib.sh"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
+source "$(dirname "$0")/probe-lib.sh"  # run_pod, tcp_from, api_private_any + PROBE_IMAGE (#45 C5: shared with fleet.sh's sanity)
 
 KCFG="$AWS_STATE_DIR/kubeconfig"
 NS=eqo-verify
-# Same digest-pinned image as node-probe.sh: has bash, curl and getent.
-IMAGE="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:fe4dcc438ae642dba935b36ae0dde513a649f323dd5d66c011c2e97eba26fb9c}"
 MGMT=mgmt
 DPS=()
 for c in "${AWS_CLUSTERS[@]}"; do
@@ -123,34 +124,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# run_pod <cluster> <name> <hostNetwork true|false> <node or ""> <script>
-# Starts a probe pod and waits for Ready; callers exec into it.
-run_pod() {
-  local c="$1" name="$2" hostnet="$3" node="$4" script="$5" sel=""
-  if [ -n "$node" ]; then sel="nodeName: $node"; fi
-  kc "$c" wait --for=delete "namespace/$NS" --timeout=180s >/dev/null 2>&1 || true
-  kc "$c" create namespace "$NS" --dry-run=client -o yaml | kc "$c" apply -f - >/dev/null
-  kc "$c" label namespace "$NS" pod-security.kubernetes.io/enforce=privileged --overwrite >/dev/null
-  kc "$c" -n "$NS" apply -f - >/dev/null <<EOF
-apiVersion: v1
-kind: Pod
-metadata: {name: $name}
-spec:
-  $sel
-  hostNetwork: $hostnet
-  restartPolicy: Never
-  terminationGracePeriodSeconds: 1
-  containers:
-  - name: c
-    image: $IMAGE
-    command: ["/bin/bash", "-c", $(printf '%s' "$script" | jq -Rs .)]
-    securityContext: {runAsUser: 0}
-EOF
-  # A plane keeps no warm node (ADR-0036): an unpinned probe pod on an empty
-  # plane makes Karpenter launch one, so the wait includes a node launch.
-  kc "$c" -n "$NS" wait --for=condition=Ready "pod/$name" --timeout="$((2 * NODE_LAUNCH_S))s" >/dev/null
-}
-
 # member_node <dp> — a node hosting a member pod on the plane ("" when the
 # plane hosts none): the probe source for the member-path checks, so the
 # source address is a member node's, as a member pod's would be.
@@ -177,11 +150,6 @@ sg_has_rule() {
 # url_host <https://host:port> / url_port <https://host:port>
 url_host() { printf '%s' "$1" | sed -nE 's#^https://([^:]+):([0-9]+).*#\1#p'; }
 url_port() { printf '%s' "$1" | sed -nE 's#^https://([^:]+):([0-9]+).*#\2#p'; }
-
-# tcp_from <cluster> <ip> <port> — TCP connect from that cluster's probe pod
-tcp_from() {
-  kc "$1" -n "$NS" exec client -- bash -c "timeout 5 bash -c 'exec 3<>/dev/tcp/$2/$3'"
-}
 
 # member_service_ok <dp> <namespace> <member> <client-port> <peer-port>
 # <policy> — the member's Service publishes exactly the advertised
@@ -338,23 +306,6 @@ done
 
 # --- 1. mgmt -> data-plane API endpoints -----------------------------------
 run_pod "$MGMT" client false "" 'exec sleep infinity'
-# A TLS answer from the API server (any HTTP status, here 401/403) proves
-# the path; curl -f is deliberately not used.
-# api_private_any <endpoint> <host> <ip>...: true when any ip answers the
-# data-plane API from the mgmt client pod (three tries each).
-api_private_any() {
-  local ep="$1" host="$2" ip try; shift 2
-  for ip in "$@"; do
-    for try in 1 2 3; do
-      if kc "$MGMT" -n "$NS" exec client -- curl -sk -m 10 -o /dev/null \
-           --resolve "$host:443:$ip" "$ep/version" 2>/dev/null; then
-        return 0
-      fi
-      sleep 5
-    done
-  done
-  return 1
-}
 
 for c in "${DPS[@]}"; do
   ep="$(awsx eks describe-cluster --name "$FLEET-$c" --query cluster.endpoint --output text)"
