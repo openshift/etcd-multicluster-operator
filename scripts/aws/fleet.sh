@@ -6,10 +6,14 @@
 # step markers (=== STEP / === STEP EXIT) land in the binding's state
 # dir fleet.log.
 #
-#   scripts/aws/fleet.sh up     preflight -> cluster VPCs (parallel) ->
+#   scripts/aws/fleet.sh up [--sanity]
+#                               preflight -> cluster VPCs (parallel) ->
 #                               vip VPC -> TGW -> attach (vip included) ->
 #                               clusters (mgmt first, data planes parallel)
-#                               -> registry -> deploy -> verify
+#                               -> registry -> deploy -> verify; with
+#                               --sanity the final step is the light
+#                               sanity check instead of verify.sh (plain
+#                               up is unchanged)
 #   scripts/aws/fleet.sh park   zero harness quorums (operators live, so
 #                               their finalizers clean up) -> LBC down ->
 #                               STS down -> record the fleet clusters'
@@ -28,6 +32,16 @@
 #                               TGW, a dp node-to-node ring over the TGW.
 #                               Read-only except one throwaway namespace
 #                               per cluster; either identity may run it
+#   scripts/aws/fleet.sh cycle [n]
+#                               refuse to start on a non-empty footprint,
+#                               then n x ( up --sanity -> down ->
+#                               status --expect-empty ), default n=2, one
+#                               === CYCLE i/n up|down|empty marker pair
+#                               per phase with its wall-clock recorded,
+#                               ending CYCLE_RESULT: <n> cycles, rc=<rc>.
+#                               A failure stops the cycle at the failing
+#                               phase and KEEPS the fleet as it is — no
+#                               auto-cleanup that could hide the leftover
 #   scripts/aws/fleet.sh status [--expect-empty]
 #                               one line per resource class, in down's
 #                               teardown order, everything scoped to the
@@ -36,6 +50,13 @@
 #                               recorded ARNs and the eksctl-tagged
 #                               providers); with --expect-empty any
 #                               non-zero count exits 1
+#
+# IDENTITY: the whole-fleet lifecycle (up/park/down/cycle) runs under
+# the BUILD profile and REFUSES the harness-runner identity — down ends
+# with runner-down (a cycle under the runner would delete the role it is
+# using), and up creates IAM/OIDC the runner policy may not allow. Only
+# the e2e chain runs under the runner (D4). status and sanity run under
+# either identity.
 #
 # The account is shared (a ROSA cluster, other fleets, ~50 OIDC
 # providers that are not ours): park/down only ever touch resources
@@ -53,15 +74,31 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<EOF
-usage: $0 up|park|down|sanity|status [--expect-empty]
+usage: $0 up [--sanity] | park | down | sanity | cycle [n] | status [--expect-empty]
 planes: ${AWS_CLUSTERS[*]}
 EOF
   exit 2
 }
 [ $# -ge 1 ] || usage
 CMD="$1"; shift
+UP_SANITY=0
+CYCLES=2
 case "$CMD" in
-  up|park|down|sanity) [ $# -eq 0 ] || usage ;;
+  up)
+    case "${1:-}" in
+      "") ;;
+      --sanity) UP_SANITY=1; shift ;;
+      *) usage ;;
+    esac
+    [ $# -eq 0 ] || usage ;;
+  park|down|sanity) [ $# -eq 0 ] || usage ;;
+  cycle)
+    if [ $# -gt 0 ]; then
+      case "$1" in ''|*[!0-9]*) usage ;; esac
+      CYCLES="$1"; shift
+      [ "$CYCLES" -ge 1 ] || usage
+      [ $# -eq 0 ] || usage
+    fi ;;
   status) case "${1:-}" in ""|--expect-empty) ;; *) usage ;; esac ;;
   *) usage ;;
 esac
@@ -136,8 +173,15 @@ up() {
   step clusters      clusters_step
   step registry      registry_step
   step deploy        deploy_step
-  step verify        verify_step
-  log "fleet up: complete ($FLEET in $AWS_REGION)"
+  if [ "$UP_SANITY" = 1 ]; then
+    # the light up-and-communicating check instead of the full verify
+    # (#45 C5: the cycle passes need no in-cluster suites)
+    step sanity       sanity_step
+    log "fleet up: complete ($FLEET in $AWS_REGION; sanity green)"
+  else
+    step verify       verify_step
+    log "fleet up: complete ($FLEET in $AWS_REGION)"
+  fi
 }
 
 # --- park --------------------------------------------------------------------
@@ -437,6 +481,63 @@ sanity() {
 }
 sanity_step() { sanity; }
 
+# --- cycle -------------------------------------------------------------------
+# cycle <n> (default 2): refuse to start on a non-empty footprint (a
+# cycle must start from empty so anything left after it is provably its
+# own), then n x ( up --sanity -> down -> status --expect-empty ). One
+# === CYCLE i/n up|down|empty marker pair per phase, its wall-clock
+# recorded in the EXIT line (recorded, never asserted), and a final
+# CYCLE_RESULT line. On a failure the cycle STOPS at the failing phase
+# and the fleet is left exactly as the failure left it — no
+# auto-cleanup that could hide the leftover; every phase is idempotent,
+# so re-running the failed verb and then the cycle resumes.
+CY_I=0
+CY_N=0
+CY_PHASE=""
+
+cycle_phase() { # cycle_phase <label> <argv...>
+  local label="$1"; shift
+  local rc=0 t0 t1
+  CY_PHASE="$label"
+  t0="$(date +%s)"
+  printf '=== CYCLE %d/%d %s\n' "$CY_I" "$CY_N" "$label" | tee -a "$FLEET_LOG"
+  # a subshell: a failing phase (its steps call fail) must stop the
+  # cycle, not the script before CYCLE_RESULT prints
+  ( "$@" ) || rc=$?
+  t1="$(date +%s)"
+  printf '=== CYCLE EXIT %d/%d %s rc=%d (%ds)\n' "$CY_I" "$CY_N" "$label" "$rc" "$((t1 - t0))" | tee -a "$FLEET_LOG"
+  return "$rc"
+}
+cycle_up_step()   { up; }   # cycle always runs the up phases with --sanity
+cycle_down_step() { down; }
+# the empty phase's table goes to the log too (status itself does not
+# tee; the up/down phases' steps already do)
+cycle_empty_step() { status_fleet --expect-empty | tee -a "$FLEET_LOG"; }
+
+cycle() {
+  local n="$CYCLES" i rc=0 finished=0
+  log "cycle: $n x (up --sanity -> down -> status --expect-empty), $FLEET in $AWS_REGION"
+  if ! ( status_fleet --expect-empty ) 2>&1 | tee -a "$FLEET_LOG"; then
+    fail "cycle: the footprint above is not empty — a cycle must start from empty so anything left after it is provably its own; run '$0 down' first (or clean the classes named above) and re-run"
+  fi
+  UP_SANITY=1
+  for i in $(seq 1 "$n"); do
+    CY_I="$i"; CY_N="$n"; rc=0
+    cycle_phase up    cycle_up_step    || { rc=$?; break; }
+    cycle_phase down  cycle_down_step  || { rc=$?; break; }
+    cycle_phase empty cycle_empty_step || { rc=$?; break; }
+    finished=$((finished + 1))
+  done
+  if [ "$rc" -eq 0 ]; then
+    printf 'CYCLE_RESULT: %d cycles, rc=0\n' "$finished" | tee -a "$FLEET_LOG"
+    log "cycle: complete — $finished full cycle(s), the footprint is empty again"
+  else
+    printf 'CYCLE_RESULT: %d cycles (stopped at cycle %d/%d, phase %s), rc=%d — the fleet is left as the failure left it\n' \
+      "$finished" "$CY_I" "$CY_N" "$CY_PHASE" "$rc" | tee -a "$FLEET_LOG"
+    exit "$rc"
+  fi
+}
+
 # --- status ------------------------------------------------------------------
 # One line per resource class, in `down`'s TEARDOWN ORDER (a reader sees
 # what park removes first and what only a full down retires), everything
@@ -651,12 +752,37 @@ status_fleet() {
   fi
 }
 
+# require_build_identity — the whole-fleet lifecycle (up/park/down/cycle)
+# runs under the BUILD profile (#45 C5, the cycle identity decision):
+# `down` ends with runner-down — a cycle under the runner would delete
+# the role it is using — and `up` creates IAM/OIDC the runner policy may
+# not allow. Only the e2e chain runs under the runner (D4); status and
+# sanity stay allowed under either identity. The check is on the CALLER
+# IDENTITY, not the profile name: any assumed role of
+# $FLEET-harness-runner is refused, and the hint names the build profile
+# (the runner stanza's source_profile, read locally from ~/.aws/config
+# when it resolves).
+require_build_identity() {
+  local arn src
+  arn="$(awsx sts get-caller-identity --query Arn --output text 2>/dev/null)" \
+    || fail "no valid AWS credentials for profile $AWS_PROFILE (aws login?)"
+  case "$arn" in
+    *"assumed-role/$FLEET-harness-runner/"*)
+      src="$(aws configure get "profile.$AWS_PROFILE.source_profile" 2>/dev/null || true)"
+      fail "refusing to run '$CMD' as the harness runner: down would delete the runner role it is using, and up creates IAM/OIDC beyond the runner policy — run the whole-fleet lifecycle under the build profile (AWS_PROFILE=${src:-<binding build profile>}); only the e2e chain runs under the runner" ;;
+  esac
+}
+
 require_identity
+case "$CMD" in
+  up|park|down|cycle) require_build_identity ;;
+esac
 case "$CMD" in
   up)     up ;;
   park)   park ;;
   down)   down ;;
   sanity) sanity ;;
+  cycle)  cycle ;;
   status) status_fleet "${1:-}" ;;
   *)      usage ;;
 esac
