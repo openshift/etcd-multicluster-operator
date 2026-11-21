@@ -147,5 +147,9 @@ session that follows one skill exactly, stopping on the first failed
 `Success:` check (`SOP-STOP: <step> <reason>`; `SOP-DONE: <skill>` only
 when every step held). `scripts/sop-control/steps.sh <log>` renders the
 run's steps for per-step judging against `scripts/sop-control/judge.md`.
-Destructive steps run only with `--mode teardown` — the guard blocks
+A teardown run executes **Step 0 and then only the steps under the
+Teardown heading**: every other build step is skipped, so each
+Teardown step must stand alone (re-derive what it needs, as every step
+does) and must not rely on a build-only precondition such as "no
+quorum of this name stands". Destructive steps run only with `--mode teardown` — the guard blocks
 delete/destroy/detach verbs otherwise.
