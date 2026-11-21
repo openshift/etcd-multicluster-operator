@@ -34,6 +34,12 @@ for _v in AWS_PROFILE AWS_REGION FLEET EKS_ADMIN_CIDRS; do
   fi
 done
 unset _v
+# kubectl's exec credential plugin runs `aws eks get-token` with the
+# profile it was minted under unless AWS_PROFILE is in its environment
+# (update-kubeconfig pins it): export the binding's profile so every
+# kubectl call in the harness authenticates as the binding — the L4
+# runner profile included (#45).
+export AWS_PROFILE AWS_REGION
 
 # Run state keyed by binding (#45, Task 0.2): a second fleet (or the same
 # fleet in a second region) gets its own kubeconfig, eksctl configs and

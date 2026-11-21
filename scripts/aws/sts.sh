@@ -461,6 +461,24 @@ runner_up() {
   fi
 
   ensure_role "$role" "$trust_doc" "$RUNNER_POLICY" "$policy_doc"
+  # The chain drives every cluster with kubectl: without an access entry
+  # the runner cannot authenticate to any of them, and a kubeconfig
+  # minted under the build profile would silently stand in for it (#45
+  # L4). Cluster-admin on the fleet's own clusters is the runner's scope.
+  local c arn="arn:aws:iam::$ACCOUNT_ID:role/$role"
+  for c in "${AWS_CLUSTERS[@]}"; do
+    if [ "$DRY" != 1 ] && awsx eks describe-access-entry --cluster-name "$(cluster_name "$c")" \
+        --principal-arn "$arn" >/dev/null 2>&1; then
+      log "$c: runner access entry exists"
+    else
+      aws_run eks create-access-entry --cluster-name "$(cluster_name "$c")" \
+        --principal-arn "$arn" --type STANDARD
+    fi
+    aws_run eks associate-access-policy --cluster-name "$(cluster_name "$c")" \
+      --principal-arn "$arn" \
+      --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy \
+      --access-scope type=cluster
+  done
   printf '\n## runner: ~/.aws/config profile stanza (final e2e runs under it, #45 L4)\n'
   cat <<EOF
 [profile $role]
@@ -476,6 +494,13 @@ EOF
 runner_down() {
   local role
   role="$RUNNER_ROLE"
+  local c arn="arn:aws:iam::$ACCOUNT_ID:role/$role"
+  for c in "${AWS_CLUSTERS[@]}"; do
+    if [ "$DRY" = 1 ] || awsx eks describe-access-entry --cluster-name "$(cluster_name "$c")" \
+        --principal-arn "$arn" >/dev/null 2>&1; then
+      aws_run eks delete-access-entry --cluster-name "$(cluster_name "$c")" --principal-arn "$arn"
+    fi
+  done
   if [ "$DRY" = 1 ] || awsx iam get-role --role-name "$role" >/dev/null 2>&1; then
     aws_run iam delete-role-policy --role-name "$role" \
       --policy-name "$RUNNER_POLICY"

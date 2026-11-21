@@ -274,8 +274,13 @@ Command:
     done
     aws eks update-kubeconfig --name "$FLEET-$c" --alias "$FLEET-$c" \
       --kubeconfig "$AWS_STATE_DIR/kubeconfig" --profile "$AWS_PROFILE" --region "$AWS_REGION"
+    # update-kubeconfig pins AWS_PROFILE into the user's exec env; drop it
+    # so the caller's AWS_PROFILE (the binding) decides the identity
+    user="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" config view \
+      -o jsonpath="{.contexts[?(@.name==\"$FLEET-$c\")].context.user}")"
+    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" config set-credentials "$user" --exec-env=AWS_PROFILE-
     chmod 600 "$AWS_STATE_DIR/kubeconfig"
-Expect: one line `Updated context <fleet>-<c> in ...kubeconfig`
+Expect: one line `Updated context <fleet>-<c> in ...kubeconfig`, then `User "<cluster arn>" set.`
 Success: the context line names `$FLEET-<c>` and the file `$AWS_STATE_DIR/kubeconfig` — every later kubectl step in the fleet skills uses this file and these context names
 On failure: stop — the cluster is not addressable yet; re-run Step 7 first
 Idempotent: yes (update-kubeconfig overwrites the same context)
@@ -496,9 +501,12 @@ Command:
     for c in "${DATA_PLANES[@]}"; do
       aws eks update-kubeconfig --name "$FLEET-$c" --alias "$FLEET-$c" \
         --kubeconfig "$AWS_STATE_DIR/kubeconfig" --profile "$AWS_PROFILE" --region "$AWS_REGION"
+      user="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" config view \
+        -o jsonpath="{.contexts[?(@.name==\"$FLEET-$c\")].context.user}")"
+      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" config set-credentials "$user" --exec-env=AWS_PROFILE-
     done
     chmod 600 "$AWS_STATE_DIR/kubeconfig"
-Expect: one `Updated context <fleet>-<c> in ...kubeconfig` line per data plane
+Expect: per data plane one `Updated context <fleet>-<c> in ...kubeconfig` line and one `User "<cluster arn>" set.` line
 Success: one context line per data plane, in the same file as the control member's context
 On failure: stop
 Idempotent: yes (update-kubeconfig overwrites the same contexts)

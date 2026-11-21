@@ -87,6 +87,7 @@ source "$SITE_ENV_ABS"
 source "$AWS_DIR/params.env"
 set +a
 export AWS_STATE_DIR="$AWS_STATE_DIR"
+export AWS_PROFILE AWS_REGION
 export MCO_CONTROL_MODE="$MODE"
 cd "$ROOT"
 EOF

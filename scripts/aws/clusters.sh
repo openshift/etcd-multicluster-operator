@@ -267,10 +267,18 @@ EOF
   log "$c: NodeClass eqo-member + $MEMBER_DYNAMIC_POOL (one dynamic pool, <=$MEMBER_DYNAMIC_MAX_NODES nodes, unpinned, no static pools)"
 }
 
+# write_kubeconfig <c> — the context, then drop the AWS_PROFILE that
+# update-kubeconfig pins into the user's exec env: the caller's own
+# AWS_PROFILE (the binding, exported by lib.sh) must decide the identity,
+# or a kubeconfig minted under the build profile silently stands in for
+# the L4 runner (#45).
 write_kubeconfig() {
-  local c="$1"
+  local c="$1" user
   awsx eks update-kubeconfig --name "$(cluster_name "$c")" --alias "$(kctx "$c")" \
     --kubeconfig "$EKS_KUBECONFIG" >/dev/null
+  user="$(kubectl --kubeconfig "$EKS_KUBECONFIG" config view \
+    -o jsonpath="{.contexts[?(@.name==\"$(kctx "$c")\")].context.user}")"
+  kubectl --kubeconfig "$EKS_KUBECONFIG" config set-credentials "$user" --exec-env=AWS_PROFILE- >/dev/null
   chmod 600 "$EKS_KUBECONFIG"
 }
 
