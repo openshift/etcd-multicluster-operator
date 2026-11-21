@@ -97,8 +97,8 @@ Command:
     echo "cycle pid $! log $AWS_STATE_DIR/cycle.log"
     sleep 15
     tail -5 "$AWS_STATE_DIR/cycle.log"
-Expect: the pid line, then the cycle's opening: the empty-footprint precondition's status table (every class `0`) followed by `=== CYCLE 1/2 up`
-Success: the log exists and carries the precondition table and the first `=== CYCLE 1/2 up` marker — a non-empty footprint refuses loudly instead (no `CYCLE_RESULT` ever appears and the log names the non-empty class): stop and re-run Step 3 first
+Expect: the pid line, then the cycle log's first lines: the empty-footprint precondition's status table (every class `0`; the oidc union reads every account provider's tags, so the table can take a minute — the first `=== CYCLE 1/2 up` marker may not be visible yet at 15 s)
+Success: the log exists and grows, and carries the precondition table followed by `=== CYCLE 1/2 up` — a non-empty footprint refuses loudly instead (no `CYCLE_RESULT` ever appears and the log names the non-empty class): stop and re-run Step 3 first
 On failure: stop — the cycle refused to start; read the refusal line before touching anything
 Idempotent: no (one cycle at a time on a fleet — a second would race the first's teardown)
 CI equivalent: `scripts/aws/fleet.sh cycle 2` (this step is its detached invocation)
