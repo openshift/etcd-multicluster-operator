@@ -522,19 +522,26 @@ teardown_cluster() {
 # never touched. Lifted from update.sh's clean-slate block; the suites'
 # inline copies collapse onto this helper in #39's chunk.
 clear_harness_quorums() {
-  local standing q dp
-  standing="$(kc mgmt get etcdclusters -A -l "$HARNESS_QUORUM_LABEL" -o name 2>/dev/null | grep . || true)"
+  local standing ns q dp
+  # "<namespace> <name>" per quorum: `get -A -o name` drops the namespace
+  # (a delete of it is NotFound) and prints the plural group-qualified
+  # resource, so neither the delete nor the per-plane namespace wait can
+  # be driven from it (both were dead code until a chain ended with a
+  # quorum standing — #45 L4's first merge-batch stop).
+  standing="$(kc mgmt get etcdclusters -A -l "$HARNESS_QUORUM_LABEL" \
+    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}' \
+    2>/dev/null | grep . || true)"
   if [ -z "$standing" ]; then
     log "no harness quorums to clear"
     return 0
   fi
-  log "deleting harness EtcdClusters: $(echo "$standing" | tr '\n' ' ')"
-  # shellcheck disable=SC2086 # one object name per word
-  kc mgmt delete $standing --wait=false >/dev/null
+  log "deleting harness EtcdClusters: $(echo "$standing" | awk '{print $1 "/" $2}' | tr '\n' ' ')"
+  while read -r ns q; do
+    kc mgmt -n "$ns" delete etcdcluster "$q" --wait=false >/dev/null
+  done <<< "$standing"
   wait_for "harness EtcdClusters removed" 900 bash -c "
     [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt get etcdclusters -A -l harness-quorum=true -o name 2>/dev/null)\" ]"
-  while read -r q; do
-    case "$q" in etcdcluster/*) q="${q#etcdcluster/}" ;; *) continue ;; esac
+  while read -r _ q; do
     for dp in "${DATA_PLANES[@]}"; do
       wait_for "namespace $q gone on $dp" 600 bash -c "
         ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace '$q' 2>/dev/null"
