@@ -24,8 +24,9 @@
 #   blocked in build mode (MCO_CONTROL_MODE != teardown):
 #     - any delete/destroy/terminate/deregister/detach/remove/revoke
 #       verb in an aws, eksctl, kubectl or helm invocation
-#     - scripts/aws/*.sh invoked with down|destroy|park|detach or a
-#       *-down verb (runner-down, mgmt-role-down)
+#     - scripts/aws/*.sh invoked with down|destroy|park|detach/cycle or a
+#       *-down verb (runner-down, mgmt-role-down; cycle downs the fleet
+#       twice — #45 C5)
 #     - helm uninstall (helm's delete)
 #     exactly TWO build-mode exceptions:
 #     - aws ec2 revoke-security-group-ingress with
@@ -229,7 +230,7 @@ function applyrules(p,   j, t, haskc, hasctx, hasruleids, verb) {
   } else if (p ~ /^awsscript:/) {
     if (!teardown && nt >= 1) {
       t = toks[1]
-      if (t == "down" || t == "destroy" || t == "park" || t == "detach" || t ~ /-down$/)
+      if (t == "down" || t == "destroy" || t == "park" || t == "detach" || t == "cycle" || t ~ /-down$/)
         viol(substr(p, 11) " " t " is a destructive verb and this run is in build mode (teardown steps need --mode teardown)")
     }
   } else if (p == "claude") {

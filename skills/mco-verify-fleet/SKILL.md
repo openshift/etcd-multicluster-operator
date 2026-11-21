@@ -41,7 +41,10 @@ The fleet must be built and launched: clusters `ACTIVE`, contexts
 answering, both operators deployed. Step 1 is that check. The
 member-path groups read whatever is live: with no quorum they report
 `skipped` and the run is still green — the skill is runnable at every
-layer boundary from launch onward.
+layer boundary from launch onward. When only a light "up and
+communicating" check is wanted (a post-rebuild check), `scripts/aws/
+fleet.sh sanity` (the `mco-aws-fleet-cycle` skill) is the cheap form;
+this skill is the full assertion set.
 
 ## Procedure
 

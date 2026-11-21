@@ -35,6 +35,7 @@ not a prerequisite for it.
 | `mco-local-gates` | the local gates: test, api-lint, lint, meta-test, image-gate, fips-check | `make` targets |
 | `mco-launch-kind` | the kind fleet in the devcontainer (lab bring-up and reset) | `make` kind targets |
 | `mco-aws-teardown` | parking and tearing the fleet down (scripted and raw) | `scripts/aws/fleet.sh` |
+| `mco-aws-fleet-cycle` | whole-fleet create/teardown cycles: the footprint table, the light sanity check, down + cycle | `scripts/aws/fleet.sh` |
 
 OpenShift (ROSA or AWS IPI) is #9's scope, not this catalog's — the
 parked PoC tooling lives in `parked/openshift/`.

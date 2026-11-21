@@ -6,10 +6,14 @@
 # step markers (=== STEP / === STEP EXIT) land in the binding's state
 # dir fleet.log.
 #
-#   scripts/aws/fleet.sh up     preflight -> cluster VPCs (parallel) ->
+#   scripts/aws/fleet.sh up [--sanity]
+#                               preflight -> cluster VPCs (parallel) ->
 #                               vip VPC -> TGW -> attach (vip included) ->
 #                               clusters (mgmt first, data planes parallel)
-#                               -> registry -> deploy -> verify
+#                               -> registry -> deploy -> verify; with
+#                               --sanity the final step is the light
+#                               sanity check instead of verify.sh (plain
+#                               up is unchanged)
 #   scripts/aws/fleet.sh park   zero harness quorums (operators live, so
 #                               their finalizers clean up) -> LBC down ->
 #                               STS down -> record the fleet clusters'
@@ -21,9 +25,38 @@
 #                               network destroy (vip included) -> registry
 #                               down -> runner role down -> mgmt control
 #                               role down -> status --expect-empty
+#   scripts/aws/fleet.sh sanity the light up-and-communicating check (no
+#                               quorums, no suites): clusters ACTIVE +
+#                               /readyz, the deploy landed (when it ran),
+#                               mgmt -> every dp API privately over the
+#                               TGW, a dp node-to-node ring over the TGW.
+#                               Read-only except one throwaway namespace
+#                               per cluster; either identity may run it
+#   scripts/aws/fleet.sh cycle [n]
+#                               refuse to start on a non-empty footprint,
+#                               then n x ( up --sanity -> down ->
+#                               status --expect-empty ), default n=2, one
+#                               === CYCLE i/n up|down|empty marker pair
+#                               per phase with its wall-clock recorded,
+#                               ending CYCLE_RESULT: <n> cycles, rc=<rc>.
+#                               A failure stops the cycle at the failing
+#                               phase and KEEPS the fleet as it is — no
+#                               auto-cleanup that could hide the leftover
 #   scripts/aws/fleet.sh status [--expect-empty]
-#                               one line per resource class; with
-#                               --expect-empty any non-zero count exits 1
+#                               one line per resource class, in down's
+#                               teardown order, everything scoped to the
+#                               fleet's names or tags (the oidc count is
+#                               the union of the live issuers, the
+#                               recorded ARNs and the eksctl-tagged
+#                               providers); with --expect-empty any
+#                               non-zero count exits 1
+#
+# IDENTITY: the whole-fleet lifecycle (up/park/down/cycle) runs under
+# the BUILD profile and REFUSES the harness-runner identity — down ends
+# with runner-down (a cycle under the runner would delete the role it is
+# using), and up creates IAM/OIDC the runner policy may not allow. Only
+# the e2e chain runs under the runner (D4). status and sanity run under
+# either identity.
 #
 # The account is shared (a ROSA cluster, other fleets, ~50 OIDC
 # providers that are not ours): park/down only ever touch resources
@@ -34,19 +67,38 @@
 source "$(dirname "$0")/../lib.sh"     # log, fail, wait_for
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"        # awsx, fleet params, binding state dir
+# shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
+source "$(dirname "$0")/probe-lib.sh"  # run_pod, tcp_from, api_private_any (shared with verify.sh)
 set -euo pipefail
 
 usage() {
   cat >&2 <<EOF
-usage: $0 up|park|down|status [--expect-empty]
+usage: $0 up [--sanity] | park | down | sanity | cycle [n] | status [--expect-empty]
 planes: ${AWS_CLUSTERS[*]}
 EOF
   exit 2
 }
 [ $# -ge 1 ] || usage
 CMD="$1"; shift
+UP_SANITY=0
+CYCLES=2
 case "$CMD" in
-  up|park|down) [ $# -eq 0 ] || usage ;;
+  up)
+    case "${1:-}" in
+      "") ;;
+      --sanity) UP_SANITY=1; shift ;;
+      *) usage ;;
+    esac
+    [ $# -eq 0 ] || usage ;;
+  park|down|sanity) [ $# -eq 0 ] || usage ;;
+  cycle)
+    if [ $# -gt 0 ]; then
+      case "$1" in ''|*[!0-9]*) usage ;; esac
+      CYCLES="$1"; shift
+      [ "$CYCLES" -ge 1 ] || usage
+      [ $# -eq 0 ] || usage
+    fi ;;
   status) case "${1:-}" in ""|--expect-empty) ;; *) usage ;; esac ;;
   *) usage ;;
 esac
@@ -121,8 +173,15 @@ up() {
   step clusters      clusters_step
   step registry      registry_step
   step deploy        deploy_step
-  step verify        verify_step
-  log "fleet up: complete ($FLEET in $AWS_REGION)"
+  if [ "$UP_SANITY" = 1 ]; then
+    # the light up-and-communicating check instead of the full verify
+    # (#45 C5: the cycle passes need no in-cluster suites)
+    step sanity       sanity_step
+    log "fleet up: complete ($FLEET in $AWS_REGION; sanity green)"
+  else
+    step verify       verify_step
+    log "fleet up: complete ($FLEET in $AWS_REGION)"
+  fi
 }
 
 # --- park --------------------------------------------------------------------
@@ -254,23 +313,383 @@ down() {
   log "down: complete — $FLEET is gone from $AWS_REGION"
 }
 
+# --- sanity ------------------------------------------------------------------
+# The light "up and can communicate" check (#45, owner directive
+# 2026-11-21: "a little sanity check the clusters are up and can
+# communicate" — no internal-to-cluster suites): every cluster ACTIVE
+# and answering /readyz, the deploy landed (when it ran), mgmt reaching
+# every data-plane API privately over the TGW, and a data-plane
+# node-to-node ring over the TGW. NO quorums, NO EtcdCluster, NO NLB.
+# Its only write is one throwaway namespace per cluster (eqo-sanity),
+# deleted by the EXIT trap even on failure; read-only otherwise, and
+# allowed under either identity (build or harness runner).
+#
+# Budget: <= 10 min on a fresh fleet. The planes keep no warm node
+# (ADR-0036), so a probe pod on an empty plane makes Karpenter launch
+# one — the ring's listener pods are created in PARALLEL and each wait
+# budgets 2 * NODE_LAUNCH_S.
+SANE_NS=eqo-sanity
+# One port inside the NodePort range the cluster SGs admit from
+# FLEET_SUMMARY_CIDR (members advertise their NodePorts in the same
+# range; on a fresh fleet nothing is bound there).
+SANITY_PORT="${SANITY_PORT:-31777}"
+KCFG="$AWS_STATE_DIR/kubeconfig"
+MGMT=mgmt
+# probe-lib.sh's run_pod/tcp_from/api_private_any read these
+NS="$SANE_NS"
+
+kc() { local c="$1"; shift; kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" "$@"; }
+
+sanity_passed=0
+sanity_failures=0
+
+# sanity_check <label> <command...> — verify.sh's check shape: up to 3
+# tries, retries reported, a FAIL line per exhausted label.
+sanity_check() {
+  local label="$1" try; shift
+  for try in 1 2 3; do
+    if "$@" >/dev/null 2>&1; then
+      if [ "$try" -gt 1 ]; then printf 'PASS  %s (try %d)\n' "$label" "$try"
+      else printf 'PASS  %s\n' "$label"; fi
+      sanity_passed=$((sanity_passed + 1))
+      return 0
+    fi
+    sleep 5
+  done
+  printf 'FAIL  %s\n' "$label"
+  sanity_failures=$((sanity_failures + 1))
+}
+
+sanity_cleanup() {
+  local c
+  for c in "$MGMT" "${DPS[@]}"; do
+    kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" \
+      delete namespace "$SANE_NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  done
+}
+
+cluster_active() { # <cluster>
+  [ "$(awsx eks describe-cluster --name "$FLEET-$1" \
+    --query 'cluster.status' --output text 2>/dev/null)" = ACTIVE ]
+}
+
+# /readyz through the binding's kubeconfig — the caller's own identity,
+# so it works under the runner too
+api_readyz() { # <cluster>
+  [ "$(kc "$1" get --raw /readyz 2>/dev/null || true)" = ok ]
+}
+
+deployment_available() { # <cluster> <namespace> <deployment> (bounded wait)
+  kc "$1" -n "$2" wait --for=condition=Available "deployment/$3" --timeout=30s >/dev/null 2>&1
+}
+
+control_deployed() {
+  kc "$MGMT" -n etcd-multicluster-operator \
+    get deployment etcd-multicluster-operator-controller-manager >/dev/null 2>&1
+}
+
+dataplane_ready() { # <plane>
+  [ "$(kc "$MGMT" get dataplane "$1" \
+    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)" = True ]
+}
+
+# sanity_ring — a hostNetwork listener pod on every data plane (created
+# in PARALLEL: an empty plane launches a node per pod), then a client on
+# each plane TCP-connecting to the NEXT plane's listener node — a ring
+# derived from DATA_PLANES (on this shape dp1->dp2->dp3->dp4->dp1),
+# never hard-coded. The probe image has socat (nc is absent).
+sanity_ring() {
+  local c pid rc=0 i src dst dst_ip
+  local -a pids=()
+  for c in "${DPS[@]}"; do
+    run_pod "$c" listener true "" \
+      "exec socat TCP-LISTEN:$SANITY_PORT,fork,reuseaddr EXEC:/bin/true" &
+    pids+=($!)
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || rc=1
+  done
+  [ "$rc" -eq 0 ] || fail "sanity: a ring listener pod did not start (see the logs above)"
+  local -a ring=("${DPS[@]}")
+  local n=${#ring[@]}
+  for ((i = 0; i < n; i++)); do
+    src="${ring[$i]}"
+    dst="${ring[$(( (i + 1) % n ))]}"
+    dst_ip="$(kc "$dst" -n "$NS" get pod listener -o jsonpath='{.status.hostIP}' 2>/dev/null || true)"
+    if [ -z "$dst_ip" ]; then
+      printf 'FAIL  %s -> %s ring listener has no node IP\n' "$src" "$dst"
+      sanity_failures=$((sanity_failures + 1))
+      continue
+    fi
+    sanity_check "$src -> $dst node $dst_ip:$SANITY_PORT (node-to-node over TGW)" \
+      tcp_from "$src" "$dst_ip" "$SANITY_PORT" listener
+  done
+}
+
+sanity() {
+  local c ep host
+  [ -f "$KCFG" ] || fail "sanity: no fleet kubeconfig at $KCFG — run 'clusters.sh kubeconfig' first"
+  [ "$SANITY_PORT" -ge "$NODEPORT_RANGE_START" ] && [ "$SANITY_PORT" -le "$NODEPORT_RANGE_END" ] \
+    || fail "sanity: SANITY_PORT $SANITY_PORT is outside the NodePort range the cluster SGs admit ($NODEPORT_RANGE_START-$NODEPORT_RANGE_END)"
+  trap sanity_cleanup EXIT
+  log "sanity: the light up-and-communicating check (no quorums, no suites)"
+
+  # 1. every cluster ACTIVE, and its API answers /readyz through the
+  #    binding's kubeconfig.
+  for c in "${AWS_CLUSTERS[@]}"; do
+    sanity_check "$c: cluster $FLEET-$c ACTIVE" cluster_active "$c"
+    sanity_check "$c: API answers /readyz (binding kubeconfig)" api_readyz "$c"
+  done
+
+  # 2. the deploy landed — the cheap signals, skipped with a note when
+  #    up ran without deploy (sanity also serves as a mid-build check).
+  if control_deployed; then
+    sanity_check "mgmt: control operator Deployment Available" \
+      deployment_available "$MGMT" etcd-multicluster-operator etcd-multicluster-operator-controller-manager
+    for c in "${DPS[@]}"; do
+      sanity_check "$c: member operator Deployment Available" \
+        deployment_available "$c" etcd-multicluster-member-operator etcd-multicluster-member-operator-controller-manager
+      sanity_check "$c: Dataplane Ready=True" dataplane_ready "$c"
+    done
+  else
+    log "sanity: operators not deployed on mgmt — deploy checks skipped (up without deploy, or mid-build)"
+  fi
+
+  # 3. mgmt -> every data-plane API private endpoint over the TGW: probe
+  #    ALL in-use EKS API ENIs (EKS rotates them; any one answering
+  #    passes, three tries each) — verify.sh's proven form, shared
+  #    through probe-lib.sh.
+  run_pod "$MGMT" client false "" 'exec sleep infinity'
+  for c in "${DPS[@]}"; do
+    ep="$(awsx eks describe-cluster --name "$FLEET-$c" --query cluster.endpoint --output text)"
+    host="${ep#https://}"
+    read -r -a pips <<<"$(awsx ec2 describe-network-interfaces \
+      --filters "Name=description,Values=Amazon EKS $FLEET-$c" "Name=status,Values=in-use" \
+      --query 'NetworkInterfaces[].PrivateIpAddress' --output text | tr '\t\n' '  ')"
+    sanity_check "mgmt -> $c API private endpoint over TGW (one of: ${pips[*]:-none})" \
+      api_private_any "$ep" "$host" "${pips[@]}"
+  done
+
+  # 4. the data-plane node-to-node ring over the TGW.
+  sanity_ring
+
+  printf '== sanity: %d passed, %d failed\n' "$sanity_passed" "$sanity_failures"
+  if [ "$sanity_failures" -gt 0 ]; then
+    fail "sanity: $sanity_failures check(s) failed"
+  fi
+  log "sanity: the fleet is up and its planes communicate"
+}
+sanity_step() { sanity; }
+
+# --- cycle -------------------------------------------------------------------
+# cycle <n> (default 2): refuse to start on a non-empty footprint (a
+# cycle must start from empty so anything left after it is provably its
+# own), then n x ( up --sanity -> down -> status --expect-empty ). One
+# === CYCLE i/n up|down|empty marker pair per phase, its wall-clock
+# recorded in the EXIT line (recorded, never asserted), and a final
+# CYCLE_RESULT line. On a failure the cycle STOPS at the failing phase
+# and the fleet is left exactly as the failure left it — no
+# auto-cleanup that could hide the leftover; every phase is idempotent,
+# so re-running the failed verb and then the cycle resumes.
+CY_I=0
+CY_N=0
+CY_PHASE=""
+
+cycle_phase() { # cycle_phase <label> <argv...>
+  local label="$1"; shift
+  local rc=0 t0 t1
+  CY_PHASE="$label"
+  t0="$(date +%s)"
+  printf '=== CYCLE %d/%d %s\n' "$CY_I" "$CY_N" "$label" | tee -a "$FLEET_LOG"
+  # a subshell: a failing phase (its steps call fail) must stop the
+  # cycle, not the script before CYCLE_RESULT prints
+  ( "$@" ) || rc=$?
+  t1="$(date +%s)"
+  printf '=== CYCLE EXIT %d/%d %s rc=%d (%ds)\n' "$CY_I" "$CY_N" "$label" "$rc" "$((t1 - t0))" | tee -a "$FLEET_LOG"
+  return "$rc"
+}
+cycle_up_step()   { up; }   # cycle always runs the up phases with --sanity
+cycle_down_step() { down; }
+# the empty phase's table goes to the log too (status itself does not
+# tee; the up/down phases' steps already do)
+cycle_empty_step() { status_fleet --expect-empty | tee -a "$FLEET_LOG"; }
+
+cycle() {
+  local n="$CYCLES" i rc=0 finished=0
+  log "cycle: $n x (up --sanity -> down -> status --expect-empty), $FLEET in $AWS_REGION"
+  if ! ( status_fleet --expect-empty ) 2>&1 | tee -a "$FLEET_LOG"; then
+    fail "cycle: the footprint above is not empty — a cycle must start from empty so anything left after it is provably its own; run '$0 down' first (or clean the classes named above) and re-run"
+  fi
+  UP_SANITY=1
+  for i in $(seq 1 "$n"); do
+    CY_I="$i"; CY_N="$n"; rc=0
+    cycle_phase up    cycle_up_step    || { rc=$?; break; }
+    cycle_phase down  cycle_down_step  || { rc=$?; break; }
+    cycle_phase empty cycle_empty_step || { rc=$?; break; }
+    finished=$((finished + 1))
+  done
+  if [ "$rc" -eq 0 ]; then
+    printf 'CYCLE_RESULT: %d cycles, rc=0\n' "$finished" | tee -a "$FLEET_LOG"
+    log "cycle: complete — $finished full cycle(s), the footprint is empty again"
+  else
+    printf 'CYCLE_RESULT: %d cycles (stopped at cycle %d/%d, phase %s), rc=%d — the fleet is left as the failure left it\n' \
+      "$finished" "$CY_I" "$CY_N" "$CY_PHASE" "$rc" | tee -a "$FLEET_LOG"
+    exit "$rc"
+  fi
+}
+
 # --- status ------------------------------------------------------------------
-# One line per resource class, everything scoped to the fleet's names or
-# tags; --expect-empty exits 1 when any count is non-zero.
+# One line per resource class, in `down`'s TEARDOWN ORDER (a reader sees
+# what park removes first and what only a full down retires), everything
+# scoped to the fleet's names or tags; --expect-empty exits 1 when any
+# count is non-zero. The account is shared (a ROSA cluster, other
+# fleets, ~50 OIDC providers that are not ours), so where a tag exists
+# the count is by TAG, never by bare prefix.
+
+# fleet_cluster_names — "$FLEET-<c>" for every member, comma-joined (the
+# EC2/ELB tag-filter Values form)
+fleet_cluster_names() {
+  printf '%s\n' "${AWS_CLUSTERS[@]/#/$FLEET-}" | paste -sd, -
+}
+
+# fleet_vpc_ids — the VPCs tagged eqo:fleet=$FLEET (the VPC stacks tag
+# their resources); gone stacks mean gone VPCs and an empty answer.
+fleet_vpc_ids() {
+  awsx ec2 describe-vpcs --filters "Name=tag:eqo:fleet,Values=$FLEET" \
+    --query 'Vpcs[].VpcId' --output text 2>/dev/null | tr '\t' '\n' | grep . || true
+}
+
+# oidc_provider_union — the fleet's IAM OIDC providers, one ARN per line,
+# as the UNION of:
+#   (a) the providers of the LIVE $FLEET-* clusters' issuers (read
+#       straight off the clusters, before any park could record them);
+#   (b) the ARNs recorded in $OIDC_STATE that still exist (park's record
+#       — the only list deletion ever touches);
+#   (c) providers eksctl tagged alpha.eksctl.io/cluster-name=$FLEET-*,
+#       the tag every eksctl-created cluster provider carries.
+# The union is what makes the count honest: the state file is written
+# only by park, so before any park the recorded-only count read 0 while
+# every fleet issuer was registered (found by the supervisor reading the
+# live account, 2026-11-21). (c) is a scoped TAG READ, never a pattern
+# delete: deletion still touches only the exact recorded ARNs — the
+# never-pattern-delete rule is unchanged.
+oidc_provider_union() {
+  local c issuer arn tagged
+  for c in "${AWS_CLUSTERS[@]}"; do
+    issuer="$(awsx eks describe-cluster --name "$FLEET-$c" \
+      --query 'cluster.identity.oidc.issuer' --output text 2>/dev/null || true)"
+    if [ -n "$issuer" ] && [ "$issuer" != None ]; then
+      printf 'arn:aws:iam::%s:oidc-provider/%s\n' "$(account_id)" "${issuer#https://}"
+    fi
+  done
+  if [ -f "$OIDC_STATE" ]; then
+    while read -r arn; do
+      [ -n "$arn" ] || continue
+      if awsx iam get-open-id-connect-provider --open-id-connect-provider-arn "$arn" >/dev/null 2>&1; then
+        printf '%s\n' "$arn"
+      fi
+    done < "$OIDC_STATE"
+  fi
+  while read -r arn; do
+    [ -n "$arn" ] || continue
+    tagged="$(awsx iam list-open-id-connect-provider-tags \
+      --open-id-connect-provider-arn "$arn" \
+      --query 'Tags[?Key==`alpha.eksctl.io/cluster-name`].Value' --output text 2>/dev/null || true)"
+    # AWS text output: fold tabs and newlines, pad the haystack
+    case " $(printf '%s' "$tagged" | tr '\t\n' '  ') " in
+      *" $FLEET-"*) printf '%s\n' "$arn" ;;
+    esac
+  done < <(awsx iam list-open-id-connect-providers \
+             --query 'OpenIDConnectProviderArns' --output text 2>/dev/null \
+    | tr '\t' '\n' | grep . || true)
+}
+
 status_fleet() {
-  local expect_empty=0 n tgw bad=0 arn
+  local expect_empty=0 n tgw bad=0 ct vpcs vpcf ids
   if [ "${1:-}" = --expect-empty ]; then expect_empty=1; fi
 
   line() { # line <class> <count>
     printf '%-24s %s\n' "$1" "$2"
     [ "$2" = 0 ] || bad=$((bad + 1))
   }
+  count_ids() { # count_ids <newline-joined ids> — the union's size
+    printf '%s' "$1" | grep -c . || true
+  }
 
-  n="$(awsx cloudformation list-stacks \
-    --stack-status-filter CREATE_IN_PROGRESS CREATE_COMPLETE UPDATE_IN_PROGRESS UPDATE_COMPLETE UPDATE_ROLLBACK_IN_PROGRESS UPDATE_ROLLBACK_COMPLETE REVIEW_IN_PROGRESS IMPORT_IN_PROGRESS IMPORT_COMPLETE ROLLBACK_IN_PROGRESS ROLLBACK_COMPLETE \
-    --query 'StackSummaries[].StackName' --output text | tr '\t' '\n' \
-    | grep -cE "^($FLEET-|eksctl-$FLEET-)" || true)"
-  line "cfn-stacks" "${n:-0}"
+  ct="$(fleet_cluster_names)"
+  vpcs="$(fleet_vpc_ids)"
+  vpcf=""
+  if [ -n "$vpcs" ]; then vpcf="$(printf '%s\n' "$vpcs" | paste -sd, -)"; fi
+
+  # park's order: the quorum tier (its NLBs), the fleet's IAM, then the
+  # clusters (instances, volumes, ENIs, log groups), then the OIDC
+  # providers. down continues with the TGW, the VPC stacks (security
+  # groups, target groups, the stacks, the Elastic IPs), ECR and the key
+  # material.
+
+  n="$(awsx elbv2 describe-load-balancers \
+         --query 'LoadBalancers[].LoadBalancerName' --output text 2>/dev/null \
+    | tr '\t' '\n' | grep -cE "^$FLEET-vip-[0-9]+$" || true)"
+  line "nlbs (pool)" "${n:-0}"
+
+  # every $FLEET-* role: the plane LBCs, dp-admin, the mgmt control
+  # operator AND the harness runner ($FLEET-harness-runner is a $FLEET-*
+  # role; runner-down retires it with the rest of them).
+  n="$(awsx iam list-roles --query 'Roles[].RoleName' --output text \
+         | tr '\t' '\n' | grep -c "^$FLEET-" || true)"
+  line "iam-roles" "${n:-0}"
+
+  # EC2 instances in any non-terminated state tagged for the fleet: the
+  # bastions (eqo:fleet) and the Auto Mode nodes (eks:eks-cluster-name).
+  ids="$({ awsx ec2 describe-instances \
+             --filters "Name=tag:eqo:fleet,Values=$FLEET" \
+               "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+             --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null \
+             | tr '\t' '\n' | grep . || true
+           awsx ec2 describe-instances \
+             --filters "Name=tag:eks:eks-cluster-name,Values=$ct" \
+               "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+             --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null \
+             | tr '\t' '\n' | grep . || true
+         } | sort -u)"
+  line "ec2-instances" "$(count_ids "$ids")"
+
+  # EBS volumes in ANY state tagged for a fleet cluster — not only
+  # `available`: a volume another state hides today would be invisible
+  # to the old available-only count.
+  ids="$({ awsx ec2 describe-volumes \
+             --filters "Name=tag:kubernetes.io/cluster,Values=$ct" \
+             --query 'Volumes[].VolumeId' --output text 2>/dev/null | tr '\t' '\n' | grep . || true
+           awsx ec2 describe-volumes \
+             --filters "Name=tag:eks:eks-cluster-name,Values=$ct" \
+             --query 'Volumes[].VolumeId' --output text 2>/dev/null | tr '\t' '\n' | grep . || true
+         } | sort -u)"
+  line "ebs-volumes" "$(count_ids "$ids")"
+
+  # ENIs whose description names a fleet cluster (the EKS API ENIs) or
+  # the pool NLB (the ELB's data-plane ENIs).
+  ids="$({ awsx ec2 describe-network-interfaces \
+             --filters "Name=description,Values=Amazon EKS $FLEET-*" \
+             --query 'NetworkInterfaces[].NetworkInterfaceId' --output text 2>/dev/null \
+             | tr '\t' '\n' | grep . || true
+           awsx ec2 describe-network-interfaces \
+             --filters "Name=description,Values=ELB net/$NLB_NAME-*" \
+             --query 'NetworkInterfaces[].NetworkInterfaceId' --output text 2>/dev/null \
+             | tr '\t' '\n' | grep . || true
+         } | sort -u)"
+  line "enis" "$(count_ids "$ids")"
+
+  n="$(awsx eks list-clusters --query 'clusters' --output text \
+         | tr '\t' '\n' | grep -c "^$FLEET-" || true)"
+  line "eks-clusters" "${n:-0}"
+
+  n="$(awsx logs describe-log-groups --log-group-name-prefix "/aws/eks/$FLEET-" \
+         --query 'logGroups[].logGroupName' --output text 2>/dev/null \
+    | tr '\t' '\n' | grep -c . || true)"
+  line "cloudwatch-log-groups" "${n:-0}"
+
+  n="$(oidc_provider_union | sort -u | grep -c . || true)"
+  line "oidc-providers" "${n:-0}"
 
   tgw="$(awsx ec2 describe-transit-gateways \
     --filters "Name=tag:Name,Values=$TGW_NAME" \
@@ -285,53 +704,85 @@ status_fleet() {
     line "tgw + attachments" 0
   fi
 
-  n="$(awsx eks list-clusters --query 'clusters' --output text \
-         | tr '\t' '\n' | grep -c "^$FLEET-" || true)"
-  line "eks-clusters" "${n:-0}"
+  # security groups: LBC/EKS-tagged for a fleet cluster, plus every SG in
+  # a fleet VPC other than the VPC default (which dies with the VPC).
+  ids="$({ awsx ec2 describe-security-groups \
+             --filters "Name=tag:elbv2.k8s.aws/cluster,Values=$ct" \
+             --query 'SecurityGroups[].GroupId' --output text 2>/dev/null | tr '\t' '\n' | grep . || true
+           awsx ec2 describe-security-groups \
+             --filters "Name=tag:aws:eks:cluster-name,Values=$ct" \
+             --query 'SecurityGroups[].GroupId' --output text 2>/dev/null | tr '\t' '\n' | grep . || true
+           if [ -n "$vpcf" ]; then
+             awsx ec2 describe-security-groups --filters "Name=vpc-id,Values=$vpcf" \
+               --query 'SecurityGroups[?GroupName!=`default`].GroupId' --output text 2>/dev/null \
+               | tr '\t' '\n' | grep . || true
+           fi
+         } | sort -u)"
+  line "security-groups" "$(count_ids "$ids")"
 
-  n="$(awsx ecr describe-repositories --query 'repositories[].repositoryName' \
-         --output text | tr '\t' '\n' | grep -c "^$ECR_PREFIX-" || true)"
-  line "ecr-repositories" "${n:-0}"
-
-  n="$(awsx iam list-roles --query 'Roles[].RoleName' --output text \
-         | tr '\t' '\n' | grep -c "^$FLEET-" || true)"
-  line "iam-roles" "${n:-0}"
-
-  n=0
-  if [ -f "$OIDC_STATE" ]; then
-    while read -r arn; do
-      [ -n "$arn" ] || continue
-      if awsx iam get-open-id-connect-provider --open-id-connect-provider-arn "$arn" >/dev/null 2>&1; then
-        n=$((n + 1))
-      fi
-    done < "$OIDC_STATE"
+  if [ -n "$vpcf" ]; then
+    n="$(awsx elbv2 describe-target-groups --filters "Name=vpc-id,Values=$vpcf" \
+           --query 'TargetGroups[].TargetGroupArn' --output text 2>/dev/null \
+      | tr '\t' '\n' | grep -c . || true)"
+  else
+    n=0
   fi
-  line "oidc-providers" "$n"
+  line "target-groups" "${n:-0}"
+
+  n="$(awsx cloudformation list-stacks \
+    --stack-status-filter CREATE_IN_PROGRESS CREATE_COMPLETE UPDATE_IN_PROGRESS UPDATE_COMPLETE UPDATE_ROLLBACK_IN_PROGRESS UPDATE_ROLLBACK_COMPLETE REVIEW_IN_PROGRESS IMPORT_IN_PROGRESS IMPORT_COMPLETE ROLLBACK_IN_PROGRESS ROLLBACK_COMPLETE \
+    --query 'StackSummaries[].StackName' --output text | tr '\t' '\n' \
+    | grep -cE "^($FLEET-|eksctl-$FLEET-)" || true)"
+  line "cfn-stacks" "${n:-0}"
 
   n="$(awsx ec2 describe-addresses --filters "Name=tag:eqo:fleet,Values=$FLEET" \
          --query 'length(Addresses)' --output text 2>/dev/null || true)"
   line "elastic-ips" "${n:-0}"
 
-  n="$(awsx ec2 describe-volumes \
-         --filters "Name=tag:kubernetes.io/created-for/pvc/name,Values=*" \
-         --query 'length(Volumes[?State==`available`])' --output text 2>/dev/null || true)"
-  line "ebs-volumes-available" "${n:-0}"
+  n="$(awsx kms list-aliases --query 'Aliases[].AliasName' --output text 2>/dev/null \
+         | tr '\t' '\n' | grep -c "$FLEET" || true)"
+  line "kms-aliases" "${n:-0}"
 
-  n="$(awsx elbv2 describe-load-balancers \
-         --query 'LoadBalancers[].LoadBalancerName' --output text 2>/dev/null \
-    | tr '\t' '\n' | grep -cE "^$FLEET-vip-[0-9]+$" || true)"
-  line "nlbs (pool)" "${n:-0}"
+  n="$(awsx ecr describe-repositories --query 'repositories[].repositoryName' \
+         --output text | tr '\t' '\n' | grep -c "^$ECR_PREFIX-" || true)"
+  line "ecr-repositories" "${n:-0}"
 
   if [ "$expect_empty" = 1 ] && [ "$bad" -gt 0 ]; then
     fail "status --expect-empty: $bad resource class(es) not empty"
   fi
 }
 
+# require_build_identity — the whole-fleet lifecycle (up/park/down/cycle)
+# runs under the BUILD profile (#45 C5, the cycle identity decision):
+# `down` ends with runner-down — a cycle under the runner would delete
+# the role it is using — and `up` creates IAM/OIDC the runner policy may
+# not allow. Only the e2e chain runs under the runner (D4); status and
+# sanity stay allowed under either identity. The check is on the CALLER
+# IDENTITY, not the profile name: any assumed role of
+# $FLEET-harness-runner is refused, and the hint names the build profile
+# (the runner stanza's source_profile, read locally from ~/.aws/config
+# when it resolves).
+require_build_identity() {
+  local arn src
+  arn="$(awsx sts get-caller-identity --query Arn --output text 2>/dev/null)" \
+    || fail "no valid AWS credentials for profile $AWS_PROFILE (aws login?)"
+  case "$arn" in
+    *"assumed-role/$FLEET-harness-runner/"*)
+      src="$(aws configure get "profile.$AWS_PROFILE.source_profile" 2>/dev/null || true)"
+      fail "refusing to run '$CMD' as the harness runner: down would delete the runner role it is using, and up creates IAM/OIDC beyond the runner policy — run the whole-fleet lifecycle under the build profile (AWS_PROFILE=${src:-<binding build profile>}); only the e2e chain runs under the runner" ;;
+  esac
+}
+
 require_identity
+case "$CMD" in
+  up|park|down|cycle) require_build_identity ;;
+esac
 case "$CMD" in
   up)     up ;;
   park)   park ;;
   down)   down ;;
+  sanity) sanity ;;
+  cycle)  cycle ;;
   status) status_fleet "${1:-}" ;;
   *)      usage ;;
 esac
