@@ -268,8 +268,12 @@ check_json() {
 # ensure_oidc <cluster> — associate the IAM OIDC provider (eksctl is
 # idempotent; lbc.sh mgmt-role also ensures it, and either may run first)
 ensure_oidc() {
-  run eksctl utils associate-iam-oidc-provider --cluster "$(cluster_name "$1")" \
-    --region "$AWS_REGION" --profile "$AWS_PROFILE" --approve
+  if [ "$DRY" = 1 ]; then
+    show eksctl utils associate-iam-oidc-provider --cluster "$(cluster_name "$1")" \
+      --region "$AWS_REGION" --profile "$AWS_PROFILE" --approve
+  else
+    eksctlx utils associate-iam-oidc-provider --cluster "$(cluster_name "$1")" --approve
+  fi
 }
 
 # ensure_role <role> <trust-file> <policy-name> <policy-file> — converge

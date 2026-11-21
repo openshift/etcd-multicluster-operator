@@ -221,8 +221,12 @@ vpc_id() {
 # idempotent; the provider is kept on `down` because other IRSA roles may
 # depend on it)
 ensure_oidc() {
-  run eksctl utils associate-iam-oidc-provider --cluster "$(cluster_name "$1")" \
-    --region "$AWS_REGION" --profile "$AWS_PROFILE" --approve
+  if [ "$DRY" = 1 ]; then
+    show eksctl utils associate-iam-oidc-provider --cluster "$(cluster_name "$1")" \
+      --region "$AWS_REGION" --profile "$AWS_PROFILE" --approve
+  else
+    eksctlx utils associate-iam-oidc-provider --cluster "$(cluster_name "$1")" --approve
+  fi
 }
 
 # ensure_role <role> <trust-file> <policy-name> <policy-file> — converge

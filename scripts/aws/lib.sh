@@ -59,6 +59,24 @@ fail() { printf '[%s] FAIL: %s\n' "$(basename "$0")" "$*" >&2; exit 1; }
 # awsx <aws args...> — the AWS CLI pinned to the fleet profile and region
 awsx() { aws --profile "$AWS_PROFILE" --region "$AWS_REGION" "$@"; }
 
+# eksctlx <eksctl args...> — eksctl on credentials the AWS CLI resolved.
+# eksctl's SDK cannot load an assume-role profile whose source_profile is
+# an `aws login` session (login_session): under the harness-runner profile
+# it fails "failed to load assume role ... of profile <source>" (#45 L4's
+# merge-batch stopped at pool-deploy on exactly this). The AWS CLI resolves
+# every profile kind, so export its credentials for this one call and drop
+# AWS_PROFILE so eksctl reads only them. Exported credentials are static
+# for the call: use this for SHORT calls (OIDC association) — the long
+# create/delete cluster calls run under the build profile natively.
+eksctlx() {
+  (
+    eval "$(aws configure export-credentials --profile "$AWS_PROFILE" --format env)" \
+      || fail "could not resolve credentials for profile $AWS_PROFILE (aws login?)"
+    unset AWS_PROFILE
+    exec eksctl "$@" --region "$AWS_REGION"
+  )
+}
+
 vpc_stack()     { echo "$FLEET-$1-vpc"; }
 bastion_stack() { echo "$FLEET-$1-bastion"; }
 
