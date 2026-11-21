@@ -1,6 +1,6 @@
 ---
 name: mco-aws-fleet-cycle
-description: "Whole-fleet create/teardown cycles. Build mode is read-only: fleet.sh status (the fifteen-class footprint table) and fleet.sh sanity — the light 'clusters up and can communicate' check (every cluster ACTIVE and answering /readyz, the deploy landed, mgmt to every data-plane API privately over the TGW, a data-plane node-to-node ring), reusable as the cheap post-rebuild check. The Teardown section runs the end-of-item passes: fleet.sh down to empty, then fleet.sh cycle 2 — up --sanity -> down -> status --expect-empty, twice — each long phase ONE step reading the scripts' own markers (=== STEP EXIT rc=0, == sanity tallies, CYCLE_RESULT), never re-implementing assertions. CI equivalent: scripts/aws/fleet.sh."
+description: "Whole-fleet create/teardown cycles. Build mode is read-only: fleet.sh status (the fifteen-class footprint table) and fleet.sh sanity — the light 'clusters up and can communicate' check (every cluster ACTIVE and answering /readyz, the deploy landed, mgmt to every data-plane API privately over the TGW, a data-plane node-to-node ring), reusable as the cheap post-rebuild check. The Teardown section runs the end-of-item passes: fleet.sh down to empty, then fleet.sh cycle <n> (default 2) — up --sanity -> down -> status --expect-empty, n times — each long phase ONE step reading the scripts' own markers (=== STEP EXIT rc=0, == sanity tallies, CYCLE_RESULT), never re-implementing assertions. CI equivalent: scripts/aws/fleet.sh."
 ---
 
 # Whole-fleet create/teardown cycles
@@ -29,6 +29,11 @@ CI equivalent: `scripts/aws/fleet.sh` (`status`, `sanity`, `up
   would be using, and up creates IAM/OIDC beyond the runner policy);
   only the e2e chain runs under the runner. `status` and `sanity` run
   under either identity.
+- **Cycle count `<n>`**: the number of `up --sanity -> down -> status
+  --expect-empty` passes in Teardown Steps 4–6. Default `2`; the operator
+  may name another positive integer in the task (e.g. `1` when a cycle
+  already ran under the same code). Every count marker below is written
+  with this `<n>`.
 - State: `$AWS_STATE_DIR/kubeconfig` (contexts, for sanity), the
   binding's `fleet.log` (the scripts' own step markers) and
   `$AWS_STATE_DIR/cycle.log` (written by this skill's Step 4).
@@ -73,10 +78,10 @@ CI equivalent: `scripts/aws/fleet.sh sanity` (this IS the CI form)
 
 ### Teardown (run ONLY with --mode teardown): the end-of-item passes
 
-The plan: `down` once to a provably empty footprint, then `cycle 2` —
-two full passes of `up --sanity -> down -> status --expect-empty`. Each
+The plan: `down` once to a provably empty footprint, then `cycle <n>` —
+`<n>` (default two) full passes of `up --sanity -> down -> status --expect-empty`. Each
 long phase is ONE step with an honest duration: a `down` runs 30–45
-minutes, and a `cycle 2` runs for hours (each `up` ≈ 60–90 min, each
+minutes, and a `cycle <n>` runs for hours (each `up` ≈ 60–90 min, each
 `down` ≈ 30–45 min), which is why the cycle is launched detached and
 polled, never run in the foreground. On any failure the scripts stop at
 the failing phase and KEEP the fleet as the failure left it — no
@@ -93,15 +98,15 @@ CI equivalent: this IS the CI form
 
 ### Step 4: launch the cycle (ONE detached step; runs for hours)
 Command:
-    nohup scripts/aws/fleet.sh cycle 2 > "$AWS_STATE_DIR/cycle.log" 2>&1 &
+    nohup scripts/aws/fleet.sh cycle <n> > "$AWS_STATE_DIR/cycle.log" 2>&1 &
     echo "cycle pid $! log $AWS_STATE_DIR/cycle.log"
     sleep 15
     tail -5 "$AWS_STATE_DIR/cycle.log"
-Expect: the pid line, then the cycle log's first lines: the empty-footprint precondition's status table (every class `0`; the oidc union reads every account provider's tags, so the table can take a minute — the first `=== CYCLE 1/2 up` marker may not be visible yet at 15 s)
-Success: the log exists and grows, and carries the precondition table followed by `=== CYCLE 1/2 up` — a non-empty footprint refuses loudly instead (no `CYCLE_RESULT` ever appears and the log names the non-empty class): stop and re-run Step 3 first
+Expect: the pid line, then the cycle log's first lines: the empty-footprint precondition's status table (every class `0`; the oidc union reads every account provider's tags, so the table can take a minute — the first `=== CYCLE 1/<n> up` marker may not be visible yet at 15 s)
+Success: the log exists and grows, and carries the precondition table followed by `=== CYCLE 1/<n> up` — a non-empty footprint refuses loudly instead (no `CYCLE_RESULT` ever appears and the log names the non-empty class): stop and re-run Step 3 first
 On failure: stop — the cycle refused to start; read the refusal line before touching anything
 Idempotent: no (one cycle at a time on a fleet — a second would race the first's teardown)
-CI equivalent: `scripts/aws/fleet.sh cycle 2` (this step is its detached invocation)
+CI equivalent: `scripts/aws/fleet.sh cycle <n>` (this step is its detached invocation)
 
 ### Step 5: poll for the cycle's result (bounded; repeat while it runs)
 Command:
@@ -127,7 +132,7 @@ Command:
     grep '^== sanity:' "$AWS_STATE_DIR/cycle.log"
     grep -E '^=== STEP EXIT .* rc=[1-9]' "$AWS_STATE_DIR/cycle.log" || echo "every step exited rc=0"
 Expect: the `CYCLE_RESULT` line, the phase-marker count (six on the default two cycles), the every-phase-rc=0 line, one `== sanity: N passed, 0 failed` tally per `up` phase, and the every-step-rc=0 line
-Success: `CYCLE_RESULT: 2 cycles, rc=0`, every `=== CYCLE EXIT` marker carries `rc=0`, every `up` phase's `== sanity:` tally reports `0 failed`, and no `=== STEP EXIT` marker carries a non-zero rc — the cycles are green by the scripts' own markers, never by the exit code alone
+Success: `CYCLE_RESULT: <n> cycles, rc=0`, every `=== CYCLE EXIT` marker carries `rc=0`, every `up` phase's `== sanity:` tally reports `0 failed`, and no `=== STEP EXIT` marker carries a non-zero rc — the cycles are green by the scripts' own markers, never by the exit code alone
 On failure: stop — the `CYCLE_RESULT` line names the cycle and the phase; the fleet is INTENTIONALLY left as the failure left it (no auto-cleanup): report the phase, the failing `=== STEP EXIT` marker in `$AWS_STATE_DIR/fleet.log`, and the `scripts/aws/fleet.sh status` table, and classify before touching anything (the failed verb is re-runnable — every step is idempotent — and the cycle re-runs after it)
 Idempotent: yes (read-only)
 CI equivalent: the `CYCLE_RESULT` line is the CI artifact
@@ -138,7 +143,7 @@ The converged end state, re-queried after the last step:
 
 - Build mode: Step 2's `== sanity: N passed, 0 failed`, and Step 1's
   table matching the live fleet.
-- Teardown mode: `CYCLE_RESULT: 2 cycles, rc=0` with every
+- Teardown mode: `CYCLE_RESULT: <n> cycles, rc=0` with every
   `=== CYCLE EXIT` marker at `rc=0` and both `== sanity:` tallies at
   `0 failed`; re-reading `scripts/aws/fleet.sh status` answers `0` for
   every class (the cycle's empty phases already asserted this — a
