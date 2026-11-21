@@ -759,6 +759,24 @@ for c in "${DPS[@]}"; do
     "arn:aws:elasticloadbalancing:$AWS_REGION:$IAM_ACCOUNT_ID:targetgroup/foreign/0123456789abcdef" implicitDeny
 done
 
+# -- the harness-runner role (#45 L4), when the fleet runs one: the live
+# policy equals the render and passes Access Analyzer. L4's first
+# merge-batch found the deployed policy granted two actions under names
+# IAM does not know (accessanalyzer:ValidatePolicy, ec2:DeleteVpcEndpoint)
+# and no access-entry ARN: put-role-policy accepted it silently, and the
+# runner failed only when it used them — this row fails at verify time.
+RUNNER_ROLE="$FLEET-harness-runner"
+if awsx iam get-role --role-name "$RUNNER_ROLE" >/dev/null 2>&1; then
+  render_to "$TMP/iam/runner-policy.json" "$TPL_ROLES/harness-runner.policy.json.tpl" \
+    "AWS_REGION=$AWS_REGION" "ACCOUNT_ID=$IAM_ACCOUNT_ID" \
+    "RESOURCE_PREFIX=$FLEET" "ECR_REPOSITORY_PREFIX=$ECR_PREFIX"
+  iam_doc_ok "runner: $RUNNER_ROLE harness-runner == rendered (harness-runner.policy)" \
+    "$RUNNER_ROLE" harness-runner "$(iam_policy_live "$RUNNER_ROLE" harness-runner)" \
+    "$(cat "$TMP/iam/runner-policy.json")"
+  check "runner: $RUNNER_ROLE harness-runner passes Access Analyzer" \
+    analyzer_clean "$TMP/iam/runner-policy.json" IDENTITY_POLICY
+fi
+
 # --- 4c. members are IAM-free (#45, note 25321100) ---------------------------
 # The member operator and every member pod need ZERO IAM: the operator's
 # ServiceAccount on each plane carries no IRSA annotation, and no pod in

@@ -54,6 +54,7 @@
       ],
       "Resource": [
         "arn:aws:eks:${AWS_REGION}:${ACCOUNT_ID}:cluster/${RESOURCE_PREFIX}-*",
+        "arn:aws:eks:${AWS_REGION}:${ACCOUNT_ID}:access-entry/${RESOURCE_PREFIX}-*/*",
         "arn:aws:eks::aws:cluster-access-policy/*"
       ]
     },
@@ -135,7 +136,7 @@
         "ec2:DisassociateRouteTable",
         "ec2:DeleteSecurityGroup",
         "ec2:ReleaseAddress",
-        "ec2:DeleteVpcEndpoint"
+        "ec2:DeleteVpcEndpoints"
       ],
       "Resource": "*"
     },
@@ -232,7 +233,7 @@
       "Sid": "PolicyValidation",
       "Effect": "Allow",
       "Action": [
-        "accessanalyzer:ValidatePolicy"
+        "access-analyzer:ValidatePolicy"
       ],
       "Resource": "*"
     },
