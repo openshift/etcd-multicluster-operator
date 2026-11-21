@@ -109,11 +109,26 @@ quota_check() {
     bad "quota: $label used $used + fleet $need > $quota — request an increase (service-code $service, quota $code)"
   fi
 }
-quota_check VPCs "$(awsx ec2 describe-vpcs --query 'length(Vpcs)' --output text)" \
+# "used" excludes what this fleet already holds (tag eqo:fleet=$FLEET):
+# a re-run of up over a parked or half-built fleet must not count its own
+# VPCs/IGWs/EIPs as foreign usage (#45 L6: a resumed up failed preflight
+# with "VPCs used 7 + fleet 6 > 10", six of the seven being its own).
+foreign() { # <total> <fleet-held>
+  local t="${1:-0}" f="${2:-0}"
+  echo $(( t - f ))
+}
+FLEET_TAG_FILTER="Name=tag:eqo:fleet,Values=$FLEET"
+quota_check VPCs "$(foreign \
+    "$(awsx ec2 describe-vpcs --query 'length(Vpcs)' --output text)" \
+    "$(awsx ec2 describe-vpcs --filters "$FLEET_TAG_FILTER" --query 'length(Vpcs)' --output text)")" \
   "${#FLEET_VPCS[@]}" vpc L-F678F1CE
-quota_check IGWs "$(awsx ec2 describe-internet-gateways --query 'length(InternetGateways)' --output text)" \
+quota_check IGWs "$(foreign \
+    "$(awsx ec2 describe-internet-gateways --query 'length(InternetGateways)' --output text)" \
+    "$(awsx ec2 describe-internet-gateways --filters "$FLEET_TAG_FILTER" --query 'length(InternetGateways)' --output text)")" \
   "${#FLEET_VPCS[@]}" vpc L-A4707A72
-quota_check EIPs "$(awsx ec2 describe-addresses --query 'length(Addresses)' --output text)" \
+quota_check EIPs "$(foreign \
+    "$(awsx ec2 describe-addresses --query 'length(Addresses)' --output text)" \
+    "$(awsx ec2 describe-addresses --filters "$FLEET_TAG_FILTER" --query 'length(Addresses)' --output text)")" \
   "${#AWS_CLUSTERS[@]}" ec2 L-0263D0A3
 
 # --- fleet-name collisions (the account is shared) ---------------------------
@@ -124,8 +139,12 @@ quota_check EIPs "$(awsx ec2 describe-addresses --query 'length(Addresses)' --ou
 role_tagged_for_fleet() { # <role>
   local tags
   tags="$(awsx iam list-role-tags --role-name "$1" --query 'Tags' --output json 2>/dev/null || echo '[]')"
+  # list-role-tags returns [{Key,Value},...]: the old object-index form
+  # ('.["eqo:fleet"]') errors on an array, so EVERY $FLEET-* role read as
+  # untagged and a re-run over the fleet's own bastion roles failed
+  # "name ... taken" (#45 L6).
   jq -e --arg fleet "$FLEET" \
-    '.["eqo:fleet"] == $fleet or .["fleet"] == $fleet' <<<"$tags" >/dev/null 2>&1
+    'any(.[]?; (.Key == "eqo:fleet" or .Key == "fleet") and .Value == $fleet)' <<<"$tags" >/dev/null 2>&1
 }
 stack_tagged_for_fleet() { # <stack>
   local tags
