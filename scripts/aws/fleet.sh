@@ -267,6 +267,10 @@ delete_recorded_oidc_providers() {
       log "OIDC provider $arn already gone"
     fi
   done < "$OIDC_STATE"
+  # Every recorded provider is now gone: empty the record so the merge in
+  # record_oidc_providers does not carry dead ARNs into the next cycle
+  # (the second live down recorded 10 — 5 live + 5 from cycle 0).
+  : > "$OIDC_STATE"
 }
 oidc_delete_step() { delete_recorded_oidc_providers; }
 

@@ -312,8 +312,46 @@ destroy_one() {
   if is_dp "$c"; then
     kc "$c" delete nodepools --all --wait=true --timeout=10m || true
   fi
-  eksctl delete cluster --name "$(cluster_name "$c")" --region "$AWS_REGION" \
-    --profile "$AWS_PROFILE" --wait
+  # EKS refuses a delete while the cluster has ANY update in progress (409
+  # "currently has an update in progress") — including service-side ones the
+  # harness never started; the stack then lands DELETE_FAILED with the
+  # cluster still ACTIVE (#45 L6, second live down, mgmt). Wait for the
+  # cluster to settle and retry: a re-issued delete resumes a DELETE_FAILED
+  # stack.
+  local try
+  for try in 1 2 3; do
+    wait_cluster_settled "$c"
+    if eksctl delete cluster --name "$(cluster_name "$c")" --region "$AWS_REGION" \
+         --profile "$AWS_PROFILE" --wait; then
+      return 0
+    fi
+    [ "$(eks_status "$c")" = NONE ] && return 0
+    log "$c: delete attempt $try failed with the cluster still present — settling, then retrying"
+    sleep 60
+  done
+  fail "$c: cluster delete failed 3 times (see the eksctl output above)"
+}
+
+# wait_cluster_settled <c> — ACTIVE (or gone) with no InProgress update,
+# bounded at 20 min.
+wait_cluster_settled() {
+  local c="$1" deadline st inprog id
+  deadline=$(( $(date +%s) + 1200 ))
+  while :; do
+    st="$(eks_status "$c")"
+    [ "$st" = NONE ] && return 0
+    inprog=0
+    if [ "$st" = ACTIVE ]; then
+      for id in $(awsx eks list-updates --name "$(cluster_name "$c")" --query 'updateIds' --output text); do
+        [ "$(awsx eks describe-update --name "$(cluster_name "$c")" --update-id "$id" \
+              --query 'update.status' --output text)" = InProgress ] && inprog=1
+      done
+      [ "$inprog" = 0 ] && return 0
+    fi
+    [ "$(date +%s)" -lt "$deadline" ] || fail "$c: not settled after 20 min (status $st, update in progress: $inprog)"
+    log "$c: waiting for the cluster to settle (status $st, update in progress: $inprog)"
+    sleep 30
+  done
 }
 
 status() {
