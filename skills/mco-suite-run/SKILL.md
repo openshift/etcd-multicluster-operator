@@ -107,12 +107,17 @@ Command:
       launch:*|operate:*|stop:*|failover|move|multi|readvertise|pool|update|verify) ;;
       *) echo "MCO_CHAIN_MODE must be smoke, merge-batch, or a suite list (got '$mode')"; exit 1 ;;
     esac
-    ts="$(date -u +%Y%m%dT%H%M%SZ)"
-    log="$AWS_STATE_DIR/chain-$ts.log"
+    # The runner names and tees its own log (chain-<ts>.log) and creates
+    # its exit file (chain-<ts>.exit) at start; the step must not pick a
+    # second log path of its own.
     # shellcheck disable=SC2086 # an explicit-suite mode is a word list
-    nohup harness/aws/e2e/run.sh $mode >"$log" 2>&1 &
-    echo "chain pid $! mode $mode log ${log#"$PWD"/}"
-Expect: one line: `chain pid <n> mode <mode> log state/aws/<fleet>.<region>/chain-<ts>.log`
+    nohup harness/aws/e2e/run.sh $mode >/dev/null 2>&1 &
+    pid=$!
+    sleep 15
+    exit_file="$(ls -t "$AWS_STATE_DIR"/chain-*.exit | head -1)"
+    echo "chain pid $pid mode $mode log ${exit_file%.exit}.log"
+    head -2 "${exit_file%.exit}.log"
+Expect: `chain pid <n> mode <mode> log .../chain-<ts>.log`, then the runner's own first lines: `[chain] mode=<mode> steps=<n> log=state/aws/<fleet>.<region>/chain-<ts>.log` and `CHAIN_STEP: 1/<n> <first step>`
 Success: the runner process started with its own log — the chain prints `CHAIN_STEP: <n>/<total> <name>` before each step, `CHAIN_STOPPED_AT: <name> rc=<rc>` on failure, and its EXIT trap clears the harness quorums, asserts the zero state and writes `chain-<ts>.exit` (rc, stopped-at, PASS/FAIL tallies) however it ends; the mode's step list and duration budget are references/suites.md's mode table
 On failure: stop — the runner refused to start (check the printed usage against the arg table: launch/operate/stop need `:one|:three`, the rest take none)
 Idempotent: no (a second chain on the same fleet races the first — one chain at a time)
@@ -120,8 +125,8 @@ CI equivalent: the chain runner is the CI equivalent; this step is its invocatio
 
 ### Step 3: poll for the chain's exit file (bounded; repeat while it runs)
 Command:
-    log="$(ls -t "$AWS_STATE_DIR"/chain-*.log | head -1)"
-    exit_file="${log%.log}.exit"
+    exit_file="$(ls -t "$AWS_STATE_DIR"/chain-*.exit | head -1)"
+    log="${exit_file%.exit}.log"
     deadline=$(( $(date +%s) + 1500 ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
       if [ -s "$exit_file" ]; then break; fi
@@ -142,8 +147,8 @@ CI equivalent: the chain's own runtime (the skill's poll is the operator's)
 
 ### Step 4: read back the chain's verdict
 Command:
-    log="$(ls -t "$AWS_STATE_DIR"/chain-*.log | head -1)"
-    exit_file="${log%.log}.exit"
+    exit_file="$(ls -t "$AWS_STATE_DIR"/chain-*.exit | head -1)"
+    log="${exit_file%.exit}.log"
     cat "$exit_file"
     grep -E '^CHAIN_(RESULT|STOPPED_AT)' "$log" | tail -2
     echo "PASS lines: $(grep -c '^PASS' "$log" || true)  FAIL lines: $(grep -c '^FAIL' "$log" || true)"
