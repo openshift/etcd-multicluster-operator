@@ -67,8 +67,8 @@ CI equivalent: `scripts/aws/lib.sh` sourcing the binding before params.env
 ### Step 1: read the fleet's state (read-only)
 Command:
     scripts/aws/fleet.sh status
-Expect: nine lines, one per resource class: `cfn-stacks`, `tgw + attachments`, `eks-clusters`, `ecr-repositories`, `iam-roles`, `oidc-providers`, `elastic-ips`, `ebs-volumes-available`, `nlbs (pool)`
-Success: every line answers with a count (or `0`) — the fleet's whole AWS footprint in one table, each count scoped to the fleet's names or tags; this is the before-picture the teardown's read-backs compare against
+Expect: fifteen lines, one per resource class, in `down`'s teardown order: `nlbs (pool)`, `iam-roles`, `ec2-instances`, `ebs-volumes`, `enis`, `eks-clusters`, `cloudwatch-log-groups`, `oidc-providers`, `tgw + attachments`, `security-groups`, `target-groups`, `cfn-stacks`, `elastic-ips`, `kms-aliases`, `ecr-repositories`
+Success: every line answers with a count (or `0`) — the fleet's whole AWS footprint in one table, each count scoped to the fleet's names or tags (the `oidc-providers` count is the union of the live clusters' issuers, the ARNs recorded in state and the providers eksctl tagged for the fleet); this is the before-picture the teardown's read-backs compare against
 On failure: stop — credentials or egress (see the failure taxonomy); never debug by deleting
 Idempotent: yes (read-only)
 CI equivalent: `scripts/aws/fleet.sh status`
@@ -85,7 +85,7 @@ Command:
       --query 'StackSummaries[].StackName' --output text --profile "$AWS_PROFILE" --region "$AWS_REGION" \
       | tr '\t' '\n' | grep -vE "^($FLEET-|eksctl-$FLEET-)" | grep -c . \
       | sed 's/^/CFN stacks outside the fleet names: /'
-    aws iam list-open-id-connect-providers --query 'OpenIDConnectProviderArns[].Arn' --output text \
+    aws iam list-open-id-connect-providers --query 'OpenIDConnectProviderArns' --output text \
       --profile "$AWS_PROFILE" --region "$AWS_REGION" | tr '\t' '\n' | grep -c . \
       | sed 's/^/OIDC providers in the account (NONE may be pattern-deleted): /'
     aws iam list-roles --query 'Roles[].RoleName' --output text --profile "$AWS_PROFILE" --region "$AWS_REGION" \
@@ -338,7 +338,7 @@ CI equivalent: `scripts/aws/sts.sh runner-down`
 ### Step 14: the final read-back (expect empty)
 Command:
     scripts/aws/fleet.sh status --expect-empty
-Expect: the nine resource-class lines, every count 0
+Expect: the fifteen resource-class lines, every count 0
 Success: `status --expect-empty` exits 0 — the fleet is gone from the region; a non-zero count names exactly the class (and the raw query above it, the object) that survived: fix that class's step and re-run it, not the whole chain
 On failure: stop — report the non-empty class; never widen a delete to "clean up everything with the prefix" (that is the trap this whole skill exists to avoid — the keep-set is one grep away from being inside any pattern)
 Idempotent: yes (read-only)
@@ -360,7 +360,7 @@ The converged end state, re-queried after the last step:
 
 - Park (Step 4 or the raw steps 6–11): `scripts/aws/fleet.sh status`
   reports `eks-clusters 0`, `iam-roles 0`, `oidc-providers 0`,
-  `nlbs (pool) 0`, `ebs-volumes-available 0` — and the TGW, the VPC
+  `nlbs (pool) 0`, `ebs-volumes 0` — and the TGW, the VPC
   stacks and the Elastic IPs intact (the parked shape).
 - Down (Step 5 or the raw steps 6–13): `scripts/aws/fleet.sh status
   --expect-empty` exits 0 — every class at zero.

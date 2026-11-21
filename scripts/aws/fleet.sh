@@ -22,8 +22,13 @@
 #                               down -> runner role down -> mgmt control
 #                               role down -> status --expect-empty
 #   scripts/aws/fleet.sh status [--expect-empty]
-#                               one line per resource class; with
-#                               --expect-empty any non-zero count exits 1
+#                               one line per resource class, in down's
+#                               teardown order, everything scoped to the
+#                               fleet's names or tags (the oidc count is
+#                               the union of the live issuers, the
+#                               recorded ARNs and the eksctl-tagged
+#                               providers); with --expect-empty any
+#                               non-zero count exits 1
 #
 # The account is shared (a ROSA cluster, other fleets, ~50 OIDC
 # providers that are not ours): park/down only ever touch resources
@@ -255,22 +260,157 @@ down() {
 }
 
 # --- status ------------------------------------------------------------------
-# One line per resource class, everything scoped to the fleet's names or
-# tags; --expect-empty exits 1 when any count is non-zero.
+# One line per resource class, in `down`'s TEARDOWN ORDER (a reader sees
+# what park removes first and what only a full down retires), everything
+# scoped to the fleet's names or tags; --expect-empty exits 1 when any
+# count is non-zero. The account is shared (a ROSA cluster, other
+# fleets, ~50 OIDC providers that are not ours), so where a tag exists
+# the count is by TAG, never by bare prefix.
+
+# fleet_cluster_names — "$FLEET-<c>" for every member, comma-joined (the
+# EC2/ELB tag-filter Values form)
+fleet_cluster_names() {
+  printf '%s\n' "${AWS_CLUSTERS[@]/#/$FLEET-}" | paste -sd, -
+}
+
+# fleet_vpc_ids — the VPCs tagged eqo:fleet=$FLEET (the VPC stacks tag
+# their resources); gone stacks mean gone VPCs and an empty answer.
+fleet_vpc_ids() {
+  awsx ec2 describe-vpcs --filters "Name=tag:eqo:fleet,Values=$FLEET" \
+    --query 'Vpcs[].VpcId' --output text 2>/dev/null | tr '\t' '\n' | grep . || true
+}
+
+# oidc_provider_union — the fleet's IAM OIDC providers, one ARN per line,
+# as the UNION of:
+#   (a) the providers of the LIVE $FLEET-* clusters' issuers (read
+#       straight off the clusters, before any park could record them);
+#   (b) the ARNs recorded in $OIDC_STATE that still exist (park's record
+#       — the only list deletion ever touches);
+#   (c) providers eksctl tagged alpha.eksctl.io/cluster-name=$FLEET-*,
+#       the tag every eksctl-created cluster provider carries.
+# The union is what makes the count honest: the state file is written
+# only by park, so before any park the recorded-only count read 0 while
+# every fleet issuer was registered (found by the supervisor reading the
+# live account, 2026-11-21). (c) is a scoped TAG READ, never a pattern
+# delete: deletion still touches only the exact recorded ARNs — the
+# never-pattern-delete rule is unchanged.
+oidc_provider_union() {
+  local c issuer arn tagged
+  for c in "${AWS_CLUSTERS[@]}"; do
+    issuer="$(awsx eks describe-cluster --name "$FLEET-$c" \
+      --query 'cluster.identity.oidc.issuer' --output text 2>/dev/null || true)"
+    if [ -n "$issuer" ] && [ "$issuer" != None ]; then
+      printf 'arn:aws:iam::%s:oidc-provider/%s\n' "$(account_id)" "${issuer#https://}"
+    fi
+  done
+  if [ -f "$OIDC_STATE" ]; then
+    while read -r arn; do
+      [ -n "$arn" ] || continue
+      if awsx iam get-open-id-connect-provider --open-id-connect-provider-arn "$arn" >/dev/null 2>&1; then
+        printf '%s\n' "$arn"
+      fi
+    done < "$OIDC_STATE"
+  fi
+  while read -r arn; do
+    [ -n "$arn" ] || continue
+    tagged="$(awsx iam list-open-id-connect-provider-tags \
+      --open-id-connect-provider-arn "$arn" \
+      --query 'Tags[?Key==`alpha.eksctl.io/cluster-name`].Value' --output text 2>/dev/null || true)"
+    # AWS text output: fold tabs and newlines, pad the haystack
+    case " $(printf '%s' "$tagged" | tr '\t\n' '  ') " in
+      *" $FLEET-"*) printf '%s\n' "$arn" ;;
+    esac
+  done < <(awsx iam list-open-id-connect-providers \
+             --query 'OpenIDConnectProviderArns' --output text 2>/dev/null \
+    | tr '\t' '\n' | grep . || true)
+}
+
 status_fleet() {
-  local expect_empty=0 n tgw bad=0 arn
+  local expect_empty=0 n tgw bad=0 ct vpcs vpcf ids
   if [ "${1:-}" = --expect-empty ]; then expect_empty=1; fi
 
   line() { # line <class> <count>
     printf '%-24s %s\n' "$1" "$2"
     [ "$2" = 0 ] || bad=$((bad + 1))
   }
+  count_ids() { # count_ids <newline-joined ids> — the union's size
+    printf '%s' "$1" | grep -c . || true
+  }
 
-  n="$(awsx cloudformation list-stacks \
-    --stack-status-filter CREATE_IN_PROGRESS CREATE_COMPLETE UPDATE_IN_PROGRESS UPDATE_COMPLETE UPDATE_ROLLBACK_IN_PROGRESS UPDATE_ROLLBACK_COMPLETE REVIEW_IN_PROGRESS IMPORT_IN_PROGRESS IMPORT_COMPLETE ROLLBACK_IN_PROGRESS ROLLBACK_COMPLETE \
-    --query 'StackSummaries[].StackName' --output text | tr '\t' '\n' \
-    | grep -cE "^($FLEET-|eksctl-$FLEET-)" || true)"
-  line "cfn-stacks" "${n:-0}"
+  ct="$(fleet_cluster_names)"
+  vpcs="$(fleet_vpc_ids)"
+  vpcf=""
+  if [ -n "$vpcs" ]; then vpcf="$(printf '%s\n' "$vpcs" | paste -sd, -)"; fi
+
+  # park's order: the quorum tier (its NLBs), the fleet's IAM, then the
+  # clusters (instances, volumes, ENIs, log groups), then the OIDC
+  # providers. down continues with the TGW, the VPC stacks (security
+  # groups, target groups, the stacks, the Elastic IPs), ECR and the key
+  # material.
+
+  n="$(awsx elbv2 describe-load-balancers \
+         --query 'LoadBalancers[].LoadBalancerName' --output text 2>/dev/null \
+    | tr '\t' '\n' | grep -cE "^$FLEET-vip-[0-9]+$" || true)"
+  line "nlbs (pool)" "${n:-0}"
+
+  # every $FLEET-* role: the plane LBCs, dp-admin, the mgmt control
+  # operator AND the harness runner ($FLEET-harness-runner is a $FLEET-*
+  # role; runner-down retires it with the rest of them).
+  n="$(awsx iam list-roles --query 'Roles[].RoleName' --output text \
+         | tr '\t' '\n' | grep -c "^$FLEET-" || true)"
+  line "iam-roles" "${n:-0}"
+
+  # EC2 instances in any non-terminated state tagged for the fleet: the
+  # bastions (eqo:fleet) and the Auto Mode nodes (eks:eks-cluster-name).
+  ids="$({ awsx ec2 describe-instances \
+             --filters "Name=tag:eqo:fleet,Values=$FLEET" \
+               "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+             --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null \
+             | tr '\t' '\n' | grep . || true
+           awsx ec2 describe-instances \
+             --filters "Name=tag:eks:eks-cluster-name,Values=$ct" \
+               "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+             --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null \
+             | tr '\t' '\n' | grep . || true
+         } | sort -u)"
+  line "ec2-instances" "$(count_ids "$ids")"
+
+  # EBS volumes in ANY state tagged for a fleet cluster — not only
+  # `available`: a volume another state hides today would be invisible
+  # to the old available-only count.
+  ids="$({ awsx ec2 describe-volumes \
+             --filters "Name=tag:kubernetes.io/cluster,Values=$ct" \
+             --query 'Volumes[].VolumeId' --output text 2>/dev/null | tr '\t' '\n' | grep . || true
+           awsx ec2 describe-volumes \
+             --filters "Name=tag:eks:eks-cluster-name,Values=$ct" \
+             --query 'Volumes[].VolumeId' --output text 2>/dev/null | tr '\t' '\n' | grep . || true
+         } | sort -u)"
+  line "ebs-volumes" "$(count_ids "$ids")"
+
+  # ENIs whose description names a fleet cluster (the EKS API ENIs) or
+  # the pool NLB (the ELB's data-plane ENIs).
+  ids="$({ awsx ec2 describe-network-interfaces \
+             --filters "Name=description,Values=Amazon EKS $FLEET-*" \
+             --query 'NetworkInterfaces[].NetworkInterfaceId' --output text 2>/dev/null \
+             | tr '\t' '\n' | grep . || true
+           awsx ec2 describe-network-interfaces \
+             --filters "Name=description,Values=ELB net/$NLB_NAME-*" \
+             --query 'NetworkInterfaces[].NetworkInterfaceId' --output text 2>/dev/null \
+             | tr '\t' '\n' | grep . || true
+         } | sort -u)"
+  line "enis" "$(count_ids "$ids")"
+
+  n="$(awsx eks list-clusters --query 'clusters' --output text \
+         | tr '\t' '\n' | grep -c "^$FLEET-" || true)"
+  line "eks-clusters" "${n:-0}"
+
+  n="$(awsx logs describe-log-groups --log-group-name-prefix "/aws/eks/$FLEET-" \
+         --query 'logGroups[].logGroupName' --output text 2>/dev/null \
+    | tr '\t' '\n' | grep -c . || true)"
+  line "cloudwatch-log-groups" "${n:-0}"
+
+  n="$(oidc_provider_union | sort -u | grep -c . || true)"
+  line "oidc-providers" "${n:-0}"
 
   tgw="$(awsx ec2 describe-transit-gateways \
     --filters "Name=tag:Name,Values=$TGW_NAME" \
@@ -285,42 +425,48 @@ status_fleet() {
     line "tgw + attachments" 0
   fi
 
-  n="$(awsx eks list-clusters --query 'clusters' --output text \
-         | tr '\t' '\n' | grep -c "^$FLEET-" || true)"
-  line "eks-clusters" "${n:-0}"
+  # security groups: LBC/EKS-tagged for a fleet cluster, plus every SG in
+  # a fleet VPC other than the VPC default (which dies with the VPC).
+  ids="$({ awsx ec2 describe-security-groups \
+             --filters "Name=tag:elbv2.k8s.aws/cluster,Values=$ct" \
+             --query 'SecurityGroups[].GroupId' --output text 2>/dev/null | tr '\t' '\n' | grep . || true
+           awsx ec2 describe-security-groups \
+             --filters "Name=tag:aws:eks:cluster-name,Values=$ct" \
+             --query 'SecurityGroups[].GroupId' --output text 2>/dev/null | tr '\t' '\n' | grep . || true
+           if [ -n "$vpcf" ]; then
+             awsx ec2 describe-security-groups --filters "Name=vpc-id,Values=$vpcf" \
+               --query 'SecurityGroups[?GroupName!=`default`].GroupId' --output text 2>/dev/null \
+               | tr '\t' '\n' | grep . || true
+           fi
+         } | sort -u)"
+  line "security-groups" "$(count_ids "$ids")"
 
-  n="$(awsx ecr describe-repositories --query 'repositories[].repositoryName' \
-         --output text | tr '\t' '\n' | grep -c "^$ECR_PREFIX-" || true)"
-  line "ecr-repositories" "${n:-0}"
-
-  n="$(awsx iam list-roles --query 'Roles[].RoleName' --output text \
-         | tr '\t' '\n' | grep -c "^$FLEET-" || true)"
-  line "iam-roles" "${n:-0}"
-
-  n=0
-  if [ -f "$OIDC_STATE" ]; then
-    while read -r arn; do
-      [ -n "$arn" ] || continue
-      if awsx iam get-open-id-connect-provider --open-id-connect-provider-arn "$arn" >/dev/null 2>&1; then
-        n=$((n + 1))
-      fi
-    done < "$OIDC_STATE"
+  if [ -n "$vpcf" ]; then
+    n="$(awsx elbv2 describe-target-groups --filters "Name=vpc-id,Values=$vpcf" \
+           --query 'TargetGroups[].TargetGroupArn' --output text 2>/dev/null \
+      | tr '\t' '\n' | grep -c . || true)"
+  else
+    n=0
   fi
-  line "oidc-providers" "$n"
+  line "target-groups" "${n:-0}"
+
+  n="$(awsx cloudformation list-stacks \
+    --stack-status-filter CREATE_IN_PROGRESS CREATE_COMPLETE UPDATE_IN_PROGRESS UPDATE_COMPLETE UPDATE_ROLLBACK_IN_PROGRESS UPDATE_ROLLBACK_COMPLETE REVIEW_IN_PROGRESS IMPORT_IN_PROGRESS IMPORT_COMPLETE ROLLBACK_IN_PROGRESS ROLLBACK_COMPLETE \
+    --query 'StackSummaries[].StackName' --output text | tr '\t' '\n' \
+    | grep -cE "^($FLEET-|eksctl-$FLEET-)" || true)"
+  line "cfn-stacks" "${n:-0}"
 
   n="$(awsx ec2 describe-addresses --filters "Name=tag:eqo:fleet,Values=$FLEET" \
          --query 'length(Addresses)' --output text 2>/dev/null || true)"
   line "elastic-ips" "${n:-0}"
 
-  n="$(awsx ec2 describe-volumes \
-         --filters "Name=tag:kubernetes.io/created-for/pvc/name,Values=*" \
-         --query 'length(Volumes[?State==`available`])' --output text 2>/dev/null || true)"
-  line "ebs-volumes-available" "${n:-0}"
+  n="$(awsx kms list-aliases --query 'Aliases[].AliasName' --output text 2>/dev/null \
+         | tr '\t' '\n' | grep -c "$FLEET" || true)"
+  line "kms-aliases" "${n:-0}"
 
-  n="$(awsx elbv2 describe-load-balancers \
-         --query 'LoadBalancers[].LoadBalancerName' --output text 2>/dev/null \
-    | tr '\t' '\n' | grep -cE "^$FLEET-vip-[0-9]+$" || true)"
-  line "nlbs (pool)" "${n:-0}"
+  n="$(awsx ecr describe-repositories --query 'repositories[].repositoryName' \
+         --output text | tr '\t' '\n' | grep -c "^$ECR_PREFIX-" || true)"
+  line "ecr-repositories" "${n:-0}"
 
   if [ "$expect_empty" = 1 ] && [ "$bad" -gt 0 ]; then
     fail "status --expect-empty: $bad resource class(es) not empty"
