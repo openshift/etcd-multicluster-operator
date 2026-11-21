@@ -59,6 +59,27 @@ fail() { printf '[%s] FAIL: %s\n' "$(basename "$0")" "$*" >&2; exit 1; }
 # awsx <aws args...> — the AWS CLI pinned to the fleet profile and region
 awsx() { aws --profile "$AWS_PROFILE" --region "$AWS_REGION" "$@"; }
 
+# awsx_iam_principal_retry <aws iam args...> — an IAM write whose policy
+# names a principal (role/OIDC provider) created moments earlier. IAM is
+# eventually consistent: the new principal can read as "Invalid principal
+# in policy" (MalformedPolicyDocument) for seconds after its create. Retry
+# that one error for up to ~60 s; any other error fails at once. (#45 L6:
+# cycle 1/2's deploy created eqo-usw2-mgmt-control-operator, then
+# sts.sh's dp-admin trust naming it was refused seconds later.)
+awsx_iam_principal_retry() {
+  local attempt out rc
+  for attempt in 1 2 3 4 5 6 7; do
+    out="$(awsx "$@" 2>&1)" && { [ -n "$out" ] && printf '%s\n' "$out"; return 0; }
+    rc=$?
+    if ! grep -q 'Invalid principal in policy' <<<"$out" || [ "$attempt" = 7 ]; then
+      printf '%s\n' "$out" >&2
+      return "$rc"
+    fi
+    echo "[lib.sh] IAM has not propagated a new principal yet (attempt $attempt); retrying in 10s" >&2
+    sleep 10
+  done
+}
+
 # eksctlx <eksctl args...> — eksctl on credentials the AWS CLI resolved.
 # eksctl's SDK cannot load an assume-role profile whose source_profile is
 # an `aws login` session (login_session): under the harness-runner profile

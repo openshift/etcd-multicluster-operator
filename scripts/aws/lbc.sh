@@ -241,10 +241,10 @@ ensure_role() {
       --tags Key=fleet,Value="$FLEET"
   elif awsx iam get-role --role-name "$role" >/dev/null 2>&1; then
     log "IAM role $role exists; converging trust + policy"
-    aws_run iam update-assume-role-policy --role-name "$role" \
+    awsx_iam_principal_retry iam update-assume-role-policy --role-name "$role" \
       --policy-document "file://$trust"
   else
-    aws_run iam create-role --role-name "$role" \
+    awsx_iam_principal_retry iam create-role --role-name "$role" \
       --assume-role-policy-document "file://$trust" \
       --tags Key=fleet,Value="$FLEET"
   fi
