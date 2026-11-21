@@ -92,9 +92,16 @@ s_stop_three()     { "$E2E_DIR/stop.sh" three; }
 s_move()           { "$E2E_DIR/move.sh"; }
 s_multi()          { "$E2E_DIR/multi.sh"; }
 s_readvertise()    { "$E2E_DIR/readvertise.sh"; }
-s_pool_deploy()    { NEED_RESTORE=1; ENDPOINT_PORT_RANGE=2379-2381 "$AWS_DIR/deploy.sh" operators; }
-s_pool()           { "$E2E_DIR/pool.sh"; }
-s_pool_restore()   { "$AWS_DIR/deploy.sh" operators; NEED_RESTORE=0; }
+# The pool bracket: the operator AND pool.sh both read the narrowed
+# range (pool.sh asserts the operator's flag against its own copy), and
+# the restore must never inherit a caller's ENDPOINT_PORT_RANGE — L4
+# found s_pool without it (pool.sh saw the 2379-2428 default and
+# refused), and a caller-exported range turned the restore into a
+# re-apply of the narrow one.
+POOL_PORT_RANGE=2379-2381
+s_pool_deploy()    { NEED_RESTORE=1; ENDPOINT_PORT_RANGE=$POOL_PORT_RANGE "$AWS_DIR/deploy.sh" operators; }
+s_pool()           { ENDPOINT_PORT_RANGE=$POOL_PORT_RANGE "$E2E_DIR/pool.sh"; }
+s_pool_restore()   { env -u ENDPOINT_PORT_RANGE "$AWS_DIR/deploy.sh" operators; NEED_RESTORE=0; }
 s_update()         { "$E2E_DIR/update.sh"; }
 # The zero-state step fails the chain when its asserts fail (assert only
 # counts; the step converts the count into an exit code for run()).
@@ -200,7 +207,7 @@ on_exit() {
   local residue=0 before_failures pass fail
   if [ "${NEED_RESTORE:-0}" = 1 ]; then
     printf '[chain] restoring the control operator (deploy.sh operators, default --endpoint-port-range)\n'
-    if "$AWS_DIR/deploy.sh" operators; then
+    if env -u ENDPOINT_PORT_RANGE "$AWS_DIR/deploy.sh" operators; then
       NEED_RESTORE=0
     else
       printf '[chain] WARN: the operator restore failed — the fleet may still carry --endpoint-port-range=2379-2381\n'

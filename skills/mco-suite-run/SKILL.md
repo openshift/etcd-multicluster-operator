@@ -102,11 +102,19 @@ CI equivalent: `scripts/aws/verify.sh` (its operator rows) + the chain runner's 
 ### Step 2: launch the chain (ONE step, detached with its own log)
 Command:
     mode="${MCO_CHAIN_MODE:-merge-batch}"
+    # smoke / merge-batch alone, or a space-separated suite list where
+    # EVERY word is a suite (the runner validates arguments again)
     case "$mode" in
       smoke|merge-batch) ;;
-      launch:*|operate:*|stop:*|failover|move|multi|readvertise|pool|update|verify) ;;
-      *) echo "MCO_CHAIN_MODE must be smoke, merge-batch, or a suite list (got '$mode')"; exit 1 ;;
+      *) for word in $mode; do
+           case "$word" in
+             launch:*|operate:*|stop:*|failover|move|multi|readvertise|pool|update|verify) ;;
+             *) echo "MCO_CHAIN_MODE must be smoke, merge-batch, or a suite list (got '$mode')"; exit 1 ;;
+           esac
+         done ;;
     esac
+    # The runner sets every range and flag a suite needs itself: never
+    # export ENDPOINT_PORT_RANGE (or any suite knob) around it.
     # The runner names and tees its own log (chain-<ts>.log) and creates
     # its exit file (chain-<ts>.exit) at start; the step must not pick a
     # second log path of its own.
