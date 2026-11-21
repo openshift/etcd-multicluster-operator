@@ -284,8 +284,12 @@ wait_attachments_gone() {
   fi
   deadline=$(( $(date +%s) + 600 ))
   while :; do
+    # Live attachments only: AWS keeps `deleted` attachments listed for a
+    # while, and counting them failed the first live down with "still has
+    # 6 attachment(s)" when all six were already deleted (#45 L6).
     n="$(awsx ec2 describe-transit-gateway-vpc-attachments \
       --filters "Name=transit-gateway-id,Values=$tgw" \
+        "Name=state,Values=pendingAcceptance,pending,available,modifying,deleting,rollingBack,failing" \
       --query 'length(TransitGatewayVpcAttachments)' --output text 2>/dev/null || true)"
     if [ "${n:-0}" = 0 ]; then return 0; fi
     [ "$(date +%s)" -lt "$deadline" ] || fail "TGW $tgw still has $n attachment(s) after 600s"
@@ -698,6 +702,7 @@ status_fleet() {
   if [ -n "$tgw" ] && [ "$tgw" != None ]; then
     n="$(awsx ec2 describe-transit-gateway-vpc-attachments \
       --filters "Name=transit-gateway-id,Values=$tgw" \
+        "Name=state,Values=pendingAcceptance,pending,available,modifying,deleting,rollingBack,failing" \
       --query 'length(TransitGatewayVpcAttachments)' --output text 2>/dev/null || true)"
     line "tgw + attachments" "1 (${tgw}, ${n:-0} attachments)"
   else

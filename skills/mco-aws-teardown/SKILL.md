@@ -265,6 +265,7 @@ Command:
       for i in $(seq 1 120); do
         n="$(aws ec2 describe-transit-gateway-vpc-attachments \
           --filters "Name=transit-gateway-id,Values=$tgw" \
+            "Name=state,Values=pendingAcceptance,pending,available,modifying,deleting,rollingBack,failing" \
           --query 'length(TransitGatewayVpcAttachments)' --output text \
           --profile "$AWS_PROFILE" --region "$AWS_REGION" 2>/dev/null || echo 1)"
         [ "${n:-1}" = 0 ] && break

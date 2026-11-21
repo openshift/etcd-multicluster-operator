@@ -339,12 +339,13 @@ Command:
     for i in $(seq 1 60); do
       n="$(aws ec2 describe-transit-gateway-vpc-attachments --profile "$AWS_PROFILE" --region "$AWS_REGION" \
         --filters "Name=transit-gateway-id,Values=$tgw" \
+          "Name=state,Values=pendingAcceptance,pending,available,modifying,deleting,rollingBack,failing" \
         --query 'length(TransitGatewayVpcAttachments)' --output text)"
       [ "$n" = 0 ] && break
       sleep 10
     done
     echo "attachments on $tgw: $n"
-Expect: `attachments on tgw-0xxxxxxxxx: 0` — deleted attachments sit in `deleting` for many minutes while AWS reaps one ENI per AZ (three per three-AZ VPC), so this wait is counted in ALL states (bounded: 60 tries x 10s)
+Expect: `attachments on tgw-0xxxxxxxxx: 0` — deleted attachments sit in `deleting` for many minutes while AWS reaps one ENI per AZ (three per three-AZ VPC), so this wait counts every state EXCEPT `deleted` (AWS keeps fully deleted attachments listed for a while; counting those never reaches 0 — the first live `fleet.sh down` failed exactly that way) (bounded: 60 tries x 10s)
 Success: the count is `0` — those attachment ENIs are usually the last interfaces holding the VPC subnets open, and the VPC stacks cannot delete before this step reads zero
 On failure: stop — report the count; do not delete the TGW or any VPC stack while attachments remain
 Idempotent: yes (read-only poll)

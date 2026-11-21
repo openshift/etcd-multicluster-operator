@@ -201,9 +201,18 @@ detach_one() {
   if [ -z "$att" ]; then log "$(vpc_label "$vpc"): not attached"; return 0; fi
   awsx ec2 delete-transit-gateway-vpc-attachment --transit-gateway-attachment-id "$att" >/dev/null
   log "$(vpc_label "$vpc"): deleting attachment $att"
-  local deadline=$(( $(date +%s) + 600 ))
-  while [ -n "$(attachment_for "$tgw" "$vpc")" ]; do
-    [ "$(date +%s)" -lt "$deadline" ] || fail "attachment $att did not delete within 600s"
+  # Wait for THIS attachment to reach `deleted`: attachment_for() stops
+  # matching it as soon as it enters `deleting`, and delete-transit-gateway
+  # refuses (IncorrectState: non-deleted VPC Attachments) until every
+  # attachment is fully `deleted` — the first live `fleet.sh down` (#45 L6)
+  # hit exactly that on the last attachment detached.
+  local deadline=$(( $(date +%s) + 600 )) state
+  while :; do
+    state="$(awsx ec2 describe-transit-gateway-vpc-attachments \
+      --transit-gateway-attachment-ids "$att" \
+      --query 'TransitGatewayVpcAttachments[0].State' --output text 2>/dev/null || true)"
+    case "$state" in deleted|None|"") break ;; esac
+    [ "$(date +%s)" -lt "$deadline" ] || fail "attachment $att did not delete within 600s (state $state)"
     sleep 10
   done
 }
