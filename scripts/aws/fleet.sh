@@ -189,9 +189,22 @@ up() {
 # the NLB listeners/target groups, the quorum namespaces and the member
 # PVCs); the shared helper lives in the e2e lib (#39 owns its collapse).
 quorums_zero_step() {
+  # Re-run safe: once the clusters are gone there is no quorum to clear,
+  # and the suite lib's STS preflight would fail against a missing mgmt
+  # (the first live down's resume stopped exactly there, #45 L6).
+  if [ "$(fleet_cluster_count)" = 0 ]; then
+    log "no $FLEET-* cluster — no harness quorums to clear"
+    return 0
+  fi
   # shellcheck disable=SC1091 # the suite lib (sourced, not run)
   source "$ROOT/harness/aws/e2e/lib.sh"
   clear_harness_quorums
+}
+
+# fleet_cluster_count — live $FLEET-* EKS clusters (park's re-run guard)
+fleet_cluster_count() {
+  awsx eks list-clusters --query 'clusters' --output text \
+    | tr '\t' '\n' | grep -c "^$FLEET-" || true
 }
 lbc_down_step() { "$AWS_DIR/lbc.sh" down; }
 sts_down_step()  { "$AWS_DIR/sts.sh" down; }
@@ -202,7 +215,11 @@ sts_down_step()  { "$AWS_DIR/sts.sh" down; }
 # to other people, so OIDC providers are never pattern-deleted.
 record_oidc_providers() {
   local name issuer
-  : > "$OIDC_STATE"
+  # MERGE, never truncate: a park re-run after the clusters are gone finds
+  # no issuers, and truncating would erase the only list deletion trusts —
+  # a park that failed between oidc-record and oidc-delete would then leak
+  # the providers on resume (#45 L6). Duplicates are folded below.
+  touch "$OIDC_STATE"
   while read -r name; do
     [ -n "$name" ] || continue
     issuer="$(awsx eks describe-cluster --name "$name" \
@@ -211,6 +228,7 @@ record_oidc_providers() {
     printf 'arn:aws:iam::%s:oidc-provider/%s\n' "$(account_id)" "${issuer#https://}" >> "$OIDC_STATE"
   done < <(awsx eks list-clusters --query 'clusters' --output text \
              | tr '\t' '\n' | grep "^$FLEET-" || true)
+  sort -u -o "$OIDC_STATE" "$OIDC_STATE"
   log "recorded $(grep -c . "$OIDC_STATE" || true) fleet OIDC provider ARN(s) to ${OIDC_STATE#"$ROOT"/}"
 }
 oidc_record_step() { record_oidc_providers; }
