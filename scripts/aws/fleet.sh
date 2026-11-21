@@ -21,6 +21,13 @@
 #                               network destroy (vip included) -> registry
 #                               down -> runner role down -> mgmt control
 #                               role down -> status --expect-empty
+#   scripts/aws/fleet.sh sanity the light up-and-communicating check (no
+#                               quorums, no suites): clusters ACTIVE +
+#                               /readyz, the deploy landed (when it ran),
+#                               mgmt -> every dp API privately over the
+#                               TGW, a dp node-to-node ring over the TGW.
+#                               Read-only except one throwaway namespace
+#                               per cluster; either identity may run it
 #   scripts/aws/fleet.sh status [--expect-empty]
 #                               one line per resource class, in down's
 #                               teardown order, everything scoped to the
@@ -39,11 +46,14 @@
 source "$(dirname "$0")/../lib.sh"     # log, fail, wait_for
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"        # awsx, fleet params, binding state dir
+# shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
+source "$(dirname "$0")/probe-lib.sh"  # run_pod, tcp_from, api_private_any (shared with verify.sh)
 set -euo pipefail
 
 usage() {
   cat >&2 <<EOF
-usage: $0 up|park|down|status [--expect-empty]
+usage: $0 up|park|down|sanity|status [--expect-empty]
 planes: ${AWS_CLUSTERS[*]}
 EOF
   exit 2
@@ -51,7 +61,7 @@ EOF
 [ $# -ge 1 ] || usage
 CMD="$1"; shift
 case "$CMD" in
-  up|park|down) [ $# -eq 0 ] || usage ;;
+  up|park|down|sanity) [ $# -eq 0 ] || usage ;;
   status) case "${1:-}" in ""|--expect-empty) ;; *) usage ;; esac ;;
   *) usage ;;
 esac
@@ -258,6 +268,174 @@ down() {
   step status-expect-empty status_fleet --expect-empty
   log "down: complete — $FLEET is gone from $AWS_REGION"
 }
+
+# --- sanity ------------------------------------------------------------------
+# The light "up and can communicate" check (#45, owner directive
+# 2026-11-21: "a little sanity check the clusters are up and can
+# communicate" — no internal-to-cluster suites): every cluster ACTIVE
+# and answering /readyz, the deploy landed (when it ran), mgmt reaching
+# every data-plane API privately over the TGW, and a data-plane
+# node-to-node ring over the TGW. NO quorums, NO EtcdCluster, NO NLB.
+# Its only write is one throwaway namespace per cluster (eqo-sanity),
+# deleted by the EXIT trap even on failure; read-only otherwise, and
+# allowed under either identity (build or harness runner).
+#
+# Budget: <= 10 min on a fresh fleet. The planes keep no warm node
+# (ADR-0036), so a probe pod on an empty plane makes Karpenter launch
+# one — the ring's listener pods are created in PARALLEL and each wait
+# budgets 2 * NODE_LAUNCH_S.
+SANE_NS=eqo-sanity
+# One port inside the NodePort range the cluster SGs admit from
+# FLEET_SUMMARY_CIDR (members advertise their NodePorts in the same
+# range; on a fresh fleet nothing is bound there).
+SANITY_PORT="${SANITY_PORT:-31777}"
+KCFG="$AWS_STATE_DIR/kubeconfig"
+MGMT=mgmt
+# probe-lib.sh's run_pod/tcp_from/api_private_any read these
+NS="$SANE_NS"
+
+kc() { local c="$1"; shift; kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" "$@"; }
+
+sanity_passed=0
+sanity_failures=0
+
+# sanity_check <label> <command...> — verify.sh's check shape: up to 3
+# tries, retries reported, a FAIL line per exhausted label.
+sanity_check() {
+  local label="$1" try; shift
+  for try in 1 2 3; do
+    if "$@" >/dev/null 2>&1; then
+      if [ "$try" -gt 1 ]; then printf 'PASS  %s (try %d)\n' "$label" "$try"
+      else printf 'PASS  %s\n' "$label"; fi
+      sanity_passed=$((sanity_passed + 1))
+      return 0
+    fi
+    sleep 5
+  done
+  printf 'FAIL  %s\n' "$label"
+  sanity_failures=$((sanity_failures + 1))
+}
+
+sanity_cleanup() {
+  local c
+  for c in "$MGMT" "${DPS[@]}"; do
+    kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" \
+      delete namespace "$SANE_NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  done
+}
+
+cluster_active() { # <cluster>
+  [ "$(awsx eks describe-cluster --name "$FLEET-$1" \
+    --query 'cluster.status' --output text 2>/dev/null)" = ACTIVE ]
+}
+
+# /readyz through the binding's kubeconfig — the caller's own identity,
+# so it works under the runner too
+api_readyz() { # <cluster>
+  [ "$(kc "$1" get --raw /readyz 2>/dev/null || true)" = ok ]
+}
+
+deployment_available() { # <cluster> <namespace> <deployment> (bounded wait)
+  kc "$1" -n "$2" wait --for=condition=Available "deployment/$3" --timeout=30s >/dev/null 2>&1
+}
+
+control_deployed() {
+  kc "$MGMT" -n etcd-multicluster-operator \
+    get deployment etcd-multicluster-operator-controller-manager >/dev/null 2>&1
+}
+
+dataplane_ready() { # <plane>
+  [ "$(kc "$MGMT" get dataplane "$1" \
+    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)" = True ]
+}
+
+# sanity_ring — a hostNetwork listener pod on every data plane (created
+# in PARALLEL: an empty plane launches a node per pod), then a client on
+# each plane TCP-connecting to the NEXT plane's listener node — a ring
+# derived from DATA_PLANES (on this shape dp1->dp2->dp3->dp4->dp1),
+# never hard-coded. The probe image has socat (nc is absent).
+sanity_ring() {
+  local c pid rc=0 i src dst dst_ip
+  local -a pids=()
+  for c in "${DPS[@]}"; do
+    run_pod "$c" listener true "" \
+      "exec socat TCP-LISTEN:$SANITY_PORT,fork,reuseaddr EXEC:/bin/true" &
+    pids+=($!)
+  done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || rc=1
+  done
+  [ "$rc" -eq 0 ] || fail "sanity: a ring listener pod did not start (see the logs above)"
+  local -a ring=("${DPS[@]}")
+  local n=${#ring[@]}
+  for ((i = 0; i < n; i++)); do
+    src="${ring[$i]}"
+    dst="${ring[$(( (i + 1) % n ))]}"
+    dst_ip="$(kc "$dst" -n "$NS" get pod listener -o jsonpath='{.status.hostIP}' 2>/dev/null || true)"
+    if [ -z "$dst_ip" ]; then
+      printf 'FAIL  %s -> %s ring listener has no node IP\n' "$src" "$dst"
+      sanity_failures=$((sanity_failures + 1))
+      continue
+    fi
+    sanity_check "$src -> $dst node $dst_ip:$SANITY_PORT (node-to-node over TGW)" \
+      tcp_from "$src" "$dst_ip" "$SANITY_PORT" listener
+  done
+}
+
+sanity() {
+  local c ep host
+  [ -f "$KCFG" ] || fail "sanity: no fleet kubeconfig at $KCFG — run 'clusters.sh kubeconfig' first"
+  [ "$SANITY_PORT" -ge "$NODEPORT_RANGE_START" ] && [ "$SANITY_PORT" -le "$NODEPORT_RANGE_END" ] \
+    || fail "sanity: SANITY_PORT $SANITY_PORT is outside the NodePort range the cluster SGs admit ($NODEPORT_RANGE_START-$NODEPORT_RANGE_END)"
+  trap sanity_cleanup EXIT
+  log "sanity: the light up-and-communicating check (no quorums, no suites)"
+
+  # 1. every cluster ACTIVE, and its API answers /readyz through the
+  #    binding's kubeconfig.
+  for c in "${AWS_CLUSTERS[@]}"; do
+    sanity_check "$c: cluster $FLEET-$c ACTIVE" cluster_active "$c"
+    sanity_check "$c: API answers /readyz (binding kubeconfig)" api_readyz "$c"
+  done
+
+  # 2. the deploy landed — the cheap signals, skipped with a note when
+  #    up ran without deploy (sanity also serves as a mid-build check).
+  if control_deployed; then
+    sanity_check "mgmt: control operator Deployment Available" \
+      deployment_available "$MGMT" etcd-multicluster-operator etcd-multicluster-operator-controller-manager
+    for c in "${DPS[@]}"; do
+      sanity_check "$c: member operator Deployment Available" \
+        deployment_available "$c" etcd-multicluster-member-operator etcd-multicluster-member-operator-controller-manager
+      sanity_check "$c: Dataplane Ready=True" dataplane_ready "$c"
+    done
+  else
+    log "sanity: operators not deployed on mgmt — deploy checks skipped (up without deploy, or mid-build)"
+  fi
+
+  # 3. mgmt -> every data-plane API private endpoint over the TGW: probe
+  #    ALL in-use EKS API ENIs (EKS rotates them; any one answering
+  #    passes, three tries each) — verify.sh's proven form, shared
+  #    through probe-lib.sh.
+  run_pod "$MGMT" client false "" 'exec sleep infinity'
+  for c in "${DPS[@]}"; do
+    ep="$(awsx eks describe-cluster --name "$FLEET-$c" --query cluster.endpoint --output text)"
+    host="${ep#https://}"
+    read -r -a pips <<<"$(awsx ec2 describe-network-interfaces \
+      --filters "Name=description,Values=Amazon EKS $FLEET-$c" "Name=status,Values=in-use" \
+      --query 'NetworkInterfaces[].PrivateIpAddress' --output text | tr '\t\n' '  ')"
+    sanity_check "mgmt -> $c API private endpoint over TGW (one of: ${pips[*]:-none})" \
+      api_private_any "$ep" "$host" "${pips[@]}"
+  done
+
+  # 4. the data-plane node-to-node ring over the TGW.
+  sanity_ring
+
+  printf '== sanity: %d passed, %d failed\n' "$sanity_passed" "$sanity_failures"
+  if [ "$sanity_failures" -gt 0 ]; then
+    fail "sanity: $sanity_failures check(s) failed"
+  fi
+  log "sanity: the fleet is up and its planes communicate"
+}
+sanity_step() { sanity; }
 
 # --- status ------------------------------------------------------------------
 # One line per resource class, in `down`'s TEARDOWN ORDER (a reader sees
@@ -478,6 +656,7 @@ case "$CMD" in
   up)     up ;;
   park)   park ;;
   down)   down ;;
+  sanity) sanity ;;
   status) status_fleet "${1:-}" ;;
   *)      usage ;;
 esac
