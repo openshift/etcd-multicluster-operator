@@ -147,7 +147,7 @@ CI equivalent: this IS the CI form
 Command:
     scripts/aws/fleet.sh down
 Expect: park's steps, then `tgw-down`, `network-destroy`, `registry-down`, `runner-down`, `mgmt-role-down`, `status-expect-empty`, ending `down: complete — $FLEET is gone from $AWS_REGION`
-Success: `scripts/aws/fleet.sh status --expect-empty` exits 0 — every resource class at zero (the next section's Step 14 is the raw form of this read-back)
+Success: `scripts/aws/fleet.sh status --expect-empty` exits 0 — every resource class at zero (the next section's Step 14 is the raw form of this read-back); the repeated create/teardown verification this down feeds (down, then two `up --sanity`/`down` cycles) is `mco-aws-fleet-cycle`'s procedure
 On failure: stop — as Step 4; a VPC stack that fails to delete is usually an ENI not yet drained (cluster or TGW attachment ENIs): wait and re-run
 Idempotent: yes
 CI equivalent: this IS the CI form
