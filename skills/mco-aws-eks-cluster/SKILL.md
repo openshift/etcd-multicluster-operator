@@ -276,9 +276,8 @@ Command:
       --kubeconfig "$AWS_STATE_DIR/kubeconfig" --profile "$AWS_PROFILE" --region "$AWS_REGION"
     # update-kubeconfig pins AWS_PROFILE into the user's exec env; drop it
     # so the caller's AWS_PROFILE (the binding) decides the identity
-    user="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" config view \
-      -o jsonpath="{.contexts[?(@.name==\"$FLEET-$c\")].context.user}")"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" config set-credentials "$user" --exec-env=AWS_PROFILE-
+    user="arn:aws:eks:$AWS_REGION:$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text):cluster/$FLEET-$c"
+    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" config set-credentials "$user" --exec-env=AWS_PROFILE-
     chmod 600 "$AWS_STATE_DIR/kubeconfig"
 Expect: one line `Updated context <fleet>-<c> in ...kubeconfig`, then `User "<cluster arn>" set.`
 Success: the context line names `$FLEET-<c>` and the file `$AWS_STATE_DIR/kubeconfig` — every later kubectl step in the fleet skills uses this file and these context names
@@ -501,9 +500,8 @@ Command:
     for c in "${DATA_PLANES[@]}"; do
       aws eks update-kubeconfig --name "$FLEET-$c" --alias "$FLEET-$c" \
         --kubeconfig "$AWS_STATE_DIR/kubeconfig" --profile "$AWS_PROFILE" --region "$AWS_REGION"
-      user="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" config view \
-        -o jsonpath="{.contexts[?(@.name==\"$FLEET-$c\")].context.user}")"
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" config set-credentials "$user" --exec-env=AWS_PROFILE-
+      user="arn:aws:eks:$AWS_REGION:$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text):cluster/$FLEET-$c"
+      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" config set-credentials "$user" --exec-env=AWS_PROFILE-
     done
     chmod 600 "$AWS_STATE_DIR/kubeconfig"
 Expect: per data plane one `Updated context <fleet>-<c> in ...kubeconfig` line and one `User "<cluster arn>" set.` line
