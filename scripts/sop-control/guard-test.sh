@@ -162,6 +162,13 @@ block@@build@@scripts/aws/sts.sh runner-down
 block@@build@@scripts/aws/lbc.sh mgmt-role-down
 block@@build@@bash scripts/aws/registry.sh down
 block@@build@@bash "scripts/aws/tgw.sh" down
+# --- #45 C5: fleet.sh cycle downs the fleet twice — never in build mode ----
+block@@build@@scripts/aws/fleet.sh cycle 2
+block@@build@@nohup scripts/aws/fleet.sh cycle 2 > /tmp/cycle.log 2>&1 &
+allow@@teardown@@scripts/aws/fleet.sh cycle 2
+allow@@build@@scripts/aws/fleet.sh sanity
+allow@@build@@scripts/aws/fleet.sh status
+allow@@build@@scripts/aws/fleet.sh up --sanity
 # --- blocked always: git, tracker, nesting ----------------------------------
 block@@build@@git push
 block@@build@@git -C /tmp/repo push origin main
