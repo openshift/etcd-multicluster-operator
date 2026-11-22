@@ -50,6 +50,7 @@ superseding a decision happens through a new ADR that references it.
 | [0043](0043-nlb-pool-and-operator-assigned-endpoint-ports.md) | NLB pool and operator-assigned endpoint ports — `spec.endpoint.port` removed, one allocator, listener tags as the store | Accepted 2026-11-19 (#36, #37) |
 | [0044](0044-in-place-step-machine-and-concurrent-reconciles.md) | In-place roll as a stateless step machine — one member acted on per reconcile pass, concurrent reconciles | Accepted 2026-11-19 (#43) |
 | [0045](0045-five-member-quorums-out-of-scope.md) | Quorum size stays 1 or 3 — five-member quorums out of scope | Accepted 2026-11-20 (#23, closed won't-do) |
+| [0046](0046-harness-lifecycle-as-portable-sop-skills-and-site-bindings.md) | Harness lifecycle as portable SOP skills and site bindings | Accepted 2026-11-22 (#45; closes #39, #57, #38, #52; #49 partial) |
 
 Use [`0000-template.md`](0000-template.md) for new records.
 
