@@ -138,7 +138,7 @@ the verb resumes at the failure.
 Command:
     scripts/aws/fleet.sh park
 Expect: the step markers (`quorums-zero`, `lbc-down`, `sts-down`, `oidc-record`, `clusters-destroy`, `oidc-delete`, `park-asserts`) each with `=== STEP EXIT ... rc=0`, ending `park: complete — network intact, clusters gone`
-Success: re-running `scripts/aws/fleet.sh status` shows `eks-clusters 0`, `iam-roles 0`, `oidc-providers 0` and `nlbs (pool) 0`, while `tgw + attachments` and the VPC stacks remain — the parked shape (~$10/day; re-up is `fleet.sh up`, which resumes at the clusters step)
+Success: re-running `scripts/aws/fleet.sh status` shows `eks-clusters 0`, `oidc-providers 0` and `nlbs (pool) 0`, while `tgw + attachments`, the VPC stacks and their resources remain; `iam-roles` counts ONLY what the kept stacks own — the five bastion `BastionRole`s plus the control-operator IRSA role (a live park read 6; the LBC roles, dp-admin, access entries and OIDC providers park removes are gone). Never expect `iam-roles 0` here: that is the full-destroy shape, not the parked shape — the parked shape (~$10/day; re-up is `fleet.sh up`, which resumes at the clusters step)
 On failure: stop — the log names the failing step; fix and re-run the verb (every step is idempotent); a quorum that will not delete has a stuck finalizer (report it, never strip it yourself)
 Idempotent: yes (each step is re-runnable)
 CI equivalent: this IS the CI form
