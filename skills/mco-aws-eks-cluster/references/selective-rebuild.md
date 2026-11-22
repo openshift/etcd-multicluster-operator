@@ -25,12 +25,14 @@ is `mco-aws-eks-cluster` (create) + `mco-aws-identity` (re-wire).
    returned immediately.
 2. **Destroy the cluster**: `scripts/aws/clusters.sh destroy <plane>`,
    or the teardown step of `mco-aws-eks-cluster`. It deletes the
-   `eqo-member` NodePool, then the eksctl CloudFormation stack.
+   plane's NodePools (`--all`), then the eksctl CloudFormation stack.
    Measured 2026-11-09: **3m27s**.
 3. **Create it again**: `scripts/aws/clusters.sh create <plane>`, or
    re-run `mco-aws-eks-cluster`'s data-plane steps. Reuses the VPC and
    subnets from `params.env`, creates the cluster, the node access
-   entry, the `eqo-member` NodeClass + NodePool, writes the context.
+   entry, the `eqo-member` NodeClass + NodePool, re-syncs the
+   public-endpoint allowlist and re-opens the (new) cluster security
+   group's fleet rules, writes the context.
    Measured: **11m25s** (the control-plane wait dominates; the cluster
    stack itself completed at about 11 minutes).
 4. **Re-wire the Kubernetes side**: `scripts/aws/deploy.sh rbac &&

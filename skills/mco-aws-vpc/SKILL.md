@@ -118,7 +118,7 @@ CI equivalent: `scripts/aws/preflight.sh` iam checks
 Command:
     echo "VPCs used=$(aws ec2 describe-vpcs --profile "$AWS_PROFILE" --region "$AWS_REGION" --query 'length(Vpcs)' --output text) need=$((${#AWS_CLUSTERS[@]} + 1)) quota=$(aws service-quotas get-service-quota --profile "$AWS_PROFILE" --region "$AWS_REGION" --service-code vpc --quota-code L-F678F1CE --query 'Quota.Value' --output text)"
 Expect: one line `VPCs used=<n> need=<n> quota=<n>`
-Success: used + need is less than or equal to quota (the need counts every cluster VPC plus the VIP VPC; the region's default VPC is already inside `used`)
+Success: used + need is less than or equal to quota (the need counts every cluster VPC plus the VIP VPC; the region's default VPC is already inside `used`) — first-run arithmetic: on a re-run or resume `used` already contains the fleet's own VPCs, so judge `used` alone against `quota` (the fleet's own are `eqo:fleet`-tagged)
 On failure: escalate: `SOP-ESCALATE: quota VPCs used+need>quota — owner approval needed for the Step 8 increase`
 Idempotent: yes (read-only)
 CI equivalent: `scripts/aws/preflight.sh` quota check
@@ -127,7 +127,7 @@ CI equivalent: `scripts/aws/preflight.sh` quota check
 Command:
     echo "IGWs used=$(aws ec2 describe-internet-gateways --profile "$AWS_PROFILE" --region "$AWS_REGION" --query 'length(InternetGateways)' --output text) need=$((${#AWS_CLUSTERS[@]} + 1)) quota=$(aws service-quotas get-service-quota --profile "$AWS_PROFILE" --region "$AWS_REGION" --service-code vpc --quota-code L-A4707A72 --query 'Quota.Value' --output text)"
 Expect: one line `IGWs used=<n> need=<n> quota=<n>`
-Success: used + need is less than or equal to quota (the VPC template's internet gateway is unconditional, so the VIP VPC spends one too)
+Success: used + need is less than or equal to quota (the VPC template's internet gateway is unconditional, so the VIP VPC spends one too) — first-run arithmetic: on a re-run or resume `used` already contains the fleet's own gateways, so judge `used` alone against `quota`
 On failure: escalate: `SOP-ESCALATE: quota IGWs used+need>quota — owner approval needed for the Step 8 increase`
 Idempotent: yes (read-only)
 CI equivalent: `scripts/aws/preflight.sh` quota check
@@ -136,7 +136,7 @@ CI equivalent: `scripts/aws/preflight.sh` quota check
 Command:
     echo "EIPs used=$(aws ec2 describe-addresses --profile "$AWS_PROFILE" --region "$AWS_REGION" --query 'length(Addresses)' --output text) need=${#AWS_CLUSTERS[@]} quota=$(aws service-quotas get-service-quota --profile "$AWS_PROFILE" --region "$AWS_REGION" --service-code ec2 --quota-code L-0263D0A3 --query 'Quota.Value' --output text)"
 Expect: one line `EIPs used=<n> need=<n> quota=<n>`
-Success: used + need is less than or equal to quota (one EIP per bastion; the VIP VPC has none)
+Success: used + need is less than or equal to quota (one EIP per bastion; the VIP VPC has none) — first-run arithmetic: on a re-run or resume `used` already contains the fleet's own EIPs, so judge `used` alone against `quota`
 On failure: escalate: `SOP-ESCALATE: quota EIPs used+need>quota — owner approval needed for the Step 8 increase`
 Idempotent: yes (read-only)
 CI equivalent: `scripts/aws/preflight.sh` quota check
@@ -342,7 +342,7 @@ Command:
     aws cloudformation describe-stacks --profile "$AWS_PROFILE" --region "$AWS_REGION" --stack-name "$FLEET-$VIP_VPC_NAME-vpc" \
       --query "Stacks[0].[StackStatus,Outputs[?OutputKey=='VpcId'].OutputValue | [0]]" --output text
 Expect: `CREATE_COMPLETE vpc-0xxxxxxxxx`
-Success: the status is `CREATE_COMPLETE` (or `UPDATE_COMPLETE`) with a `vpc-` id, and no `$FLEET-$VIP_VPC_NAME-bastion` stack exists (`aws cloudformation describe-stacks --stack-name "$FLEET-$VIP_VPC_NAME-bastion" ...` reports it does not exist)
+Success: the status is `CREATE_COMPLETE` (or `UPDATE_COMPLETE`) with a `vpc-` id — the VIP VPC deliberately deploys no bastion stack (its only tenant is the fleet NLB), which is why no bastion read-back exists for it
 On failure: stop
 Idempotent: yes (read-only)
 CI equivalent: `scripts/aws/network.sh status`

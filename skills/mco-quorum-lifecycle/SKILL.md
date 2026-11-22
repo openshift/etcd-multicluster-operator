@@ -298,7 +298,7 @@ Command:
     rm -rf "$tmp"
 Expect: the namespace/secret/apply outputs, then `pod/etcd-client condition met`
 Success: the client pod is Ready on the spare plane (dp4 hosts no member, so the pod reaches the quorum across the Transit Gateway like a consumer; the wait budget includes a Karpenter node launch — the plane keeps no node warm) with the quorum's client Secret mounted at `/certs`
-On failure: stop — report the pod's events; a pending pod past the budget means the plane cannot launch a node
+On failure: stop — report the pod's events; a pending pod past the budget means the plane cannot launch a node; a REUSED standing pod after a teardown-and-relaunch of the same quorum name may briefly serve the previous quorum's client certificate (kubelet has not re-synced the secret volume) — delete the `eqo-e2e-client` namespace and re-run this step
 Idempotent: yes (namespace/secret/pod are created-or-reused; a standing pod with the same spec is reused)
 CI equivalent: `harness/aws/e2e/operate.sh` (its client setup)
 
@@ -334,7 +334,7 @@ Command:
       fi
       sleep 3
     done
-    [ "$streak" -ge 5 ] && echo "VIP answers endpoint health (5 consecutive)" || echo "VIP never answered 5 times in a row within 300s"
+    [ "$streak" -ge 5 ] && echo "VIP answers endpoint health (5 consecutive)" || echo "VIP never answered 5 times in a row within the loop's budget (60 tries, each up to ~8s plus a 3s backoff)"
     cl "$VIP" put "$KEY" "$VAL"
     echo "get through the VIP: $(cl "$VIP" get "$KEY" --print-value-only)"
     echo "voters over the endpoint list: $(cl "$EPS_CSV" member list -w json | jq '.members | length')"

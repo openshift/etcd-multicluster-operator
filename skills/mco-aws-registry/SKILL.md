@@ -140,7 +140,7 @@ Command:
       fi
     done
 Expect: one `exists` or `created` line per repository — the three component repos, the operand repo and the respin repo
-Success: every repository prints a line, and each created one carries the `eqo:fleet=$FLEET` tag (the teardown step and `registry.sh down` scope deletion by prefix AND this tag)
+Success: every repository prints a line, and each created one carries the `eqo:fleet=$FLEET` tag (teardown deletes by the `$ECR_PREFIX-` prefix, keeping only prefix-matching repositories tagged for a DIFFERENT fleet — a prefix repo with no fleet tag is the harness's own from before it tagged, and is deleted)
 On failure: stop
 Idempotent: yes (an existing repository is skipped)
 CI equivalent: `scripts/aws/registry.sh repos`
@@ -248,7 +248,7 @@ Command:
       fi
     done
 Expect: per ladder rung, `already mirrored` (re-run) or `mirrored operand <rung> <digest> (digest preserved)`
-Success: all four rungs print a line and NO `DIGEST-MISMATCH` — `skopeo copy --all --preserve-digests` makes the ECR copy addressable by the very same digest as the pin (each copy is tagged with the digest's first 12 hex characters so ECR's lifecycle cannot treat it as untagged), and the data planes pull over their NAT instance instead of from quay
+Success: all four rungs print a line and NO `PIN-MISSING` or `DIGEST-MISMATCH` — `skopeo copy --all --preserve-digests` makes the ECR copy addressable by the very same digest as the pin (each copy is tagged with the digest's first 12 hex characters so ECR's lifecycle cannot treat it as untagged), and the data planes pull over their NAT instance instead of from quay
 On failure: stop — a `DIGEST-MISMATCH` means the copy changed content in transit; report the rung and both digests
 Idempotent: yes (a rung already present in ECR is skipped)
 CI equivalent: `scripts/aws/registry.sh mirror`
@@ -276,7 +276,7 @@ Command:
       fi
     done
 Expect: per respin rung (V0, V1), `already published` or `respinned <rung> <digest> ... (digest preserved)`
-Success: both rungs print a line and NO `DIGEST-MISMATCH` — a respin is a new reference, NEVER new content: the same digest under a second repository name, copied ECR → ECR so the data planes keep pulling over the NAT instance; the suites reference the respin by digest
+Success: both rungs print a line and NO `PIN-MISSING` or `DIGEST-MISMATCH` — a respin is a new reference, NEVER new content: the same digest under a second repository name, copied ECR → ECR so the data planes keep pulling over the NAT instance; the suites reference the respin by digest
 On failure: stop — report the rung and both digests
 Idempotent: yes (a rung already in the respin repo is skipped)
 CI equivalent: `scripts/aws/registry.sh respin`
@@ -331,7 +331,7 @@ Command:
     done < <(aws ecr describe-repositories --query 'repositories[].repositoryName' \
                --output text --profile "$AWS_PROFILE" --region "$AWS_REGION" | tr '\t' '\n' | grep "^$ECR_PREFIX-" || true)
 Expect: one `deleted` or `leaving it alone` line per `$ECR_PREFIX-*` repository in the region
-Success: every repository of THIS binding is gone (`aws ecr describe-repositories ... | grep "^$ECR_PREFIX-"` returns nothing) and any other-fleet repository was named and skipped
+Success: one `deleted` line for every repository of THIS binding and one `leaving it alone` line for any other-fleet repository — the region then holds no `$ECR_PREFIX-*` repository this binding owns
 On failure: stop
 Idempotent: yes (absent repositories produce no lines)
 CI equivalent: `scripts/aws/registry.sh down`

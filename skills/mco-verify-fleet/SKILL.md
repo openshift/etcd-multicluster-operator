@@ -5,8 +5,11 @@ description: "Prove the fleet's paths and policies with raw read-only queries, g
 
 # Verify the fleet (connectivity, identity, endpoint tier)
 
-Every check `scripts/aws/verify.sh` makes, as raw read-only queries in
-the same groups: **0** cluster SG rules, **1** mgmt → data-plane API
+The checks `scripts/aws/verify.sh` makes in its shared groups, as raw
+read-only queries in the same groups (the script additionally checks
+the harness-runner policy when that role exists — post-park it does
+not — and the operator flag posture `mco-launch-eks` Step 7 reads
+back): **0** cluster SG rules, **1** mgmt → data-plane API
 endpoints (by name through the NAT, by private ENI IP over the TGW),
 **2** the live member paths read from the EtcdClusters' own status
 (never a fixed port; skipped — reported, not guessed — when no quorum
@@ -326,7 +329,7 @@ Command:
           for larn in $tagged; do
             lport="$(aws elbv2 describe-listeners --listener-arns "$larn" \
               --query 'Listeners[0].Port' --output text --profile "$AWS_PROFILE" --region "$AWS_REGION" 2>/dev/null || true)"
-            slot="$name $dns $lport"
+            slot="$name $dns:$lport"
           done
         done < <(aws elbv2 describe-load-balancers \
             --query "LoadBalancers[?starts_with(LoadBalancerName, '$FLEET-vip-')].[LoadBalancerName,LoadBalancerArn,DNSName,State.Code]" \
@@ -504,7 +507,7 @@ Command:
     printf '%s\n' "$args" | grep -Fqx -- "--aws-sts-role-arn=$arn" \
       && echo "PASS mgmt: control operator Deployment carries --aws-sts-role-arn" \
       || echo "FAIL mgmt: control operator Deployment lacks --aws-sts-role-arn"
-Expect: five PASS (or FAIL) rows per data plane, then the four mgmt rows
+Expect: five PASS (or FAIL) rows per data plane (the fifth is the per-plane `mgmt: no <c>-kubeconfig Secret` row), then the three mgmt rows (trust pin, assume-role policy, operator flag)
 Success: the whole AWS-native chain holds — every plane's STANDARD access entry maps the dp-admin role to the control group, the control RBAC is present, nothing static remains (no quorum-control SA, no per-plane kubeconfig Secret), every Dataplane is on `spec.sts`, the dp-admin trust pins the control SA through the mgmt OIDC provider, the mgmt role may assume it, and the operator carries the flag
 On failure: stop — a FAIL here is an identity-layer defect (see `mco-aws-identity`); report the row
 Idempotent: yes (read-only)
@@ -971,8 +974,9 @@ last step:
 - Step 16: zero residue when zero quorums.
 - Step 17: the probe namespaces are gone.
 
-`scripts/aws/verify.sh` must agree with every row (it is the same
-checks; a disagreement between the two is a harness-shape defect).
+`scripts/aws/verify.sh` must agree with every row the two share (a
+disagreement between them is a harness-shape defect; the script's
+runner-policy rows exist only while `$FLEET-harness-runner` does).
 
 ## Failure taxonomy
 

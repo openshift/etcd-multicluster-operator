@@ -342,7 +342,7 @@ Command:
         --wait --timeout 5m
       echo "$c: AWS Load Balancer Controller $LBC_CHART_VERSION -> $LBC_NAMESPACE"
     done
-Expect: the repo-add output, then per data plane the helm release output (EKS Auto Mode already runs a deployment of the same name in kube-system; the helm install ADOPTS it) and the installed line
+Expect: per data plane the helm release output (EKS Auto Mode already runs a deployment of the same name in kube-system; the helm install ADOPTS it) and the installed line — the repo add itself is silent on success
 Success: every plane's LBC release is deployed with `clusterName` `$FLEET-<c>`, `vpcId` the PLANE's own VPC (the chart's vpcId, not the NLB's), the region, and the ServiceAccount annotated with the plane's LBC role ARN — the chart version is `$LBC_CHART_VERSION` because the TargetGroupBindings need `multiClusterTargetGroup`; the `--kubeconfig`/`--kube-context` on `helm repo add` carry no cluster meaning, they only keep every cluster-CLI invocation explicit
 On failure: stop — report the plane and the helm error
 Idempotent: yes (helm upgrade --install converges)
@@ -532,7 +532,7 @@ Command:
         "$role" "$account" "$role" "$AWS_PROFILE"
     fi
 Expect: either the single `not requested ... skipped` line, or the two rendered documents, the converge/create output, and a three-line profile stanza
-Success: either the skipped line (the default build leaves the runner role alone — it exists so the final e2e chain can be proven to need nothing the fleet does not grant, and L4 creates it), or the role converged with its least-privilege policy and the stanza printed — add the stanza to `~/.aws/config` to USE the role; the role is NOT part of this layer's verification
+Success: either the skipped line (the default build leaves the runner role alone — it exists so the final e2e chain can be proven to need nothing the fleet does not grant, and L4 creates it), or the role converged with its least-privilege policy and the stanza printed — add the stanza to `~/.aws/config`, then run the CI verb `scripts/aws/sts.sh runner-up` before the chain: it adds the per-cluster cluster-admin ACCESS ENTRIES this step does not (without them the runner cannot authenticate to any cluster, and a kubeconfig minted under the build profile would silently stand in for it, #45 L4); the role is NOT part of this layer's verification
 On failure: stop — report the render or IAM error
 Idempotent: yes (converge + `put-role-policy`)
 CI equivalent: `scripts/aws/sts.sh runner-up`
@@ -627,7 +627,17 @@ CI equivalent: `scripts/aws/lbc.sh mgmt-role-down`
 
 ### Step 21: remove the harness-runner role (if it was created)
 Command:
+    account="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
     role="$FLEET-harness-runner"
+    arn="arn:aws:iam::$account:role/$role"
+    for c in "${AWS_CLUSTERS[@]}"; do
+      if aws eks describe-access-entry --cluster-name "$FLEET-$c" --principal-arn "$arn" \
+           --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null 2>&1; then
+        aws eks delete-access-entry --cluster-name "$FLEET-$c" --principal-arn "$arn" \
+          --profile "$AWS_PROFILE" --region "$AWS_REGION"
+        echo "$c: runner access entry removed"
+      fi
+    done
     if aws iam get-role --role-name "$role" --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null 2>&1; then
       aws iam delete-role-policy --role-name "$role" --policy-name harness-runner \
         --profile "$AWS_PROFILE" --region "$AWS_REGION"
@@ -636,8 +646,8 @@ Command:
     else
       echo "no IAM role $role"
     fi
-Expect: the removal lines or `no IAM role ...`
-Success: the runner role, if it existed, is gone; the profile stanza in `~/.aws/config` is the operator's own to remove
+Expect: per cluster an access-entry removal line (or silence when absent), then the removal lines or `no IAM role ...`
+Success: the runner role, if it existed, is gone together with its per-cluster access entries (the CI verb removes them the same way — an entry pointing at a deleted role is residue); the profile stanza in `~/.aws/config` is the operator's own to remove
 On failure: stop
 Idempotent: yes (absence is reported)
 CI equivalent: `scripts/aws/sts.sh runner-down`

@@ -72,7 +72,7 @@ CI equivalent: `make verify-env`
 ### Step 3: create the kind clusters and the local registry
 Command:
     make clusters-up
-Expect: per cluster `cluster <c> already exists` or the kind create output, the kubeconfig fixup lines (`<c> apiserver -> https://<ip>:6443`), registry start and containerd pinning lines, ending `all clusters ready: mgmt dp1 dp2 dp3 dp4`
+Expect: per cluster `cluster <c> already exists` or the kind create output, the kubeconfig fixup lines (`<c> apiserver -> https://<ip>:6443`), registry start (first run only) and containerd pinning lines, ending `all clusters ready: mgmt dp1 dp2 dp3 dp4`
 Success: `make clusters-status` (the next command) reports every cluster healthy — the target creates the five clusters from the checked-in template, rewrites each kubeconfig to its node IP (reachable from the devcontainer once attached to the kind network), starts the registry ON the kind network (rootless podman's pasta default cannot join bridge networks — a registry found off-network is recreated), and pins `kind-registry` in every node's `/etc/hosts` and containerd config
 On failure: stop — report the failing cluster's kind output; a cluster stuck creating usually means the kind network or the podman socket (re-run Step 2)
 Idempotent: yes (existing clusters and the running registry are no-ops)
@@ -91,8 +91,8 @@ CI equivalent: `make clusters-status`
 Command:
     make registry-up
     make images
-Expect: registry-up's pinning lines (or the already-attached no-op), then per image a build and `pushed kind-registry:5000/<image>:dev` line, ending with the respin lines (`respinned sha256:<digest> (digest preserved)`)
-Success: re-inspecting the registry answers for every image — `podman exec eqo-dev skopeo inspect --tls-verify=false docker://kind-registry:5000/etcd-multicluster-control-operator:dev | jq -r .Digest` prints a digest (likewise `-member-operator`, the VIP and the oracle) — and the respin references carry the SAME digests as the ladder pins in `scripts/lib.sh` (the update suite's synthetic rungs); the operand itself is NOT built (members run the digest-pinned OKD image directly, and the respins copy it)
+Expect: registry-up's pinning lines (or the already-attached no-op), then per image a build and `pushed kind-registry:5000/<image>:dev` line, ending with the respin lines (`respinned sha256:<digest> (digest preserved)`, or `respin <digest> already published` on a re-run)
+Success: every component logs `pushed kind-registry:5000/<image>:dev`, and the respin lines carry the SAME digests as the ladder pins in `scripts/lib.sh` (the update suite's synthetic rungs) — a later `podman exec eqo-dev skopeo inspect --tls-verify=false docker://kind-registry:5000/<image>:dev | jq -r .Digest` answers a digest for each (the operators and VIP, and the oracle); the operand itself is NOT built (members run the digest-pinned OKD image directly, and the respins copy it)
 On failure: stop — a build failure names the submodule (`git submodule update --init`); a push failure is the registry's network attachment (Step 3); never run `make images` concurrently with an AWS `registry.sh build` (the multi-arch base tags race in local storage)
 Idempotent: yes (pushes overwrite `:dev`; respins skip already-published digests)
 CI equivalent: `make images`
@@ -100,7 +100,7 @@ CI equivalent: `make images`
 ### Step 6: deploy the system under test
 Command:
     make deploy
-Expect: cert-manager install/ready lines, per plane the quorum-control identity and kubeconfig Secret, both operators' rollout and webhook-CA waits, `Dataplanes dp1 dp2 dp3 dp4 registered and Ready`, and the VIP lines (`cluster1 rendered ...`, `VIP watch loop started (pid <n>)`)
+Expect: cert-manager install/ready lines, per plane the quorum-control identity and kubeconfig Secret, both operators' rollout and webhook-CA waits, `Dataplanes dp1 dp2 dp3 dp4 registered and Ready`, and the VIP lines (`cluster1 rendered ...`, `VIP watch loop started (pid <n>)` — or `already running (pid <n>)` on a re-run)
 Success: the operators, RBAC, Dataplanes and the VIP are all live — the next step reads them back; the deploy restarts the operators even on an unchanged manifest (the `:dev` tag is mutable, and `imagePullPolicy: Always` only matters when a pod starts)
 On failure: stop — a webhook-CA wait timing out means the operator cannot publish its own CA (read its pod's log for `forbidden`/`no such host`/x509 before anything else); report the failing wait
 Idempotent: yes (every step converges; the VIP watch loop is detected and reused)
@@ -162,7 +162,7 @@ The converged end state, re-queried after the last step:
 - Step 4: all five clusters healthy on their node IPs.
 - Step 5: every component image inspectable in the local registry, the
   respin digests equal to the ladder pins.
-- Step 7: control operator `1/1`, member operators `1/1` on dp1–dp3,
+- Step 7: control operator `1/1`, member operators `1/1` on dp1–dp4,
   every Dataplane `Ready=True`, and (from Step 6's output) both
   webhooks' CA bundles injected and the VIP watch loop running.
 - In teardown mode: after the reset, Steps 4–7 hold on the new fleet;

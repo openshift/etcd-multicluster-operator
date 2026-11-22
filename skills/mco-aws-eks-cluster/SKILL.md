@@ -518,7 +518,7 @@ Command:
     done
 Expect: per member an `===` header, then either node lines (the control member: Auto Mode's built-in pools launch nodes) or `No resources found` (a data plane keeps no nodes yet — its dynamic pool launches nothing until a pod is pending)
 Success: every context answers the API without a timeout or authentication error — this is the first proof the public endpoint allowlist admits this workstation; the data planes' empty node list is the intended zero-scale shape
-On failure: stop — if EVERY context times out, the workstation's egress IP fell off the endpoint allowlist (compare `curl -s https://checkip.amazonaws.com` with Step 17's allowlist read-back); report which
+On failure: stop — if EVERY context times out, the workstation's egress IP fell off the endpoint allowlist (compare `curl -s https://checkip.amazonaws.com` with the allowlist read-backs in Steps 9 and 16); report which
 Idempotent: yes (read-only)
 CI equivalent: `scripts/aws/clusters.sh status` (its NODES column)
 
@@ -589,14 +589,20 @@ Command:
       else
         aws eks create-access-entry --cluster-name "$FLEET-$c" --principal-arn "$arn" --type EC2 \
           --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null
-        aws eks associate-access-policy --cluster-name "$FLEET-$c" --principal-arn "$arn" \
-          --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy \
-          --access-scope type=cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null
         echo "$c: node access entry created for $EKS_NODE_ROLE"
       fi
+      # The policy association is ensured OUTSIDE the existence gate (it
+      # is a put, idempotent): a run that died between the create and
+      # the associate must converge here, not skip both.
+      aws eks associate-access-policy --cluster-name "$FLEET-$c" --principal-arn "$arn" \
+        --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy \
+        --access-scope type=cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null
+      echo "$c: entry type $(aws eks describe-access-entry --cluster-name "$FLEET-$c" --principal-arn "$arn" \
+        --query 'accessEntry.type' --output text --profile "$AWS_PROFILE" --region "$AWS_REGION"), policy $(aws eks list-associated-access-policies --cluster-name "$FLEET-$c" --principal-arn "$arn" \
+        --query 'length(associatedAccessPolicies[?policyArn==`arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy`])' --output text --profile "$AWS_PROFILE" --region "$AWS_REGION")"
     done
-Expect: one line per data plane: `node access entry exists` or `node access entry created ...`
-Success: every data plane has an EC2-type access entry for `$EKS_NODE_ROLE` with `AmazonEKSAutoNodePolicy` — data planes run no built-in pools, so EKS does not create the Auto Mode node entry itself, and without it the NodeClass's nodes cannot join
+Expect: one `exists`/`created` line per data plane, then its `entry type EC2, policy 1` read-back line
+Success: every data plane reads back an EC2-type access entry for `$EKS_NODE_ROLE` with exactly one associated `AmazonEKSAutoNodePolicy` — data planes run no built-in pools, so EKS does not create the Auto Mode node entry itself, and without it the NodeClass's nodes cannot join
 On failure: stop
 Idempotent: yes (an existing entry is skipped)
 CI equivalent: `scripts/aws/clusters.sh` `node_access_entry`
@@ -692,9 +698,11 @@ Command:
         kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" delete nodepools --all --wait=true --timeout=10m
       fi
       eksctl delete cluster --name "$FLEET-$c" --region "$AWS_REGION" --profile "$AWS_PROFILE" --wait
+      aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$c" \
+        --query 'cluster.status' --output text 2>/dev/null || echo NONE
     fi
-Expect: the nodepools delete first (so Auto Mode terminates the instances before the cluster goes), then the eksctl deletion output; about 3–4 minutes
-Success: `aws eks describe-cluster --name "$FLEET-$c" ... --query 'cluster.status'` (re-run) reads `None` — a cluster-less VPC, bastion and TGW attachment survive (the rebuild runbook reuses them)
+Expect: the nodepools delete first (so Auto Mode terminates the instances before the cluster goes), then the eksctl deletion output, ending with the final `NONE` status line; about 3–4 minutes
+Success: the final status line reads `NONE` — the cluster is gone, and a cluster-less VPC, bastion and TGW attachment survive (the rebuild runbook reuses them)
 On failure: stop — never force-delete the eksctl CloudFormation stacks by hand
 Idempotent: yes (an absent cluster prints `no cluster`)
 CI equivalent: `scripts/aws/clusters.sh destroy <c>`

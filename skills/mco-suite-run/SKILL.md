@@ -12,7 +12,9 @@ mid-run, restores the control operator's flags if the pool bracket
 changed them, and writes an exit file the read-back steps parse. This
 skill launches that chain, watches it, and reads the verdict — it never
 re-implements a suite's assertions: a suite's own
-`== <suite>: N passed, M failed` line and exit code are its verdict.
+`== <suite>: N passed, M failed` line and exit code are its verdict
+(the `verify` steps run `scripts/aws/verify.sh`, whose verdict is its
+final log line and exit code).
 
 What each suite proves, its duration budget and its judgment boundaries
 live in [`references/suites.md`](references/suites.md) — read it before
@@ -81,7 +83,7 @@ Command:
     for dp in "${DATA_PLANES[@]}"; do
       kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" \
         -n etcd-multicluster-member-operator get deployment etcd-multicluster-member-operator-controller-manager \
-        -o jsonpath="{.status.readyReplicas}/{.status.replicas}" | sed "s/^/$dp member operator: /"
+        -o jsonpath="{.status.readyReplicas}/{.status.replicas} (image {.spec.template.spec.containers[0].image})" | sed "s/^/$dp member operator: /"
       kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplane "$dp" \
         -o jsonpath="{.status.conditions[?(@.type==\"Ready\")].status}" | sed "s/^/$dp dataplane: /"
     done
@@ -93,8 +95,8 @@ Command:
       get etcdclusters -A -o json 2>/dev/null \
       | jq -r '[.items[] | select(.metadata.labels["harness-quorum"] != "true")] | length' \
       | sed 's/^/foreign EtcdClusters on the fleet: /'
-Expect: the caller ARN, the control operator's ready/image line, one Ready line per data plane, three digest `ok` lines, and the foreign-quorum count
-Success: the caller identity is the expected profile (the runner profile for L4), both operators are ready on the digests `images.env` records, every Dataplane is `Ready=True`, and the foreign-quorum count is `0` — the chain validates exactly the images and fleet state read here
+Expect: the caller ARN, the control operator's ready/image line, one ready/image line per data plane's member operator, one Ready line per data plane, three digest `ok` lines, and the foreign-quorum count
+Success: the caller identity is the expected profile (the runner profile for L4), both operators are ready on the digests `images.env` records (the printed images end in the same digests as the three `ok` lines), every Dataplane is `Ready=True`, and the foreign-quorum count is `0` — the chain validates exactly the images and fleet state read here
 On failure: stop — run `mco-aws-registry` and `mco-launch-eks` first; a non-zero foreign-quorum count means the merge-batch cannot end green (its zero state is fleet-wide) — report the tenant and stop
 Idempotent: yes (read-only)
 CI equivalent: `scripts/aws/verify.sh` (its operator rows) + the chain runner's sourced preflight
@@ -161,7 +163,7 @@ Command:
     grep -E '^CHAIN_(RESULT|STOPPED_AT)' "$log" | tail -2
     echo "PASS lines: $(grep -c '^PASS' "$log" || true)  FAIL lines: $(grep -c '^FAIL' "$log" || true)"
     grep -E '^== ' "$log" | tail -20
-Expect: the exit file's four lines, the `CHAIN_RESULT: PASS <n> FAIL <n> rc=<rc>` final line (and `CHAIN_STOPPED_AT: <step> rc=<rc>` instead, on a failure), the whole-log PASS/FAIL counts, and every suite's own `== <suite>: N passed, M failed` summary line
+Expect: the exit file's four lines, the `CHAIN_RESULT: PASS <n> FAIL <n> rc=<rc>` final line (and, additionally on a failure, `CHAIN_STOPPED_AT: <step> rc=<rc>` mid-log), the whole-log PASS/FAIL counts, and the `== <suite>: N passed, M failed` summary line of every suite that prints one (the `verify` steps are `scripts/aws/verify.sh` runs — their verdict is their exit line `all fleet connectivity checks passed`, no `==` line)
 Success: `rc=0`, `stopped_at=-`, `CHAIN_RESULT: PASS <n> FAIL 0 rc=0`, no `CHAIN_STOPPED_AT` line, and every suite summary line reports `0 failed` — the chain is green by its own assertion lines, never by the exit code alone
 On failure: stop — report `stopped_at`, the failing suite's summary line and its last FAIL lines; classify the failure per references/suites.md's fix-forward section (product defect / harness-shape defect / flake / environment) BEFORE fixing anything, and never edit a suite while an instance of it is running
 Idempotent: yes (read-only)

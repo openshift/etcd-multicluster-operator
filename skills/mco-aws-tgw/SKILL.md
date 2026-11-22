@@ -151,7 +151,7 @@ Command:
       done
       echo "$c: $att $state"
     done
-Expect: per fleet VPC, one `created attachment tgw-attach-0xxxxxxxxx (subnet-0xxx subnet-0xxx subnet-0xxx)` (or `attachment ... exists`), then one `<c>: tgw-attach-0xxxxxxxxx available` line (about a minute each; bounded: 60 tries x 10s)
+Expect: per fleet VPC, one `<c>: created attachment tgw-attach-0xxxxxxxxx (subnet-0xxx subnet-0xxx subnet-0xxx)` (or `<c>: attachment ... exists`), then one `<c>: tgw-attach-0xxxxxxxxx available` line (about a minute each; bounded: 60 tries x 10s)
 Success: every fleet VPC — each member of `AWS_CLUSTERS` plus `$VIP_VPC_NAME` — ends with its attachment in state `available`, and the created attachments used one subnet per AZ (private subnets preferred; a subnet is public when its route table — explicit association, else the VPC main table — has an igw- route)
 On failure: retry once (attachment creation is occasionally throttled), then stop
 Idempotent: yes (an existing live attachment is reused, not duplicated)

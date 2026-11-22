@@ -181,8 +181,8 @@ Command:
         logs deployment/etcd-multicluster-member-operator-controller-manager -c manager --tail=-1 2>/dev/null \
         | grep -m1 'FIPS 140-3 mode' || echo "FIPS-LINE-MISSING on $c"
     done
-Expect: per data plane, the StorageClass apply, the kustomize apply, a rollout line, a deployment count of `1`, a CA-bundle length line (non-zero), and the FIPS startup line
-Success: every plane has the `etcd-gp3` StorageClass (EKS Auto Mode ships none; a member placed later claims gp3), exactly one member-operator Deployment rolled out, the member webhook's CA bundle injected (the webhook fails closed until the freshly rolled operator patches it — every Member write would be rejected), and the manager's own startup log reporting `FIPS 140-3 mode`. On a plane deployed before the namespace rename, the CI verb additionally prunes pre-rename operator objects — a no-op on this fleet, and its delete verbs stay in the CI verb
+Expect: per data plane, the StorageClass apply, the kustomize apply, a rollout line, a deployment count of `1`, a CA-bundle length line (non-zero), and the FIPS startup line (or `FIPS-LINE-MISSING on <c>` when the pod's log has rotated past startup)
+Success: every plane has the `etcd-gp3` StorageClass (EKS Auto Mode ships none; a member placed later claims gp3), exactly one member-operator Deployment rolled out, the member webhook's CA bundle injected (the webhook fails closed until the freshly rolled operator patches it — every Member write would be rejected), and the manager's own startup log reporting `FIPS 140-3 mode`. A `FIPS-LINE-MISSING` line means the log rotated, not that FIPS is off: `rollout restart` the Deployment and re-run the step (the CI verb restarts exactly so) — never accept the line as success. On a plane deployed before the namespace rename, the CI verb additionally prunes pre-rename operator objects — a no-op on this fleet, and its delete verbs stay in the CI verb
 On failure: stop — report the plane and the failing row
 Idempotent: yes (kubectl apply + rollout converge; the CA wait is bounded at 180s)
 CI equivalent: `scripts/aws/deploy.sh operators` (its per-plane member loop)
@@ -282,8 +282,8 @@ Command:
       -n etcd-multicluster-operator \
       logs deployment/etcd-multicluster-operator-controller-manager -c manager --tail=-1 2>/dev/null \
       | grep -m1 'FIPS 140-3 mode' || echo "FIPS-LINE-MISSING on mgmt"
-Expect: the kustomize apply, a rollout line, a non-zero CA-bundle length, a deployment count of `1`, and the FIPS startup line
-Success: the control operator runs from the ECR digest with the endpoint-tier flags (`--aws-region`, `--aws-nlb-name=$FLEET-vip`, the VIP VPC and its private subnets — the NLB pool's placement, `--endpoint-port-range` defaulting to 2379-2428), the STS flag naming `$DP_ADMIN_ROLE` (the operator fails fast at startup when an STS Dataplane has no resolvable role), the throughput flags and the 250m/256Mi-requests-no-limits posture; its webhook's CA is injected and exactly one control operator Deployment runs. The retired `--max-members-per-node` flag is dropped by the CI verb on fleets predating its retirement — a re-apply of this overlay cannot remove an out-of-band patch, so it stays in the CI verb
+Expect: the kustomize apply, a rollout line, a non-zero CA-bundle length, a deployment count of `1`, and the FIPS startup line (or `FIPS-LINE-MISSING on mgmt` when the pod's log has rotated past startup)
+Success: the control operator runs from the ECR digest with the endpoint-tier flags (`--aws-region`, `--aws-nlb-name=$FLEET-vip`, the VIP VPC and its private subnets — the NLB pool's placement, `--endpoint-port-range` defaulting to 2379-2428), the STS flag naming `$DP_ADMIN_ROLE` (the operator fails fast at startup when an STS Dataplane has no resolvable role), the throughput flags and the 250m/256Mi-requests-no-limits posture; its webhook's CA is injected and exactly one control operator Deployment runs. A `FIPS-LINE-MISSING` line means the log rotated, not that FIPS is off: `rollout restart` the Deployment and re-run the step (the CI verb restarts exactly so) — never accept the line as success. The retired `--max-members-per-node` flag is dropped by the CI verb on fleets predating its retirement — a re-apply of this overlay cannot remove an out-of-band patch, so it stays in the CI verb
 On failure: stop — report the failing row and the operator's logs
 Idempotent: yes (apply + rollout converge; the CA wait is bounded at 180s)
 CI equivalent: `scripts/aws/deploy.sh operators` (its control-operator half)
@@ -427,7 +427,7 @@ Command:
       kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n etcd-multicluster-member-operator \
         scale deployment etcd-multicluster-member-operator-controller-manager --replicas=0
     done
-    for i in $(seq 1 150); do
+    for i in $(seq 1 750); do
       n="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n etcd-multicluster-operator \
         get pods -l control-plane=controller-manager -o name 2>/dev/null || true | grep -c . || true)"
       for c in "${DATA_PLANES[@]}"; do
@@ -438,7 +438,7 @@ Command:
       sleep 2
     done
     echo "operator pods left: $n"
-Expect: the scale lines, then `operator pods left: 0` (bounded: 150 tries x 2s)
+Expect: the scale lines, then `operator pods left: 0` (bounded: 750 tries x 2s — the CI verb budgets 300 s per operator, and this loop covers all five)
 Success: no operator pod runs anywhere — the finalizers already did their cleanup, and a live reconciler would re-add what the next steps strip
 On failure: stop
 Idempotent: yes
@@ -568,7 +568,7 @@ Command:
       echo "residue swept — everything named above is gone"
     fi
 Expect: either the single `no residue` line, or RESIDUE/REPORT lines followed by `residue swept`
-Success: the sweep deleted what CRD deletion (which skips finalizers) leaves behind: quorum namespaces on the planes (recovered from the residue itself, platform namespaces never touched), member claims following the `<member>-data` shape, unattached PVs, `available` EBS volumes tagged by the CSI driver, and every pool NLB `$FLEET-vip-*` with its listeners and target groups — target groups are enumerated BEFORE the listeners go, because `describe-target-groups --load-balancer-arn` only returns groups a live listener still references
+Success: the sweep deleted what CRD deletion (which skips finalizers) leaves behind: quorum namespaces on the planes (recovered from the residue itself, platform namespaces never touched), member claims following the `<member>-data` shape, unattached PVs, `available` EBS volumes tagged by the CSI driver, and every pool NLB `$FLEET-vip-*` with its listeners and target groups — target groups are enumerated BEFORE the listeners go, because `describe-target-groups --load-balancer-arn` only returns groups a live listener still references. The deletions are fire-and-forget: namespaces, PVs and EBS volumes drain asynchronously for minutes AFTER this line (the CI verb waits each drain out) — `residue swept` means every delete was issued and accepted, and Step 15's waits are where the drains are confirmed
 On failure: stop — report what could not be deleted
 Idempotent: yes (absent objects produce no lines)
 CI equivalent: `scripts/aws/deploy.sh fleet-reset` `sweep_residue`

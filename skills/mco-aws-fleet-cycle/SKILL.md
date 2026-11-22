@@ -6,9 +6,10 @@ description: "Whole-fleet create/teardown cycles. Build mode is read-only: fleet
 # Whole-fleet create/teardown cycles
 
 The fleet's repeated create/teardown verification: prove that a whole
-`up` and a whole `down` leave exactly nothing behind, twice in a row,
-with only a light "the clusters are up and can communicate" check in
-between — no in-cluster suites. The scripts own every assertion; this
+`up` and a whole `down` leave exactly nothing behind, `<n>` times over
+(default 2), with only a light "the clusters are up and can
+communicate" check in between — no in-cluster suites. The scripts own
+every assertion; this
 skill reads their own markers (`=== STEP EXIT … rc=0`, the `== sanity:
 N passed, M failed` tallies, `CYCLE_RESULT`) and never re-implements
 one. Build mode is read-only (the footprint table and the sanity
@@ -103,12 +104,12 @@ Command:
     sleep 15
     tail -5 "$AWS_STATE_DIR/cycle.log"
 Expect: the pid line, then the cycle log's first lines: the empty-footprint precondition's status table (every class `0`; the oidc union reads every account provider's tags, so the table can take a minute — the first `=== CYCLE 1/<n> up` marker may not be visible yet at 15 s)
-Success: the log exists and grows, and carries the precondition table followed by `=== CYCLE 1/<n> up` — a non-empty footprint refuses loudly instead (no `CYCLE_RESULT` ever appears and the log names the non-empty class): stop and re-run Step 3 first
+Success: the log exists and grows and carries the precondition's status table with every class `0` — the first `=== CYCLE 1/<n> up` marker can lag the 15 s read by minutes (the oidc union reads every account provider's tags; Step 5 confirms it) — a non-empty footprint refuses loudly instead (no `CYCLE_RESULT` ever appears and the log names the non-empty class): stop and re-run Step 3 first
 On failure: stop — the cycle refused to start; read the refusal line before touching anything
 Idempotent: no (one cycle at a time on a fleet — a second would race the first's teardown)
 CI equivalent: `scripts/aws/fleet.sh cycle <n>` (this step is its detached invocation)
 
-### Step 5: poll for the cycle's result (bounded; repeat while it runs)
+### Step 5: poll for the cycle's result (repeat while it runs)
 Command:
     if grep -q '^CYCLE_RESULT' "$AWS_STATE_DIR/cycle.log"; then
       echo "cycle finished:"
@@ -120,8 +121,8 @@ Command:
     fi
 Expect: either the finish block (the last `=== CYCLE` markers and the `CYCLE_RESULT` line), or the still-running tail with the newest phase markers
 Success: while the cycle runs, the newest `=== CYCLE` marker advances between invocations of this step — RE-RUN THIS STEP until `CYCLE_RESULT` appears (each `up` phase ≈ 60–90 min and each `down` ≈ 30–45 min; every phase's wall-clock is recorded in its `=== CYCLE EXIT … (Ns)` line); once `CYCLE_RESULT` is present, proceed to Step 6
-On failure: stop — markers unchanged across two invocations of this step (~25 minutes apart) is stalled: report the phase, the newest markers and `tail -40 "$AWS_STATE_DIR/fleet.log"`; never kill a phase mid-flight to unstick it (every phase is idempotent; that call is the supervisor's)
-Idempotent: yes (a bounded read-only poll)
+On failure: stop — markers unchanged across two invocations of this step (spaced by the operator's own re-run cadence) is stalled: report the phase, the newest markers and `tail -40 "$AWS_STATE_DIR/fleet.log"`; never kill a phase mid-flight to unstick it (every phase is idempotent; that call is the supervisor's)
+Idempotent: yes (a read-only poll; the phase's own runtime is what is bounded, not this step)
 CI equivalent: the cycle's own runtime (this poll is the operator's)
 
 ### Step 6: read back the cycle's verdict (the scripts' own markers)
@@ -144,8 +145,8 @@ The converged end state, re-queried after the last step:
 - Build mode: Step 2's `== sanity: N passed, 0 failed`, and Step 1's
   table matching the live fleet.
 - Teardown mode: `CYCLE_RESULT: <n> cycles, rc=0` with every
-  `=== CYCLE EXIT` marker at `rc=0` and both `== sanity:` tallies at
-  `0 failed`; re-reading `scripts/aws/fleet.sh status` answers `0` for
+  `=== CYCLE EXIT` marker at `rc=0` and every `== sanity:` tally (one
+  per `up` phase) at `0 failed`; re-reading `scripts/aws/fleet.sh status` answers `0` for
   every class (the cycle's empty phases already asserted this — a
   disagreement between them and this re-read is a harness-shape
   defect).

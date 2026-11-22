@@ -88,7 +88,7 @@ On failure: stop — as Step 2
 Idempotent: yes
 CI equivalent: `make api-lint` (member-operator CI)
 
-### Step 5: the superproject lint gates (one make target, six gates)
+### Step 5: the superproject lint gates (one make target, seven gates)
 Command:
     make lint
 Expect: one final line per gate: `lint-pipelines: no unguarded pipeline captures`, `path-gate: all path literals resolve`, `iam-neutrality: all 7 documents match the dd3caa1 baselines; no IAM heredocs under scripts/aws`, `portability-gate: no site identifiers in the portable surface; member SAs stay IAM-free`, `zero-state-gate: the zero-state queries and helpers live only in harness/aws/e2e/lib.sh`, `skills-gate: every skill keeps the contract; catalog wired and portable`, `guard-test: <n>/<n> cases pass`

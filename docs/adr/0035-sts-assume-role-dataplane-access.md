@@ -21,7 +21,8 @@ outbound agent gateway (ADR-0001) as the target state. Two facts retire
 that direction for cloud data planes:
 
 - **AWS supplies the identity.** The fleet's data planes are EKS Auto Mode
-  clusters (1.37, `harness/aws/params.env`). Auto Mode always uses EKS
+  clusters (1.37, `scripts/aws/params.env`, moved from `harness/aws/`
+  by #45's layout split). Auto Mode always uses EKS
   access entries and cannot disable them; the `aws-auth` ConfigMap is
   only optionally enabled. Access entries are therefore the only
   mechanism that maps an AWS principal to a Kubernetes identity.
