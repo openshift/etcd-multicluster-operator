@@ -7,8 +7,12 @@
 scratch/
 *.local.yaml
 
+# Site bindings (#45, D2): per-site identifiers, never checked in
+scripts/aws/site.env
+parked/openshift/site.env
+
 # Harness artifacts
 e2e-artifacts/
-harness/state/
+state/
 harness/e2e/consumer/oracle/oracle
 *.kubeconfig

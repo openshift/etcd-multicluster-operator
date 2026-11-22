@@ -82,15 +82,21 @@
 # Plus the admission matrix (delivered backwards, pre-release shape,
 # declaration-ahead-of-delivery, etcdVersion absent from the served CRD
 # schema — the field is gone, not merely rejected — and dataplanes absent
-# the same way) and a verify-equivalent tail: every suite quorum deleted,
-# zero claims/volumes left on the planes, no available EBS orphans, no
-# canary pods left anywhere, and every pool NLB gone with its last
-# listener. AWS is never mutated by the harness: nlb.sh and the EC2 reads
-# are read-only truth (ADR-0031); the operator and its finalizers do all
-# deleting.
+# the same way) and the shared zero-state tail (#39, assert_fleet_zero in
+# lib.sh): every suite quorum deleted, zero claims/volumes left on the
+# planes, no available EBS orphans, no canary pods left anywhere, and
+# every pool NLB gone with its last listener. AWS is never mutated by the
+# harness: nlb.sh and the EC2 reads are read-only truth (ADR-0031); the
+# operator and its finalizers do all deleting.
 #
-# Preconditions: harness/aws/registry.sh all (rungs, respins, operators)
-# and harness/aws/deploy.sh all (this branch's CRDs and operators), with
+# L0 (#52): on EKS Auto Mode the empty-version window cannot be held open
+# mechanically — cordon does not hold, and Karpenter launches a
+# replacement node — so this suite RECORDS the L0 samples opportunistically
+# and gates nothing on them; the kind act (harness/e2e/update.sh) is the
+# gating evidence. See the L0 block below.
+#
+# Preconditions: scripts/aws/registry.sh all (rungs, respins, operators)
+# and scripts/aws/deploy.sh all (this branch's CRDs and operators), with
 # every Dataplane Ready.
 #
 # Usage: update.sh        (no arguments; builds its own quorums)
@@ -102,10 +108,9 @@ source "$(dirname "$0")/lib.sh"
 NAME=eqo-update
 # shellcheck disable=SC2034 # read by the sourced lib's dump_state
 PLANES=(dp1 dp2 dp3)
-ALL_PLANES=(dp1 dp2 dp3 dp4)
 MEMBER_COUNT=3
 FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-cluster}")"
-NLB="$(dirname "$0")/../nlb.sh"
+NLB="$(dirname "$0")/../../../scripts/aws/nlb.sh"
 # Time budgets: every replacement may launch a Karpenter node on its
 # plane (NODE_LAUNCH_S) before the successor's pod is scheduled, adopted
 # and gated; a 3-member roll does that once per member.
@@ -125,10 +130,10 @@ PATCH_V1_A="4.22.19"               # onto the 4.22 respin (A4)
 PATCH_R1="4.20.21"                 # the R1 witness's conservative-wins write
 PATCH_R3="$PATCH_R1"               # R3: the same write on a 3-member quorum
 
-# The ladder's ECR mirrors (registry.sh mirror; aws-images.env carries the
+# The ladder's ECR mirrors (registry.sh mirror; the binding's images.env carries the
 # digest references) and the respin references (registry.sh respin — the
 # same digests under the respin repository, re-pointed at ECR by the lib).
-IMG_V0="${ECR_ETCD_IMAGE_V0:?aws-images.env predates #42 — run harness/aws/registry.sh all}"
+IMG_V0="${ECR_ETCD_IMAGE_V0:?images.env predates #42 — run scripts/aws/registry.sh all}"
 IMG_V1="${ECR_ETCD_IMAGE_V1:?}"
 IMG_V2="${ECR_ETCD_IMAGE_V2:?}"
 IMG_V3="${ECR_ETCD_IMAGE_V3:?}"
@@ -636,7 +641,7 @@ t0_snapshot() {
 # every plane under the dp-admin identity, and that it cleans up.
 canary_pods() {
   local dp found=""
-  for dp in "${ALL_PLANES[@]}"; do
+  for dp in "${DATA_PLANES[@]}"; do
     found+="$(kc "$dp" -n "$NAME" get pods \
       -l etcd-multicluster.managed.openshift.io/canary=etcd-version -o name 2>/dev/null || true)"
   done
@@ -848,7 +853,7 @@ delete_scratch_quorum() { # <name>
     --ignore-not-found --wait=false >/dev/null 2>&1 || true
   wait_for "$1 EtcdCluster removed" 600 bash -c "
     ! kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n '$QUORUM_NAMESPACE' get etcdcluster '$1' 2>/dev/null"
-  for dp in "${ALL_PLANES[@]}"; do
+  for dp in "${DATA_PLANES[@]}"; do
     wait_for "namespace $1 gone on $dp" 600 bash -c "
       ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace '$1' 2>/dev/null"
   done
@@ -908,10 +913,10 @@ YAML
 creds="AWS:$(awsx ecr get-login-password)"
 for ref in "$IMG_V0_RESPIN" "$IMG_V1_RESPIN"; do
   skopeo inspect --raw --creds "$creds" "docker://$ref" >/dev/null 2>&1 \
-    || fail "respin $ref not published — run 'harness/aws/registry.sh all' first"
+    || fail "respin $ref not published — run 'scripts/aws/registry.sh all' first"
 done
 log "respin references published in ECR"
-for dp in "${ALL_PLANES[@]}"; do
+for dp in "${DATA_PLANES[@]}"; do
   wait_for "Dataplane $dp Ready" 180 bash -c "
     [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt get dataplane '$dp' \
         -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"
@@ -935,24 +940,12 @@ fi
 
 # ============================================================================
 # Clean slate: the main quorum at the ladder's bottom rung, 4.20 / etcd
-# 3.5.26. Harness-owned standing quorums (earlier suites in the chain)
-# are deleted; foreign quorums are never touched (harness-quorum label).
+# 3.5.26. Every harness-owned standing quorum (earlier suites in the
+# chain) is deleted with the operators live, so their finalizers retire
+# the NLB listeners/target groups, the namespaces and the member PVCs;
+# foreign quorums are never touched (#39: the shared helper).
 # ============================================================================
-standing="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdclusters -l "$HARNESS_QUORUM_LABEL" -o name 2>/dev/null | grep . || true)"
-if [ -n "$standing" ]; then
-  log "deleting standing harness EtcdClusters: $(echo "$standing" | tr '\n' ' ')"
-  # shellcheck disable=SC2086 # one object name per word
-  kc mgmt -n "$QUORUM_NAMESPACE" delete $standing --wait=false >/dev/null
-  wait_for "standing harness EtcdClusters removed" 600 bash -c "
-    [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdclusters -l harness-quorum=true -o name 2>/dev/null)\" ]"
-  while read -r _standing; do
-    case "$_standing" in etcdcluster/*) _standing="${_standing#etcdcluster/}" ;; *) continue ;; esac
-    for dp in "${ALL_PLANES[@]}"; do
-      wait_for "namespace $_standing gone on $dp" 600 bash -c "
-        ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace '$_standing' 2>/dev/null"
-    done
-  done <<< "$standing"
-fi
+clear_harness_quorums
 
 log "creating $NAME at the ladder's bottom rung (4.20 / etcd $ETCD_VERSION_V0 / delivered $ETCD_DELIVERED_V0), port assigned by the operator"
 kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<YAML
@@ -1149,19 +1142,25 @@ log "act A6 rung note: delivered-only move, operand unchanged — the image swap
 act_in_place A6 "$IMG_V3" "$ETCD_DELIVERED_V3" "$ETCD_VERSION_V3"
 
 # ============================================================================
-# L0: the empty-version window (#44, ADR-0042 §6.2/OD-3), on EKS's longer
-# convergence windows. One member's pod is deleted; the member operator
-# empties its stamp (the podIP lifecycle: no pod, no stamp) and writes
-# PodRunning=False, and control's !allReady pass must keep every OTHER
-# member's serverVersion populated (before #44 it emptied all of them).
-# The label waker pins control's observe cadence to seconds, so the
-# window — which the member operator closes by recreating the pod —
+# L0: the empty-version window (#44, ADR-0042 §6.2/OD-3) — RECORDED, NOT
+# GATED on AWS (#52): on EKS Auto Mode the window cannot be held open
+# mechanically (a cordon does not hold, and Karpenter launches a
+# replacement node for a pending pod), so this act samples
+# opportunistically and every L0 row below is a note line, never an
+# assert; the kind act (harness/e2e/update.sh) is the gating evidence.
+# Mechanism under record: one member's pod is deleted; the member
+# operator empties its stamp (the podIP lifecycle: no pod, no stamp) and
+# writes PodRunning=False, and control's !allReady pass must keep every
+# OTHER member's serverVersion populated (before #44 it emptied all of
+# them). The label waker pins control's observe cadence to seconds, so
+# the window — which the member operator closes by recreating the pod —
 # cannot open and close between the 30 s steady passes. The down
 # member's own address/stamp pair is sampled densely from before the
-# delete (l0_sampler_start: no cordon holds it open on this fleet). The
-# stamp must return no later than PodRunning=True.
+# delete (l0_sampler_start). What still GATES is suite integrity only:
+# the member must return running and the quorum healthy (the later acts
+# need both).
 # ============================================================================
-log "act L0: the empty-version window — deleting one member's pod"
+log "act L0: the empty-version window — deleting one member's pod (recorded, not gated: #52)"
 L0_PLANE=""; L0_MEMBER=""; L0_OTHERS=()
 while read -r plane member; do
   [ -n "$member" ] || continue
@@ -1175,48 +1174,78 @@ L0_WFAIL_BEFORE="$(writer_failures "$NAME")"
 label_waker_start
 l0_sampler_start "$L0_PLANE" "$L0_MEMBER"
 kc "$L0_PLANE" -n "$NAME" delete pod "$L0_MEMBER" --wait=false >/dev/null
-wait_for "L0: MembersReady=False (the window opened)" 300 bash -c "
-  [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
-      -o jsonpath='{.status.conditions[?(@.type==\"MembersReady\")].status}')\" = False ]"
-L0_SAMPLES=0
+# The window may not open observably within the budget (#52): a bounded,
+# TOLERANT watch — an unopened window is recorded and skipped, never a
+# failure. The sampler keeps running either way, so a window that opens
+# and closes between passes is still captured densely.
+L0_OPENED=0
+L0_STATUS=""
+L0_OPEN_DEADLINE=$(( $(date +%s) + 300 ))
 while :; do
   L0_STATUS="$(q_field "$NAME" '{.status.conditions[?(@.type=="MembersReady")].status}')"
-  if [ "$L0_STATUS" = True ]; then break; fi
-  L0_SAMPLES=$((L0_SAMPLES + 1))
-  if [ "$L0_SAMPLES" -gt 60 ]; then fail "L0: MembersReady never returned to True (last: $L0_STATUS)"; fi
-  for om in "${L0_OTHERS[@]}"; do
-    assert "[L0] ${om#*:}'s serverVersion stays populated while $L0_MEMBER is down (the !allReady pass persists stamps)" \
-      bash -c "[ -n \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
-          -o jsonpath='{.status.memberStatuses[?(@.name==\"${om#*:}\")].serverVersion}')\" ]"
-  done
+  if [ "$L0_STATUS" = False ]; then L0_OPENED=1; break; fi
+  if [ "$(date +%s)" -ge "$L0_OPEN_DEADLINE" ]; then break; fi
   sleep 2
 done
+if [ "$L0_OPENED" = 0 ]; then
+  log "L0: the window did not open within 300s (MembersReady last: '$L0_STATUS') — recorded, not gated (#52; the kind act is the gating evidence)"
+fi
+L0_SAMPLES=0
+if [ "$L0_OPENED" = 1 ]; then
+  while :; do
+    L0_STATUS="$(q_field "$NAME" '{.status.conditions[?(@.type=="MembersReady")].status}')"
+    if [ "$L0_STATUS" = True ]; then break; fi
+    L0_SAMPLES=$((L0_SAMPLES + 1))
+    if [ "$L0_SAMPLES" -gt 60 ]; then fail "L0: MembersReady never returned to True (last: $L0_STATUS)"; fi
+    for om in "${L0_OTHERS[@]}"; do
+      note "[L0] ${om#*:}'s serverVersion while $L0_MEMBER is down: '$(q_field "$NAME" "{.status.memberStatuses[?(@.name==\"${om#*:}\")].serverVersion}")' (the !allReady pass must keep it populated)"
+    done
+    sleep 2
+  done
+fi
 l0_sampler_stop
-assert "[L0] the window was observed ($L0_SAMPLES sample(s) with MembersReady=False)" test "$L0_SAMPLES" -ge 1
+note "[L0] the window was observed ($L0_SAMPLES sample(s) with MembersReady=False)"
 # The stamp-empty half (l0_sampler_start). It replaces a pod-GONE
 # conditional that never fired — the recreated pod object is back
-# within seconds, and four AWS runs executed it 0 times. Every sample
-# with no pod address must carry no stamp, and at least one such
-# sample must exist, or the half did not run (kind 390829d).
+# within seconds, and four AWS runs executed it 0 times. Recorded, not
+# gated on AWS (#52): every sample with no pod address should carry no
+# stamp, and at least one such sample should exist (kind 390829d gates
+# both).
 L0_UNMEASURED="$(grep -c '^|' "$L0_LOG" || true)"
 L0_STAMPED_UNADDRESSED="$(grep -c '^|.' "$L0_LOG" || true)"
-assert "[L0] $L0_MEMBER's stamp is empty in every sample that reports no pod address ($L0_STAMPED_UNADDRESSED of $L0_UNMEASURED carried one; the stamp follows the podIP lifecycle)" \
-  test "$L0_STAMPED_UNADDRESSED" = 0
-assert "[L0] the down member was sampled unmeasured ($L0_UNMEASURED of $(grep -c . "$L0_LOG" || true) sample(s) with no pod address: the stamp-empty half ran)" \
-  test "$L0_UNMEASURED" -ge 1
+note "[L0] $L0_MEMBER's stamp-empty invariant: $L0_STAMPED_UNADDRESSED of $L0_UNMEASURED unaddressed sample(s) carried a stamp (want 0; the stamp follows the podIP lifecycle)"
+note "[L0] the down member was sampled unmeasured $L0_UNMEASURED of $(grep -c . "$L0_LOG" || true) sample(s) (want >= 1: the stamp-empty half ran)"
 label_waker_stop
-wait_stamped_return "L0" "$L0_PLANE" "$L0_MEMBER" "$L0_OLD_UID" "$ETCD_VERSION_V3"
+# Suite integrity, still gated: the member must come back Running on a
+# NEW pod and the quorum must be healthy again — the later acts (the
+# admission matrix, T0, T1) need a healthy three-member quorum. The
+# stamp itself is recorded, not gated (#52).
+L0_RETURN_DEADLINE=$(( $(date +%s) + 2 * NODE_LAUNCH_S + 600 ))
+while :; do
+  L0_PODUID="$(kc "$L0_PLANE" -n "$NAME" get pod "$L0_MEMBER" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
+  if [ -n "$L0_PODUID" ] && [ "$L0_PODUID" != "$L0_OLD_UID" ] \
+     && [ "$(kc "$L0_PLANE" -n "$NAME" get member "$L0_MEMBER" \
+        -o jsonpath='{.status.conditions[?(@.type=="PodRunning")].status}')" = True ]; then
+    break
+  fi
+  if [ "$(date +%s)" -ge "$L0_RETURN_DEADLINE" ]; then
+    fail "L0: $L0_MEMBER did not return running on a new pod in time"
+  fi
+  sleep 1
+done
+note "[L0] $L0_MEMBER's stamp on its new pod: '$(kc "$L0_PLANE" -n "$NAME" get member "$L0_MEMBER" -o jsonpath='{.status.etcdVersion}')' (want $ETCD_VERSION_V3, no later than PodRunning=True — kind gates the ordering)"
 wait_for "L0: MembersReady=True again" "$((2 * NODE_LAUNCH_S + 300))" bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"MembersReady\")].status}')\" = True ]"
 wait_healthy 900
-assert "[L0] $L0_MEMBER's serverVersion refreshed on the EtcdCluster ($ETCD_VERSION_V3)" \
-  bash -c "[ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
-      -o jsonpath='{.status.memberStatuses[?(@.name==\"$L0_MEMBER\")].serverVersion}')\" = '$ETCD_VERSION_V3' ]"
-assert "[L0] raft member IDs unchanged (a pod bounce, not a replacement)" \
-  test "$L0_BEFORE_IDS" = "$(member_ids)"
-assert_writer_bounded "L0" "$L0_WFAIL_BEFORE" 1
-assert "[L0] no canary pod is left (the image never changed)" test -z "$(canary_pods)"
+note "[L0] $L0_MEMBER's serverVersion refreshed on the EtcdCluster: '$(q_field "$NAME" "{.status.memberStatuses[?(@.name==\"$L0_MEMBER\")].serverVersion}")' (want $ETCD_VERSION_V3)"
+note "[L0] raft member IDs across the pod bounce: before='$L0_BEFORE_IDS' after='$(member_ids)' (want unchanged: a bounce, not a replacement)"
+# The write path must recover (writer_recovered fails if it never does —
+# that is suite integrity, not an L0 gate); the failure COUNT across the
+# bounce is recorded, not budgeted (#52).
+writer_recovered "L0"
+note "[L0] writer failures across the pod bounce (got $(( $(writer_failures "$NAME") - L0_WFAIL_BEFORE )); the 3-per-window budget is not enforced on AWS)"
+note "[L0] canary pods left after the act (want none; the image never changed): $(canary_pods)"
 
 # ============================================================================
 # Admission matrix (ADR-0040 V3, reshaped by #44; the quorum sits at 5.1.0
@@ -1686,39 +1715,9 @@ log "tail: deleting $NAME (the suite leaves the fleet with zero harness quorums)
 delete_scratch_quorum "$NAME"
 kc "$CLIENT_DP" delete namespace "$CLIENT_NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
 
-assert "no harness EtcdCluster remains on the fleet" bash -c "
-  [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdclusters -l harness-quorum=true -o name 2>/dev/null)\" ]"
-# The etcd-version canary (#44, ADR-0042) carries no owner reference, so
-# its cleanup is the controller's own: nothing may outlive the quorums.
-assert "no etcd-version canary pod remains on any plane" test -z "$(canary_pods)"
-for dp in "${ALL_PLANES[@]}"; do
-  assert "no PVCs remain on $dp" \
-    bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pvc -A --no-headers 2>/dev/null | grep -q ."
-  # A member claim's PV is deleted asynchronously once the claim goes
-  # (the CSI driver's delete is not instantaneous); give it the same
-  # bounded drain the EBS volume check below allows before asserting.
-  wait_for "no PVs remain on $dp" 300 bash -c \
-    "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pv --no-headers 2>/dev/null | grep -q ."
-  assert "no PVs remain on $dp" \
-    bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pv --no-headers 2>/dev/null | grep -q ."
-done
-# The CSI driver deletes a member claim's EBS volume asynchronously once
-# the PV goes; give it a budget, then assert none is left behind.
-orphan_volumes() {
-  awsx ec2 describe-volumes \
-    --filters "Name=tag:kubernetes.io/created-for/pvc/name,Values=*" \
-    --query 'Volumes[?State==`available`].VolumeId' --output text 2>/dev/null \
-    | tr ' \t' '\n\n' | grep . || true
-}
-no_orphan_volumes() { [ -z "$(orphan_volumes)" ]; }
-wait_for "no available EBS volumes tagged for member claims" 600 no_orphan_volumes
-assert "no available EBS orphans tagged kubernetes.io/created-for/pvc/name (got $(orphan_volumes | paste -sd, -))" \
-  no_orphan_volumes
-# The control operator deletes a pool NLB when its last listener goes
-# (ADR-0031 D2, ADR-0043): with every suite quorum deleted the whole pool
-# (<fleet>-vip-*) must be gone, not just NLB #0.
-nlb_gone() { [ "$("$NLB" pool | grep -c .)" = 0 ]; }
-wait_for "every pool NLB is gone with its last listener" 300 nlb_gone
-assert "no pool NLB remains (the operator deleted each with its last listener; got $("$NLB" pool | paste -sd';' -))" nlb_gone
+# The verify-equivalent zero state (#39): one shared helper, not a suite
+# tail per copy — no harness quorum, no canary, no claims/volumes, no EBS
+# orphans, no pool NLB.
+assert_fleet_zero
 
 finish

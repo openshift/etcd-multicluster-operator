@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# Shared library for the AWS test fleet scripts (#7). Source this from
+# every scripts/aws/*.sh script.
+#
+# These scripts run on the HOST, not in the devcontainer: they need the
+# host's AWS CLI credentials (the site binding's profile), and nothing in
+# them touches podman or kind.
+
+# Safety net for callers that forget; see ADR-0023.
+set -euo pipefail
+
+AWS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$AWS_DIR/../.." && pwd)"
+
+# Site binding first (#45, D2): profile, region, fleet name, admin CIDRs
+# — WHO and WHERE, as opposed to params.env's WHAT SHAPE. The binding is
+# gitignored (a private copy would let the shape drift); the example
+# documents it, and MCO_SITE_ENV redirects (tests, other checkouts).
+SITE_ENV="${MCO_SITE_ENV:-$AWS_DIR/site.env}"
+if [ ! -f "$SITE_ENV" ]; then
+  printf '[%s] FAIL: no site binding: cp scripts/aws/site.env.example scripts/aws/site.env and fill it in\n' \
+    "$(basename "$0")" >&2
+  exit 1
+fi
+# shellcheck disable=SC1090,SC1091 # the binding is site-local and gitignored
+source "$SITE_ENV"
+# shellcheck source-path=SCRIPTDIR source=params.env
+source "$AWS_DIR/params.env"
+for _v in AWS_PROFILE AWS_REGION FLEET EKS_ADMIN_CIDRS; do
+  if [ -z "${!_v:-}" ]; then
+    printf '[%s] FAIL: site binding variable %s is empty — fill in %s\n' \
+      "$(basename "$0")" "$_v" "$SITE_ENV" >&2
+    exit 1
+  fi
+done
+unset _v
+# kubectl's exec credential plugin runs `aws eks get-token` with the
+# profile it was minted under unless AWS_PROFILE is in its environment
+# (update-kubeconfig pins it): export the binding's profile so every
+# kubectl call in the harness authenticates as the binding — the L4
+# runner profile included (#45).
+export AWS_PROFILE AWS_REGION
+
+# Run state keyed by binding (#45, Task 0.2): a second fleet (or the same
+# fleet in a second region) gets its own kubeconfig, eksctl configs and
+# rendered IAM documents instead of overwriting the first one's.
+AWS_STATE_DIR="$ROOT/state/aws/$FLEET.$AWS_REGION"
+mkdir -p "$AWS_STATE_DIR"
+# Resolved image digests (registry.sh digests writes them; sourced by
+# deploy.sh and the e2e/perf libs, which source this file).
+# shellcheck disable=SC2034
+AWS_IMAGES_ENV="$AWS_STATE_DIR/images.env"
+
+# Progress goes to stderr so subcommands that print data (render, status)
+# keep stdout clean.
+log()  { printf '[%s] %s\n' "$(basename "$0")" "$*" >&2; }
+fail() { printf '[%s] FAIL: %s\n' "$(basename "$0")" "$*" >&2; exit 1; }
+
+# awsx <aws args...> — the AWS CLI pinned to the fleet profile and region
+awsx() { aws --profile "$AWS_PROFILE" --region "$AWS_REGION" "$@"; }
+
+# awsx_iam_principal_retry <aws iam args...> — an IAM write whose policy
+# names a principal (role/OIDC provider) created moments earlier. IAM is
+# eventually consistent: the new principal can read as "Invalid principal
+# in policy" (MalformedPolicyDocument) for seconds after its create. Retry
+# that one error for up to ~60 s; any other error fails at once. (#45 L6:
+# cycle 1/2's deploy created eqo-usw2-mgmt-control-operator, then
+# sts.sh's dp-admin trust naming it was refused seconds later.)
+awsx_iam_principal_retry() {
+  local attempt out rc
+  for attempt in 1 2 3 4 5 6 7; do
+    out="$(awsx "$@" 2>&1)" && { [ -n "$out" ] && printf '%s\n' "$out"; return 0; }
+    rc=$?
+    if ! grep -q 'Invalid principal in policy' <<<"$out" || [ "$attempt" = 7 ]; then
+      printf '%s\n' "$out" >&2
+      return "$rc"
+    fi
+    echo "[lib.sh] IAM has not propagated a new principal yet (attempt $attempt); retrying in 10s" >&2
+    sleep 10
+  done
+}
+
+# eksctlx <eksctl args...> — eksctl on credentials the AWS CLI resolved.
+# eksctl's SDK cannot load an assume-role profile whose source_profile is
+# an `aws login` session (login_session): under the harness-runner profile
+# it fails "failed to load assume role ... of profile <source>" (#45 L4's
+# merge-batch stopped at pool-deploy on exactly this). The AWS CLI resolves
+# every profile kind, so export its credentials for this one call and drop
+# AWS_PROFILE so eksctl reads only them. Exported credentials are static
+# for the call: use this for SHORT calls (OIDC association) — the long
+# create/delete cluster calls run under the build profile natively.
+eksctlx() {
+  (
+    eval "$(aws configure export-credentials --profile "$AWS_PROFILE" --format env)" \
+      || fail "could not resolve credentials for profile $AWS_PROFILE (aws login?)"
+    unset AWS_PROFILE
+    exec eksctl "$@" --region "$AWS_REGION"
+  )
+}
+
+vpc_stack()     { echo "$FLEET-$1-vpc"; }
+bastion_stack() { echo "$FLEET-$1-bastion"; }
+
+# Fleet VPCs: every cluster plus the dedicated, cluster-less VIP VPC that
+# hosts the fleet NLB (#35, ADR-0031 D9). Shared with the scripts that
+# source this library.
+# shellcheck disable=SC2034
+FLEET_VPCS=("${AWS_CLUSTERS[@]}" "$VIP_VPC_NAME")
+
+# known_cluster <name> — exit 0 iff <name> is a fleet member
+known_cluster() {
+  local c
+  for c in "${AWS_CLUSTERS[@]}"; do
+    if [ "$c" = "$1" ]; then return 0; fi
+  done
+  return 1
+}
+
+# is_data_plane <name> — exit 0 iff <name> is a fleet data plane (#8:
+# replaces the retired per-plane DP_ZONE map as the data-plane predicate)
+is_data_plane() {
+  local c
+  for c in "${DATA_PLANES[@]}"; do
+    if [ "$c" = "$1" ]; then return 0; fi
+  done
+  return 1
+}
+
+# known_vpc_target <name> — a fleet VPC name: a cluster or the VIP VPC
+known_vpc_target() {
+  known_cluster "$1" && return 0
+  [ "$1" = "$VIP_VPC_NAME" ]
+}
+
+# stack_status <stack> — CloudFormation status, or NONE if absent
+stack_status() {
+  awsx cloudformation describe-stacks --stack-name "$1" \
+    --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo NONE
+}
+
+# stack_output <stack> <key> — one output value (empty if absent)
+stack_output() {
+  awsx cloudformation describe-stacks --stack-name "$1" \
+    --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
+}
+
+# require_identity — fail fast with a clear message on expired credentials
+require_identity() {
+  local arn
+  arn="$(awsx sts get-caller-identity --query Arn --output text 2>/dev/null)" \
+    || fail "no valid AWS credentials for profile $AWS_PROFILE (aws login?)"
+  log "AWS identity: $arn ($AWS_REGION)"
+}
+
+# ecr_registry — the account's private registry host in the fleet region
+ecr_registry() {
+  printf '%s.dkr.ecr.%s.amazonaws.com\n' \
+    "$(awsx sts get-caller-identity --query Account --output text)" "$AWS_REGION"
+}

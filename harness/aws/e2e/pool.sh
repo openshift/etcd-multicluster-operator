@@ -7,9 +7,9 @@
 # THREE-port range, so each pool NLB holds 3 listeners and the pool spills
 # at the 4th and 7th quorum without 50 of them):
 #
-#   ENDPOINT_PORT_RANGE=2379-2381 harness/aws/deploy.sh operators   # operator step
+#   ENDPOINT_PORT_RANGE=2379-2381 scripts/aws/deploy.sh operators   # operator step
 #   ENDPOINT_PORT_RANGE=2379-2381 harness/aws/e2e/pool.sh
-#   harness/aws/deploy.sh operators                                 # restore
+#   scripts/aws/deploy.sh operators                                 # restore
 #
 # Acts:
 #   1. seven harness-labelled one-member quorums are created; the pool must
@@ -36,7 +36,7 @@ set -euo pipefail
 # shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
 
-NLB="$(dirname "$0")/../nlb.sh"
+NLB="$(dirname "$0")/../../../scripts/aws/nlb.sh"
 PREFIX="${QUORUM_PREFIX:-awspool}"
 POOL_BASE="$FLEET-vip"
 QUORUMS=("${PREFIX}1" "${PREFIX}2" "${PREFIX}3" "${PREFIX}4" "${PREFIX}5" "${PREFIX}6" "${PREFIX}7")
@@ -192,14 +192,6 @@ distinct_slots() { # <quorums...> — distinct "<nlb> <port>" pairs among them
   for q in "$@"; do printf '%s %s\n' "$(slot_nlb "$q")" "$(slot_port "$q")"; done | sort -u | wc -l
 }
 
-orphan_volumes() {
-  awsx ec2 describe-volumes \
-    --filters "Name=tag:kubernetes.io/created-for/pvc/name,Values=*" \
-    --query "Volumes[?State=='available'].VolumeId" --output text 2>/dev/null \
-    | tr ' \t' '\n\n' | grep . || true
-}
-no_orphan_volumes() { [ -z "$(orphan_volumes)" ]; }
-pool_empty() { [ -z "$("$NLB" pool)" ]; }
 operator_range_flag() {
   kc mgmt -n etcd-multicluster-operator get deployment etcd-multicluster-operator-controller-manager \
     -o jsonpath='{range .spec.template.spec.containers[0].args[*]}{@}{"\n"}{end}' \
@@ -213,13 +205,11 @@ assert "all data planes registered Ready" bash -c "
     [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt get dataplane \$dp \
         -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ] || exit 1
   done"
-# A previous run's quorums (including the replacements of act 2).
-for q in "${QUORUMS[@]}" "${PREFIX}8" "${PREFIX}9"; do
-  if kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" >/dev/null 2>&1; then
-    log "removing $q from a previous run"
-    delete_pool_quorum "$q"
-  fi
-done
+# Clean slate (#39): every harness-owned standing quorum goes, with the
+# operators live so their finalizers retire the listeners, target groups,
+# namespaces and claims (this suite's own previous run included); foreign
+# quorums are never touched.
+clear_harness_quorums
 wait_for "the NLB pool is empty before the suite (no standing aws-nlb quorum)" 600 pool_empty
 
 # --- act 1: pack, spill over, serve -----------------------------------------
@@ -302,12 +292,8 @@ assert "$POOL_BASE-2 is gone; the pool is $POOL_BASE-0 and -1 with 3 and 3 liste
 for q in "${LIVE[@]}"; do
   if [ "$q" != "${ON_LAST[0]}" ]; then delete_pool_quorum "$q"; fi
 done
-wait_for "every pool NLB is gone with its last listener" 300 pool_empty
-assert "no pool NLB remains (got '$("$NLB" pool | paste -sd';' -)')" pool_empty
-assert "no harness EtcdCluster remains on the fleet" bash -c "
-  [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdclusters -l harness-quorum=true -o name 2>/dev/null)\" ]"
-wait_for "no available EBS volumes tagged for member claims" 600 no_orphan_volumes
-assert "no available EBS orphans tagged kubernetes.io/created-for/pvc/name (got $(orphan_volumes | paste -sd, -))" \
-  no_orphan_volumes
+# The shared zero-state tail (#39): zero harness quorums, zero pool NLBs,
+# no unattached member EBS volume — one helper, not a suite copy.
+assert_fleet_zero
 
 finish

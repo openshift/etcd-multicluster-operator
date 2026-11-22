@@ -24,7 +24,13 @@ persistent volumes (83 assertions).
   CRD model, security model, deployment profiles, risks, build sequence).
 - [`docs/adr/`](docs/adr/) — architecture decision records. Index:
   [`docs/adr/README.md`](docs/adr/README.md).
-- [`harness/`](harness/) + `Makefile` — the dev/test harness
+- [`scripts/`](scripts/) — the harness lifecycle scripts: `kind/`
+  (clusters, registry, deploy, images, VIP), `aws/` (the EKS fleet),
+  `sop-control/` (the control-run tooling).
+- [`skills/`](skills/) — the fleet SOP catalog (#45): one
+  `skills/<name>/SKILL.md` per harness operation, raw commands and
+  read-back checks, account-agnostic (see "Skills" below).
+- [`harness/`](harness/) + `Makefile` — the dev/test suites and gates
   (ADR-0013): 5 kind clusters on rootless podman, driven from a
   devcontainer.
 - Submodules: [`control-operator/`](control-operator) (management-cluster operator,
@@ -32,7 +38,38 @@ persistent volumes (83 assertions).
   `Member`). Clone with `--recursive`. Members run the
   digest-pinned OKD origin-etcd image directly (#16) — there is no
   operand submodule; the tag→digest/version pin map lives in
-  `harness/lib.sh`.
+  `scripts/lib.sh`.
+
+## Skills
+
+The fleet's runbooks are versioned SOP skills in
+[`skills/`](skills/) — one `skills/<name>/SKILL.md` per operation,
+six sections, every step carrying its command, expected output,
+read-back success check and on-failure action, so a careful junior
+operator, a CI runner or an agent can follow them literally. The
+authoring contract and the catalog index live in
+[`skills/README.md`](skills/README.md); `harness/skills-gate.sh`
+(`make lint`) enforces the format. The same files are consumed by
+two harnesses:
+
+- **Claude Code** discovers them as project skills through one
+  relative symlink per skill: `.claude/skills/<name> ->
+  ../../skills/<name>` (checked in; `make lint` fails on any missing
+  or dangling entry). The unattended control runs that prove the
+  catalog live are launched with `scripts/sop-control/run.sh <skill>`
+  — the invocation guard, the per-step log renderer and the judging
+  rubric live under `scripts/sop-control/`.
+- **Hermes** resolves them by adding this repository's `skills/`
+  root to `skills.external_dirs` (its walker recurses; read-only
+  semantics match a checkout).
+
+Both wirings follow the checkout: switching branches switches the
+skills with the branch — intended (the branch's SOPs match the
+branch's harness), not drift, so it is not reported as such. Skills
+are account-agnostic (`harness/portability-gate.sh` in `make lint`):
+they read the site binding from the operator's shell, never a named
+profile, region or fleet (`scripts/aws/site.env.example` documents
+the binding).
 
 ## MVP vertical slice — quickstart
 
@@ -80,8 +117,8 @@ suite artifacts land in `e2e-artifacts/` on failure.
   harness kubeconfig and the `<dp>-kubeconfig` Secrets on mgmt still
   point at the old address — the control operator's finalizer and
   janitor then fail with "no route to host" until the wiring is
-  refreshed. Refresh with `harness/clusters.sh create` (rewrites
-  kubeconfigs; idempotent) followed by `harness/deploy.sh rbac`
+  refreshed. Refresh with `scripts/kind/clusters.sh create` (rewrites
+  kubeconfigs; idempotent) followed by `scripts/kind/deploy.sh rbac`
   (refreshes the Secrets on mgmt). The replace suite does this itself
   after reviving a node — that refresh models the external operator or
   human who would update a rebuilt plane's kubeconfig, and is part of
@@ -101,16 +138,16 @@ suite artifacts land in `e2e-artifacts/` on failure.
 
 ### Watchdog (opt-in, and interventions are failures)
 
-`harness/watchdog.sh` exists solely to keep **unattended** runs from
+`scripts/watchdog.sh` exists solely to keep **unattended** runs from
 hanging: it detects stuck wiring (a running-but-unreachable plane, the
 control operator dialing stale kubeconfig Secrets) and remediates so
 the run continues. It is **not** started by anything — start it
-explicitly (`podman exec eqo-dev harness/watchdog.sh 60 &`) for long
+explicitly (`podman exec eqo-dev scripts/watchdog.sh 60 &`) for long
 automated sessions only.
 
-Every intervention is appended to `harness/state/watchdog.log` and is a
+Every intervention is appended to `state/watchdog.log` and is a
 **genuine issue to fix in the project codebase**, never acceptable
-steady state. After a watchdog-assisted run, `harness/watchdog.sh
+steady state. After a watchdog-assisted run, `scripts/watchdog.sh
 --report` prints the log and **exits nonzero if any interventions
 occurred** — a suite that leaned on the watchdog fails loudly rather
 than passing silently. `--clear` empties the log after triage. A

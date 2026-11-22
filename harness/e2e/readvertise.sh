@@ -99,9 +99,9 @@ log "$NODE: $OLD_IP -> $NEW_IP (same node name, same hostPath data)"
 # Rewire the plane for its new address the way an operator would (the same
 # wiring the replace suite does for a revived plane): the kubeconfig, then
 # the kubeconfig Secret the control operator reads.
-wait_for "$VICTIM kubeconfig rewritten" 120 "$(dirname "$0")/../clusters.sh" create
+wait_for "$VICTIM kubeconfig rewritten" 120 "$(dirname "$0")/../../scripts/kind/clusters.sh" create
 wait_for "$VICTIM apiserver back (new address)" 300 kubectl --context "$VCTX" get --raw /readyz
-"$(dirname "$0")/../deploy.sh" rbac >/dev/null 2>&1
+"$(dirname "$0")/../../scripts/kind/deploy.sh" rbac >/dev/null 2>&1
 
 # --- the member re-advertises ------------------------------------------------
 wait_for "$MEMBER re-adopted $NEW_IP (spec.advertisement.address)" "$REJOIN_BUDGET_S" bash -c "
@@ -178,7 +178,7 @@ kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$SOLO" --ig
 wait_for "no prior $SOLO" 120 bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$SOLO' 2>/dev/null"
 
 log "Act 2: creating single-voter quorum $SOLO"
-sed "s/name: $QUORUM_NAME/name: $SOLO/; s/members: 3/members: 1/" "$ROOT/harness/state/cluster1.yaml" \
+sed "s/name: $QUORUM_NAME/name: $SOLO/; s/members: 3/members: 1/" "$ROOT/state/cluster1.yaml" \
   | kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f - >/dev/null
 wait_for "$SOLO QuorumHealthy=True" 300 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $SOLO \
@@ -211,9 +211,9 @@ fi
 [ "$SOLO_NEW_IP" != "$SOLO_OLD_IP" ] || fail "could not give $SNODE a new IP (still $SOLO_OLD_IP)"
 log "Act 2: $SNODE $SOLO_OLD_IP -> $SOLO_NEW_IP"
 
-wait_for "$SOLO_PLANE kubeconfig rewritten" 120 "$(dirname "$0")/../clusters.sh" create
+wait_for "$SOLO_PLANE kubeconfig rewritten" 120 "$(dirname "$0")/../../scripts/kind/clusters.sh" create
 wait_for "$SOLO_PLANE apiserver back" 300 kubectl --context "$SCTX" get --raw /readyz
-"$(dirname "$0")/../deploy.sh" rbac >/dev/null 2>&1
+"$(dirname "$0")/../../scripts/kind/deploy.sh" rbac >/dev/null 2>&1
 
 solo_adopted() {
   [ "$(kubectl --context "$SCTX" -n "$SOLO" get member "$SOLO_MEMBER" -o jsonpath='{.spec.advertisement.address}' 2>/dev/null)" = "$SOLO_NEW_IP" ]

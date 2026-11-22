@@ -40,9 +40,8 @@ source "$(dirname "$0")/lib.sh"
 NAME=eqo-readv
 PLANES=(dp1 dp2 dp3)
 SPARE=dp4
-ALL_PLANES=(dp1 dp2 dp3 dp4)
 FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-clusterZone}")"
-NLB="$(dirname "$0")/../nlb.sh"
+NLB="$(dirname "$0")/../../../scripts/aws/nlb.sh"
 # Drain + node termination + launch + kubelet join + the bootstrap file
 # reaching the pod + etcd starting and catching up.
 REJOIN_BUDGET_S=$((6 * NODE_LAUNCH_S))
@@ -51,13 +50,17 @@ MAX_WRITE_FAILURES="${MAX_WRITE_FAILURES:-40}"
 plane_ready() { [ "$(kc mgmt get dataplane "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]; }
 healthy() { [ "$(condition_status QuorumHealthy)" = True ]; }
 
-for dp in "${ALL_PLANES[@]}"; do
+for dp in "${DATA_PLANES[@]}"; do
   assert "dataplane $dp registered Ready" plane_ready "$dp"
 done
 
 # --- clean slate ------------------------------------------------------------
-if cluster_exists; then log "removing existing $NAME"; teardown_cluster; fi
-for dp in "${ALL_PLANES[@]}"; do
+# Every harness-owned standing quorum goes, with the operators live so
+# their finalizers do the cleaning (#39); foreign quorums are never
+# touched. The namespace deletes and data wipes below are the belt and
+# braces for this suite's own name.
+clear_harness_quorums
+for dp in "${DATA_PLANES[@]}"; do
   kc "$dp" delete namespace "$NAME" --ignore-not-found --wait=true >/dev/null 2>&1 || true
   wipe_data_dir "$dp"
 done
@@ -239,7 +242,7 @@ log "tearing down $NAME"
 kc mgmt -n "$QUORUM_NAMESPACE" delete etcdcluster "$NAME" --wait=false >/dev/null
 wait_for "EtcdCluster $NAME removed" 300 bash -c \
   "! kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME"
-for dp in "${ALL_PLANES[@]}"; do
+for dp in "${DATA_PLANES[@]}"; do
   wait_for "namespace $NAME gone on $dp" 420 bash -c \
     "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace $NAME 2>/dev/null"
   wipe_data_dir "$dp"

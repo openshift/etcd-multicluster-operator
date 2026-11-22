@@ -7,7 +7,7 @@ source "$(dirname "$0")/lib.sh"
 MGMT="$(kctx mgmt)"
 # The rendered quorum CR (deploy.sh templates the mgmt node IP into
 # spec.endpoint; the checked-in sample cannot carry a dynamic address).
-RENDERED="$ROOT/harness/state/cluster1.yaml"
+RENDERED="$ROOT/state/cluster1.yaml"
 [ -f "$RENDERED" ] || fail "quorum template not rendered — run 'make deploy' first"
 
 # Start from a clean slate (also exercises the destroy path).

@@ -590,7 +590,7 @@ act_two_hubs() {
   assert_placement "after hq's evacuation" "$HUB2_NS" "$HUB2_QUORUM"
   wait_for "Dataplane dp3 gone (finalizer released)" 420 \
     bash -c "! kubectl --context $MGMT get dataplane dp3 2>/dev/null"
-  "$(dirname "$0")/../deploy.sh" dataplanes dp3 >/dev/null
+  "$(dirname "$0")/../../scripts/kind/deploy.sh" dataplanes dp3 >/dev/null
 
   stop_writer q2-two-hubs
   assert_no_gaps "q2 during hub2 member replace" clean \
@@ -742,8 +742,8 @@ for q in "${local_qs[@]}"; do
   clean_member_data "$q"
 done
 hub2_down
-"$ROOT/harness/vip/vip.sh" apply || true
-"$ROOT/harness/vip/vip.sh" status || true
+"$ROOT/scripts/kind/vip.sh" apply || true
+"$ROOT/scripts/kind/vip.sh" status || true
 
 findings "- teardown: all suite quorums removed; the fleet VIP remains up with no sections"
 log "multi-quorum suite complete; findings: $FINDINGS"

@@ -27,11 +27,13 @@ assert "all data planes registered Ready" bash -c "
         -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ] || exit 1
   done"
 
-# Clean slate: a previous run's cluster, namespaces and node data.
-if cluster_exists; then
-  log "removing existing $NAME for a fresh run"
-  teardown_cluster
-fi
+# Clean slate (#39): every harness-owned standing quorum goes, with the
+# operators live so their finalizers retire the NLB listeners/target
+# groups, the per-quorum namespaces and the member PVCs (this profile's
+# own previous cluster included); foreign quorums are never touched.
+# This suite's quorum SURVIVES the suite (interactive use: operate.sh
+# and stop.sh expect it standing); the chain runner owns its teardown.
+clear_harness_quorums
 for dp in "${PLANES[@]}"; do wipe_data_dir "$dp"; done
 
 # The client endpoint is the operator's, never the harness's. With
@@ -44,7 +46,7 @@ for dp in "${PLANES[@]}"; do wipe_data_dir "$dp"; done
 # status.endpoint, and that DNS name lands on every member serving
 # certificate as a SAN. `launch one` and `launch three` coexist: they no
 # longer fight over 2379.
-NLB="$(dirname "$0")/../nlb.sh"
+NLB="$(dirname "$0")/../../../scripts/aws/nlb.sh"
 log "endpoint: provider aws-nlb, port assigned by the operator"
 
 # No planes are named in the spec: placement is the control operator's,

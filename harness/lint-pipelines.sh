@@ -53,7 +53,8 @@ scan() {
   if [ -n "$line" ]; then check_line "$file" "$start" "$line"; fi
 }
 
-for f in $(find "$ROOT/harness" -name '*.sh' | sort) "$ROOT/Makefile"; do
+for f in $(find "$ROOT/harness" "$ROOT/scripts" "$ROOT/aws" "$ROOT/kind" \
+              "$ROOT/kustomize" -name '*.sh' | sort) "$ROOT/Makefile"; do
   scan "$f"
 done
 

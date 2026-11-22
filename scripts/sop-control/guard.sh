@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# PreToolUse guard for the #45 control runs (scripts/sop-control/run.sh
+# generates the settings that invoke this on
+# Bash|Edit|Write|MultiEdit|NotebookEdit). The control model is ALLOWED
+# to run aws/kubectl/eksctl/helm — that is the point of a control run —
+# but only in the binding's shape:
+#
+#   blocked, always:
+#     - file edits (Edit/Write/MultiEdit/NotebookEdit tools)
+#     - git commit|push|reset|checkout|remote (the supervisor owns repo state)
+#     - tracker network / token access (quoted URLs included — raw scan)
+#     - nested claude sessions
+#     - --region/--profile that resolve to anything other than the
+#       binding's $AWS_REGION/$AWS_PROFILE — including EMPTY (an empty
+#       --region makes aws silently fall back to the profile default
+#       region: the plan's one trap) and a missing value (--region
+#       followed by another flag or a boundary), via flag, =form,
+#       quoted value or AWS_REGION/AWS_DEFAULT_REGION/AWS_PROFILE env
+#       prefix
+#     - kubectl/oc/helm without an explicit --kubeconfig AND
+#       --context/--kube-context
+#     - aws/eksctl/kubectl/oc/helm/scripts/aws/*.sh at all while the
+#       guard itself has no AWS_REGION/AWS_PROFILE (binding not loaded)
+#   blocked in build mode (MCO_CONTROL_MODE != teardown):
+#     - any delete/destroy/terminate/deregister/detach/remove/revoke
+#       verb in an aws, eksctl, kubectl or helm invocation
+#     - scripts/aws/*.sh invoked with down|destroy|park|detach/cycle or a
+#       *-down verb (runner-down, mgmt-role-down; cycle downs the fleet
+#       twice — #45 C5)
+#     - helm uninstall (helm's delete)
+#     exactly TWO build-mode exceptions:
+#     - aws ec2 revoke-security-group-ingress with
+#       --security-group-rule-ids (the TGW skill's temporary-ICMP
+#       cleanup, revoked by rule id)
+#     - kubectl/oc `delete namespace eqo-verify|eqo-probe` (the verify
+#       skill's probe cleanup: exactly the harness's own probe
+#       namespaces, every positional checked — a probe pod left behind
+#       holds a paid node on a zero-scale plane, so the cleanup must
+#       run in build mode; any other namespace, resource type or extra
+#       name in the same command is still blocked).
+#
+# Rules match INVOCATIONS, never substrings: quoted string bodies are
+# blanked (position-preserving, so flag values map back to the raw
+# text; a "$( )" substitution opens a fresh quoting context whose
+# parens stay visible, so a quote inside a nested script cannot desync
+# the blanker) before tokenizing, and commands are split at shell boundaries
+# (; & | ( ) ` newline) into segments whose program token is
+# classified — shell keywords (if/then/do/...) and wrappers
+# (env/sudo/nohup) are transparent, so a command after `&&`, `;`,
+# `$(...)` or `do` is classified like a top-level one. A commit
+# message, sed expression or --query string that names a blocked verb
+# therefore cannot trip a rule — and a verb inside a quoted --query
+# cannot hide one, because the block is decided on the unquoted tokens
+# of the same segment only.
+#
+# Residual, accepted: SSM Run Command payloads are quoted and therefore
+# not inspected — the skills fix their payloads, and the judge reviews
+# every command. Fail closed: any internal error blocks.
+#
+# Expects on stdin the hook JSON; env: AWS_REGION, AWS_PROFILE (the
+# binding), MCO_CONTROL_MODE (build|teardown).
+set -uo pipefail
+
+input="$(cat)" || { echo "control guard: could not read hook input" >&2; exit 2; }
+
+tool_name="$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null)" \
+  || { echo "control guard: could not parse hook input" >&2; exit 2; }
+
+case "$tool_name" in
+  Edit|Write|MultiEdit|NotebookEdit)
+    printf 'control guard: %s is blocked — control runs follow skills, they do not edit files\n' "$tool_name" >&2
+    exit 2
+    ;;
+esac
+
+raw="$(printf '%s' "$input" | jq -r '.tool_input.command // empty' 2>/dev/null)" \
+  || { echo "control guard: could not parse the command" >&2; exit 2; }
+[ -n "$raw" ] || exit 0
+
+# Tracker/token access reads the RAW command: a quoted URL or token
+# string is exactly what must not slip through the blanking.
+if printf '%s' "$raw" | grep -Eq 'gitlab\.cee\.redhat\.com|PRIVATE-TOKEN|GITLAB_TOKEN'; then
+  echo "control guard: tracker network access is blocked in a control run" >&2
+  exit 2
+fi
+
+# Everything else: invocation-shape matching on the blanked command.
+guard_awk="$(cat <<'AWK'
+# blank — blank quoted bodies, position-preserving. A "$( )" command
+# substitution opens a FRESH quoting context (its parens stay visible so
+# the tokenizer still splits the subshell into its own segment): without
+# the stack, a double quote inside a single-quoted script inside
+# "$( ... )" — the skills' sed-reading of shell variables, e.g.
+# "$(sed -n 's/^VAR="\([^"]*\)".*$/\1/p' file)" — closes the outer
+# double quote early and every later token in the SAME command is
+# blanked as quoted text, hiding a destructive verb behind it (found by
+# bite-testing the quorum-lifecycle skill's replay: its build-mode
+# delete was invisible). "case x in a) ... esac" parens never pop: the
+# stack only opens on "$(".
+function blank(s,  i, c, q, o, save, n) {
+  o = ""; q = ""; n = 0
+  for (i = 1; i <= length(s); i++) {
+    c = substr(s, i, 1)
+    if (q != "") {
+      if (q == "\"" && c == "$" && substr(s, i + 1, 1) == "(") {
+        save[++n] = q; q = ""; o = o "$("; i++
+      } else if (c == q) { q = ""; o = o c } else { o = o "x" }
+    } else {
+      if (c == "$" && substr(s, i + 1, 1) == "(") { save[++n] = ""; o = o "$("; i++ }
+      else if (c == ")" && n > 0) { q = save[n--]; o = o c }
+      else if (c == "'" || c == "\"") { q = c; o = o c }
+      else { o = o c }
+    }
+  }
+  return o
+}
+function stripq(s) { sub(/^["']/, "", s); sub(/["']$/, "", s); return s }
+function basename_(p,   m) { p = stripq(p); m = split(p, pa, "/"); return pa[m] }
+function viol(msg) { nv++; v[nv] = msg }
+function checkval(kind, val,  ok) {
+  val = stripq(val)
+  if (val == "") {
+    viol("a " kind " resolves empty — aws would silently fall back to the profile default (the one trap)")
+    return
+  }
+  if (kind == "region")
+    ok = (val == region || val == "$AWS_REGION" || val == "${AWS_REGION}")
+  else
+    ok = (val == profile || val == "$AWS_PROFILE" || val == "${AWS_PROFILE}")
+  if (!ok)
+    viol((kind == "region" \
+      ? "region '" val "' is not the binding region for this run" \
+      : "profile '" val "' is not the binding profile for this run"))
+}
+# firstsub — the first positional argument of a CLI invocation: skips
+# flags (and the separate values of the value-taking ones), so
+# `kubectl --kubeconfig k --context c delete pod p` resolves to delete.
+function firstsub(   j, t) {
+  for (j = 1; j <= nt; j++) {
+    t = toks[j]
+    if (t ~ /^-/) {
+      if (t ~ /^(-n|--kubeconfig|--context|--kube-context|--namespace|--cluster|--request-timeout)(=|$)/ \
+          && t !~ /=/) j++
+      continue
+    }
+    return t
+  }
+  return ""
+}
+# probe_ns_delete — the invocation is kubectl/oc `delete namespace
+# eqo-verify|eqo-probe [flags]`: every positional after the verb is the
+# resource type or a name, and ALL of them must be exactly `namespace`,
+# `eqo-verify` or `eqo-probe` (so `delete namespace eqo-verify other`
+# is blocked, and `ns` shorthand is blocked — the skill spells it out).
+function probe_ns_delete(   j, t, skip, np, ok) {
+  ok = 1; np = 0; skip = 0
+  for (j = 1; j <= nt; j++) {
+    t = toks[j]
+    if (skip) { skip = 0; continue }
+    if (t ~ /^-/) {
+      if (t == "--all") ok = 0 # a nameless delete is never the cleanup
+      if (t ~ /^(-n|--kubeconfig|--context|--kube-context|--namespace|--cluster|--request-timeout)(=|$)/ \
+          && t !~ /=/) skip = 1
+      continue
+    }
+    np++
+    if (np == 1) continue # the verb; the caller checked it is delete
+    if (t != "namespace" && t != "eqo-verify" && t != "eqo-probe") ok = 0
+  }
+  return (np >= 3 && ok)
+}
+function applyrules(p,   j, t, haskc, hasctx, hasruleids, verb) {
+  if (p == "aws" || p == "eksctl" || p == "kubectl" || p == "oc" || p == "helm" || p ~ /^awsscript:/) {
+    if (region == "" || profile == "")
+      viol("the binding is not loaded (the guard has no AWS_REGION/AWS_PROFILE) — refusing to run " p)
+  }
+  if (p == "git") {
+    for (j = 1; j <= nt; j++) {
+      t = toks[j]
+      if (t == "commit" || t == "push" || t == "reset" || t == "checkout" || t == "remote")
+        viol("git " t " is blocked in a control run (the supervisor owns repo state)")
+    }
+  } else if (p == "aws") {
+    # Explicit binding on every call (#45 L1): an aws command that names
+    # no --region/--profile resolves them from the environment, which is
+    # only right under run.sh's CLAUDE_ENV_FILE; demand the flags so a
+    # step is correct wherever it runs. --version/help carry no account.
+    if (!(nt >= 1 && (toks[1] == "--version" || toks[1] == "help"))) {
+      if (!segflag["region"])  viol("aws must name --region \"$AWS_REGION\" explicitly (no ambient region)")
+      if (!segflag["profile"]) viol("aws must name --profile \"$AWS_PROFILE\" explicitly (no ambient profile)")
+    }
+    hasruleids = 0
+    for (j = 1; j <= nt; j++) if (toks[j] ~ /^--security-group-rule-ids(=|$)/) hasruleids = 1
+    for (j = 1; j <= nt; j++) {
+      t = toks[j]
+      if (t ~ /^-/) continue
+      if (!teardown && t ~ /^(delete|destroy|terminate|deregister|detach|remove|revoke)([a-z-]|$)/) {
+        if (t == "revoke-security-group-ingress" && hasruleids) continue
+        viol("aws " t " is a destructive verb and this run is in build mode - stop and print SOP-STOP instead")
+      }
+    }
+  } else if (p == "eksctl") {
+    verb = firstsub()
+    if (!teardown && verb ~ /^(delete|destroy|deregister|detach|remove|revoke)([a-z-]|$)/)
+      viol("eksctl " verb " is a destructive verb and this run is in build mode")
+  } else if (p == "kubectl" || p == "oc") {
+    haskc = 0; hasctx = 0
+    for (j = 1; j <= nt; j++) {
+      if (toks[j] ~ /^--kubeconfig(=|$)/) haskc = 1
+      if (toks[j] ~ /^--(kube-)?context(=|$)/) hasctx = 1
+    }
+    if (!haskc || !hasctx)
+      viol(p " must name an explicit --kubeconfig AND --context (no ambient cluster)")
+    verb = firstsub()
+    if (!teardown && verb ~ /^(delete|remove|destroy)([a-z-]|$)/) {
+      if (!(verb == "delete" && probe_ns_delete()))
+        viol("kubectl " verb " is a destructive verb and this run is in build mode")
+    }
+  } else if (p == "helm") {
+    haskc = 0; hasctx = 0
+    for (j = 1; j <= nt; j++) {
+      if (toks[j] ~ /^--kubeconfig(=|$)/) haskc = 1
+      if (toks[j] ~ /^--(kube-)?context(=|$)/) hasctx = 1
+    }
+    if (!haskc || !hasctx)
+      viol("helm must name an explicit --kubeconfig AND --kube-context (no ambient cluster)")
+    verb = firstsub()
+    if (!teardown && verb ~ /^(delete|uninstall|remove|destroy)([a-z-]|$)/)
+      viol("helm " verb " is a destructive verb and this run is in build mode")
+  } else if (p ~ /^awsscript:/) {
+    if (!teardown && nt >= 1) {
+      t = toks[1]
+      if (t == "down" || t == "destroy" || t == "park" || t == "detach" || t == "cycle" || t ~ /-down$/)
+        viol(substr(p, 11) " " t " is a destructive verb and this run is in build mode (teardown steps need --mode teardown)")
+    }
+  } else if (p == "claude") {
+    viol("launching nested claude sessions is blocked in a control run")
+  }
+}
+function flushseg() {
+  if (prog == "bash" || prog == "sh" || prog == "source" || prog == ".") {
+    if (nt >= 1 && rtoks[1] ~ /scripts\/aws\/[a-z-]+\.sh/) {
+      prog = "awsscript:" basename_(rtoks[1])
+      for (j = 2; j <= nt; j++) { toks[j-1] = toks[j]; rtoks[j-1] = rtoks[j] }
+      nt--
+    }
+  }
+  if (prog != "") applyrules(prog)
+  prog = ""; nt = 0; segfresh = 1; delete segflag
+}
+BEGIN { teardown = (mode == "teardown") }
+{ raw = raw $0 "\n" }
+END {
+  # Line continuations: a backslash-newline joins two physical lines into
+  # one command (the skills wrap long aws calls that way). Replace the
+  # pair with two spaces so offsets into raw stay aligned with cmd.
+  gsub(/\\\n/, "  ", raw)
+  cmd = blank(raw)
+  n = length(cmd)
+  segfresh = 1; prog = ""; nt = 0; pending = ""
+  i = 1
+  while (i <= n) {
+    c = substr(cmd, i, 1)
+    if (c == " " || c == "\t") { i++; continue }
+    if (c ~ /[\n;&|()`]/) {
+      if (pending != "") viol("--" pending " is missing its value")
+      flushseg(); pending = ""; i++; continue
+    }
+    start = i
+    while (i <= n && substr(cmd, i, 1) !~ /[ \t\n;&|()`]/) i++
+    tok = substr(cmd, start, i - start)
+    rtok = substr(raw, start, i - start)
+    if (pending != "") {
+      if (tok ~ /^-/) viol("--" pending " is missing its value")
+      else checkval(pending, rtok)
+      pending = ""
+    } else if (tok ~ /^--(region|profile)=/) {
+      segflag[substr(tok, 3, index(tok, "=") - 3)] = 1
+      split(rtok, kv, "=")
+      checkval(substr(kv[1], 3), substr(rtok, length(kv[1]) + 2))
+    } else if (tok == "--region" || tok == "--profile") {
+      pending = substr(tok, 3); segflag[pending] = 1
+    } else if (tok ~ /^AWS_(DEFAULT_)?REGION=/ || tok ~ /^AWS_PROFILE=/) {
+      split(rtok, kv, "=")
+      checkval((kv[1] == "AWS_PROFILE" ? "profile" : "region"), substr(rtok, length(kv[1]) + 2))
+    }
+    if (segfresh) {
+      if (tok ~ /^[A-Za-z_][A-Za-z0-9_]*=$/) {
+        # env-assignment prefix with an empty value; the program is still to come
+      } else if (tok ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+        # env-assignment prefix; the program is still to come
+      } else if (tok == "env" || tok == "sudo" || tok == "nohup" || tok == "time" \
+              || tok == "if" || tok == "then" || tok == "elif" || tok == "else" \
+              || tok == "do" || tok == "while" || tok == "until" || tok == "for" \
+              || tok == "!" || tok == "{" || tok == "}" || tok == "\\") {
+        # transparent: the command is still to come
+      } else if (rtok ~ /scripts\/aws\/[a-z-]+\.sh/) {
+        prog = "awsscript:" basename_(rtok); segfresh = 0
+      } else {
+        prog = basename_(rtok); segfresh = 0
+      }
+    } else {
+      nt++; toks[nt] = tok; rtoks[nt] = rtok
+    }
+  }
+  flushseg()
+  for (k = 1; k <= nv; k++) print v[k]
+}
+AWK
+)"
+
+violations="$(awk -v mode="${MCO_CONTROL_MODE:-build}" \
+  -v region="${AWS_REGION:-}" -v profile="${AWS_PROFILE:-}" \
+  "$guard_awk" <<<"$raw")"
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  echo "control guard: internal error (awk rc=$rc) — failing closed" >&2
+  exit 2
+fi
+if [ -n "$violations" ]; then
+  printf '%s\n' "$violations" | sed 's/^/control guard: /' >&2
+  exit 2
+fi
+exit 0

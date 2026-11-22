@@ -112,13 +112,13 @@ probes_clean() {
 # re-creates the quorum at V1 in scale.sh before this suite runs).
 act_rolling_update() {
   # Deferred to #33 with the update suite: the ladder's middle rung is not
-  # a real rung any more (harness/lib.sh, tag 5.0). The chain does not run
+  # a real rung any more (scripts/lib.sh, tag 5.0). The chain does not run
   # update.sh, so the quorum sits at V1 here; rolling it would exercise
   # the same broken rung. Set CONSUMER_ROLLING_UPDATE=1 to run it anyway.
   if [ "${CONSUMER_ROLLING_UPDATE:-0}" != 1 ]; then
     log "act A: rolling update deferred to #33 — skipped"
     findings ""
-    findings "## act A — rolling update: deferred to #33 (ladder middle rung invalid; see harness/lib.sh)"
+    findings "## act A — rolling update: deferred to #33 (ladder middle rung invalid; see scripts/lib.sh)"
     return 0
   fi
   local current target target_version before_ids after_ids
@@ -132,7 +132,7 @@ act_rolling_update() {
       target="$ETCD_IMAGE_V3"; target_version="$ETCD_VERSION_V3"
       ;;
     *"$ETCD_IMAGE_V3")
-      # The ladder stops at V3 (harness/lib.sh, #27): 5.1 / etcd 3.6.16
+      # The ladder stops at V3 (scripts/lib.sh, #27): 5.1 / etcd 3.6.16
       # is the top rung — 3.7.0 panics on members whose WAL crosses a
       # version line, and downgrades are denied at admission
       # (ADR-0018/0025), so no higher rung exists. Skip, not fail:
@@ -142,7 +142,7 @@ act_rolling_update() {
       findings "## act A — rolling update: skipped (quorum already at the ladder top ${ETCD_IMAGE_V3}, etcd ${ETCD_VERSION_V3}; #27)"
       return 0
       ;;
-    *) fail "act A: quorum image $current is not on the origin-etcd ladder (harness/lib.sh)" ;;
+    *) fail "act A: quorum image $current is not on the origin-etcd ladder (scripts/lib.sh)" ;;
   esac
   # The from-version is the operator's MEASUREMENT of the current image
   # (#44, ADR-0042): nothing declares the etcd line any more.
@@ -211,7 +211,7 @@ act_healthy_replace() {
       ([.members[].name] | contains([\"$new_member\"])) and
       ([.members[].name | contains(\"$retiree_member\")] | any | not)' >/dev/null"
   # Re-register the retired plane so the fleet stays whole for act C.
-  "$(dirname "$0")/../deploy.sh" dataplanes "$retiree" >/dev/null
+  "$(dirname "$0")/../../scripts/kind/deploy.sh" dataplanes "$retiree" >/dev/null
   probes_clean
 }
 
@@ -293,7 +293,7 @@ act_dead_member() {
     bash -c "echo '$(voters_json)' | jq -e '(.members | length) == 3 and
       ([.members[].name] | contains([\"$free_member\"])) and
       ([.members[].name | contains(\"$dead_member\")] | any | not)' >/dev/null"
-  "$(dirname "$0")/../deploy.sh" dataplanes "$dead" >/dev/null
+  "$(dirname "$0")/../../scripts/kind/deploy.sh" dataplanes "$dead" >/dev/null
   probes_clean
 }
 

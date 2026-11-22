@@ -47,14 +47,13 @@ set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-cluster}")"
 
-NLB="$(dirname "$0")/../nlb.sh"
+NLB="$(dirname "$0")/../../../scripts/aws/nlb.sh"
 QUORUM_COUNT="${QUORUM_COUNT:-3}"
 QUORUM_PREFIX="${QUORUM_PREFIX:-awsq}"
 PLANES=(dp1 dp2 dp3)
 SPARE=dp4
-ALL_PLANES=(dp1 dp2 dp3 dp4)
 WRITER_NS="eqo-multi-client"
-OUT="$ROOT/harness/state/aws-deploy/multi"
+OUT="$ROOT/state/aws-deploy/multi"
 mkdir -p "$OUT"
 TMP="$(mktemp -d)"
 
@@ -139,7 +138,7 @@ create_quorum() { # q
     kc mgmt -n "$QUORUM_NAMESPACE" delete etcdcluster "$q" --wait=false >/dev/null
     wait_for "$q removed for a fresh run" 300 bash -c \
       "! kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $q"
-    for dp in "${ALL_PLANES[@]}"; do
+    for dp in "${DATA_PLANES[@]}"; do
       wait_for "namespace $q gone on $dp" 300 bash -c \
         "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace $q 2>/dev/null"
       wipe_data_dir "$dp"
@@ -181,7 +180,7 @@ delete_quorum() { # q
   kc mgmt -n "$QUORUM_NAMESPACE" delete etcdcluster "$q" --ignore-not-found --wait=false >/dev/null
   wait_for "$q EtcdCluster removed" 420 bash -c \
     "! kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $q"
-  for dp in "${ALL_PLANES[@]}"; do
+  for dp in "${DATA_PLANES[@]}"; do
     wait_for "namespace $q gone on $dp" 420 bash -c \
       "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace $q 2>/dev/null"
     wipe_data_dir "$dp"
@@ -510,6 +509,11 @@ YAML
 
 log "AWS multi-quorum suite: K=$QUORUM_COUNT on ${PLANES[*]} through $FLEET-vip"
 log "NOTE: code-only drop; run only after the Chunk 3 cue point rebuilds the fleet"
+# Clean slate (#39): every harness-owned standing quorum goes, with the
+# operators live so their finalizers do the cleaning; foreign quorums are
+# never touched. create_quorum's own leftover branch stays as the
+# rerun-over-leftovers backstop.
+clear_harness_quorums
 act_create
 act_isolation
 act_shared_evacuation

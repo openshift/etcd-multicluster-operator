@@ -207,7 +207,7 @@ writer_asserts "retire" 3
 
 # Re-register the retired plane so the fleet stays whole and act 2 has a
 # free plane for its gap admission (the same registry deploy.sh applied).
-"$(dirname "$0")/../deploy.sh" dataplanes "$RETIREE" >/dev/null
+"$(dirname "$0")/../../scripts/kind/deploy.sh" dataplanes "$RETIREE" >/dev/null
 wait_for "re-registered Dataplane $RETIREE Ready" 180 \
   bash -c "[ \"\$(kubectl --context $MGMT get dataplane '$RETIREE' \
       -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"
@@ -258,10 +258,10 @@ podman start "${DEAD}-control-plane" >/dev/null
 # (deploy.sh rbac contacts the apiserver).
 # (retried: right after podman start the node may not have its new address
 # yet, and a single immediate attempt aborted the suite)
-wait_for "$DEAD kubeconfig rewritten" 120 "$(dirname "$0")/../clusters.sh" create
+wait_for "$DEAD kubeconfig rewritten" 120 "$(dirname "$0")/../../scripts/kind/clusters.sh" create
 wait_for "$DEAD apiserver back (new address)" 300 \
   kubectl --context "$(kctx "$DEAD")" get --raw /readyz
-"$(dirname "$0")/../deploy.sh" rbac >/dev/null 2>&1
+"$(dirname "$0")/../../scripts/kind/deploy.sh" rbac >/dev/null 2>&1
 
 # The gap healed: the in-flight admission is withdrawn, the member heals
 # in place on its plane (re-advertised on the new node IP), and the
@@ -386,14 +386,14 @@ assert "no spare: placement.current still lists $BLOCK2 and the quorum still has
            [ \"\$(echo '$(voters_json)' | jq '.members | length')\" = 3 ]"
 
 log "registering $BLOCK again so $BLOCK2 has a spare to evacuate to"
-"$(dirname "$0")/../deploy.sh" dataplanes "$BLOCK" >/dev/null
+"$(dirname "$0")/../../scripts/kind/deploy.sh" dataplanes "$BLOCK" >/dev/null
 evacuation_asserts "blocked-evacuation" "$ACT4_START" "$BLOCK2" "$BLOCK" "${AFTER4[@]}"
 stop_writer
 writer_asserts "blocked-evacuation" 0
 
 # Leave the harness whole: every fleet Dataplane registered, so the
 # destroy suite (and a rerun) finds the fleet as deploy.sh left it.
-"$(dirname "$0")/../deploy.sh" dataplanes "$BLOCK2" >/dev/null
+"$(dirname "$0")/../../scripts/kind/deploy.sh" dataplanes "$BLOCK2" >/dev/null
 for dp in "${DATA_PLANES[@]}"; do
   assert "Dataplane $dp is registered and Ready again" \
     bash -c "[ \"\$(kubectl --context $MGMT get dataplane '$dp' -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"

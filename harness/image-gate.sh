@@ -4,7 +4,8 @@
 # digest-pinned OKD origin-etcd image (quay.io), the operators, VIP and
 # oracle build on Red Hat bases, and the cleaner is gone — this gate
 # keeps it that way. Scans the first-party surface of the superproject
-# harness and both operator submodules: scripts, manifests, Makefiles,
+# (harness/, scripts/, aws/, kind/, kustomize/) and both operator
+# submodules: shell scripts, manifests, Makefiles,
 # Go code and Containerfiles. Not scanned: docs/ (ADRs are immutable
 # history and name the images they retired), vendored and generated
 # code, rendered state and build output.
@@ -22,7 +23,7 @@ BANNED='gcr\.io|docker\.io|etcd-development'
 # hit is one of the documented, owned exceptions.
 exception_for() {
   case "$1" in
-    harness/registry.sh)
+    scripts/kind/registry.sh)
       # The harness's own local registry container — test
       # infrastructure every component image is pushed TO, never an
       # image the delivered system runs. #16 tracks replacing it with
@@ -39,7 +40,8 @@ exception_for() {
 FILES=()
 while IFS= read -r f; do
   FILES+=("$f")
-done < <(find "$ROOT/harness" "$ROOT/Makefile" \
+done < <(find "$ROOT/harness" "$ROOT/scripts" "$ROOT/aws" "$ROOT/kind" \
+            "$ROOT/kustomize" "$ROOT/Makefile" \
             \( -name '*.sh' -o -name '*.yaml' -o -name '*.tpl' \
                -o -name 'Makefile' -o -name 'Containerfile' \) \
             -type f ! -path '*/state/*' ! -name image-gate.sh \

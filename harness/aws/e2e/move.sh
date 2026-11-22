@@ -39,7 +39,6 @@ source "$(dirname "$0")/lib.sh"
 NAME=eqo-move
 PLANES=(dp1 dp2 dp3)
 SPARE=dp4
-ALL_PLANES=(dp1 dp2 dp3 dp4)
 MOVER=dp1        # leaves in Act A
 FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-cluster}")"
 # The fleet NLB fronts every quorum and the control operator owns it
@@ -48,7 +47,7 @@ FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-cluster}")"
 # syncs or detaches AWS resources. Each plane's LBC reconciles TargetGroupBindings into pod-IP
 # registrations as members move; the finalizer removes the listener and
 # target group at teardown.
-NLB="$(dirname "$0")/../nlb.sh"
+NLB="$(dirname "$0")/../../../scripts/aws/nlb.sh"
 
 plane_ready() { # plane_ready <dp>
   [ "$(kc mgmt get dataplane "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ]
@@ -72,14 +71,18 @@ advertised_ip() { member_spec "$1" advertisement.address "$NAME"; }
 member_zone() { node_zone_of "$1" "$(member_pod_node "$1" "$NAME")"; }
 
 # --- preflight ------------------------------------------------------------
-for dp in "${ALL_PLANES[@]}"; do
+for dp in "${DATA_PLANES[@]}"; do
   assert "dataplane $dp registered Ready" plane_ready "$dp"
 done
 finish_ok=$E2E_FAILURES
 
 # --- clean slate ----------------------------------------------------------
-if cluster_exists; then log "removing existing $NAME"; teardown_cluster; fi
-for dp in "${ALL_PLANES[@]}"; do
+# Every harness-owned standing quorum goes, with the operators live so
+# their finalizers do the cleaning (#39); foreign quorums are never
+# touched. The namespace deletes and data wipes below are the belt and
+# braces for this suite's own name.
+clear_harness_quorums
+for dp in "${DATA_PLANES[@]}"; do
   kc "$dp" delete namespace "$NAME" --ignore-not-found --wait=true >/dev/null 2>&1 || true
   wipe_data_dir "$dp"
 done
@@ -339,7 +342,7 @@ log "tearing down $NAME"
 kc mgmt -n "$QUORUM_NAMESPACE" delete etcdcluster "$NAME" --wait=false >/dev/null
 wait_for "EtcdCluster $NAME removed" 300 bash -c \
   "! kc mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME"
-for dp in "${ALL_PLANES[@]}"; do
+for dp in "${DATA_PLANES[@]}"; do
   wait_for "namespace $NAME gone on $dp" 300 bash -c "! kc $dp get namespace $NAME"
   wipe_data_dir "$dp"
 done

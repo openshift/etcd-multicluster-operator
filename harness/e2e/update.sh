@@ -689,7 +689,7 @@ for d in "$ETCD_IMAGE_V0_DIGEST" "$ETCD_IMAGE_V1_DIGEST"; do
   curl -sf -o /dev/null \
     -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json' \
     "http://$(registry_api):5000/v2/etcd-operand-respin/manifests/$d" \
-    || fail "respin $d not published — run 'make images' first (harness/registry.sh respin)"
+    || fail "respin $d not published — run 'make images' first (scripts/kind/registry.sh respin)"
 done
 log "respin references published in the local registry"
 for dp in "${DATA_PLANES[@]}"; do
@@ -885,7 +885,7 @@ assert_writer_bounded "S1" "$S1_WFAIL_BEFORE" 1
 assert_placement "after S1 (the gap-path evacuation)"
 # Re-register the evacuated plane: the later acts replace on the members'
 # own planes and need no spare, but the fleet must end whole.
-"$(dirname "$0")/../deploy.sh" dataplanes "$S1_EVAC" >/dev/null
+"$(dirname "$0")/../../scripts/kind/deploy.sh" dataplanes "$S1_EVAC" >/dev/null
 wait_for "S1: re-registered Dataplane $S1_EVAC Ready" 180 bash -c "
   [ \"\$(kubectl --context $MGMT get dataplane '$S1_EVAC' \
       -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"
@@ -1130,8 +1130,8 @@ assert "[L2] appliedImage is the top rung again" test "$(applied_image)" = "$ETC
 log "act T0: rebuilding and redeploying the branch operators over the standing quorum (make images && make deploy semantics)"
 T0_SNAPSHOT="$(t0_snapshot)"
 T0_WFAIL_BEFORE="$(writer_failures)"
-"$(dirname "$0")/../images.sh" operators >/dev/null
-"$(dirname "$0")/../deploy.sh" operators >/dev/null
+"$(dirname "$0")/../../scripts/kind/images.sh" operators >/dev/null
+"$(dirname "$0")/../../scripts/kind/deploy.sh" operators >/dev/null
 log "act T0: operators redeployed — asserting the rollout restarted nothing"
 assert "[T0] zero member pod deletions (pod UIDs, restartCounts, stamps and serverVersions all unchanged)" \
   test "$T0_SNAPSHOT" = "$(t0_snapshot)"

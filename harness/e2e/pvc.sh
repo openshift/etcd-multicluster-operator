@@ -20,7 +20,7 @@ source "$(dirname "$0")/lib.sh"
 MGMT="$(kctx mgmt)"
 # The rendered quorum CR (deploy.sh templates the mgmt node IP into
 # spec.endpoint; the checked-in sample cannot carry a dynamic address).
-RENDERED="$ROOT/harness/state/cluster1.yaml"
+RENDERED="$ROOT/state/cluster1.yaml"
 [ -f "$RENDERED" ] || fail "quorum template not rendered — run 'make deploy' first"
 
 # kind's default StorageClass: rancher.io/local-path, WaitForFirstConsumer
@@ -35,7 +35,7 @@ DATA_PATH="/var/lib/etcd-member"
 PLANES=(dp1 dp2 dp3 dp4)
 
 # volume_templates_patch — the merge patch the suite stamps on a Dataplane:
-# the same shape as harness/aws/manifests/dataplane-volume-templates.yaml,
+# the same shape as aws/manifests/dataplane-volume-templates.yaml,
 # adapted to kind's local-path class.
 volume_templates_patch() {
   printf '{"spec":{"volumeClaimTemplates":[{"name":"data","spec":{"accessModes":["ReadWriteOnce"],"storageClassName":"%s","resources":{"requests":{"storage":"%s"}}}}]}}' \
@@ -256,7 +256,7 @@ assert "put/get roundtrip over mTLS (got '$roundtrip')" test "$roundtrip" = "ok-
 curl -sf -o /dev/null \
   -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json' \
   "http://$(registry_api):5000/v2/etcd-operand-respin/manifests/$ETCD_IMAGE_V0_DIGEST" \
-  || fail "respin $ETCD_IMAGE_V0_DIGEST not published — run 'make images' first (harness/registry.sh respin)"
+  || fail "respin $ETCD_IMAGE_V0_DIGEST not published — run 'make images' first (scripts/kind/registry.sh respin)"
 IP_IMAGE="$ETCD_IMAGE_V0_RESPIN"
 IP_DELIVERED="$ETCD_DELIVERED_PATCH"
 IP_RETAINED_ANN="etcd-multicluster.managed.openshift.io/retained-for"
@@ -475,7 +475,7 @@ assert "no learners remain" \
 # Dataplanes as deploy.sh left them; the restored plane carries no claim
 # template (the kind registry is template-free), which the teardown's
 # template-removed assertions then confirm.
-"$(dirname "$0")/../deploy.sh" dataplanes "$RETIREE" >/dev/null
+"$(dirname "$0")/../../scripts/kind/deploy.sh" dataplanes "$RETIREE" >/dev/null
 
 kill -TERM "$WRITER_PID" 2>/dev/null || true
 wait "$WRITER_PID" 2>/dev/null || true
