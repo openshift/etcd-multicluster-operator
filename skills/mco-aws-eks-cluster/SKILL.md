@@ -482,15 +482,16 @@ Command:
         fi
       ) >> "$AWS_STATE_DIR/eksctl-$c.log" 2>&1 &
       echo "$c: create launched (log: $AWS_STATE_DIR/eksctl-$c.log)"
+      sleep 20
     done
     wait
     for c in "${DATA_PLANES[@]}"; do
       aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$c" \
         --query '[cluster.name,cluster.status]' --output text
     done
-Expect: one `create launched` line per plane, then (after roughly 10–20 minutes with the planes in parallel) one `<fleet>-<c>  ACTIVE` line per plane
-Success: every data plane reads `ACTIVE` — the planes are independent (each in its own VPC), so they create in parallel; the wait inside the command plus the per-plane status loop is what verifies each one, and a failed plane is visible in its log file
-On failure: stop — report the failing plane(s) and the tail of their `$AWS_STATE_DIR/eksctl-<c>.log`; do NOT delete or retry a half-built cluster yourself
+Expect: one `create launched` line per plane, roughly 20 s apart, then (after roughly 10–20 minutes with the planes in parallel) one `<fleet>-<c>  ACTIVE` line per plane
+Success: every data plane reads `ACTIVE` — the planes are independent (each in its own VPC), so they create in parallel; the ~20 s stagger between launches is load-bearing: several eksctl processes refreshing one `aws login` session at once draw an HTTP 429 from Signin `CreateOAuth2Token`, the eksctl client dies mid-wait (`unexpected status CREATE_IN_PROGRESS`) while its CloudFormation stack goes on to CREATE_COMPLETE (#45 L6, first live cycle); the wait inside the command plus the per-plane status loop is what verifies each one, and a failed plane is visible in its log file
+On failure: stop — report the failing plane(s) and the tail of their `$AWS_STATE_DIR/eksctl-<c>.log`; do NOT delete or retry a half-built cluster yourself, EXCEPT a plane whose log shows exactly that 429 login-session contention: re-run this step once (an existing cluster is waited on, not recreated), which is what `fleet.sh`'s serial retry does
 Idempotent: yes (an existing plane is waited on, not recreated)
 CI equivalent: `scripts/aws/clusters.sh create <c>` (fleet.sh runs the planes in parallel the same way)
 
@@ -703,7 +704,7 @@ Command:
     fi
 Expect: the nodepools delete first (so Auto Mode terminates the instances before the cluster goes), then the eksctl deletion output, ending with the final `NONE` status line; about 3–4 minutes
 Success: the final status line reads `NONE` — the cluster is gone, and a cluster-less VPC, bastion and TGW attachment survive (the rebuild runbook reuses them)
-On failure: stop — never force-delete the eksctl CloudFormation stacks by hand
+On failure: stop — never force-delete the eksctl CloudFormation stacks by hand; a 409 "cluster currently has an update in progress" (including service-side updates nobody started) or a DELETE_FAILED stack with the cluster still ACTIVE is the settle case, not a stuck delete: wait until the cluster is ACTIVE with no InProgress update (`aws eks list-updates`, bounded ~20 min), then re-issue the same delete — a re-issued eksctl delete resumes a DELETE_FAILED stack (#45 L6, second live down; this is `clusters.sh destroy`'s three-attempt settle loop)
 Idempotent: yes (an absent cluster prints `no cluster`)
 CI equivalent: `scripts/aws/clusters.sh destroy <c>`
 
