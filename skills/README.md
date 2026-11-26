@@ -37,8 +37,10 @@ not a prerequisite for it.
 | `mco-aws-teardown` | parking and tearing the fleet down (scripted and raw) | `scripts/aws/fleet.sh` |
 | `mco-aws-fleet-cycle` | whole-fleet create/teardown cycles: the footprint table, the light sanity check, down + cycle | `scripts/aws/fleet.sh` |
 
-OpenShift (ROSA or AWS IPI) is #9's scope, not this catalog's — the
-parked PoC tooling lives in `parked/openshift/`.
+OpenShift (ROSA) launch skills are #9's scope, not this catalog's yet —
+the layer scripts live in `scripts/openshift/` (bound to the AWS fleet
+binding plus an OpenShift site binding); their catalog entries arrive
+with #9.
 
 ## The contract (six sections, every skill)
 
