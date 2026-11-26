@@ -103,7 +103,7 @@ CI equivalent: `scripts/aws/verify.sh` group 0
 ### Step 3: group 1 — mgmt reaches every data-plane API, by name and by private IP
 Command:
     ns="eqo-verify"
-    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:fe4dcc438ae642dba935b36ae0dde513a649f323dd5d66c011c2e97eba26fb9c}"
+    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:6209448df9ea6fced89736b4498aada2fad5561bcd91bed2a466db09f3a18537}"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" wait --for=delete "namespace/$ns" --timeout=180s >/dev/null 2>&1 || true
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" create namespace "$ns" --dry-run=client -o yaml \
       | kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" apply -f -
@@ -167,7 +167,7 @@ CI equivalent: `scripts/aws/verify.sh` group 1 (its `run_pod` + curl rows)
 ### Step 4: group 2 setup — hostNetwork probe pods on every data plane
 Command:
     ns="eqo-verify"
-    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:fe4dcc438ae642dba935b36ae0dde513a649f323dd5d66c011c2e97eba26fb9c}"
+    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:6209448df9ea6fced89736b4498aada2fad5561bcd91bed2a466db09f3a18537}"
     for c in "${DATA_PLANES[@]}"; do
       node="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" get pods -A \
         -l app.kubernetes.io/name=etcd-member -o jsonpath='{.items[0].spec.nodeName}' 2>/dev/null || true)"
@@ -818,7 +818,7 @@ CI equivalent: `scripts/aws/verify.sh` `cleanup` (its EXIT trap)
 Command:
     c="${DATA_PLANES[0]}"
     ns="eqo-probe"
-    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:fe4dcc438ae642dba935b36ae0dde513a649f323dd5d66c011c2e97eba26fb9c}"
+    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:6209448df9ea6fced89736b4498aada2fad5561bcd91bed2a466db09f3a18537}"
     data_root="${MEMBER_DATA_ROOT:-/var/lib/etcd-quorum}"
     node="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" get pods -A \
       -l app.kubernetes.io/name=etcd-member -o jsonpath='{.items[0].spec.nodeName}' 2>/dev/null || true)"
@@ -900,7 +900,7 @@ CI equivalent: `scripts/aws/node-probe.sh <c> storage`
 Command:
     c="${DATA_PLANES[0]}"
     ns="eqo-probe"
-    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:fe4dcc438ae642dba935b36ae0dde513a649f323dd5d66c011c2e97eba26fb9c}"
+    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:6209448df9ea6fced89736b4498aada2fad5561bcd91bed2a466db09f3a18537}"
     ca=/etc/etcd/tls/ca/ca.crt; cert=/etc/etcd/tls/server/tls.crt; keyf=/etc/etcd/tls/server/tls.key
     tmp="$(mktemp -d)"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" get members -A -o json 2>/dev/null \
