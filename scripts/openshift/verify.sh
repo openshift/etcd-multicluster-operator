@@ -124,6 +124,7 @@ metadata:
 spec:
   members: 1
   image: $ROSA_IMAGE_OPERAND
+  deliveredVersion: $ETCD_DELIVERED_V3
   endpoint:
     provider: external
     host: $vip_ip
@@ -148,6 +149,7 @@ metadata:
 spec:
   members: 3
   image: $ECR_ETCD_IMAGE_V3
+  deliveredVersion: $ETCD_DELIVERED_V3
   endpoint:
     provider: aws-nlb
 EOF

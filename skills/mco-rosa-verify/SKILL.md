@@ -137,6 +137,7 @@ Command:
         -o jsonpath='{.items[0].spec.nodeName}')" \
       -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')"
     img="$(sed -n 's/^ROSA_IMAGE_OPERAND=//p' "$AWS_STATE_DIR/rosa/images.env")"
+    dv="$(sed -n 's/^ETCD_DELIVERED_V3="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" apply -f - <<EOF
     apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
     kind: EtcdCluster
@@ -147,6 +148,7 @@ Command:
     spec:
       members: 1
       image: $img
+      deliveredVersion: $dv
       endpoint:
         provider: external
         host: $vip_ip
@@ -224,6 +226,7 @@ CI equivalent: `scripts/openshift/verify.sh pilot-a` (its EndpointReady wait)
 Command:
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
     img="$(sed -n 's/^ECR_ETCD_IMAGE_V3=//p' "$AWS_STATE_DIR/images.env")"
+    dv="$(sed -n 's/^ETCD_DELIVERED_V3="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
     oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" apply -f - <<EOF
     apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
     kind: EtcdCluster
@@ -234,6 +237,7 @@ Command:
     spec:
       members: 3
       image: $img
+      deliveredVersion: $dv
       endpoint:
         provider: aws-nlb
     EOF
