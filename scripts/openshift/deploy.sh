@@ -47,9 +47,18 @@ member() {
   link_pull_secret etcd-multicluster-member-operator
   local dir; dir="$(overlay_rosa member-operator-rosa member-operator "$ROSA_IMAGE_MEMBER_OPERATOR")"
   rc apply -k "$dir" >/dev/null
+  # #9 live finding (2026-11-26): the product default 128Mi limit OOM-kills
+  # the member-operator on a busy cluster — its Pod/PVC/Service/ConfigMap
+  # informers cache every object cluster-wide, and a standing ROSA dev
+  # (228 pods) plus #44's webhook/drift machinery exceed it; the empty EKS
+  # planes never notice. #36 control-operator precedent: requests-only on
+  # the harness side, live reading taken.
+  rc -n etcd-multicluster-member-operator patch deploy \
+    etcd-multicluster-member-operator-controller-manager --type=strategic \
+    -p '{"spec":{"template":{"spec":{"containers":[{"name":"manager","resources":{"requests":{"cpu":"100m","memory":"256Mi"},"limits":{"cpu":null,"memory":null}}}]}}}}' >/dev/null
   rc -n etcd-multicluster-member-operator rollout status \
     deployment/etcd-multicluster-member-operator-controller-manager --timeout=300s >/dev/null
-  log "member-operator ready on ROSA"
+  log "member-operator ready on ROSA (256Mi request, no limit — busy-cluster OOM fix)"
 
   # 2. control identity on ROSA (the kind profile's dp-rbac: SA + ClusterRole
   #    + long-lived token Secret in the shared etcd-multicluster namespace).

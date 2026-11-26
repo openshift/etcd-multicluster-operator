@@ -108,11 +108,14 @@ Command:
         newTag: ${img##*:}
     EOF
     oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" apply -k "$dir"
+    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" -n etcd-multicluster-member-operator patch deploy \
+      etcd-multicluster-member-operator-controller-manager --type=strategic \
+      -p '{"spec":{"template":{"spec":{"containers":[{"name":"manager","resources":{"requests":{"cpu":"100m","memory":"256Mi"},"limits":{"cpu":null,"memory":null}}}]}}}}'
     oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" -n etcd-multicluster-member-operator \
       rollout status deployment/etcd-multicluster-member-operator-controller-manager --timeout=300s
-Expect: kustomize's apply lines, then `deployment ... successfully rolled out`
-Success: the member operator's Deployment is available from the internal-registry image (a mutable `:main` tag, `imagePullPolicy` per the operator's own manifest) — this is the stock `member-operator/config/default` with ONLY the image swapped, zero operator-code changes
-On failure: stop — an ImagePullBackOff means the pull secret link (Step 1) or the copy (`mco-rosa-images`) is wrong; report `oc ... -n etcd-multicluster-member-operator describe pod` events
+Expect: kustomize's apply lines, `deployment.apps/... patched`, then `deployment ... successfully rolled out`
+Success: the member operator's Deployment is available from the internal-registry image (a mutable `:main` tag, `imagePullPolicy` per the operator's own manifest) — this is the stock `member-operator/config/default` with ONLY the image swapped plus the resources patch, zero operator-code changes. The patch is load-bearing on a busy cluster: the product default 128Mi limit OOM-kills the operator where its cluster-wide Pod/PVC/Service/ConfigMap informers cache a real fleet (#9 live finding 2026-11-26, CrashLoopBackOff exit 137 on a 228-pod ROSA within 16 s; the empty EKS planes never notice). #36 precedent: requests-only, live reading taken
+On failure: stop — an ImagePullBackOff means the pull secret link (Step 1) or the copy (`mco-rosa-images`) is wrong; a CrashLoopBackOff with `lastState OOMKilled` means the patch did not land (check `oc ... get deploy -o jsonpath='{.spec.template.spec.containers[0].resources}'`); report `oc ... -n etcd-multicluster-member-operator describe pod` events
 Idempotent: yes (apply + rollout converge)
 CI equivalent: `scripts/openshift/deploy.sh member` (its overlay + rollout)
 
