@@ -129,7 +129,7 @@ spec:
     provider: external
     host: $vip_ip
 EOF
-  log "EtcdCluster $QUORUM_A created on mgmt (1 member, placement control-selected: $ROSA_PLANE is the fleet's only plane)"
+  log "EtcdCluster $QUORUM_A created on mgmt (1 member: founding placement is name-ordered over Ready Dataplanes and $ROSA_PLANE sorts first — its internal-registry image resolves nowhere else)"
   quorum_wait mgmt "$QUORUM_A" QuorumHealthy 900
   "$OPENSHIFT_DIR/deploy.sh" vip sync
   quorum_wait mgmt "$QUORUM_A" EndpointReady 300

@@ -154,7 +154,7 @@ Command:
         host: $vip_ip
     EOF
 Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-one created` (or `configured`)
-Success: the EtcdCluster stands on mgmt with ONE member, the internal-registry operand and `provider: external` whose host is the VIP's node IP — the operator picks the quorum's PORT (published in `status.endpoint`; the VIP's first quorum takes the range's first port, 2379, which is exactly the port the network layer opened)
+Success: the EtcdCluster stands on mgmt with ONE member, the internal-registry operand and `provider: external` whose host is the VIP's node IP — the operator picks the quorum's PORT (published in `status.endpoint`; the VIP's first quorum takes the range's first port, 2379, which is exactly the port the network layer opened). Founding placement is name-ordered over Ready Dataplanes and `$ROSA_PLANE` (dp0-rosa) sorts before the fleet's dp1..dp4, so the member lands on the ROSA plane — load-bearing: the internal-registry image ref resolves nowhere else (found live 2026-11-26 when placement took dp1 and the member sat in ImagePullBackOff)
 On failure: stop — report the apply error
 Idempotent: yes (apply converges)
 CI equivalent: `scripts/openshift/verify.sh pilot-a` (its EtcdCluster apply)
