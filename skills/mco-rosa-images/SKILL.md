@@ -135,19 +135,22 @@ CI equivalent: `scripts/openshift/images.sh up` (its puller half)
 ### Step 5: write the resolved ROSA-side image refs
 Command:
     mkdir -p "$AWS_STATE_DIR/rosa"
+    operand_digest="$(oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" -n eqo-openshift get imagestream origin-etcd \
+      -o jsonpath='{.status.tags[?(@.tag=="main")].items[0].image}')"
+    case "$operand_digest" in sha256:*) ;; *) echo "no digest recorded for origin-etcd main" >&2; exit 1 ;; esac
     cat > "$AWS_STATE_DIR/rosa/images.env" <<EOF
     # Written by the mco-rosa-images skill (mirrors scripts/openshift/images.sh up) — do not edit.
     ROSA_IMAGE_MEMBER_OPERATOR=image-registry.openshift-image-registry.svc.cluster.local:5000/eqo-openshift/member-operator:main
     ROSA_IMAGE_CONTROL_OPERATOR=image-registry.openshift-image-registry.svc.cluster.local:5000/eqo-openshift/control-operator:main
     ROSA_IMAGE_VIP=image-registry.openshift-image-registry.svc.cluster.local:5000/eqo-openshift/vip:main
-    ROSA_IMAGE_OPERAND=image-registry.openshift-image-registry.svc.cluster.local:5000/eqo-openshift/origin-etcd:main
+    ROSA_IMAGE_OPERAND=image-registry.openshift-image-registry.svc.cluster.local:5000/eqo-openshift/origin-etcd@$operand_digest
     EOF
     sed -n 's/^ROSA_IMAGE_OPERAND=//p' "$AWS_STATE_DIR/rosa/images.env"
-Expect: one line: the operand's in-cluster pull ref
-Success: the four refs are written to `$AWS_STATE_DIR/rosa/images.env` — the launch layer reads them by name (the in-cluster service DNS name, not the route: pods pull through the service, the host pushes through the route)
-On failure: stop — a write failure means `$AWS_STATE_DIR` is not writable; check the binding's `AWS_STATE_DIR`
+Expect: one line: the operand's in-cluster pull ref, DIGEST-PINNED (`...origin-etcd@sha256:…`)
+Success: the four refs are written to `$AWS_STATE_DIR/rosa/images.env` — the launch layer reads them by name (the in-cluster service DNS name, not the route: pods pull through the service, the host pushes through the route). The operand ref must carry `@sha256:…`: the EtcdCluster CRD rejects mutable tags on spec.image (#44 OD-2 CEL rule; found live by the first pilot A apply 2026-11-26), and skopeo copy preserves the ladder rung's digest, so the imagestream's recorded digest for `main` IS the pin. The operator and vip refs stay on `:main` — Deployments may carry tags; the CEL pin is EtcdCluster.spec.image only
+On failure: stop — an empty `operand_digest` means the imagestream status has not recorded the tag yet (re-run Step 6's read-back after a moment); a write failure means `$AWS_STATE_DIR` is not writable
 Idempotent: yes (rewrites the same deterministic refs)
-CI equivalent: `scripts/openshift/images.sh up` (its images.env write)
+CI equivalent: `scripts/openshift/images.sh up` (its images.env write with the imagestream digest read-back)
 
 ### Step 6: verify the copies (read-back)
 Command:

@@ -71,14 +71,29 @@ images_up() {
     --duration=2160h > "$ROSA_STATE/puller-token"
   chmod 600 "$ROSA_STATE/puller-token"
 
+  # The operand ref is DIGEST-PINNED: the EtcdCluster CRD rejects mutable
+  # tags on spec.image (#44 OD-2 CEL). skopeo copy preserves the source
+  # digest, so the tag's digest IS the ladder rung's — read it back from the
+  # imagestream (the internal registry's service DNS only resolves in-cluster,
+  # but the imagestream records the digest the tag resolved to). The operator
+  # and vip refs stay on :main — Deployments may carry tags; the CEL pin is
+  # EtcdCluster.spec.image only.
+  local operand_digest
+  operand_digest="$(rc -n "$OPENSHIFT_IMAGE_NS" get imagestream origin-etcd \
+    -o jsonpath='{.status.tags[?(@.tag=="main")].items[0].image}')"
+  case "$operand_digest" in
+    sha256:*) ;;
+    *) fail "no digest recorded for the origin-etcd main tag (imagestream status empty)" ;;
+  esac
+
   cat > "$ROSA_IMAGES_ENV" <<EOF
 # Written by scripts/openshift/images.sh up — do not edit.
 ROSA_IMAGE_MEMBER_OPERATOR=$(rosa_registry)/$OPENSHIFT_IMAGE_NS/member-operator:main
 ROSA_IMAGE_CONTROL_OPERATOR=$(rosa_registry)/$OPENSHIFT_IMAGE_NS/control-operator:main
 ROSA_IMAGE_VIP=$(rosa_registry)/$OPENSHIFT_IMAGE_NS/vip:main
-ROSA_IMAGE_OPERAND=$(rosa_registry)/$OPENSHIFT_IMAGE_NS/origin-etcd:main
+ROSA_IMAGE_OPERAND=$(rosa_registry)/$OPENSHIFT_IMAGE_NS/origin-etcd@$operand_digest
 EOF
-  log "wrote $ROSA_IMAGES_ENV"
+  log "wrote $ROSA_IMAGES_ENV (operand pinned at $operand_digest)"
 }
 
 images_verify() {
