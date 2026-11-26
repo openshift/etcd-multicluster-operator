@@ -1,27 +1,74 @@
 #!/usr/bin/env bash
-# Shared helpers for the ROSA PoC (#9 ad-hoc). Sources the kind lib (log,
-# fail, wait_for, the operand ladder) and the AWS fleet lib (awsx,
-# stack_output, iam_role_arn — which loads the AWS site binding and the
-# fleet shape), then this PoC's own site binding and the ROSA-side
-# wrappers. Run on the HOST: it needs oc (authenticated to the ROSA
-# cluster), kubectl with the fleet kubeconfig, the AWS CLI and skopeo.
+# Shared library for the OpenShift layer scripts (#9). Source this from
+# every scripts/openshift/*.sh script.
+#
+# These scripts run on the HOST, not in the devcontainer: they need the
+# host's AWS CLI credentials (the AWS site binding's profile), oc
+# authenticated to the ROSA cluster, kubectl with the fleet kubeconfig
+# and skopeo.
+#
+# Binding order (#45, D2 — WHO/WHERE before WHAT SHAPE, fail closed):
+#   1. scripts/lib.sh          log/fail/wait_for, the operand ladder
+#   2. scripts/aws/lib.sh      the AWS site binding (profile, region,
+#                              fleet) + the fleet shape + $AWS_STATE_DIR
+#   3. scripts/openshift/site.env   the OpenShift site binding — the
+#                              EXISTING cluster's identifiers only
+#                              (gitignored; MCO_OPENSHIFT_SITE_ENV
+#                              redirects; the example documents it)
+#   4. scripts/openshift/params.env the OpenShift shape — object names
+#                              and label keys, checked in
+# Run state is keyed by the AWS binding ($AWS_STATE_DIR/rosa), so a
+# second fleet or a second ROSA cluster gets its own rendered overlays,
+# tokens and image refs.
+
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/../aws/lib.sh"
-# The ROSA site binding (#45, D2): this PoC's params were entirely site
-# identifiers, so they live in a gitignored site.env; the example
-# documents the shape and MCO_OPENSHIFT_SITE_ENV redirects.
-ROSA_SITE_ENV="${MCO_OPENSHIFT_SITE_ENV:-$(dirname "${BASH_SOURCE[0]}")/site.env}"
+
+OPENSHIFT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# The OpenShift site binding: the existing ROSA cluster's identifiers.
+ROSA_SITE_ENV="${MCO_OPENSHIFT_SITE_ENV:-$OPENSHIFT_DIR/site.env}"
 if [ ! -f "$ROSA_SITE_ENV" ]; then
-  printf '[%s] FAIL: no ROSA site binding: cp scripts/openshift/site.env.example scripts/openshift/site.env and fill it in\n' \
+  printf '[%s] FAIL: no OpenShift site binding: cp scripts/openshift/site.env.example scripts/openshift/site.env and fill it in\n' \
     "$(basename "$0")" >&2
   exit 1
 fi
 # shellcheck disable=SC1090,SC1091 # the binding is site-local and gitignored
 source "$ROSA_SITE_ENV"
+
+# The OpenShift shape (checked in): object names and label keys, may
+# compose names from the binding's $FLEET.
+# shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
+source "$OPENSHIFT_DIR/params.env"
+
+for _v in ROSA_CONTEXT ROSA_API ROSA_INFRA_ID ROSA_VPC ROSA_NODE_SG \
+          ROSA_BASTION_EIP ROSA_OIDC_ISSUER; do
+  if [ -z "${!_v:-}" ]; then
+    printf '[%s] FAIL: OpenShift site binding variable %s is empty — fill in %s\n' \
+      "$(basename "$0")" "$_v" "$ROSA_SITE_ENV" >&2
+    exit 1
+  fi
+done
+unset _v
+
+# The mgmt VPC CIDR is DERIVED from the AWS fleet shape (VPC_CIDR[mgmt]
+# in scripts/aws/params.env) — never a literal here: which VPC plays
+# mgmt is the binding's, and the node-SG opening must follow it.
+MGMT_CIDR="${VPC_CIDR[mgmt]:-}"
+[ -n "$MGMT_CIDR" ] || fail "no mgmt VPC CIDR in the AWS shape (VPC_CIDR[mgmt])"
+
+# Run state keyed by the AWS binding (#45, Task 0.2): rendered overlays,
+# tokens, cordoned-node lists and the resolved ROSA-side image refs all
+# live under the binding's state directory.
+ROSA_STATE="$AWS_STATE_DIR/rosa"
+mkdir -p "$ROSA_STATE"
+# Resolved ROSA-side image refs (images.sh up writes them).
+ROSA_IMAGES_ENV="$ROSA_STATE/images.env"
 
 # Account ID for ARN composition (deploy.sh resolves the same value; the
 # libs leave it to callers).
@@ -45,7 +92,7 @@ KCFG="$AWS_STATE_DIR/kubeconfig"
 
 # rosa_images — source the resolved ROSA-side image refs.
 rosa_images() {
-  [ -f "$ROSA_IMAGES_ENV" ] || fail "no $ROSA_IMAGES_ENV — run rosa.sh images first"
+  [ -f "$ROSA_IMAGES_ENV" ] || fail "no $ROSA_IMAGES_ENV — run scripts/openshift/images.sh up first"
   # shellcheck source=/dev/null
   source "$ROSA_IMAGES_ENV"
 }
@@ -53,7 +100,7 @@ rosa_images() {
 # rosa_registry — the internal registry's in-cluster service DNS name.
 rosa_registry() { echo "image-registry.openshift-image-registry.svc.cluster.local:5000"; }
 
-# rosa_role_arn — the PoC control role's ARN.
+# rosa_role_arn — the OpenShift control role's ARN.
 rosa_role_arn() { printf 'arn:aws:iam::%s:role/%s' "$ACCOUNT_ID" "$ROSA_CONTROL_ROLE"; }
 
 # iam_role_arn / dp_admin_name — the same helpers scripts/aws/{lbc,sts}.sh
@@ -62,11 +109,12 @@ iam_role_arn()  { printf 'arn:aws:iam::%s:role/%s' "$ACCOUNT_ID" "$1"; }
 dp_admin_name() { echo "$DP_ADMIN_ROLE"; }
 
 # oidc_provider_arn_rosa — the ROSA cluster's IAM OIDC provider (created by
-# ROSA itself; already registered with clientIDs sts.amazonaws.com).
+# ROSA itself; already registered with clientIDs sts.amazonaws.com). The
+# issuer URL comes from the site binding — it is a cluster identifier.
 oidc_provider_arn_rosa() {
   printf 'arn:aws:iam::%s:oidc-provider/%s' "$ACCOUNT_ID" "$(oidc_issuer_host_rosa)"
 }
-oidc_issuer_host_rosa() { echo "oidc.op1.openshiftapps.com/2b8liop09i0i1o80l7kspcb100ankcai"; }
+oidc_issuer_host_rosa() { echo "$ROSA_OIDC_ISSUER"; }
 
 # overlay_rosa <name> <operator-dir> <image> [patch...] — render a kustomize
 # overlay for an operator's default config with its manager image swapped to
@@ -95,21 +143,13 @@ YAML
   echo "$dir"
 }
 
-ROSA_STATE="$ROOT/state/rosa"
-mkdir -p "$ROSA_STATE"
-
-# The layer scripts' own directory (teardown composes them the way
-# scripts/aws/fleet.sh composes the fleet layers).
-OPENSHIFT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
 # ---------------------------------------------------------------------------
-# Helpers shared by several layer scripts (moved from rosa.sh at the
-# split into preflight/network/images/iam/deploy/verify/teardown).
+# Helpers shared by several layer scripts.
 
-ensure_ns() { # ensure_ns <name> — create namespace + PoC label, idempotent
+ensure_ns() { # ensure_ns <name> — create namespace + the layer label, idempotent
   local ns="$1"
   rc create namespace "$ns" >/dev/null 2>&1 || true
-  rc label namespace "$ns" --overwrite "$POC_LABEL=true" >/dev/null
+  rc label namespace "$ns" --overwrite "$OPENSHIFT_LABEL_KEY=$ROSA_PLANE" >/dev/null
 }
 
 # link_pull_secret <namespace> — create the internal-registry docker-registry
@@ -117,12 +157,12 @@ ensure_ns() { # ensure_ns <name> — create namespace + PoC label, idempotent
 # namespace's default SA and the operator controller SA when present.
 link_pull_secret() {
   local ns="$1"
-  [ -f "$ROSA_STATE/puller-token" ] || fail "no puller token — run rosa.sh images first"
+  [ -f "$ROSA_STATE/puller-token" ] || fail "no puller token — run scripts/openshift/images.sh up first"
   local token; token="$(cat "$ROSA_STATE/puller-token")"
   if ! rc -n "$ns" get secret rosa-registry-pull >/dev/null 2>&1; then
     rc -n "$ns" create secret docker-registry rosa-registry-pull \
       --docker-server="$(rosa_registry)" \
-      --docker-username=eqo-poc-puller --docker-password="$token" >/dev/null
+      --docker-username="$OPENSHIFT_PULLER_SA" --docker-password="$token" >/dev/null
   fi
   local sa
   for sa in default \
@@ -164,7 +204,7 @@ quorum_wait() {
 # vip_node / vip_ip — the VIP pod's node and that node's internal IP
 # (the quorum's endpoint host; deploy.sh vip and the verify pilots share
 # them).
-vip_node() { rc -n etcd-multicluster get pod -l app=eqo-rosa-vip -o jsonpath='{.items[0].spec.nodeName}'; }
+vip_node() { rc -n "$QUORUM_NAMESPACE" get pod -l app="$ROSA_VIP_NAME" -o jsonpath='{.items[0].spec.nodeName}'; }
 vip_ip()   { rc get node "$(vip_node)" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}'; }
 
 # wait_for predicates run as `bash -c` strings in CHILD shells, which cannot

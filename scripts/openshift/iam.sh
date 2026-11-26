@@ -52,7 +52,7 @@ EOF
   else
     awsx iam create-role --role-name "$ROSA_CONTROL_ROLE" \
       --assume-role-policy-document "file://$trust_file" \
-      --tags "Key=$POC_TAG_KEY,Value=$POC_TAG_VALUE" >/dev/null
+      --tags "Key=$OPENSHIFT_LABEL_KEY,Value=$ROSA_PLANE" "Key=eqo:fleet,Value=$FLEET" >/dev/null
     log "IAM role $ROSA_CONTROL_ROLE created (web identity via ROSA OIDC)"
   fi
 

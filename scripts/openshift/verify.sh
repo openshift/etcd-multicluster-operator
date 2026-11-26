@@ -43,7 +43,7 @@ kind: Pod
 metadata:
   name: etcdctl-check
   namespace: $ns
-  labels: {$POC_LABEL: "true"}
+  labels: {"$OPENSHIFT_LABEL_KEY": "$ROSA_PLANE"}
 spec:
   restartPolicy: Never
   containers:
@@ -120,7 +120,7 @@ kind: EtcdCluster
 metadata:
   name: $QUORUM_A
   namespace: $QUORUM_NAMESPACE
-  labels: {$POC_LABEL: "true"}
+  labels: {"$OPENSHIFT_LABEL_KEY": "$ROSA_PLANE"}
 spec:
   members: 1
   image: $ROSA_IMAGE_OPERAND
@@ -144,7 +144,7 @@ kind: EtcdCluster
 metadata:
   name: $QUORUM_B
   namespace: $QUORUM_NAMESPACE
-  labels: {$POC_LABEL: "true"}
+  labels: {"$OPENSHIFT_LABEL_KEY": "$ROSA_PLANE"}
 spec:
   members: 3
   image: $ECR_ETCD_IMAGE_V3
@@ -176,7 +176,7 @@ verify() {
   [ -n "$qa_member" ] || { echo "FAIL: no member placed for $QUORUM_A"; exit 1; }
 
   echo "== part A: ROSA as a data plane, mgmt control =="
-  v "Dataplane rosa Ready on mgmt" "mgmt_cond_true dataplane $ROSA_PLANE Ready"
+  v "Dataplane $ROSA_PLANE Ready on mgmt" "mgmt_cond_true dataplane $ROSA_PLANE Ready"
   v "EtcdCluster $QUORUM_A QuorumHealthy" \
     "mgmt_cond_true etcdcluster $QUORUM_A QuorumHealthy $QUORUM_NAMESPACE"
   v "EtcdCluster $QUORUM_A EndpointReady (external VIP on ROSA)" \
@@ -199,7 +199,7 @@ verify() {
   echo "== part B: control on ROSA, members on EKS planes =="
   v "control-operator Running on ROSA" \
     "[ \"\$(rc -n etcd-multicluster-operator get deployment etcd-multicluster-operator-controller-manager -o jsonpath='{.status.readyReplicas}')\" = 1 ]"
-  for dp in dp1 dp2 dp3; do
+  for dp in "${DATA_PLANES[@]:0:3}"; do
     m="$(rosa_placement_member "$QUORUM_B" "$dp")"
     v "Dataplane $dp Ready on ROSA (sts profile, web identity)" \
       "rosa_cond_true dataplane $dp Ready"
@@ -212,7 +212,7 @@ verify() {
     "rosa_cond_true etcdcluster $QUORUM_B QuorumHealthy $QUORUM_NAMESPACE"
   v "EtcdCluster $QUORUM_B EndpointReady (operator-owned NLB $ROSA_NLB_NAME)" \
     "rosa_cond_true etcdcluster $QUORUM_B EndpointReady $QUORUM_NAMESPACE"
-  v "PoC pool NLB $ROSA_NLB_NAME-0 exists (distinct from the fleet eqo-vip-*)" \
+  v "pool NLB $ROSA_NLB_NAME-0 exists (distinct from the fleet eqo-vip-*)" \
     "awsx elbv2 describe-load-balancers --names $ROSA_NLB_NAME-0 --query 'LoadBalancers[0].LoadBalancerArn' --output text | grep -q arn"
 
   echo "== consumers =="

@@ -35,7 +35,7 @@ images_up() {
   # needs explicit creds: skopeo resolves the route's auth realm against
   # the INTERNAL registry hostname, so an `oc registry login` auth.json
   # entry keyed by the route host is never matched.
-  ensure_ns "$POC_IMAGE_NS"
+  ensure_ns "$OPENSHIFT_IMAGE_NS"
   local dest_creds
   dest_creds="$(rc whoami):$(oc --context "$ROSA_CONTEXT" whoami -t)"
   pass="$(awsx ecr get-login-password)"
@@ -48,14 +48,14 @@ images_up() {
     [origin-etcd]="$ECR_ETCD_IMAGE_V3"
   )
   for name in member-operator control-operator vip origin-etcd; do
-    if rc -n "$POC_IMAGE_NS" get imagestream "$name" >/dev/null 2>&1; then
+    if rc -n "$OPENSHIFT_IMAGE_NS" get imagestream "$name" >/dev/null 2>&1; then
       log "$name: already copied to the internal registry"
     else
       skopeo copy --all --retry-times 3 \
         --src-creds "AWS:$pass" \
         --dest-creds "$dest_creds" \
         "docker://${src[$name]}" \
-        "docker://$route/$POC_IMAGE_NS/$name:main" >/dev/null
+        "docker://$route/$OPENSHIFT_IMAGE_NS/$name:main" >/dev/null
       log "$name: copied ECR -> internal registry"
     fi
   done
@@ -63,20 +63,20 @@ images_up() {
   # Pull identity: one SA granted image-puller on the image namespace, its
   # token cached (90d) and referenced by a docker-registry secret per
   # consumer namespace (linked by link_pull_secret).
-  rc -n "$POC_IMAGE_NS" create serviceaccount eqo-poc-puller \
+  rc -n "$OPENSHIFT_IMAGE_NS" create serviceaccount "$OPENSHIFT_PULLER_SA" \
     --dry-run=client -o yaml | rc apply -f - >/dev/null
-  rc adm policy add-role-to-user system:image-puller -z eqo-poc-puller \
-    -n "$POC_IMAGE_NS" >/dev/null
-  oc --context "$ROSA_CONTEXT" -n "$POC_IMAGE_NS" create token eqo-poc-puller \
+  rc adm policy add-role-to-user system:image-puller -z "$OPENSHIFT_PULLER_SA" \
+    -n "$OPENSHIFT_IMAGE_NS" >/dev/null
+  oc --context "$ROSA_CONTEXT" -n "$OPENSHIFT_IMAGE_NS" create token "$OPENSHIFT_PULLER_SA" \
     --duration=2160h > "$ROSA_STATE/puller-token"
   chmod 600 "$ROSA_STATE/puller-token"
 
   cat > "$ROSA_IMAGES_ENV" <<EOF
 # Written by scripts/openshift/images.sh up — do not edit.
-ROSA_IMAGE_MEMBER_OPERATOR=$(rosa_registry)/$POC_IMAGE_NS/member-operator:main
-ROSA_IMAGE_CONTROL_OPERATOR=$(rosa_registry)/$POC_IMAGE_NS/control-operator:main
-ROSA_IMAGE_VIP=$(rosa_registry)/$POC_IMAGE_NS/vip:main
-ROSA_IMAGE_OPERAND=$(rosa_registry)/$POC_IMAGE_NS/origin-etcd:main
+ROSA_IMAGE_MEMBER_OPERATOR=$(rosa_registry)/$OPENSHIFT_IMAGE_NS/member-operator:main
+ROSA_IMAGE_CONTROL_OPERATOR=$(rosa_registry)/$OPENSHIFT_IMAGE_NS/control-operator:main
+ROSA_IMAGE_VIP=$(rosa_registry)/$OPENSHIFT_IMAGE_NS/vip:main
+ROSA_IMAGE_OPERAND=$(rosa_registry)/$OPENSHIFT_IMAGE_NS/origin-etcd:main
 EOF
   log "wrote $ROSA_IMAGES_ENV"
 }
@@ -84,7 +84,7 @@ EOF
 images_verify() {
   local name digest missing=0
   for name in member-operator control-operator vip origin-etcd; do
-    digest="$(rc -n "$POC_IMAGE_NS" get imagestream "$name" \
+    digest="$(rc -n "$OPENSHIFT_IMAGE_NS" get imagestream "$name" \
       -o jsonpath='{.status.tags[?(@.tag=="main")].items[0].image}' 2>/dev/null || true)"
     if [ -n "$digest" ]; then
       log "imagestream $name: main tag resolved (${digest##*@})"
@@ -93,7 +93,7 @@ images_verify() {
       missing=$((missing + 1))
     fi
   done
-  if ! rc -n "$POC_IMAGE_NS" get serviceaccount eqo-poc-puller >/dev/null 2>&1; then
+  if ! rc -n "$OPENSHIFT_IMAGE_NS" get serviceaccount "$OPENSHIFT_PULLER_SA" >/dev/null 2>&1; then
     log "FAIL: puller serviceaccount absent"
     missing=$((missing + 1))
   fi

@@ -86,7 +86,7 @@ EOF
   kc mgmt -n "$QUORUM_NAMESPACE" create secret generic rosa-kubeconfig \
     --from-file=kubeconfig="$kubeconfig" --dry-run=client -o yaml > "$ROSA_STATE/rosa-kubeconfig.yaml"
   kc mgmt apply -f "$ROSA_STATE/rosa-kubeconfig.yaml" >/dev/null
-  kc mgmt -n "$QUORUM_NAMESPACE" label secret rosa-kubeconfig --overwrite "$POC_LABEL=true" >/dev/null
+  kc mgmt -n "$QUORUM_NAMESPACE" label secret rosa-kubeconfig --overwrite "$OPENSHIFT_LABEL_KEY=$ROSA_PLANE" >/dev/null
   rm -f "$kubeconfig"
   log "rosa-kubeconfig secret on mgmt ($ROSA_API)"
 
@@ -98,7 +98,7 @@ apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: Dataplane
 metadata:
   name: $ROSA_PLANE
-  labels: {$POC_LABEL: "true"}
+  labels: {"$OPENSHIFT_LABEL_KEY": "$ROSA_PLANE"}
 spec:
   kubeconfigSecret:
     name: rosa-kubeconfig
@@ -201,7 +201,7 @@ apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: Dataplane
 metadata:
   name: $dp
-  labels: {$POC_LABEL: "true"}
+  labels: {"$OPENSHIFT_LABEL_KEY": "$ROSA_PLANE"}
 spec:
   sts:
     clusterName: $FLEET-$dp
@@ -225,7 +225,7 @@ EOF
 vip() {
   local cmd="$1"
   rosa_images
-  local name=eqo-rosa-vip ns=etcd-multicluster cm=eqo-rosa-vip-cfg
+  local name="$ROSA_VIP_NAME" ns="$QUORUM_NAMESPACE" cm="${ROSA_VIP_NAME}-cfg"
   case "$cmd" in
     up)
       # hostNetwork on OpenShift needs an SCC grant for the namespace's

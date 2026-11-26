@@ -34,7 +34,7 @@ teardown() {
   wait_for "rosa $QUORUM_B gone" 600 bash -c "! rc -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_B >/dev/null 2>&1"
   kc mgmt -n "$QUORUM_NAMESPACE" delete etcdcluster "$QUORUM_A" --ignore-not-found >/dev/null 2>&1 || true
   wait_for "mgmt $QUORUM_A gone" 600 bash -c "! kc mgmt -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_A >/dev/null 2>&1"
-  for dp in dp1 dp2 dp3; do
+  for dp in "${DATA_PLANES[@]:0:3}"; do
     wait_for "$dp: $QUORUM_B namespace gone" 600 \
       bash -c "! kc $dp get ns $QUORUM_B >/dev/null 2>&1"
   done
@@ -50,7 +50,7 @@ teardown() {
 
   log "teardown: operators and cluster-scoped objects"
   rc delete namespace etcd-multicluster-operator etcd-multicluster-member-operator \
-    etcd-multicluster "$POC_IMAGE_NS" --ignore-not-found --timeout=300s >/dev/null 2>&1 || true
+    etcd-multicluster "$OPENSHIFT_IMAGE_NS" --ignore-not-found --timeout=300s >/dev/null 2>&1 || true
   rc delete clusterrole quorum-control clusterrolebinding quorum-control --ignore-not-found >/dev/null 2>&1 || true
   rc delete crd etcdclusters.etcd-multicluster.managed.openshift.io \
     dataplanes.etcd-multicluster.managed.openshift.io \
@@ -64,7 +64,7 @@ teardown() {
   log "teardown: IAM"
   "$OPENSHIFT_DIR/iam.sh" down
 
-  log "teardown done (residue check: rc get ns -l $POC_LABEL=true should be empty)"
+  log "teardown done (residue check: rc get ns -l ${OPENSHIFT_LABEL_KEY}=${ROSA_PLANE} should be empty)"
 }
 
 teardown

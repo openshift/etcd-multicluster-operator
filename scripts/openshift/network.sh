@@ -28,7 +28,7 @@ network_up() {
   # 1. ROSA node SG: let the mgmt control operator (and mgmt consumer pods)
   #    reach the member NodePorts and the VIP over the TGW. Narrower than
   #    the fleet's 10/8 convention: only the mgmt VPC needs in. The VIP port
-  #    is the operator's pick (#36): the PoC's single external quorum is the
+  #    is the operator's pick (#36): the pilot's single external quorum is the
   #    first on the VIP host, so it takes the range's first port, 2379.
   local sg="$ROSA_NODE_SG" cidr="$MGMT_CIDR"
   for spec in "2379" "$NODEPORT_RANGE_START-$NODEPORT_RANGE_END"; do
