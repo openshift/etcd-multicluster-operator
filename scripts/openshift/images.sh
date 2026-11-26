@@ -82,7 +82,7 @@ EOF
 }
 
 images_verify() {
-  local name digest missing=0
+  local name digest missing=0 total=6
   for name in member-operator control-operator vip origin-etcd; do
     digest="$(rc -n "$OPENSHIFT_IMAGE_NS" get imagestream "$name" \
       -o jsonpath='{.status.tags[?(@.tag=="main")].items[0].image}' 2>/dev/null || true)"
@@ -101,8 +101,8 @@ images_verify() {
     log "FAIL: no puller token in state"
     missing=$((missing + 1))
   fi
-  [ "$missing" = 0 ] || fail "images verify: $missing check(s) failed"
-  log "images verify: 6/6 ok"
+  [ "$missing" = 0 ] || fail "images verify: $missing of $total checks failed"
+  log "images verify: $((total - missing))/$total ok"
 }
 
 case "$cmd" in

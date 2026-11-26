@@ -126,7 +126,7 @@ control() {
   # dp-admin assume for sts Dataplanes, and the VIP VPC placement.
   vpc="$(stack_output "$(vpc_stack vip)" VpcId)"
   subnets="$(stack_output "$(vpc_stack vip)" PrivateSubnetIds | tr '\t' ',')"
-  [ -n "$vpc" ] && [ "$vpc" != None ] || fail "no VIP VPC — run network.sh create vip"
+  [ -n "$vpc" ] && [ "$vpc" != None ] || fail "no VIP VPC — run scripts/aws/network.sh create vip"
   patch_args="$ROSA_STATE/control-rosa-args.yaml"
   cat > "$patch_args" <<YAML
 - op: add
