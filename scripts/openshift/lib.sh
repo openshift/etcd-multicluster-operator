@@ -98,6 +98,75 @@ YAML
 ROSA_STATE="$ROOT/state/rosa"
 mkdir -p "$ROSA_STATE"
 
+# The layer scripts' own directory (teardown composes them the way
+# scripts/aws/fleet.sh composes the fleet layers).
+OPENSHIFT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# ---------------------------------------------------------------------------
+# Helpers shared by several layer scripts (moved from rosa.sh at the
+# split into preflight/network/images/iam/deploy/verify/teardown).
+
+ensure_ns() { # ensure_ns <name> — create namespace + PoC label, idempotent
+  local ns="$1"
+  rc create namespace "$ns" >/dev/null 2>&1 || true
+  rc label namespace "$ns" --overwrite "$POC_LABEL=true" >/dev/null
+}
+
+# link_pull_secret <namespace> — create the internal-registry docker-registry
+# secret in <namespace> (from the puller SA's token) and link it to the
+# namespace's default SA and the operator controller SA when present.
+link_pull_secret() {
+  local ns="$1"
+  [ -f "$ROSA_STATE/puller-token" ] || fail "no puller token — run rosa.sh images first"
+  local token; token="$(cat "$ROSA_STATE/puller-token")"
+  if ! rc -n "$ns" get secret rosa-registry-pull >/dev/null 2>&1; then
+    rc -n "$ns" create secret docker-registry rosa-registry-pull \
+      --docker-server="$(rosa_registry)" \
+      --docker-username=eqo-poc-puller --docker-password="$token" >/dev/null
+  fi
+  local sa
+  for sa in default \
+            etcd-multicluster-member-operator-controller-manager \
+            etcd-multicluster-operator-controller-manager; do
+    if rc -n "$ns" get serviceaccount "$sa" >/dev/null 2>&1; then
+      rc -n "$ns" patch serviceaccount "$sa" \
+        -p '{"imagePullSecrets":[{"name":"rosa-registry-pull"}]}' >/dev/null
+    fi
+  done
+}
+
+# cond_true helpers — passed to wait_for BY NAME (never as `bash -c`
+# strings: child shells cannot see functions, and nested jsonpath filter
+# quoting breaks; the skill's known wait_for pitfall).
+mgmt_cond_true() { # <resource> <name> <condition> [namespace]
+  local out
+  if [ -n "${4:-}" ]; then out="$(kc mgmt -n "$4" get "$1" "$2" -o json 2>/dev/null)"
+  else out="$(kc mgmt get "$1" "$2" -o json 2>/dev/null)"; fi
+  echo "$out" | jq -e --arg c "$3" '.status.conditions[]? | select(.type==$c and .status=="True")' >/dev/null 2>&1
+}
+rosa_cond_true() { # <resource> <name> <condition> [namespace]
+  local out
+  if [ -n "${4:-}" ]; then out="$(rc -n "$4" get "$1" "$2" -o json 2>/dev/null)"
+  else out="$(rc get "$1" "$2" -o json 2>/dev/null)"; fi
+  echo "$out" | jq -e --arg c "$3" '.status.conditions[]? | select(.type==$c and .status=="True")' >/dev/null 2>&1
+}
+
+# quorum_wait <mgmt|rosa> <name> <condition> <timeout>
+quorum_wait() {
+  local cl="$1" name="$2" cond="$3" tmo="$4"
+  case "$cl" in
+    mgmt) wait_for "$name $cond" "$tmo" mgmt_cond_true etcdcluster "$name" "$cond" "$QUORUM_NAMESPACE" ;;
+    rosa) wait_for "$name $cond" "$tmo" rosa_cond_true etcdcluster "$name" "$cond" "$QUORUM_NAMESPACE" ;;
+    *) fail "unknown cluster $cl" ;;
+  esac
+}
+
+# vip_node / vip_ip — the VIP pod's node and that node's internal IP
+# (the quorum's endpoint host; deploy.sh vip and the verify pilots share
+# them).
+vip_node() { rc -n etcd-multicluster get pod -l app=eqo-rosa-vip -o jsonpath='{.items[0].spec.nodeName}'; }
+vip_ip()   { rc get node "$(vip_node)" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}'; }
+
 # wait_for predicates run as `bash -c` strings in CHILD shells, which cannot
 # see this shell's functions (the known wait_for pitfall): export the
 # wrappers and the variables they close over.
