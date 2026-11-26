@@ -2,8 +2,8 @@
 # PreToolUse guard for the #45 control runs (scripts/sop-control/run.sh
 # generates the settings that invoke this on
 # Bash|Edit|Write|MultiEdit|NotebookEdit). The control model is ALLOWED
-# to run aws/kubectl/eksctl/helm — that is the point of a control run —
-# but only in the binding's shape:
+# to run aws/rosa/skopeo/oc/kubectl/eksctl/helm — that is the point of a
+# control run — but only in the binding's shape:
 #
 #   blocked, always:
 #     - file edits (Edit/Write/MultiEdit/NotebookEdit tools)
@@ -17,13 +17,33 @@
 #       followed by another flag or a boundary), via flag, =form,
 #       quoted value or AWS_REGION/AWS_DEFAULT_REGION/AWS_PROFILE env
 #       prefix
+#     - rosa without a --region at all: rosa falls back to the profile
+#       default region exactly like aws (run.sh's header documents the
+#       trap), so every rosa invocation names it — except `rosa
+#       version`, rosa's local --version (no account, no region)
 #     - kubectl/oc/helm without an explicit --kubeconfig AND
 #       --context/--kube-context
-#     - aws/eksctl/kubectl/oc/helm/scripts/aws/*.sh at all while the
+#     - aws/rosa/eksctl/kubectl/oc/helm/scripts/aws/*.sh at all while the
 #       guard itself has no AWS_REGION/AWS_PROFILE (binding not loaded)
 #   blocked in build mode (MCO_CONTROL_MODE != teardown):
 #     - any delete/destroy/terminate/deregister/detach/remove/revoke
-#       verb in an aws, eksctl, kubectl or helm invocation
+#       verb in an aws, eksctl, kubectl or helm invocation; rosa
+#       delete|uninstall sits in the same arm (destructive,
+#       teardown-gated) — rosa create|edit is mutating and therefore
+#       allowed in build mode (a Phase-2 skill creates clusters), and
+#       rosa describe/list/verify/logs/download/whoami/version are
+#       read-only
+#     - skopeo carries NO verb rules, by decision (#9 C2): copy and
+#       delete are mutating but build-ok (the images skill's
+#       broken-imagestream delete-and-recopy repair runs in build
+#       mode; the destination is the ROSA internal registry, not fleet
+#       infrastructure), inspect is read-only. Credential args
+#       (--src-creds/--dest-creds) are not value-checked — there is no
+#       precedent (the tracker rule greps literal token names, and a
+#       registry token has no fixed shape to grep): the skills pass
+#       creds as "$(oc ... whoami -t)" substitutions and the judge
+#       reviews every command (residual, accepted, same class as SSM
+#       payloads).
 #     - scripts/aws/*.sh invoked with down|destroy|park|detach/cycle or a
 #       *-down verb (runner-down, mgmt-role-down; cycle downs the fleet
 #       twice — #45 C5)
@@ -135,11 +155,15 @@ function checkval(kind, val,  ok) {
 # firstsub — the first positional argument of a CLI invocation: skips
 # flags (and the separate values of the value-taking ones), so
 # `kubectl --kubeconfig k --context c delete pod p` resolves to delete.
+# --region/--profile are skipped for rosa (`rosa --region r delete
+# cluster` is legal — a global flag before the subcommand) — without
+# the skip, the blanked --region VALUE would pose as the verb and hide
+# a destructive one.
 function firstsub(   j, t) {
   for (j = 1; j <= nt; j++) {
     t = toks[j]
     if (t ~ /^-/) {
-      if (t ~ /^(-n|--kubeconfig|--context|--kube-context|--namespace|--cluster|--request-timeout)(=|$)/ \
+      if (t ~ /^(-n|--kubeconfig|--context|--kube-context|--namespace|--cluster|--request-timeout|--region|--profile)(=|$)/ \
           && t !~ /=/) j++
       continue
     }
@@ -170,7 +194,7 @@ function probe_ns_delete(   j, t, skip, np, ok) {
   return (np >= 3 && ok)
 }
 function applyrules(p,   j, t, haskc, hasctx, hasruleids, verb) {
-  if (p == "aws" || p == "eksctl" || p == "kubectl" || p == "oc" || p == "helm" || p ~ /^awsscript:/) {
+  if (p == "aws" || p == "eksctl" || p == "kubectl" || p == "oc" || p == "helm" || p == "rosa" || p ~ /^awsscript:/) {
     if (region == "" || profile == "")
       viol("the binding is not loaded (the guard has no AWS_REGION/AWS_PROFILE) — refusing to run " p)
   }
@@ -227,6 +251,22 @@ function applyrules(p,   j, t, haskc, hasctx, hasruleids, verb) {
     verb = firstsub()
     if (!teardown && verb ~ /^(delete|uninstall|remove|destroy)([a-z-]|$)/)
       viol("helm " verb " is a destructive verb and this run is in build mode")
+  } else if (p == "rosa") {
+    # #9: rosa is region-pinned exactly like aws (a missing --region
+    # falls back to the profile default region — the same trap), and
+    # its verbs split like kubectl's: delete/uninstall destructive
+    # (teardown-gated), create/edit mutating (build-ok — a Phase-2
+    # skill creates clusters), everything else read-only. rosa has no
+    # --profile flag (it reads AWS_PROFILE from the environment the
+    # env file exports), so only --region is demanded — but any
+    # --profile that DOES appear is value-checked by the shared
+    # tokenizer, like every CLI's. `rosa version` is local (aws
+    # --version's exemption, adapted to rosa's subcommand grammar).
+    verb = firstsub()
+    if (verb != "version" && !segflag["region"])
+      viol("rosa must name --region \"$AWS_REGION\" explicitly (no ambient region)")
+    if (!teardown && verb ~ /^(delete|uninstall)([a-z-]|$)/)
+      viol("rosa " verb " is a destructive verb and this run is in build mode")
   } else if (p ~ /^awsscript:/) {
     if (!teardown && nt >= 1) {
       t = toks[1]
@@ -238,6 +278,11 @@ function applyrules(p,   j, t, haskc, hasctx, hasruleids, verb) {
   }
 }
 function flushseg() {
+  # A segment can end (boundary or end of input) with a --region/--profile
+  # still awaiting its value: the boundary path used to be the only one
+  # checked, so `... --region` as the LAST tokens of the whole command
+  # slipped through — check here instead, covering both.
+  if (pending != "") { viol("--" pending " is missing its value"); pending = "" }
   if (prog == "bash" || prog == "sh" || prog == "source" || prog == ".") {
     if (nt >= 1 && rtoks[1] ~ /scripts\/aws\/[a-z-]+\.sh/) {
       prog = "awsscript:" basename_(rtoks[1])
@@ -263,8 +308,7 @@ END {
     c = substr(cmd, i, 1)
     if (c == " " || c == "\t") { i++; continue }
     if (c ~ /[\n;&|()`]/) {
-      if (pending != "") viol("--" pending " is missing its value")
-      flushseg(); pending = ""; i++; continue
+      flushseg(); i++; continue
     }
     start = i
     while (i <= n && substr(cmd, i, 1) !~ /[ \t\n;&|()`]/) i++
