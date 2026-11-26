@@ -68,7 +68,7 @@ Command:
       get deployment etcd-multicluster-operator-controller-manager -o jsonpath='{.status.readyReplicas}'
     printf '\n'
     oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" get dataplanes --no-headers | wc -l
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplane rosa -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplane dp0-rosa -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
     printf '\n'
 Expect: `<member-ready> <control-ready>`, then a Dataplane count on ROSA, then `True`
 Success: both operators report `1` ready replica, the ROSA side holds one Dataplane per fleet data plane, and mgmt's `Dataplane/rosa` is Ready — the pilots have something to place members with
@@ -113,7 +113,7 @@ CI equivalent: `scripts/openshift/verify.sh pilot-a` (its `vip up` + read)
 Command:
     ns=rosa-one
     oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" create namespace "$ns" 2>/dev/null || true
-    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" label namespace "$ns" --overwrite eqo.io/openshift=rosa
+    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" label namespace "$ns" --overwrite eqo.io/openshift=dp0-rosa
     token="$(cat "$AWS_STATE_DIR/rosa/puller-token")"
     if ! oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" -n "$ns" get secret rosa-registry-pull >/dev/null 2>&1; then
       oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" -n "$ns" create secret docker-registry rosa-registry-pull \
@@ -144,7 +144,7 @@ Command:
     metadata:
       name: rosa-one
       namespace: $qns
-      labels: {"eqo.io/openshift": "rosa"}
+      labels: {"eqo.io/openshift": "dp0-rosa"}
     spec:
       members: 1
       image: $img
@@ -233,7 +233,7 @@ Command:
     metadata:
       name: rosa-b-three
       namespace: $qns
-      labels: {"eqo.io/openshift": "rosa"}
+      labels: {"eqo.io/openshift": "dp0-rosa"}
     spec:
       members: 3
       image: $img
@@ -270,7 +270,7 @@ Command:
       -o jsonpath='{.status.placement.current[0].member}')"
     echo "member placed for rosa-one: $qa_member"
     pass=0; failn=0
-    if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" wait --for=condition=Ready dataplane/rosa --timeout=10s >/dev/null 2>&1; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: Dataplane rosa Ready on mgmt"; fi
+    if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" wait --for=condition=Ready dataplane/dp0-rosa --timeout=10s >/dev/null 2>&1; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: Dataplane rosa Ready on mgmt"; fi
     if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" wait --for=condition=QuorumHealthy etcdcluster/rosa-one --timeout=10s >/dev/null 2>&1; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: rosa-one QuorumHealthy"; fi
     if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" wait --for=condition=EndpointReady etcdcluster/rosa-one --timeout=10s >/dev/null 2>&1; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: rosa-one EndpointReady"; fi
     if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" -n rosa-one get pod "$qa_member" -o jsonpath='{.status.phase}')" = Running ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: member pod Running on ROSA"; fi
@@ -325,7 +325,7 @@ Command:
     metadata:
       name: etcdctl-check
       namespace: $qns
-      labels: {"eqo.io/openshift": "rosa"}
+      labels: {"eqo.io/openshift": "dp0-rosa"}
     spec:
       restartPolicy: Never
       containers:
@@ -390,7 +390,7 @@ Command:
     metadata:
       name: etcdctl-check
       namespace: $qns
-      labels: {"eqo.io/openshift": "rosa"}
+      labels: {"eqo.io/openshift": "dp0-rosa"}
     spec:
       restartPolicy: Never
       containers:
@@ -490,7 +490,7 @@ line is the tripwire; the reap is teardown-mode).
 ## Blast radius
 
 - Creates: the two pilot EtcdClusters (`rosa-one` on mgmt,
-  `rosa-b-three` on ROSA, both labelled `eqo.io/openshift=rosa`) with
+  `rosa-b-three` on ROSA, both labelled `eqo.io/openshift=dp0-rosa`) with
   everything the operators project for them (member namespaces, PVCs
   — the operators' own, not this skill's), the `rosa-one` namespace
   and its pull secret on ROSA, the VIP ConfigMap's rendered content,
@@ -500,6 +500,6 @@ line is the tripwire; the reap is teardown-mode).
   (recorded, uncordoned by teardown), any AWS object (the NLB is the
   operator's own, created under its scoped policy), the fleet's
   quorums or operators, and no k8s object outside the
-  `eqo.io/openshift=rosa` label and the operators' projections. No
+  `eqo.io/openshift=dp0-rosa` label and the operators' projections. No
   delete verbs run in the build procedure — the quorums' teardown is
   `mco-rosa-teardown` (teardown mode).

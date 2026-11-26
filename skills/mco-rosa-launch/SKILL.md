@@ -71,7 +71,7 @@ CI equivalent: `scripts/openshift/lib.sh` failing closed on the seven `ROSA_*` s
 Command:
     ns=etcd-multicluster-member-operator
     oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" create namespace "$ns" 2>/dev/null || true
-    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" label namespace "$ns" --overwrite eqo.io/openshift=rosa
+    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" label namespace "$ns" --overwrite eqo.io/openshift=dp0-rosa
     oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" -n "$ns" create serviceaccount \
       etcd-multicluster-member-operator-controller-manager --dry-run=client -o yaml \
       | oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" apply -f - >/dev/null
@@ -89,7 +89,7 @@ Command:
     done
     echo "$ns: namespace + SA + pull secret linked"
 Expect: one `namespace + SA + pull secret linked` line
-Success: the namespace exists labelled `eqo.io/openshift=rosa`, the operator's serviceaccount is PRE-CREATED, and both it and `default` carry `imagePullSecrets: rosa-registry-pull` — the secret must be on the SA BEFORE the first pod starts: kubelet injects imagePullSecrets at pod creation, so patching later does not help an already-stuck pod (recycle the pod, never re-patch — see the taxonomy)
+Success: the namespace exists labelled `eqo.io/openshift=dp0-rosa`, the operator's serviceaccount is PRE-CREATED, and both it and `default` carry `imagePullSecrets: rosa-registry-pull` — the secret must be on the SA BEFORE the first pod starts: kubelet injects imagePullSecrets at pod creation, so patching later does not help an already-stuck pod (recycle the pod, never re-patch — see the taxonomy)
 On failure: stop — report the oc error; a missing `$AWS_STATE_DIR/rosa/puller-token` means `mco-rosa-images` Step 4 did not run
 Idempotent: yes (create-then-link converges)
 CI equivalent: `scripts/openshift/deploy.sh member` (its `ensure_ns` + `link_pull_secret`)
@@ -123,7 +123,7 @@ CI equivalent: `scripts/openshift/deploy.sh member` (its overlay + rollout)
 Command:
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
     oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" create namespace "$qns" 2>/dev/null || true
-    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" label namespace "$qns" --overwrite eqo.io/openshift=rosa
+    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" label namespace "$qns" --overwrite eqo.io/openshift=dp0-rosa
     oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" -n "$qns" apply -f kind/manifests/dp-rbac.yaml
     tok=""
     for i in $(seq 1 30); do
@@ -170,11 +170,11 @@ Command:
       --from-file=kubeconfig="$kubeconfig" --dry-run=client -o yaml > "$AWS_STATE_DIR/rosa/rosa-kubeconfig.yaml"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" apply -f "$AWS_STATE_DIR/rosa/rosa-kubeconfig.yaml"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" label secret rosa-kubeconfig \
-      --overwrite eqo.io/openshift=rosa
+      --overwrite eqo.io/openshift=dp0-rosa
     rm -f "$kubeconfig"
     echo "rosa-kubeconfig secret on mgmt ($ROSA_API)"
 Expect: the secret apply line and the final echo naming the ROSA public API
-Success: the Secret `rosa-kubeconfig` exists in the quorum namespace on mgmt, labelled `eqo.io/openshift=rosa`, carrying a kubeconfig whose server is `$ROSA_API` (the PUBLIC API: mgmt's egress to it rides the fleet bastion, which is why the network layer allowlisted the ROSA VPC's paths) and whose only credential is the Step 3 token
+Success: the Secret `rosa-kubeconfig` exists in the quorum namespace on mgmt, labelled `eqo.io/openshift=dp0-rosa`, carrying a kubeconfig whose server is `$ROSA_API` (the PUBLIC API: mgmt's egress to it rides the fleet bastion, which is why the network layer allowlisted the ROSA VPC's paths) and whose only credential is the Step 3 token
 On failure: stop — an empty `$ROSA_API` or CA means the binding or the oc session is broken; report which
 Idempotent: yes (the dry-run render + apply converges; the token is re-read, not cached)
 CI equivalent: `scripts/openshift/deploy.sh member` (its kubeconfig half)
@@ -186,8 +186,8 @@ Command:
     apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
     kind: Dataplane
     metadata:
-      name: rosa
-      labels: {"eqo.io/openshift": "rosa"}
+      name: dp0-rosa
+      labels: {"eqo.io/openshift": "dp0-rosa"}
     spec:
       kubeconfigSecret:
         name: rosa-kubeconfig
@@ -202,10 +202,10 @@ Command:
               storage: 8Gi
     EOF
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" wait --for=condition=Ready \
-      dataplane/rosa --timeout=300s
+      dataplane/dp0-rosa --timeout=300s
 Expect: `dataplane.etcd-multicluster.managed.openshift.io/rosa created` (or `configured`), then `dataplane.etcd-multicluster.managed.openshift.io/rosa condition met`
 Success: the Dataplane `rosa` is Ready on mgmt through the kubeconfigSecret profile — the recorded deviation (OpenShift has no EKS access entries, so the sts profile cannot apply), with `gp3-csi` volumeClaimTemplates so members land on ROSA's default StorageClass, never hostPath
-On failure: stop — a Dataplane that never turns Ready is usually the kubeconfig Secret (Step 4) or the API path (network layer); read `kubectl ... describe dataplane rosa` and the mgmt control operator's logs before reporting
+On failure: stop — a Dataplane that never turns Ready is usually the kubeconfig Secret (Step 4) or the API path (network layer); read `kubectl ... describe dataplane dp0-rosa` and the mgmt control operator's logs before reporting
 Idempotent: yes (apply converges; the wait re-reads the condition)
 CI equivalent: `scripts/openshift/deploy.sh member` (its Dataplane apply + wait)
 
@@ -272,7 +272,7 @@ CI equivalent: `scripts/openshift/deploy.sh control` (its patch render)
 Command:
     ns=etcd-multicluster-operator
     oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" create namespace "$ns" 2>/dev/null || true
-    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" label namespace "$ns" --overwrite eqo.io/openshift=rosa
+    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" label namespace "$ns" --overwrite eqo.io/openshift=dp0-rosa
     oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" -n "$ns" create serviceaccount \
       etcd-multicluster-operator-controller-manager --dry-run=client -o yaml \
       | oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" apply -f - >/dev/null
@@ -335,7 +335,7 @@ Command:
     kind: Dataplane
     metadata:
       name: $dp
-      labels: {"eqo.io/openshift": "rosa"}
+      labels: {"eqo.io/openshift": "dp0-rosa"}
     spec:
       sts:
         clusterName: $FLEET-$dp
@@ -431,7 +431,7 @@ The converged end state, re-queried after the last step:
   namespace, its ConfigMap seeded (Step 11).
 - Every namespace this skill created (`etcd-multicluster-member-operator`,
   `etcd-multicluster-operator`, the shared quorum namespace) carries
-  `eqo.io/openshift=rosa`; the rosa-kubeconfig Secret on mgmt carries
+  `eqo.io/openshift=dp0-rosa`; the rosa-kubeconfig Secret on mgmt carries
   it too.
 
 `scripts/openshift/deploy.sh member` + `control` + `vip up` re-run
@@ -477,7 +477,7 @@ outside this skill's labelled objects.
   the VIP Deployment + ConfigMap, the SCC grant and pull secrets; on
   mgmt — the `rosa-kubeconfig` Secret and the `Dataplane/rosa`
   object; on ROSA — one `Dataplane` per `DATA_PLANES` member. All
-  k8s objects carry `eqo.io/openshift=rosa`; rendered artifacts live
+  k8s objects carry `eqo.io/openshift=dp0-rosa`; rendered artifacts live
   under `$AWS_STATE_DIR/rosa/`.
 - Never touches: the fleet's standing operators and Dataplanes on
   mgmt (the ROSA control operator's NLB pool is its OWN,

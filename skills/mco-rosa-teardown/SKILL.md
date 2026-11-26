@@ -8,7 +8,7 @@ description: "Tear the OpenShift layer down label-scoped, leaving the ROSA clust
 Reverses everything the OpenShift layers created, in the opposite
 order of the build, leaving the standing ROSA cluster untouched and
 clean. The scope rule is the label: only objects carrying
-`eqo.io/openshift=rosa` and the IAM objects carrying the layer's tags
+`eqo.io/openshift=dp0-rosa` and the IAM objects carrying the layer's tags
 are deleted, every one by EXACT name — no `--all`, no name-pattern
 listing, no "clean up everything ROSA-named". The TGW attachment of
 the ROSA VPC is deliberately NOT torn down here: it was created by
@@ -135,7 +135,7 @@ Command:
     for dp in "${DATA_PLANES[@]}"; do
       oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" delete dataplane "$dp" --ignore-not-found --wait=false
     done
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" delete dataplane rosa --ignore-not-found --wait=false
+    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" delete dataplane dp0-rosa --ignore-not-found --wait=false
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" delete secret rosa-kubeconfig --ignore-not-found
 Expect: one delete line per data plane, then the mgmt Dataplane and Secret delete lines
 Success: the ROSA-side Dataplanes (one per fleet data plane, by exact member name) and the mgmt-side `Dataplane/rosa` with its `rosa-kubeconfig` Secret are gone
@@ -243,8 +243,8 @@ CI equivalent: `scripts/openshift/iam.sh down`
 
 ### Step 11: read back the residue (the layer's own zero check)
 Command:
-    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" get ns -l eqo.io/openshift=rosa --no-headers | wc -l
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get ns -l eqo.io/openshift=rosa --no-headers 2>/dev/null | wc -l
+    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" get ns -l eqo.io/openshift=dp0-rosa --no-headers | wc -l
+    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get ns -l eqo.io/openshift=dp0-rosa --no-headers 2>/dev/null | wc -l
     aws iam get-role --profile "$AWS_PROFILE" --region "$AWS_REGION" --role-name "$FLEET-rosa-control" \
       --query 'Role.RoleName' --output text 2>/dev/null || echo NONE
 Expect: `0`, then `0`, then `NONE`
@@ -257,7 +257,7 @@ CI equivalent: `scripts/openshift/teardown.sh` (its closing residue check)
 
 The converged end state, re-queried after the last step:
 
-- Step 11: zero `eqo.io/openshift=rosa` namespaces on both clusters,
+- Step 11: zero `eqo.io/openshift=dp0-rosa` namespaces on both clusters,
   the control role `NONE` in IAM.
 - Steps 2–7: no EtcdCluster, Dataplane, VIP Deployment, probe pod,
   `rosa-kubeconfig` Secret, operator namespace, `quorum-control`

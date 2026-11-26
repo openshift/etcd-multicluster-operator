@@ -78,9 +78,9 @@ CI equivalent: `scripts/openshift/images.sh up` (its defaultRoute half)
 ### Step 2: create the image namespace
 Command:
     oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" create namespace eqo-openshift 2>/dev/null || true
-    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" label namespace eqo-openshift --overwrite eqo.io/openshift=rosa
+    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" label namespace eqo-openshift --overwrite eqo.io/openshift=dp0-rosa
 Expect: a `namespace/eqo-openshift labeled` line (the create is a no-op when it exists)
-Success: the namespace exists carrying `eqo.io/openshift=rosa` — it MUST exist before the first push: the registry denies manifest uploads into a missing namespace
+Success: the namespace exists carrying `eqo.io/openshift=dp0-rosa` — it MUST exist before the first push: the registry denies manifest uploads into a missing namespace
 On failure: stop — report the oc error
 Idempotent: yes (create-then-label converges)
 CI equivalent: `scripts/openshift/images.sh up` (its `ensure_ns`)
@@ -218,7 +218,7 @@ Two hard-won rules from the PoC, before any "fix":
 ## Blast radius
 
 - Creates: the `eqo-openshift` namespace (labelled
-  `eqo.io/openshift=rosa`), four imagestreams in it (via the registry's
+  `eqo.io/openshift=dp0-rosa`), four imagestreams in it (via the registry's
   own storage), the `eqo-puller` serviceaccount and its
   `system:image-puller` grant, the `defaultRoute` flip on the
   cluster's imageregistry config, and two state files under
