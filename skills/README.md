@@ -49,7 +49,7 @@ EXISTING ROSA HCP cluster whose identifiers live in the OpenShift
 site binding (`scripts/openshift/site.env`, gitignored, on top of
 the AWS fleet binding), keep their run state at
 `$AWS_STATE_DIR/rosa`, and scope every object they create to the
-`eqo:openshift=<plane>` label (AWS objects additionally carry
+`eqo.io/openshift=<plane>` label (AWS objects additionally carry the tag `eqo:openshift=<plane>` and
 `eqo:fleet`). Their Step 0 confirms BOTH bindings — the four-field
 printf above PLUS `oc --kubeconfig ~/.kube/config --context
 "$ROSA_CONTEXT" whoami` (OpenShift has no separate binding file:

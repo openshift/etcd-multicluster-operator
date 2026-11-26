@@ -20,7 +20,8 @@ closed on every binding field. Run state is keyed by the AWS binding at
 second fleet or a second ROSA cluster never collides.
 
 **Labels.** Every object these scripts create carries
-`eqo:openshift=<plane>` (k8s label); AWS objects additionally carry the
+`eqo.io/openshift=<plane>` (k8s label — a colon is invalid in a k8s label
+key); AWS objects additionally carry the tag `eqo:openshift=<plane>` and the
 fleet's `eqo:fleet` tag. Teardown scopes to these, never to name
 patterns.
 
@@ -39,7 +40,7 @@ the scripts are the interface.
 | `verify.sh` | the assertion battery for both parts (Dataplane/EtcdCluster conditions, member pods, PVCs, SCC posture, the NLB pool, consumer `etcdctl endpoint health` through both endpoint tiers) and the two pilot quorums: `pilot-a` (1 member on the ROSA plane, external VIP), `pilot-b` (3 members on the fleet's first three planes, `aws-nlb`) |
 | `teardown.sh` | label-scoped reversal of everything above (delegating to the layer `down` verbs the way the fleet lifecycle composes its layers), leaving the ROSA cluster standing and clean |
 
-**Blast radius.** Only `eqo:openshift`-labelled objects and the IAM
+**Blast radius.** Only `eqo.io/openshift`-labelled objects and the IAM
 objects carrying the layer's tags. The ROSA cluster, its Red
 Hat-managed route tables and node-SG rules, the managed NLB and the
 `rosa-vpc`/`bastion` CFN stacks are never touched; the control

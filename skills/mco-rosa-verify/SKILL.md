@@ -113,7 +113,7 @@ CI equivalent: `scripts/openshift/verify.sh pilot-a` (its `vip up` + read)
 Command:
     ns=rosa-one
     oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" create namespace "$ns" 2>/dev/null || true
-    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" label namespace "$ns" --overwrite eqo:openshift=rosa
+    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" label namespace "$ns" --overwrite eqo.io/openshift=rosa
     token="$(cat "$AWS_STATE_DIR/rosa/puller-token")"
     if ! oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" -n "$ns" get secret rosa-registry-pull >/dev/null 2>&1; then
       oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" -n "$ns" create secret docker-registry rosa-registry-pull \
@@ -143,7 +143,7 @@ Command:
     metadata:
       name: rosa-one
       namespace: $qns
-      labels: {"eqo:openshift": "rosa"}
+      labels: {"eqo.io/openshift": "rosa"}
     spec:
       members: 1
       image: $img
@@ -230,7 +230,7 @@ Command:
     metadata:
       name: rosa-b-three
       namespace: $qns
-      labels: {"eqo:openshift": "rosa"}
+      labels: {"eqo.io/openshift": "rosa"}
     spec:
       members: 3
       image: $img
@@ -321,7 +321,7 @@ Command:
     metadata:
       name: etcdctl-check
       namespace: $qns
-      labels: {"eqo:openshift": "rosa"}
+      labels: {"eqo.io/openshift": "rosa"}
     spec:
       restartPolicy: Never
       containers:
@@ -386,7 +386,7 @@ Command:
     metadata:
       name: etcdctl-check
       namespace: $qns
-      labels: {"eqo:openshift": "rosa"}
+      labels: {"eqo.io/openshift": "rosa"}
     spec:
       restartPolicy: Never
       containers:
@@ -486,7 +486,7 @@ line is the tripwire; the reap is teardown-mode).
 ## Blast radius
 
 - Creates: the two pilot EtcdClusters (`rosa-one` on mgmt,
-  `rosa-b-three` on ROSA, both labelled `eqo:openshift=rosa`) with
+  `rosa-b-three` on ROSA, both labelled `eqo.io/openshift=rosa`) with
   everything the operators project for them (member namespaces, PVCs
   — the operators' own, not this skill's), the `rosa-one` namespace
   and its pull secret on ROSA, the VIP ConfigMap's rendered content,
@@ -496,6 +496,6 @@ line is the tripwire; the reap is teardown-mode).
   (recorded, uncordoned by teardown), any AWS object (the NLB is the
   operator's own, created under its scoped policy), the fleet's
   quorums or operators, and no k8s object outside the
-  `eqo:openshift=rosa` label and the operators' projections. No
+  `eqo.io/openshift=rosa` label and the operators' projections. No
   delete verbs run in the build procedure — the quorums' teardown is
   `mco-rosa-teardown` (teardown mode).
