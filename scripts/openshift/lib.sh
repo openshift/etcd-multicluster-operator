@@ -14,7 +14,11 @@
 #   3. scripts/openshift/site.env   the OpenShift site binding — the
 #                              EXISTING cluster's identifiers only
 #                              (gitignored; MCO_OPENSHIFT_SITE_ENV
-#                              redirects; the example documents it)
+#                              redirects; the example documents it);
+#                              a binding whose ROSA_CLUSTER_ID is EMPTY
+#                              declares "no existing cluster" and the
+#                              fields below come from run state instead
+#                              (the hydrate seam, #9 Phase 2)
 #   4. scripts/openshift/params.env the OpenShift shape — object names
 #                              and label keys, checked in
 # Run state is keyed by the AWS binding ($AWS_STATE_DIR/rosa), so a
@@ -39,6 +43,30 @@ if [ ! -f "$ROSA_SITE_ENV" ]; then
 fi
 # shellcheck disable=SC1090,SC1091 # the binding is site-local and gitignored
 source "$ROSA_SITE_ENV"
+
+# The hydrate seam (#9 Phase 2, the ONE-PATH rule): ROSA_CLUSTER_ID
+# declares which side the existing-cluster fields come from. SET — the
+# binding describes a STANDING, Red Hat-managed cluster attached by
+# hand (Phase 1's shape); its fields are used verbatim below. EMPTY or
+# absent — there is no existing cluster, and the layers hydrate the
+# CREATED cluster instead: the same seven fields (plus ROSA_CLUSTER_ID
+# itself) come from RUN STATE, the record scripts/openshift/create.sh
+# wrote at $AWS_STATE_DIR/rosa/cluster.env (a copy of the role record
+# cluster-<role>.env; re-pointing the layers at the other role is a
+# copy of that record over cluster.env). State is sourced AFTER the
+# binding so it wins on any overlap. Same scripts, same skills either
+# way — only the field source differs.
+if [ -z "${ROSA_CLUSTER_ID:-}" ]; then
+  _cluster_env="$AWS_STATE_DIR/rosa/cluster.env"
+  if [ ! -f "$_cluster_env" ]; then
+    printf '[%s] FAIL: the OpenShift site binding declares no existing cluster (ROSA_CLUSTER_ID empty) and no created-cluster state exists at %s — either fill ROSA_CLUSTER_ID plus the cluster fields in %s (an existing cluster), or run scripts/openshift/create.sh create <role> first\n' \
+      "$(basename "$0")" "$_cluster_env" "$ROSA_SITE_ENV" >&2
+    exit 1
+  fi
+  # shellcheck disable=SC1090,SC1091 # run state, written by create.sh
+  source "$_cluster_env"
+fi
+unset _cluster_env
 
 # The OpenShift shape (checked in): object names and label keys, may
 # compose names from the binding's $FLEET.

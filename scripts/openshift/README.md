@@ -19,6 +19,19 @@ closed on every binding field. Run state is keyed by the AWS binding at
 `$AWS_STATE_DIR/rosa` (rendered overlays, tokens, image refs), so a
 second fleet or a second ROSA cluster never collides.
 
+**The hydrate seam (#9 Phase 2).** The site binding's `ROSA_CLUSTER_ID`
+selects the mode: SET — the seven fields describe a standing,
+Red Hat-managed cluster (Phase 1's attach shape); EMPTY — there is no
+existing cluster and the same seven fields come from RUN STATE instead:
+`create.sh create <role>` writes `$AWS_STATE_DIR/rosa/cluster-<role>.env`
+(cluster id, API URL, VPC, node SG, bastion EIP, OIDC issuer, the oc
+context) and points `cluster.env` (the file `lib.sh` sources when
+`ROSA_CLUSTER_ID` is empty) at it. One path either way — the layer
+scripts and skills are the same, only the field source differs;
+`create.sh` itself sources the AWS binding and both shapes but NOT the
+OpenShift site binding (no cluster exists yet — the state file the seam
+reads is its output, not its input).
+
 **Labels.** Every object these scripts create carries
 `eqo.io/openshift=<plane>` (k8s label — a colon is invalid in a k8s label
 key); AWS objects additionally carry the tag `eqo:openshift=<plane>` and the
@@ -32,6 +45,7 @@ the scripts are the interface.
 
 | Script | What it owns |
 |---|---|
+| `create.sh` | Phase 2 cluster creation (runs BEFORE any cluster exists — sources the AWS binding + both shapes, not the site binding): `preflight` (rosa CLI/login, cluster-count headroom, the version pin read live, VPC/EIP quota, machine-CIDR freedom, the keep-set), `account-roles` / `operator-roles` (the fleet's rosa IAM + the managed OIDC config, idempotent), `create <mgmt\|dp>` (the VPC + bastion stacks from the fleet's own vendored templates — a hosted cluster REQUIRES a pre-configured VPC, and the fleet pattern gives the one egress EIP the network layer's allowlist append needs — then `rosa create cluster --hosted-cp`, amd64-only machine pool, poll to ready, `rosa create admin` + oc login, and the state record `cluster-<role>.env` + the `cluster.env` hydration pointer), `delete <mgmt\|dp>` (the cluster, the role-prefixed IAM, the stacks, a report-only residual sweep), `status` |
 | `preflight.sh` | read-only pre-flight: AWS identity, the oc session (cluster-admin), the fleet kubeconfig, the ROSA VPC's summary-CIDR→TGW routing, the ROSA OIDC provider's IAM registration, the fleet image digests, cert-manager on ROSA |
 | `network.sh` | `attach`/`detach`: the ROSA VPC on the fleet TGW (delegated to the fleet's tgw layer — one path, any VPC ID attaches the same way); `up`/`down`: the additive node-SG ingress (the mgmt VPC CIDR only, derived from the fleet shape) and the EKS `publicAccessCidrs` append/remove of the ROSA bastion EIP |
 | `images.sh` | the fleet ECR images copied into the ROSA internal registry (skopeo, `--dest-creds` from the oc token), the puller SA + per-namespace pull secrets, `verify` read-back of the imagestreams |
@@ -43,7 +57,9 @@ the scripts are the interface.
 **Blast radius.** Only `eqo.io/openshift`-labelled objects and the IAM
 objects carrying the layer's tags. The ROSA cluster, its Red
 Hat-managed route tables and node-SG rules, the managed NLB and the
-`rosa-vpc`/`bastion` CFN stacks are never touched; the control
+`rosa-vpc`/`bastion` CFN stacks are never touched by the ATTACH layers
+(`create.sh` owns the `$FLEET-rosa-<role>-vpc`/`-bastion` stacks it
+creates, and its `delete` removes exactly those); the control
 operator's NLB pool is its own, never the fleet's (two operators must
 not co-own one NLB).
 
