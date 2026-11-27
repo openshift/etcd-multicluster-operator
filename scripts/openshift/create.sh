@@ -80,6 +80,12 @@ mkdir -p "$ROSA_STATE"
 ROSA_CLUSTER_ENV="$ROSA_STATE/cluster.env"    # the hydration pointer (lib.sh's seam reads this)
 ROSA_VERSION_FILE="$ROSA_STATE/version"       # preflight's pinned version (read live)
 ROSA_OIDC_ENV="$ROSA_STATE/oidc.env"          # operator-roles' oidc config id + issuer
+# The account id, resolved ONCE at script level (awsx pins profile+region):
+# operator_roles' --role-arn and create_cluster's ARNs both need it, and the
+# supervisor's first hotfix referenced it before any resolution — the second
+# unbound-variable of the day (found live 2026-11-27).
+ACCOUNT_ID="$(awsx sts get-caller-identity --query Account --output text)"
+[ -n "$ACCOUNT_ID" ] || fail "cannot resolve the AWS account id"
 
 # role helpers — the role names the cluster's PART (ADR-0047): mgmt is
 # the fleet's ROSA control plane (the mgmt-optional shape's external
