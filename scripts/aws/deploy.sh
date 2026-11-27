@@ -2,13 +2,30 @@
 # Deploy the operators onto the AWS fleet (#7). Run on the HOST, after
 # registry.sh has pushed the images (it writes the binding's images.env).
 #
-#   scripts/aws/deploy.sh cert-manager   cert-manager on mgmt
+# CONTROL-PLANE TARGET (D2a, ADR-0047). Wherever a step previously
+# assumed the fleet's EKS control member ($FLEET-mgmt), it now targets
+# a resolved control plane: the shape's own control member when it has
+# one (the standing behavior, byte-identical), or CONTROL_PLANE_CTX —
+# an EXTERNAL control cluster's context in the caller's own kubeconfig
+# (the us-west-2 shape passes the ROSA control cluster's context; the
+# binding may carry it). The EKS-native control-plane steps (the
+# control operator's IRSA identity, its ECR-digest kustomize overlay,
+# cert-manager, the Dataplane objects) run only against the fleet's
+# own EKS control member: on an external target each skips itself
+# with a pointer to the OpenShift layer that owns that cluster's
+# wiring (scripts/openshift/). A shape with NO control member and NO
+# CONTROL_PLANE_CTX fails closed before anything runs.
+#
+#   scripts/aws/deploy.sh cert-manager   cert-manager on the control plane
 #   scripts/aws/deploy.sh rbac           STS data-plane access on each plane:
 #                                        dp-admin role, EKS access entries,
-#                                        control RBAC, mgmt assume-role policy
+#                                        control RBAC, control assume-role
+#                                        policy (the last on the EKS control
+#                                        member only)
 #   scripts/aws/deploy.sh operators      member operators (data planes), the
 #                                        per-plane LBC, and the control
-#                                        operator (mgmt), from ECR
+#                                        operator (the EKS control member,
+#                                        from ECR), from ECR
 #   scripts/aws/deploy.sh fleet-reset    destroy the fleet's whole CRD
 #                                        surface (#57 order: every
 #                                        EtcdCluster and Member with the
@@ -64,7 +81,15 @@ source "$(dirname "$0")/../lib.sh"
 # shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
 
-usage() { echo "usage: $0 all|cert-manager|rbac|operators|fleet-reset --confirm-fleet-reset|dataplanes" >&2; exit 2; }
+usage() {
+  cat >&2 <<EOF
+usage: $0 all|cert-manager|rbac|operators|fleet-reset --confirm-fleet-reset|dataplanes
+control plane: the shape's EKS control member (\$FLEET-$MGMT_CLUSTER), or
+CONTROL_PLANE_CTX=<context> for an external control cluster (a mgmt-less
+shape REQUIRES it; see the header and ADR-0047 D2a)
+EOF
+  exit 2
+}
 [ $# -ge 1 ] || usage
 CMD="$1"; shift || true
 # Only fleet-reset takes a further argument (the confirmation flag).
@@ -77,7 +102,30 @@ fi
 KCFG="$AWS_STATE_DIR/kubeconfig"
 DEPLOY_DIR="$ROOT/state/aws-deploy"
 mkdir -p "$DEPLOY_DIR"
-MGMT_CTX="$FLEET-mgmt"
+
+# --- control-plane target (D2a, ADR-0047) -----------------------------------
+# CONTROL_PLANE_CTX (usually from the binding) names an EXTERNAL control
+# cluster's context, resolved in the caller's own kubeconfig (the ROSA
+# control cluster's context — the same file `oc login` wrote; the kind
+# harness's KUBECONFIG never sees it). Without it the target is the
+# shape's own EKS control member. Neither → fail closed: no step may
+# silently guess where the control plane lives.
+if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+  CONTROL_CTX="$CONTROL_PLANE_CTX"
+  CONTROL_KCFG="${CONTROL_PLANE_KUBECONFIG:-$HOME/.kube/config}"
+elif has_mgmt; then
+  CONTROL_CTX="$FLEET-$MGMT_CLUSTER"
+  CONTROL_KCFG="$KCFG"
+else
+  fail "no control-plane target: the shape has no EKS control member (AWS_CLUSTERS=${AWS_CLUSTERS[*]}) and CONTROL_PLANE_CTX is unset — pass the external control cluster's context (the us-west-2 shape passes the ROSA control cluster's, e.g. CONTROL_PLANE_CTX=\"\$ROSA_CONTEXT\"), or add the control member back to the shape"
+fi
+
+# control_is_fleet_eks — the target is the fleet's OWN EKS control
+# member: the EKS-native control-plane steps (IRSA identity, the
+# ECR-digest control-operator overlay, cert-manager, the Dataplane
+# objects) run only then. An external target (a ROSA control cluster)
+# leaves them to the OpenShift layer that owns its wiring.
+control_is_fleet_eks() { [ -z "${CONTROL_PLANE_CTX:-}" ] && has_mgmt; }
 # The fleet NLB lives in the dedicated, cluster-less VIP VPC and its
 # private subnets (ADR-0031 D9); the control operator gets that placement
 # as flags. Override NLB_VPC only for a fleet that predates the VIP VPC.
@@ -94,6 +142,12 @@ done
 
 # kc <member> <kubectl args...> — kubectl against one fleet cluster
 kc() { local c="$1"; shift; kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" "$@"; }
+
+# kcc <kubectl args...> — kubectl against the control-plane target: the
+# fleet's EKS control member (binding kubeconfig) or the external
+# control cluster's context (the caller's own kubeconfig), per the
+# resolution above.
+kcc() { kubectl --kubeconfig "$CONTROL_KCFG" --context "$CONTROL_CTX" "$@"; }
 
 [ -f "$KCFG" ] || fail "no fleet kubeconfig at $KCFG"
 
@@ -222,59 +276,72 @@ YAML
 }
 
 cert_manager() {
-  if kc mgmt -n cert-manager get deployment cert-manager >/dev/null 2>&1; then
+  if ! control_is_fleet_eks; then
+    log "control-plane target $CONTROL_CTX is not the fleet's EKS control member — cert-manager there is the external control plane's own layer (on ROSA: mco-rosa-preflight checks it); skipped"
+    return 0
+  fi
+  if kcc -n cert-manager get deployment cert-manager >/dev/null 2>&1; then
     log "cert-manager already installed"
   else
-    kc mgmt apply -f \
+    kcc apply -f \
       "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml" >/dev/null
   fi
   for d in cert-manager cert-manager-webhook cert-manager-cainjector; do
-    kc mgmt -n cert-manager rollout status "deployment/$d" --timeout=300s >/dev/null
+    kcc -n cert-manager rollout status "deployment/$d" --timeout=300s >/dev/null
   done
-  log "cert-manager ${CERT_MANAGER_VERSION} ready on mgmt"
+  log "cert-manager ${CERT_MANAGER_VERSION} ready on $CONTROL_CTX"
 }
 
 rbac() {
-  # The mgmt namespace holds the e2e suites' EtcdClusters; per-quorum
+  # The control plane's quorum namespace holds the e2e suites'
+  # EtcdClusters; per-quorum
   # namespaces on the data planes are the operator's (project.go
   # ensureNamespace creates one named after the EtcdCluster), so the
   # harness no longer pre-creates anything there.
-  kc mgmt create namespace "$QUORUM_NAMESPACE" >/dev/null 2>&1 || true
+  if control_is_fleet_eks; then
+    kcc create namespace "$QUORUM_NAMESPACE" >/dev/null 2>&1 || true
 
-  # The mgmt IRSA role must exist before the dp-admin trust names it as
-  # a principal and before the assume-role policy can attach; lbc.sh
-  # also creates and annotates the control-operator ServiceAccount
-  # (ADR-0031 D5). operators() repeats this idempotently so the
-  # `operators` step stays self-sufficient.
-  "$ROOT/scripts/aws/lbc.sh" mgmt-role
+    # The mgmt IRSA role must exist before the dp-admin trust names it as
+    # a principal and before the assume-role policy can attach; lbc.sh
+    # also creates and annotates the control-operator ServiceAccount
+    # (ADR-0031 D5). operators() repeats this idempotently so the
+    # `operators` step stays self-sufficient.
+    "$ROOT/scripts/aws/lbc.sh" mgmt-role
+  else
+    log "control-plane target $CONTROL_CTX is not the fleet's EKS control member — the quorum namespace and the control IRSA role are the external control plane's own layer's (on ROSA: mco-rosa-launch); skipped"
+  fi
 
   # AWS-native data-plane access (#18, ADR-0035): one fleet dp-admin
   # role, one access entry per plane, the control ClusterRole/binding on
-  # every plane, then the assume-role grant on the mgmt IRSA role.
+  # every plane, then the assume-role grant on the EKS control member's
+  # IRSA role (an external control cluster's role carries its own grant
+  # — the OpenShift layer's iam.sh).
   # decommission-static deliberately does NOT run here: it belongs after
   # the dataplanes step flips the Dataplane CRs to spec.sts, so an
   # aborted deploy never leaves the fleet with neither auth profile.
   "$ROOT/scripts/aws/sts.sh" up "${DPS[@]}"
-  "$ROOT/scripts/aws/sts.sh" mgmt-policy
-  # Conversion is update-in-place: restart the standing operator so it
-  # rebuilds its data-plane clients. A reconcile blip is acceptable.
-  if kc mgmt -n etcd-multicluster-operator get deployment \
-      etcd-multicluster-operator-controller-manager >/dev/null 2>&1; then
-    kc mgmt -n etcd-multicluster-operator rollout restart \
-      deployment/etcd-multicluster-operator-controller-manager >/dev/null
-    # Best-effort only: if the standing Deployment is unhealthy (e.g. an
-    # args patch applied over a stale image — the 2026-11-11 #18 rollout),
-    # waiting here deadlocks the deploy BEFORE the operators step that
-    # fixes the image. Log and continue; operators() re-apply + rollout
-    # status is the authoritative gate.
-    if kc mgmt -n etcd-multicluster-operator rollout status \
-        deployment/etcd-multicluster-operator-controller-manager --timeout=120s >/dev/null 2>&1; then
-      log "control operator restarted for STS data-plane clients"
+  if control_is_fleet_eks; then
+    "$ROOT/scripts/aws/sts.sh" mgmt-policy
+    # Conversion is update-in-place: restart the standing operator so it
+    # rebuilds its data-plane clients. A reconcile blip is acceptable.
+    if kcc -n etcd-multicluster-operator get deployment \
+        etcd-multicluster-operator-controller-manager >/dev/null 2>&1; then
+      kcc -n etcd-multicluster-operator rollout restart \
+        deployment/etcd-multicluster-operator-controller-manager >/dev/null
+      # Best-effort only: if the standing Deployment is unhealthy (e.g. an
+      # args patch applied over a stale image — the 2026-11-11 #18 rollout),
+      # waiting here deadlocks the deploy BEFORE the operators step that
+      # fixes the image. Log and continue; operators() re-apply + rollout
+      # status is the authoritative gate.
+      if kcc -n etcd-multicluster-operator rollout status \
+          deployment/etcd-multicluster-operator-controller-manager --timeout=120s >/dev/null 2>&1; then
+        log "control operator restarted for STS data-plane clients"
+      else
+        log "control operator restart pending (unhealthy) — the operators step redeploys it"
+      fi
     else
-      log "control operator restart pending (unhealthy) — the operators step redeploys it"
+      log "control operator not deployed yet; the operators step starts it with STS auth"
     fi
-  else
-    log "control operator not deployed yet; the operators step starts it with STS auth"
   fi
 }
 
@@ -326,62 +393,73 @@ operators() {
   # The control operator's IRSA role and SA annotation must exist before
   # its Deployment is applied (ADR-0031 D5). rbac() converges the same
   # role first; both calls are idempotent, and keeping this one leaves
-  # the `operators` step self-sufficient.
-  "$ROOT/scripts/aws/lbc.sh" mgmt-role
+  # the `operators` step self-sufficient. On an external control-plane
+  # target this whole half is the OpenShift layer's (its control
+  # operator runs from the ROSA internal registry over web identity,
+  # with its own NLB pool — phase-1 part B): skip, do not fork.
+  if control_is_fleet_eks; then
+    "$ROOT/scripts/aws/lbc.sh" mgmt-role
 
-  aws_nlb_args_patch "$DEPLOY_DIR/control-operator-aws-nlb-args.yaml"
-  # The STS assume-role flag (#18, ADR-0035) must be on the Deployment
-  # before any Dataplane moves to the sts profile: the operator fails
-  # fast at startup when an sts Dataplane has no resolvable role.
-  aws_sts_args_patch "$DEPLOY_DIR/control-operator-aws-sts-args.yaml"
-  control_operator_tuning_patch "$DEPLOY_DIR/control-operator-tuning.yaml"
-  dir="$(overlay control-operator control-operator "$IMAGE_CONTROL_OPERATOR" \
-          "$DEPLOY_DIR/control-operator-aws-nlb-args.yaml" \
-          "$DEPLOY_DIR/control-operator-aws-sts-args.yaml" \
-          "$DEPLOY_DIR/control-operator-tuning.yaml")"
-  prune_legacy_operators kc mgmt
-  kc mgmt apply -k "$dir" >/dev/null
-  # No --max-members-per-node patch: the per-node density cap is retired —
-  # the control operator selects no node, ADR-0036 D13 — and the flag no
-  # longer exists, so a live Deployment that still carries it from an earlier
-  # deploy would crash-loop the new image on an unknown flag. That earlier
-  # patch was applied outside kustomize, so re-applying the overlay does not
-  # remove it: drop it explicitly (a no-op once gone).
-  local density_idx
-  density_idx="$(kc mgmt -n etcd-multicluster-operator get deployment \
-    etcd-multicluster-operator-controller-manager -o json \
-    | jq -r '.spec.template.spec.containers[0].args | index("--max-members-per-node=0") // empty' || true)"
-  if [ -n "$density_idx" ]; then
-    kc mgmt -n etcd-multicluster-operator patch deployment \
-      etcd-multicluster-operator-controller-manager --type=json \
-      -p="[{\"op\":\"remove\",\"path\":\"/spec/template/spec/containers/0/args/$density_idx\"}]" >/dev/null
-    log "dropped the retired --max-members-per-node=0 flag from the control operator"
+    aws_nlb_args_patch "$DEPLOY_DIR/control-operator-aws-nlb-args.yaml"
+    # The STS assume-role flag (#18, ADR-0035) must be on the Deployment
+    # before any Dataplane moves to the sts profile: the operator fails
+    # fast at startup when an sts Dataplane has no resolvable role.
+    aws_sts_args_patch "$DEPLOY_DIR/control-operator-aws-sts-args.yaml"
+    control_operator_tuning_patch "$DEPLOY_DIR/control-operator-tuning.yaml"
+    dir="$(overlay control-operator control-operator "$IMAGE_CONTROL_OPERATOR" \
+            "$DEPLOY_DIR/control-operator-aws-nlb-args.yaml" \
+            "$DEPLOY_DIR/control-operator-aws-sts-args.yaml" \
+            "$DEPLOY_DIR/control-operator-tuning.yaml")"
+    prune_legacy_operators kcc
+    kcc apply -k "$dir" >/dev/null
+    # No --max-members-per-node patch: the per-node density cap is retired —
+    # the control operator selects no node, ADR-0036 D13 — and the flag no
+    # longer exists, so a live Deployment that still carries it from an earlier
+    # deploy would crash-loop the new image on an unknown flag. That earlier
+    # patch was applied outside kustomize, so re-applying the overlay does not
+    # remove it: drop it explicitly (a no-op once gone).
+    local density_idx
+    density_idx="$(kcc -n etcd-multicluster-operator get deployment \
+      etcd-multicluster-operator-controller-manager -o json \
+      | jq -r '.spec.template.spec.containers[0].args | index("--max-members-per-node=0") // empty' || true)"
+    if [ -n "$density_idx" ]; then
+      kcc -n etcd-multicluster-operator patch deployment \
+        etcd-multicluster-operator-controller-manager --type=json \
+        -p="[{\"op\":\"remove\",\"path\":\"/spec/template/spec/containers/0/args/$density_idx\"}]" >/dev/null
+      log "dropped the retired --max-members-per-node=0 flag from the control operator"
+    fi
+    if ! kcc -n etcd-multicluster-operator logs \
+        deployment/etcd-multicluster-operator-controller-manager \
+        -c manager --tail=-1 2>/dev/null | grep -qm1 'FIPS 140-3 mode'; then
+      log "control operator log on $CONTROL_CTX rotated past startup; restarting so fips-check reads a fresh startup line"
+      kcc -n etcd-multicluster-operator rollout restart \
+        deployment/etcd-multicluster-operator-controller-manager >/dev/null
+    fi
+    kcc -n etcd-multicluster-operator rollout status \
+      deployment/etcd-multicluster-operator-controller-manager --timeout=300s >/dev/null
+    # The validating webhook (ADR-0018) only serves once cert-manager has
+    # injected the CA into its configuration.
+    wait_for "webhook CA injected" 180 bash -c "
+      [ -n \"\$(kubectl --kubeconfig '$CONTROL_KCFG' --context $CONTROL_CTX get validatingwebhookconfiguration \
+          etcd-multicluster-operator-validating-webhook-configuration \
+          -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null)\" ]"
+    assert_single_operator etcd-multicluster-operator kcc
+    log "control operator ready on $CONTROL_CTX (webhook live)"
+  else
+    log "control-plane target $CONTROL_CTX is not the fleet's EKS control member — the control operator there is the external control plane's own layer's (on ROSA: mco-rosa-launch part B); only the member operators and plane LBCs were deployed here"
   fi
-  if ! kc mgmt -n etcd-multicluster-operator logs \
-      deployment/etcd-multicluster-operator-controller-manager \
-      -c manager --tail=-1 2>/dev/null | grep -qm1 'FIPS 140-3 mode'; then
-    log "control operator log on mgmt rotated past startup; restarting so fips-check reads a fresh startup line"
-    kc mgmt -n etcd-multicluster-operator rollout restart \
-      deployment/etcd-multicluster-operator-controller-manager >/dev/null
-  fi
-  kc mgmt -n etcd-multicluster-operator rollout status \
-    deployment/etcd-multicluster-operator-controller-manager --timeout=300s >/dev/null
-  # The validating webhook (ADR-0018) only serves once cert-manager has
-  # injected the CA into its configuration.
-  wait_for "webhook CA injected" 180 bash -c "
-    [ -n \"\$(kubectl --kubeconfig '$KCFG' --context $MGMT_CTX get validatingwebhookconfiguration \
-        etcd-multicluster-operator-validating-webhook-configuration \
-        -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null)\" ]"
-  assert_single_operator etcd-multicluster-operator kc mgmt
-  log "control operator ready on mgmt (webhook live)"
 
   # FIPS runtime proof (#14, ADR-0033): the same gate the kind chain runs,
   # read from each operator's own startup log rather than the manifest.
+  # The control target joins only when it is the fleet's own EKS member:
+  # an external control plane's operator is proven by its own layer.
   local targets=()
   for dp in "${DPS[@]}"; do
     targets+=("$FLEET-$dp:etcd-multicluster-member-operator:etcd-multicluster-member-operator-controller-manager")
   done
-  targets+=("$MGMT_CTX:etcd-multicluster-operator:etcd-multicluster-operator-controller-manager")
+  if control_is_fleet_eks; then
+    targets+=("$CONTROL_CTX:etcd-multicluster-operator:etcd-multicluster-operator-controller-manager")
+  fi
   KUBECONFIG="$KCFG" "$ROOT/harness/fips-check.sh" "${targets[@]}"
   log "FIPS 140-3 mode active on every operator"
 }
@@ -390,8 +468,15 @@ dataplanes() {
   # Register the Dataplane objects (ADR-0027) and wait for each to report
   # Ready through its data-plane client. The shared registry carries the
   # kind kubeconfig profile; every AWS plane is then overlaid onto the
-  # STS profile (#18, ADR-0035).
-  kc mgmt wait --for=condition=Established \
+  # STS profile (#18, ADR-0035). On an external control-plane target
+  # this is the OpenShift layer's verb (its Dataplane CRs live on that
+  # cluster — phase-1 part B applied them from scripts/openshift/
+  # deploy.sh): skip, do not fork.
+  if ! control_is_fleet_eks; then
+    log "control-plane target $CONTROL_CTX is not the fleet's EKS control member — the Dataplane objects there are the external control plane's own layer's (on ROSA: mco-rosa-launch part B); skipped"
+    return 0
+  fi
+  kcc wait --for=condition=Established \
     crd/dataplanes.etcd-multicluster.managed.openshift.io --timeout=60s >/dev/null
   local dp sts_patch
   for dp in "${DPS[@]}"; do
@@ -401,8 +486,8 @@ dataplanes() {
     # makes kubectl's three-way patch re-add kubeconfigSecret next to sts,
     # and the exactly-one-of webhook rejects it (observed in the #8 rollout).
     # Existing planes are converged by the merge patches below.
-    if ! kc mgmt get dataplane "$dp" >/dev/null 2>&1; then
-      kc mgmt apply -f "$ROOT/kind/manifests/dataplanes.yaml" \
+    if ! kcc get dataplane "$dp" >/dev/null 2>&1; then
+      kcc apply -f "$ROOT/kind/manifests/dataplanes.yaml" \
         -l "harness-dataplane=$dp" >/dev/null
     fi
     # Stamp the gp3 claim template into the plane's Dataplane (#13,
@@ -410,7 +495,7 @@ dataplanes() {
     # template-free for kind and re-running is a no-op; members created
     # on this plane from now on run on PVCs, existing members keep the
     # backing they were born with (immutable for life).
-    kc mgmt patch dataplane "$dp" --type=merge \
+    kcc patch dataplane "$dp" --type=merge \
       --patch-file "$ROOT/aws/manifests/dataplane-volume-templates.yaml" >/dev/null
     # Swap the auth profile to STS (#18, ADR-0035). A JSON merge patch:
     # an explicit null removes the shared registry's kubeconfigSecret (a
@@ -423,9 +508,9 @@ dataplanes() {
     sts_patch="$DEPLOY_DIR/dataplane-sts-$dp.yaml"
     sed "s/__FLEET__/$FLEET/g" \
       "$ROOT/aws/manifests/dataplane-sts-$dp.yaml.tpl" > "$sts_patch"
-    kc mgmt patch dataplane "$dp" --type=merge --patch-file "$sts_patch" >/dev/null
+    kcc patch dataplane "$dp" --type=merge --patch-file "$sts_patch" >/dev/null
     wait_for "Dataplane $dp Ready" 180 bash -c "
-      [ \"\$(kubectl --kubeconfig '$KCFG' --context $MGMT_CTX get dataplane $dp \
+      [ \"\$(kubectl --kubeconfig '$CONTROL_KCFG' --context $CONTROL_CTX get dataplane $dp \
           -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"
   done
   log "Dataplanes ${DPS[*]} registered and Ready (STS auth, gp3 volume templates)"
@@ -438,16 +523,17 @@ dataplanes() {
 }
 
 # scale_operators_zero (#57) — both operators' Deployments to 0 replicas
-# (mgmt control, every plane member) and wait for the pods to leave: the
+# (the control-plane target's control operator, every plane member) and
+# wait for the pods to leave: the
 # finalizers already did their cleanup (fleet_reset phase 1), and a live
 # reconciler would re-add what the reset strips next.
 scale_operators_zero() {
   local dp
-  log "scaling the control operator to 0 (mgmt)"
-  kc mgmt -n etcd-multicluster-operator scale deployment \
+  log "scaling the control operator to 0 (control plane $CONTROL_CTX)"
+  kcc -n etcd-multicluster-operator scale deployment \
     etcd-multicluster-operator-controller-manager --replicas=0 >/dev/null
-  wait_for "control operator pod gone on mgmt" 300 bash -c "
-    [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $MGMT_CTX -n etcd-multicluster-operator \
+  wait_for "control operator pod gone on the control plane" 300 bash -c "
+    [ -z \"\$(kubectl --kubeconfig '$CONTROL_KCFG' --context $CONTROL_CTX -n etcd-multicluster-operator \
         get pods -l control-plane=controller-manager -o name 2>/dev/null)\" ]"
   for dp in "${DPS[@]}"; do
     log "scaling the member operator to 0 ($dp)"
@@ -464,7 +550,7 @@ scale_operators_zero() {
 # gone every finalizer strip and CRD delete would be rejected.
 delete_webhook_configurations() {
   local dp
-  kc mgmt delete validatingwebhookconfiguration \
+  kcc delete validatingwebhookconfiguration \
     etcd-multicluster-operator-validating-webhook-configuration \
     --ignore-not-found >/dev/null 2>&1 || true
   for dp in "${DPS[@]}"; do
@@ -488,9 +574,9 @@ strip_dataplane_finalizers() {
     if [ "${members:-0}" -gt 0 ] || [ "${pods:-0}" -gt 0 ]; then
       fail "fleet-reset: data plane $dp still hosts ${members} Member(s) and ${pods} member pod(s) — a non-trivial evacuation is in place, its Dataplane finalizers are never stripped; let the quorum deletion finish (or investigate) and re-run"
     fi
-    if kc mgmt get dataplane "$dp" >/dev/null 2>&1; then
+    if kcc get dataplane "$dp" >/dev/null 2>&1; then
       log "$dp: plane empty — stripping Dataplane finalizers"
-      kc mgmt patch dataplane "$dp" --type=merge \
+      kcc patch dataplane "$dp" --type=merge \
         -p '{"metadata":{"finalizers":[]}}' >/dev/null
     else
       log "$dp: no Dataplane object"
@@ -504,7 +590,11 @@ strip_dataplane_finalizers() {
 delete_crds() {
   local crd group
   for crd in etcdclusters members dataplanes; do
-    for group in mgmt "${DPS[@]}"; do
+    if ! kcc delete crd "${crd}.etcd-multicluster.managed.openshift.io" \
+        --ignore-not-found --wait=true --timeout=600s >/dev/null 2>&1; then
+      fail "fleet-reset: CRD ${crd}.etcd-multicluster.managed.openshift.io did not delete within 600s on the control plane ($CONTROL_CTX) — a finalizer holds it; investigate before re-running"
+    fi
+    for group in "${DPS[@]}"; do
       if ! kc "$group" delete crd "${crd}.etcd-multicluster.managed.openshift.io" \
           --ignore-not-found --wait=true --timeout=600s >/dev/null 2>&1; then
         fail "fleet-reset: CRD ${crd}.etcd-multicluster.managed.openshift.io did not delete within 600s on $group — a finalizer holds it; investigate before re-running"
@@ -536,9 +626,9 @@ fleet_reset() {
   local group ns dp quorum pvc pv vol lb tgs tg listener crd
 
   # --- what will be deleted, printed before anything moves ---------------
-  log "fleet reset: enumerating the fleet's CRD surface"
+  log "fleet reset: enumerating the fleet's CRD surface (control plane $CONTROL_CTX)"
   local clusters="" members=""
-  clusters="$(kc mgmt get etcdclusters -A --no-headers 2>/dev/null || true)"
+  clusters="$(kcc get etcdclusters -A --no-headers 2>/dev/null || true)"
   for dp in "${DPS[@]}"; do
     members+="$(kc "$dp" get members -A --no-headers 2>/dev/null || true)"$'\n'
   done
@@ -547,14 +637,15 @@ fleet_reset() {
   # own death on an empty fleet — count without a failing pipeline.
   count_lines() { printf '%s\n' "$1" | grep -c . || true; }
   echo "PLAN — the following will be deleted:"
-  echo "  EtcdClusters (mgmt, every namespace — their finalizers retire the"
+  echo "  EtcdClusters (the control plane $CONTROL_CTX, every namespace — their"
+  echo "  finalizers retire the"
   echo "  NLB listeners/target groups, the per-quorum namespaces and the member PVCs):"
   echo "    $(count_lines "$clusters") object(s)"
   printf '%s\n' "$clusters" | sed 's/^/    /'
   echo "  Members (data planes):"
   echo "    $(count_lines "$members") object(s)"
-  echo "  Operators: both Deployments scaled to 0 (mgmt control, every plane"
-  echo "  member), AFTER the quorum deletion, BEFORE anything below"
+  echo "  Operators: both Deployments scaled to 0 (control-plane control, every"
+  echo "  plane member), AFTER the quorum deletion, BEFORE anything below"
   echo "  Validating webhook configurations: both operators' (Fail-policy —"
   echo "  they must go before any finalizer strip or CRD delete)"
   echo "  Dataplane finalizers: stripped on every plane that hosts no Member"
@@ -567,16 +658,16 @@ fleet_reset() {
   echo "  NLBs ($NLB_NAME-*): listeners, target groups and the empty NLBs"
 
   # --- phase 1: quorum CRs first, with the operators still running --------
-  if kc mgmt get crd etcdclusters.etcd-multicluster.managed.openshift.io >/dev/null 2>&1; then
+  if kcc get crd etcdclusters.etcd-multicluster.managed.openshift.io >/dev/null 2>&1; then
     if [ -n "$clusters" ]; then
       log "deleting every EtcdCluster while the current operators run (finalizers do the cleanup)"
       while IFS=$'\t' read -r ns quorum; do
         [ -n "$quorum" ] || continue
-        kc mgmt -n "$ns" delete etcdcluster "$quorum" --wait=false >/dev/null 2>&1 || true
-      done < <(kc mgmt get etcdclusters -A -o json 2>/dev/null \
+        kcc -n "$ns" delete etcdcluster "$quorum" --wait=false >/dev/null 2>&1 || true
+      done < <(kcc get etcdclusters -A -o json 2>/dev/null \
         | jq -r '.items[] | [.metadata.namespace, .metadata.name] | @tsv')
       wait_for "every EtcdCluster gone (finalizers retired NLB/namespaces/PVCs)" 900 bash -c "
-        [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $MGMT_CTX get etcdclusters -A -o name 2>/dev/null)\" ]"
+        [ -z \"\$(kubectl --kubeconfig '$CONTROL_KCFG' --context $CONTROL_CTX get etcdclusters -A -o name 2>/dev/null)\" ]"
       log "every EtcdCluster is gone"
     else
       log "no EtcdClusters on the fleet"
