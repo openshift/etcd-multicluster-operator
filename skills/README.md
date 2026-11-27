@@ -37,8 +37,8 @@ not a prerequisite for it.
 | `mco-rosa-images` | the fleet ECR images copied into the ROSA internal registry + the puller identity | `scripts/openshift/images.sh` |
 | `mco-rosa-identity` | the control operator's web-identity role + the dp-admin trust append (revert in teardown) | `scripts/openshift/iam.sh` |
 | `mco-rosa-launch` | both directions on the ROSA cluster(s): member operator + VIP on the member side, the kubeconfigSecret Dataplane on the control-plane target (part A — the EKS control member, `CONTROL_PLANE_CTX`, or the control record), control operator + sts Dataplanes on the control side (part B) | `scripts/openshift/deploy.sh` |
-| `mco-rosa-verify` | the two pilot quorums, the assertion battery and the consumer etcdctl probes | `scripts/openshift/verify.sh` |
-| `mco-rosa-teardown` | label-scoped reversal of the OpenShift layers, leaving the ROSA cluster standing | `scripts/openshift/teardown.sh` |
+| `mco-rosa-verify` | the three pilot quorums (part A on the member plane, part B clusterZone on the EKS planes, the cross-plane quorum with the public digest-pinned operand), the assertion battery and the consumer etcdctl probes | `scripts/openshift/verify.sh` |
+| `mco-rosa-teardown` | label-scoped reversal of the OpenShift layers per record (the created clusters' TGW detach included), leaving the ROSA clusters standing | `scripts/openshift/teardown.sh` |
 | `mco-quorum-lifecycle` | one EtcdCluster's lifecycle with raw kubectl (the pilot) | `launch/operate/stop` suites |
 | `mco-suite-run` | the e2e chain (smoke / merge-batch / explicit suites) | `harness/aws/e2e/run.sh` |
 | `mco-local-gates` | the local gates: test, api-lint, lint, meta-test, image-gate, fips-check | `make` targets |
