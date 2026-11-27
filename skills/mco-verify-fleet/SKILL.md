@@ -1,6 +1,6 @@
 ---
 name: mco-verify-fleet
-description: "Prove the fleet's paths and policies with raw read-only queries, grouped as verify.sh groups them: cluster SG rules, mgmt to every data-plane API by name and by private IP over the TGW, the live member paths read from status.endpoints (Services, node-IP advertisement, SAN check, PVCs), the aws-nlb endpoint tier (pool slots, target groups tracking member pod IPs), NAT egress, the STS identity chain, the #38 IAM smoke (live == rendered, Access Analyzer, policy simulator), member pods IAM-free, failure-domain plumbing and placement. Node probes are the optional tail. CI equivalent: scripts/aws/verify.sh (+ scripts/aws/node-probe.sh)."
+description: "Prove the fleet's paths and policies with raw read-only queries, grouped as verify.sh groups them: cluster SG rules, the control plane to every data-plane API by name and by private IP over the TGW, the live member paths read from status.endpoints (Services, node-IP advertisement, SAN check, PVCs), the aws-nlb endpoint tier (pool slots, target groups tracking member pod IPs), NAT egress, the STS identity chain, the #38 IAM smoke (live == rendered, Access Analyzer, policy simulator), member pods IAM-free, failure-domain plumbing and placement. The control plane is the fleet's EKS control member or CONTROL_PLANE_CTX (an external control cluster's context — the mixed shape's ROSA control cluster; the EKS-control identity and control-to-plane groups then skip to that cluster's own layer). Node probes are the optional tail. CI equivalent: scripts/aws/verify.sh (+ scripts/aws/node-probe.sh)."
 ---
 
 # Verify the fleet (connectivity, identity, endpoint tier)
@@ -21,12 +21,30 @@ pods IAM-free, **5** failure-domain plumbing, **6** control-owned
 placement, **7** zero-quorum residue. Probe pods run in the
 `eqo-verify` namespace and are deleted by the last step.
 
+**Control-plane target (D2a, ADR-0047).** Every check that reads the
+control plane (the EtcdClusters, the Dataplanes, the control operator)
+resolves the target the same way: `$CONTROL_PLANE_CTX` (an external
+control cluster's context in the caller's own kubeconfig — the mixed
+shape passes the ROSA control cluster's) wins, otherwise it is the
+fleet's own EKS control member; neither fails closed. On an external
+target the EKS-control-specific groups skip with a pointer to that
+cluster's own layer — group 1's control-to-plane probes (Step 3:
+`mco-rosa-preflight` / `mco-rosa-verify` own the external control
+plane's paths), the EKS control identity rows (Steps 10's tail, 11)
+and the control-operator posture rows — while every plane-side and
+control-plane-object group (member rows, endpoint tier, Dataplanes,
+placement, zero-residue) runs unchanged against the target.
+
 ## Inputs
 
 - The site binding and fleet shape, already loaded in the shell that
   runs the steps (Step 0 confirms; the control runner loads them via
   CLAUDE_ENV_FILE, a human operator sources them once in their own
   shell). This skill takes no other arguments.
+- The control-plane target: `CONTROL_PLANE_CTX` (optional; an external
+  control cluster's context in the caller's own kubeconfig — the mixed
+  shape's ROSA control cluster). Unset means the fleet's own EKS
+  control member; a shape with none REQUIRES it (the steps fail closed).
 - Shape values it relies on: `AWS_CLUSTERS`, `DATA_PLANES`,
   `FLEET_SUMMARY_CIDR`, `NODEPORT_RANGE_START`, `NODEPORT_RANGE_END`,
   `CLUSTER_SG_API_PORT`, `MEMBER_STORAGE_CLASS`, `MEMBER_DYNAMIC_POOL`,
@@ -62,20 +80,38 @@ CI equivalent: `scripts/aws/lib.sh` sourcing the binding before params.env
 
 ### Step 1: prove the fleet is up and launched
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_member="$c"
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$cp_member" ]; then
+      cp_ctx="$FLEET-$cp_member"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
     for c in "${AWS_CLUSTERS[@]}"; do
       st="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$c" \
         --query 'cluster.status' --output text 2>/dev/null || echo NONE)"
       echo "$c: cluster $st"
     done
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n etcd-multicluster-operator get deployment etcd-multicluster-operator-controller-manager \
-      -o jsonpath='{.status.readyReplicas}/{.status.replicas}{"\n"}'
+    if [ "$cp_eks" = 1 ]; then
+      kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" \
+        -n etcd-multicluster-operator get deployment etcd-multicluster-operator-controller-manager \
+        -o jsonpath='{.status.readyReplicas}/{.status.replicas}{"\n"}'
+    else
+      echo "control operator: the control-plane target is external ($cp_ctx) - its operator rows are that cluster's own layer's (mco-rosa-verify); skipped"
+    fi
     for c in "${DATA_PLANES[@]}"; do
       kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" \
         -n etcd-multicluster-member-operator get deployment etcd-multicluster-member-operator-controller-manager \
         -o jsonpath='{.status.readyReplicas}/{.status.replicas}{"\n"}'
     done
-Expect: one `cluster ACTIVE` line per member, then `1/1` for the control operator and per data plane's member operator
+Expect: one `cluster ACTIVE` line per member, then `1/1` for the control operator and per data plane's member operator — on an external control-plane target, the control-operator row is its skip note instead
 Success: every cluster is `ACTIVE` and every operator Deployment reports ready — the checks below read paths only a launched fleet has
 On failure: stop — the fleet is not launched (`mco-launch-eks`); if every context times out, see the failure taxonomy
 Idempotent: yes (read-only)
@@ -102,14 +138,32 @@ CI equivalent: `scripts/aws/verify.sh` group 0
 
 ### Step 3: group 1 — mgmt reaches every data-plane API, by name and by private IP
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_member="$c"
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$cp_member" ]; then
+      cp_ctx="$FLEET-$cp_member"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
+    if [ "$cp_eks" != 1 ]; then
+      echo "control-plane target is not the fleet's EKS control member - the control-plane-to-plane API paths are the external control plane's own layer's (mco-rosa-preflight / mco-rosa-verify); group 1 skipped"
+      exit 0
+    fi
     ns="eqo-verify"
     image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:6209448df9ea6fced89736b4498aada2fad5561bcd91bed2a466db09f3a18537}"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" wait --for=delete "namespace/$ns" --timeout=180s >/dev/null 2>&1 || true
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" create namespace "$ns" --dry-run=client -o yaml \
-      | kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" apply -f -
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" label namespace "$ns" \
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" wait --for=delete "namespace/$ns" --timeout=180s >/dev/null 2>&1 || true
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" create namespace "$ns" --dry-run=client -o yaml \
+      | kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" apply -f -
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" label namespace "$ns" \
       pod-security.kubernetes.io/enforce=privileged --overwrite
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$ns" apply -f - <<EOF
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n "$ns" apply -f - <<EOF
     apiVersion: v1
     kind: Pod
     metadata: {name: client}
@@ -123,13 +177,13 @@ Command:
         command: ["/bin/bash", "-c", $(printf '%s' "exec sleep infinity" | jq -Rs .)]
         securityContext: {runAsUser: 0}
     EOF
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$ns" \
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n "$ns" \
       wait --for=condition=Ready pod/client --timeout=360s
     for c in "${DATA_PLANES[@]}"; do
       ep="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$c" \
         --query cluster.endpoint --output text)"
       host="${ep#https://}"
-      if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$ns" exec client \
+      if kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n "$ns" exec client \
            -- curl -sk -m 10 -o /dev/null "$ep/version" 2>/dev/null; then
         echo "PASS mgmt -> $c API by name (public endpoint via NAT)"
       else
@@ -145,7 +199,7 @@ Command:
       for pip in $pips; do
         tried=$((tried+1))
         for _ in 1 2 3; do
-          if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$ns" exec client \
+          if kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n "$ns" exec client \
                -- curl -sk -m 10 -o /dev/null --resolve "$host:443:$pip" "$ep/version" 2>/dev/null; then
             ok="$pip"; break 2
           fi
@@ -158,7 +212,7 @@ Command:
         echo "FAIL mgmt -> $c API private endpoint: none of [$pips] answered over TGW"
       fi
     done
-Expect: the namespace/label/apply/wait output, then per data plane two PASS (or FAIL) lines
+Expect: the namespace/label/apply/wait output, then per data plane two PASS (or FAIL) lines — on an external control-plane target, the single group-1 skip line instead
 Success: every data plane answers BOTH paths — any HTTP status proves the path (a TLS answer from the API server is 401/403 here; `curl -f` is deliberately not used), and the private-endpoint row proves the TGW path by IP (an EKS endpoint name resolves to its private addresses only inside its own VPC)
 On failure: stop — report the failing plane and which of the two paths
 Idempotent: yes (the probe namespace and pod are reused; a terminating namespace is waited out first)
@@ -205,8 +259,22 @@ CI equivalent: `scripts/aws/verify.sh` group 2 (its source probe pods)
 
 ### Step 5: group 2 — read the live member rows
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_member="$c"
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$cp_member" ]; then
+      cp_ctx="$FLEET-$cp_member"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
     tmp="$(mktemp -d)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get etcdclusters -A -o json > "$tmp/all.json" 2>/dev/null || true
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get etcdclusters -A -o json > "$tmp/all.json" 2>/dev/null || true
     jq '{items: [.items[] | select(.metadata.labels["harness-quorum"] == "true")]}' "$tmp/all.json" > "$tmp/ours.json"
     foreign="$(jq '[.items[] | select(.metadata.labels["harness-quorum"] != "true")] | length' "$tmp/all.json")"
     [ "${foreign:-0}" -gt 0 ] && echo "$foreign EtcdCluster(s) not harness-owned, ignored (harness-quorum != true)"
@@ -226,8 +294,22 @@ CI equivalent: `scripts/aws/verify.sh` group 2 (its members.tsv build)
 
 ### Step 6: group 2 — the member path checks (per live member)
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_member="$c"
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$cp_member" ]; then
+      cp_ctx="$FLEET-$cp_member"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
     tmp="$(mktemp -d)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get etcdclusters -A -o json 2>/dev/null \
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get etcdclusters -A -o json 2>/dev/null \
       | jq '{items: [.items[] | select(.metadata.labels["harness-quorum"] == "true")]}' > "$tmp/ours.json"
     jq -r '.items[]
            | .metadata.namespace as $ns
@@ -302,8 +384,22 @@ CI equivalent: `scripts/aws/verify.sh` group 2 (its six per-member checks)
 
 ### Step 7: group 2b — the aws-nlb endpoint tier
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_member="$c"
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$cp_member" ]; then
+      cp_ctx="$FLEET-$cp_member"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
     tmp="$(mktemp -d)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get etcdclusters -A -o json 2>/dev/null \
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get etcdclusters -A -o json 2>/dev/null \
       | jq '{items: [.items[] | select(.metadata.labels["harness-quorum"] == "true")]}' > "$tmp/ours.json"
     jq -r '.items[]
            | select((.spec.endpoint.provider // "external") == "aws-nlb")
@@ -396,8 +492,22 @@ CI equivalent: `scripts/aws/verify.sh` group 2b (via the read-only nlb.sh verbs:
 
 ### Step 8: node-to-node NodePort paths over the TGW
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_member="$c"
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$cp_member" ]; then
+      cp_ctx="$FLEET-$cp_member"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
     tmp="$(mktemp -d)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get etcdclusters -A -o json 2>/dev/null \
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get etcdclusters -A -o json 2>/dev/null \
       | jq '{items: [.items[] | select(.metadata.labels["harness-quorum"] == "true")]}' > "$tmp/ours.json"
     jq -r '.items[]
            | .metadata.namespace as $ns
@@ -453,6 +563,20 @@ CI equivalent: `scripts/aws/verify.sh` group 3
 
 ### Step 10: group 4 — the STS identity chain
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_member="$c"
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$cp_member" ]; then
+      cp_ctx="$FLEET-$cp_member"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
     account="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
     arn="arn:aws:iam::$account:role/$DP_ADMIN_ROLE"
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
@@ -474,40 +598,44 @@ Command:
       else
         echo "PASS $c: no static quorum-control ServiceAccount"
       fi
-      cluster_name="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplane "$c" \
+      cluster_name="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get dataplane "$c" \
         -o jsonpath='{.spec.sts.clusterName}' 2>/dev/null || true)"
-      kcs="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplane "$c" \
+      kcs="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get dataplane "$c" \
         -o jsonpath='{.spec.kubeconfigSecret.name}' 2>/dev/null || true)"
       [ "$cluster_name" = "$FLEET-$c" ] && [ -z "$kcs" ] \
         && echo "PASS $c: Dataplane on spec.sts with no kubeconfigSecret" \
         || echo "FAIL $c: Dataplane profile ($cluster_name/$kcs)"
-      if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" get secret "$c-kubeconfig" >/dev/null 2>&1; then
+      if kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n "$qns" get secret "$c-kubeconfig" >/dev/null 2>&1; then
         echo "FAIL mgmt: $c-kubeconfig Secret remains"
       else
         echo "PASS mgmt: no $c-kubeconfig Secret"
       fi
     done
-    doc="$(aws iam get-role --role-name "$DP_ADMIN_ROLE" --query 'Role.AssumeRolePolicyDocument' --output json \
-      --profile "$AWS_PROFILE" --region "$AWS_REGION" 2>/dev/null || true)"
-    if printf '%s' "$doc" | grep -q "system:serviceaccount:etcd-multicluster-operator:etcd-multicluster-operator-controller-manager" \
-       && printf '%s' "$doc" | grep -q "oidc-provider"; then
-      echo "PASS mgmt: $DP_ADMIN_ROLE trust pins the control operator SA via OIDC"
+    if [ "$cp_eks" = 1 ]; then
+      doc="$(aws iam get-role --role-name "$DP_ADMIN_ROLE" --query 'Role.AssumeRolePolicyDocument' --output json \
+        --profile "$AWS_PROFILE" --region "$AWS_REGION" 2>/dev/null || true)"
+      if printf '%s' "$doc" | grep -q "system:serviceaccount:etcd-multicluster-operator:etcd-multicluster-operator-controller-manager" \
+         && printf '%s' "$doc" | grep -q "oidc-provider"; then
+        echo "PASS mgmt: $DP_ADMIN_ROLE trust pins the control operator SA via OIDC"
+      else
+        echo "FAIL mgmt: $DP_ADMIN_ROLE trust is not pinned"
+      fi
+      if aws iam get-role-policy --role-name "$FLEET-$cp_member-control-operator" --policy-name sts-assume-role \
+           --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null 2>&1; then
+        echo "PASS mgmt: $FLEET-$cp_member-control-operator carries the sts-assume-role policy"
+      else
+        echo "FAIL mgmt: sts-assume-role policy missing"
+      fi
+      args="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n etcd-multicluster-operator \
+        get deployment etcd-multicluster-operator-controller-manager \
+        -o jsonpath='{range .spec.template.spec.containers[0].args[*]}{@}{"\n"}{end}' 2>/dev/null || true)"
+      printf '%s\n' "$args" | grep -Fqx -- "--aws-sts-role-arn=$arn" \
+        && echo "PASS mgmt: control operator Deployment carries --aws-sts-role-arn" \
+        || echo "FAIL mgmt: control operator Deployment lacks --aws-sts-role-arn"
     else
-      echo "FAIL mgmt: $DP_ADMIN_ROLE trust is not pinned"
+      echo "control-plane identity rows: the control-plane target is external ($cp_ctx) - the control identity and operator flag rows are that cluster's own layer's (mco-rosa-identity / mco-rosa-verify); skipped"
     fi
-    if aws iam get-role-policy --role-name "$FLEET-mgmt-control-operator" --policy-name sts-assume-role \
-         --profile "$AWS_PROFILE" --region "$AWS_REGION" >/dev/null 2>&1; then
-      echo "PASS mgmt: $FLEET-mgmt-control-operator carries the sts-assume-role policy"
-    else
-      echo "FAIL mgmt: sts-assume-role policy missing"
-    fi
-    args="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n etcd-multicluster-operator \
-      get deployment etcd-multicluster-operator-controller-manager \
-      -o jsonpath='{range .spec.template.spec.containers[0].args[*]}{@}{"\n"}{end}' 2>/dev/null || true)"
-    printf '%s\n' "$args" | grep -Fqx -- "--aws-sts-role-arn=$arn" \
-      && echo "PASS mgmt: control operator Deployment carries --aws-sts-role-arn" \
-      || echo "FAIL mgmt: control operator Deployment lacks --aws-sts-role-arn"
-Expect: five PASS (or FAIL) rows per data plane (the fifth is the per-plane `mgmt: no <c>-kubeconfig Secret` row), then the three mgmt rows (trust pin, assume-role policy, operator flag)
+Expect: five PASS (or FAIL) rows per data plane (the fifth is the per-plane `mgmt: no <c>-kubeconfig Secret` row), then the three mgmt rows (trust pin, assume-role policy, operator flag) — on an external control-plane target, the per-plane rows plus the control-identity skip note instead of the three mgmt rows
 Success: the whole AWS-native chain holds — every plane's STANDARD access entry maps the dp-admin role to the control group, the control RBAC is present, nothing static remains (no quorum-control SA, no per-plane kubeconfig Secret), every Dataplane is on `spec.sts`, the dp-admin trust pins the control SA through the mgmt OIDC provider, the mgmt role may assume it, and the operator carries the flag
 On failure: stop — a FAIL here is an identity-layer defect (see `mco-aws-identity`); report the row
 Idempotent: yes (read-only)
@@ -515,12 +643,30 @@ CI equivalent: `scripts/aws/verify.sh` group 4
 
 ### Step 11: group 4b — IAM policy smoke, mgmt rows (live == rendered, analyzer, simulator)
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_member="$c"
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$cp_member" ]; then
+      cp_ctx="$FLEET-$cp_member"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
+    if [ "$cp_eks" != 1 ]; then
+      echo "control-plane target is not the fleet's EKS control member - the EKS control identity documents do not exist (that cluster's identity is mco-rosa-identity's); group 4b mgmt rows skipped"
+      exit 0
+    fi
     account="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
-    issuer="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-mgmt" \
+    issuer="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$cp_member" \
       --query 'cluster.identity.oidc.issuer' --output text)"
     key="${issuer#https://}"
     sub="system:serviceaccount:etcd-multicluster-operator:etcd-multicluster-operator-controller-manager"
-    role="$FLEET-mgmt-control-operator"
+    role="$FLEET-$cp_member-control-operator"
     trust="$(scripts/aws/iam-render.sh control-operator/config/aws/iam/control-operator.trust.json.tpl \
       "OIDC_PROVIDER_ARN=arn:aws:iam::$account:oidc-provider/$key" "OIDC_ISSUER=$key" "CONTROL_SERVICE_ACCOUNT_SUBJECT=$sub")"
     nlb="$(scripts/aws/iam-render.sh control-operator/config/aws/iam/control-operator-nlb.policy.json.tpl \
@@ -563,7 +709,7 @@ Command:
       --query 'EvaluationResults[0].EvalDecision' --output text --profile "$AWS_PROFILE" --region "$AWS_REGION" 2>/dev/null || true)"
     [ "$got" = implicitDeny ] && echo "PASS mgmt: $role CreateLoadBalancer on a foreign NLB ARN = implicitDeny" \
       || echo "FAIL mgmt: $role CreateLoadBalancer on a foreign NLB ARN ($got)"
-Expect: three `== rendered` rows, three analyzer rows and two simulator rows, all PASS
+Expect: three `== rendered` rows, three analyzer rows and two simulator rows, all PASS — on an external control-plane target, the single skip line instead
 Success: the live mgmt documents equal the versioned templates rendered for THIS binding (canonical JSON), Access Analyzer returns zero ERROR/SECURITY_WARNING findings on each rendered document, and the simulator answers the exact #35 ARN shapes — the pool NLB name allowed, a foreign NLB denied
 On failure: stop — a `!= rendered` row is drift (report the role, the policy and the canonical diff); a simulator FAIL names the Sid that is wrong
 Idempotent: yes (read-only)
@@ -571,16 +717,35 @@ CI equivalent: `scripts/aws/verify.sh` group 4b (its mgmt rows)
 
 ### Step 12: group 4b — IAM policy smoke, dp-admin and per-plane LBC rows
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_member="$c"
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$cp_member" ]; then
+      cp_ctx="$FLEET-$cp_member"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
     account="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
-    issuer="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-mgmt" \
-      --query 'cluster.identity.oidc.issuer' --output text)"
-    key="${issuer#https://}"
     sub="system:serviceaccount:etcd-multicluster-operator:etcd-multicluster-operator-controller-manager"
     lbcsub="system:serviceaccount:kube-system:aws-load-balancer-controller"
-    trust="$(scripts/aws/iam-render.sh control-operator/config/aws/iam/dataplane-admin.trust.json.tpl \
-      "CONTROL_ROLE_ARN=arn:aws:iam::$account:role/$FLEET-mgmt-control-operator" \
-      "OIDC_PROVIDER_ARN=arn:aws:iam::$account:oidc-provider/$key" "OIDC_ISSUER=$key" \
-      "CONTROL_SERVICE_ACCOUNT_SUBJECT=$sub")"
+    if [ "$cp_eks" = 1 ]; then
+      issuer="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$cp_member" \
+        --query 'cluster.identity.oidc.issuer' --output text)"
+      key="${issuer#https://}"
+      trust="$(scripts/aws/iam-render.sh control-operator/config/aws/iam/dataplane-admin.trust.json.tpl \
+        "CONTROL_ROLE_ARN=arn:aws:iam::$account:role/$FLEET-$cp_member-control-operator" \
+        "OIDC_PROVIDER_ARN=arn:aws:iam::$account:oidc-provider/$key" "OIDC_ISSUER=$key" \
+        "CONTROL_SERVICE_ACCOUNT_SUBJECT=$sub")"
+    else
+      trust="$(jq -n '{Version: "2012-10-17", Statement: []}')"
+      echo "control-plane target is external - the dp-admin trust's control identity is the OpenShift layer's appended statement (mco-rosa-identity checks it); only the empty-statement base is rendered here"
+    fi
     arns="$(printf '%s\n' "${DATA_PLANES[@]}" | jq -R -s -r \
       --arg region "$AWS_REGION" --arg account "$account" --arg prefix "$FLEET" \
       'split("\n")[:-1]
@@ -588,10 +753,12 @@ Command:
        | "[\n" + (map("        \"" + . + "\"") | join(",\n")) + "\n      ]"')"
     policy="$(scripts/aws/iam-render.sh control-operator/config/aws/iam/dataplane-admin.policy.json.tpl \
       "DATAPLANE_CLUSTER_ARNS=$arns")"
-    live="$(aws iam get-role --role-name "$DP_ADMIN_ROLE" --query 'Role.AssumeRolePolicyDocument' --output json \
-      --profile "$AWS_PROFILE" --region "$AWS_REGION")"
-    [ "$(printf '%s' "$live" | jq -S .)" = "$(printf '%s' "$trust" | jq -S .)" ] \
-      && echo "PASS mgmt: $DP_ADMIN_ROLE trust == rendered" || echo "FAIL mgmt: $DP_ADMIN_ROLE trust != rendered"
+    if [ "$cp_eks" = 1 ]; then
+      live="$(aws iam get-role --role-name "$DP_ADMIN_ROLE" --query 'Role.AssumeRolePolicyDocument' --output json \
+        --profile "$AWS_PROFILE" --region "$AWS_REGION")"
+      [ "$(printf '%s' "$live" | jq -S .)" = "$(printf '%s' "$trust" | jq -S .)" ] \
+        && echo "PASS mgmt: $DP_ADMIN_ROLE trust == rendered" || echo "FAIL mgmt: $DP_ADMIN_ROLE trust != rendered"
+    fi
     live="$(aws iam get-role-policy --role-name "$DP_ADMIN_ROLE" --policy-name etcd-dataplane-admin --query PolicyDocument --output json \
       --profile "$AWS_PROFILE" --region "$AWS_REGION")"
     [ "$(printf '%s' "$live" | jq -S .)" = "$(printf '%s' "$policy" | jq -S .)" ] \
@@ -642,7 +809,7 @@ Command:
       [ "$got" = implicitDeny ] && echo "PASS $c: LBC role RegisterTargets on a foreign target group = implicitDeny" \
         || echo "FAIL $c: LBC role RegisterTargets on a foreign target group ($got)"
     done
-Expect: two dp-admin `== rendered` rows, then per data plane two `== rendered`, two analyzer and three simulator rows
+Expect: two dp-admin `== rendered` rows, then per data plane two `== rendered`, two analyzer and three simulator rows — on an external control-plane target, the dp-admin policy row (not its trust row) plus the per-plane rows
 Success: every harness/product role's live documents equal the renders and pass the analyzer, and the simulator answers the exact #35 ARN shapes per plane — quorum target groups allowed (`DescribeTargetGroups` with `Resource *`, `RegisterTargets` on a `<quorum>-tg/<16-hex-id>` ARN), a foreign target group implicitDeny
 On failure: stop — as Step 11; a FAIL names the role and the Sid
 Idempotent: yes (read-only)
@@ -650,6 +817,20 @@ CI equivalent: `scripts/aws/verify.sh` group 4b (its dp-admin and per-plane rows
 
 ### Step 13: group 4c — members are IAM-free
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_member="$c"
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$cp_member" ]; then
+      cp_ctx="$FLEET-$cp_member"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
     mons=etcd-multicluster-member-operator
     msa=etcd-multicluster-member-operator-controller-manager
     for c in "${DATA_PLANES[@]}"; do
@@ -659,7 +840,7 @@ Command:
         || echo "FAIL $c: member operator ServiceAccount is annotated ($ann)"
     done
     tmp="$(mktemp -d)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get etcdclusters -A -o json 2>/dev/null \
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get etcdclusters -A -o json 2>/dev/null \
       | jq '{items: [.items[] | select(.metadata.labels["harness-quorum"] == "true")]}' > "$tmp/ours.json"
     jq -r '.items[] | [.metadata.name] | @tsv' "$tmp/ours.json" 2>/dev/null | while IFS=$'\t' read -r quorum; do
       [ -n "$quorum" ] || continue
@@ -685,6 +866,20 @@ CI equivalent: `scripts/aws/verify.sh` group 4c
 
 ### Step 14: group 5 — failure-domain policy plumbing
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_member="$c"
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$cp_member" ]; then
+      cp_ctx="$FLEET-$cp_member"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
     actions="$(aws iam get-role-policy --role-name "$DP_ADMIN_ROLE" --policy-name etcd-dataplane-admin \
       --query 'PolicyDocument.Statement[].Action' --output text --profile "$AWS_PROFILE" --region "$AWS_REGION" 2>/dev/null || true)"
     actions=" $(printf '%s' "$actions" | tr -s '[:space:]' ' ') "
@@ -697,9 +892,9 @@ Command:
         --query "Stacks[0].Outputs[?OutputKey=='PrivateSubnetIds'].OutputValue" --output text)"
       want="$(aws ec2 describe-subnets --profile "$AWS_PROFILE" --region "$AWS_REGION" --subnet-ids ${subnets//,/ } \
         --query 'Subnets[].AvailabilityZoneId' --output text | tr '\t' '\n' | sort | paste -sd' ' -)"
-      ids="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplane "$c" \
+      ids="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get dataplane "$c" \
         -o jsonpath='{.status.zones[*].id}' 2>/dev/null || true)"
-      bare="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplane "$c" -o json 2>/dev/null \
+      bare="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get dataplane "$c" -o json 2>/dev/null \
         | jq '[.status.zones[]? | select((.name // "") == "" or ((.subnets // []) | length) == 0)] | length' || true)"
       got="$(printf '%s\n' "$ids" | tr ' ' '\n' | sort | paste -sd' ' -)"
       [ -n "$ids" ] && [ "$got" = "$want" ] && [ "${bare:-1}" -eq 0 ] \
@@ -717,31 +912,35 @@ Command:
         && echo "PASS $c: one member NodePool ($MEMBER_DYNAMIC_POOL), dynamic, no zone requirement; no static or anchor pool, no anchor-labelled node" \
         || echo "FAIL $c: member NodePool shape ($pools/$replicas/$zones/$anchors)"
     done
-    args="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n etcd-multicluster-operator \
-      get deployment etcd-multicluster-operator-controller-manager \
-      -o jsonpath='{range .spec.template.spec.containers[0].args[*]}{@}{"\n"}{end}' 2>/dev/null || true)"
-    if printf '%s\n' "$args" | grep -q -- '--max-members-per-node'; then
-      echo "FAIL mgmt: control operator carries the retired --max-members-per-node flag"
+    if [ "$cp_eks" = 1 ]; then
+      args="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n etcd-multicluster-operator \
+        get deployment etcd-multicluster-operator-controller-manager \
+        -o jsonpath='{range .spec.template.spec.containers[0].args[*]}{@}{"\n"}{end}' 2>/dev/null || true)"
+      if printf '%s\n' "$args" | grep -q -- '--max-members-per-node'; then
+        echo "FAIL mgmt: control operator carries the retired --max-members-per-node flag"
+      else
+        echo "PASS mgmt: control operator carries no --max-members-per-node flag"
+      fi
     else
-      echo "PASS mgmt: control operator carries no --max-members-per-node flag"
+      echo "control-operator flag row: the control-plane target is external ($cp_ctx) - that cluster's operator posture is mco-rosa-verify's; skipped"
     fi
     tmp="$(mktemp -d)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get etcdclusters -A -o json 2>/dev/null \
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get etcdclusters -A -o json 2>/dev/null \
       | jq '{items: [.items[] | select(.metadata.labels["harness-quorum"] == "true")]}' > "$tmp/ours.json"
     jq -r '.items[] | [.metadata.namespace, .metadata.name] | @tsv' "$tmp/ours.json" 2>/dev/null | while IFS=$'\t' read -r ns quorum; do
       [ -n "$quorum" ] || continue
-      gen="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$ns" get etcdcluster "$quorum" \
+      gen="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n "$ns" get etcdcluster "$quorum" \
         -o jsonpath='{.metadata.generation}')"
-      cgen="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$ns" get etcdcluster "$quorum" \
+      cgen="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n "$ns" get etcdcluster "$quorum" \
         -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].observedGeneration}')"
-      status="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$ns" get etcdcluster "$quorum" \
+      status="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n "$ns" get etcdcluster "$quorum" \
         -o jsonpath='{.status.conditions[?(@.type=="PlacementVerified")].status}')"
       [ "$cgen" = "$gen" ] && [ "$status" = True ] \
         && echo "PASS $ns/$quorum: PlacementVerified=True (current generation)" \
         || echo "FAIL $ns/$quorum: PlacementVerified ($status, gen $cgen/$gen)"
     done
     rm -rf "$tmp"
-Expect: the dp-admin action row, per data plane a zones row and a NodePool row, the flag row, and (when quorums are live) one PlacementVerified row per quorum
+Expect: the dp-admin action row, per data plane a zones row and a NodePool row, the flag row, and (when quorums are live) one PlacementVerified row per quorum — on an external control-plane target, the flag row is its skip note instead
 Success: zones are observed not declared (every Dataplane carries the three hydrated zone ids of its VPC — derived from its private subnets, region-agnostic), every plane runs exactly one dynamic unpinned member NodePool with no anchor residue, the control operator carries no retired density flag, and every live harness quorum reports `PlacementVerified=True` for its current generation; no node count is asserted anywhere — planes scale from zero
 On failure: stop — a zones FAIL means the dp-admin policy or the operator's zone hydration is broken; report the plane
 Idempotent: yes (read-only)
@@ -749,21 +948,35 @@ CI equivalent: `scripts/aws/verify.sh` group 5
 
 ### Step 15: group 6 — control-owned placement
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_member="$c"
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$cp_member" ]; then
+      cp_ctx="$FLEET-$cp_member"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
     tmp="$(mktemp -d)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get etcdclusters -A -o json 2>/dev/null \
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get etcdclusters -A -o json 2>/dev/null \
       | jq '{items: [.items[] | select(.metadata.labels["harness-quorum"] == "true")]}' > "$tmp/ours.json"
     jq -r '.items[] | [.metadata.namespace, .metadata.name] | @tsv' "$tmp/ours.json" 2>/dev/null | while IFS=$'\t' read -r ns quorum; do
       [ -n "$quorum" ] || continue
-      want="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$ns" get etcdcluster "$quorum" \
+      want="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n "$ns" get etcdcluster "$quorum" \
         -o jsonpath='{.spec.members}')"
-      cur="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$ns" get etcdcluster "$quorum" \
+      cur="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n "$ns" get etcdcluster "$quorum" \
         -o jsonpath='{.status.placement.current[*].name}' | wc -w)"
       [ "$cur" = "$want" ] \
         && echo "PASS $ns/$quorum: placement.current counts spec.members" \
         || echo "FAIL $ns/$quorum: placement.current ($cur) vs spec.members ($want)"
-      cur_l="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$ns" get etcdcluster "$quorum" \
+      cur_l="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n "$ns" get etcdcluster "$quorum" \
         -o jsonpath='{.status.placement.current[*].name}' | tr ' ' '\n' | sort | paste -sd, -)"
-      tgt="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$ns" get etcdcluster "$quorum" \
+      tgt="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n "$ns" get etcdcluster "$quorum" \
         -o jsonpath='{.status.placement.target[*].name}' | tr ' ' '\n' | sort | paste -sd, -)"
       [ "$cur_l" = "$tgt" ] \
         && echo "PASS $ns/$quorum: placement.target equals placement.current (settled)" \
@@ -781,7 +994,21 @@ CI equivalent: `scripts/aws/verify.sh` group 6
 
 ### Step 16: group 7 — zero-quorum residue
 Command:
-    n="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get etcdclusters -A -o name 2>/dev/null | grep -c . || true)"
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_member="$c"
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$cp_member" ]; then
+      cp_ctx="$FLEET-$cp_member"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
+    n="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get etcdclusters -A -o name 2>/dev/null | grep -c . || true)"
     if [ "$n" = 0 ]; then
       nlbs="$(aws elbv2 describe-load-balancers \
         --query "LoadBalancers[?starts_with(LoadBalancerName, '$FLEET-vip-')].LoadBalancerName" \
