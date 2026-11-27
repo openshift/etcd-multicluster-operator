@@ -94,7 +94,9 @@ the member-side cluster, the control operator on the control side, the
 Dataplanes stand both directions, the VIP Deployment is up (Step 3
 re-reads it), and cert-manager runs on BOTH ROSA clusters
 (`mco-rosa-preflight` Step 7's check — the operators' admission
-webhooks and the member certificate issuance need it; a cluster
+webhooks and the member certificate issuance need it; on created
+clusters `mco-rosa-hydrate` Step 7 installs it before the operators,
+so the hydrate path satisfies this precondition; a cluster
 without it fails at the launch layer, never here). The fleet's planes
 answer. A failed precondition stops the skill before the first apply.
 The hydration pointer may sit anywhere (launch Step 13 leaves it at

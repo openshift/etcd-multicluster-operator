@@ -1,6 +1,6 @@
 ---
 name: mco-rosa-hydrate
-description: "Hydrate a CREATED ROSA cluster through the existing OpenShift layers: with the site binding's ROSA_CLUSTER_ID empty, lib.sh's seam derives the cluster fields from run state (cluster.env, written by mco-rosa-create), and this skill runs the SAME layer sequence as Phase 1 — network (TGW attach, node-SG ingress, API allowlist), images (ECR -> internal registry), identity (the control role, scoped to the CONTROL record's issuer — a dp-role hydration skips it: the member plane is IAM-free), launch (part A when the shape has a control member — the EKS control member or the control record — and the hydrated cluster is a member side; part B when the hydrated cluster IS the control side; the VIP with part A) — one path, only the field source differs. The layer skills own the raw procedures; this skill is their sequencing with the state-derived binding. CI equivalent: the scripts/openshift layer verbs it sequences."
+description: "Hydrate a CREATED ROSA cluster through the existing OpenShift layers: with the site binding's ROSA_CLUSTER_ID empty, lib.sh's seam derives the cluster fields from run state (cluster.env, written by mco-rosa-create), and this skill runs the SAME layer sequence as Phase 1 — network (TGW attach, node-SG ingress, API allowlist), images (ECR -> internal registry), identity (the control role, scoped to the CONTROL record's issuer — a dp-role hydration skips it: the member plane is IAM-free), cert-manager (the pinned upstream manifest, before the operators' webhooks), launch (part A when the shape has a control member — the EKS control member or the control record — and the hydrated cluster is a member side; part B when the hydrated cluster IS the control side; the VIP with part A) — one path, only the field source differs. The layer skills own the raw procedures; this skill is their sequencing with the state-derived binding. CI equivalent: the scripts/openshift layer verbs it sequences."
 ---
 
 # Hydrate a created ROSA cluster (the existing layers, state-derived binding)
@@ -14,7 +14,8 @@ site binding's `ROSA_CLUSTER_ID` is EMPTY, so
 — cluster id, API URL, VPC, node SG, bastion EIP, OIDC issuer, the oc
 context) instead of the binding's seven fields. **One path**: the
 layer scripts and the layer skills are unchanged — this skill is the
-layer SEQUENCE (network → images → identity → launch) expressed as
+layer SEQUENCE (network → images → identity → cert-manager →
+launch) expressed as
 their CI verbs, each step's raw procedure living in the layer skill it
 cites. Do not fork a layer script or re-author a layer's raw steps
 here; a step that disagrees with its layer skill is a harness-shape
@@ -30,7 +31,10 @@ VIP, its Dataplane CR applied ON the control plane) and skips identity
 and part B; hydrating the MGMT record runs identity (the control role
 pinned to ITS OWN OIDC issuer) and part B (the control operator and
 the sts Dataplanes on it) and skips part A (a control plane registers
-as no member plane). `mco-rosa-launch` runs both parts in one pass
+as no member plane). BOTH records' hydrations install cert-manager
+(Step 7) — the operators on either side need it before they start (the
+gap Phase 1 never hit: the standing cluster already carried it).
+`mco-rosa-launch` runs both parts in one pass
 when the fleet is otherwise ready.
 
 ## Inputs
@@ -63,11 +67,11 @@ network layer with the TGW, the EKS clusters, the registry's
 `images.env`, the fleet kubeconfig). Steps 1–2 prove the state file is
 complete and live BEFORE anything mutating runs: a failed precondition
 stops the skill before the first attach. The launch steps gate on the
-shape: part A (Step 7) requires a CONTROL MEMBER (the EKS control
+shape: part A (Step 8) requires a CONTROL MEMBER (the EKS control
 member, `CONTROL_PLANE_CTX`, or the control record) with the hydrated
 cluster on the member side — a lone control record with nothing else
 to register under skips it, and that skip is the designed shape, not a
-failure; part B (Step 8) requires the hydrated cluster to BE the
+failure; part B (Step 9) requires the hydrated cluster to BE the
 control side — a dp-role hydration skips it (the control operator is
 the mgmt record's launch); identity (Step 6) is the control side's
 alone — a dp-role hydration skips it (the member plane is IAM-free,
@@ -152,7 +156,16 @@ On failure: stop — report the step and the rendered document (`$AWS_STATE_DIR/
 Idempotent: yes (an existing role and statement are skipped)
 CI equivalent: `scripts/openshift/iam.sh up` (issuer-scoped via `scripts/openshift/lib.sh`)
 
-### Step 7: launch part A (member operator + Dataplane + VIP) — when the shape has a control member and the hydrated cluster is a member side
+### Step 7: install cert-manager on the hydrated cluster
+Command:
+    bash scripts/openshift/deploy.sh cert-manager
+Expect: the script's log lines: `cert-manager already installed` (a cluster that carries it) or the silent apply, then `cert-manager <version> ready on ROSA (<context>)` — the version is the pinned `CERT_MANAGER_VERSION` from `scripts/lib.sh`, never `latest`
+Success: the deployments read ready on the hydrated cluster — `oc --kubeconfig "$HOME/.kube/config" --context "$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")" -n cert-manager get deployment cert-manager -o jsonpath='{.status.readyReplicas}/{.status.replicas}'` prints `<n>/<n>` with n ≥ 1 (the same read-back `mco-rosa-preflight` Step 7 uses): the operators' admission webhooks and the member certificate issuance need cert-manager at operator start, so it is installed BEFORE the launch steps (Step 8's member operator, Step 9's control operator) — the standing cluster carried it, a created cluster did not (the #9 C3e gap this step closes)
+On failure: stop — report the failing rollout's deployment and its conditions; the manifest is the pinned upstream release `scripts/lib.sh`'s `CERT_MANAGER_VERSION` names (the same one the kind and EKS layers apply, whose object names `mco-rosa-preflight` reads back — never `latest`, never the OLM packaging)
+Idempotent: yes (an existing install is reused)
+CI equivalent: `scripts/openshift/deploy.sh cert-manager`
+
+### Step 8: launch part A (member operator + Dataplane + VIP) — when the shape has a control member and the hydrated cluster is a member side
 Command:
     role="$(sed -n 's/^ROSA_ROLE=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     control=""
@@ -172,12 +185,12 @@ Command:
       bash scripts/openshift/deploy.sh vip up
     fi
 Expect: with a control member: the member-operator rollout line, the `rosa-kubeconfig secret on the control plane ...` line, the `VIP up` line, and either the `Dataplane <plane> Ready on ... (kubeconfigSecret profile)` line or the applied-with-defer line (`no control operator deployed there yet`; the CI verb logs it when part B has not run on the control record); otherwise the single skip line
-Success: with a control member: the member operator's deployment is available on the created cluster and the Dataplane `<plane>` (`dp0-rosa`) stands ON THE CONTROL-PLANE TARGET — Ready (`... get dataplane dp0-rosa -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'` prints `True`, through the EKS control member's kubectl or the control record's oc context) when the control operator runs there, or applied-and-waiting when it does not yet (the reconciler is part B's — the control record's hydration Step 8, or `mco-rosa-launch`'s part B ordering, converges it and `mco-rosa-verify` proves it). The skip lines ARE the success in their shapes: no control member at all, or the hydrated cluster being the control itself (nothing registers under it from this layer — its launch is Step 8's part B)
+Success: with a control member: the member operator's deployment is available on the created cluster and the Dataplane `<plane>` (`dp0-rosa`) stands ON THE CONTROL-PLANE TARGET — Ready (`... get dataplane dp0-rosa -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'` prints `True`, through the EKS control member's kubectl or the control record's oc context) when the control operator runs there, or applied-and-waiting when it does not yet (the reconciler is part B's — the control record's hydration Step 9, or `mco-rosa-launch`'s part B ordering, converges it and `mco-rosa-verify` proves it). The skip lines ARE the success in their shapes: no control member at all, or the hydrated cluster being the control itself (nothing registers under it from this layer — its launch is Step 9's part B)
 On failure: stop — report the failing half (the same procedures as `mco-rosa-launch` part A; the kubeconfigSecret profile is the recorded OpenShift deviation, OpenShift has no EKS access entries)
 Idempotent: yes (the layer verbs are idempotent)
 CI equivalent: `scripts/openshift/deploy.sh member` + `scripts/openshift/deploy.sh vip up` (its control-target resolution)
 
-### Step 8: launch part B (control operator + sts Dataplanes) — when the hydrated cluster is the control side
+### Step 9: launch part B (control operator + sts Dataplanes) — when the hydrated cluster is the control side
 Command:
     role="$(sed -n 's/^ROSA_ROLE=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     if [ "$role" = dp ]; then
@@ -207,7 +220,9 @@ names `--kubeconfig "$HOME/.kube/config"` and the context read from
   CONTROL record's issuer trust and the dp-admin append in place — or
   the step printed its dp-role skip line (the member plane is
   IAM-free).
-- Steps 7–8 (`mco-rosa-launch`): part A's Dataplane Ready on the
+- Step 7: cert-manager's deployments ready on the hydrated cluster
+  (`<n>/<n>`, n ≥ 1 — the read-back the step itself carries).
+- Steps 8–9 (`mco-rosa-launch`): part A's Dataplane Ready on the
   control-plane target (the EKS control member or the control record's
   cluster, when the hydrated cluster is a member side) and part B's
   Dataplanes Ready on the created control-side cluster — or the
@@ -223,7 +238,7 @@ Classified by the LAYER that failed — its taxonomy applies unchanged
 (this skill adds only sequencing):
 
 - **product defect** — see the failing layer's taxonomy (the
-  operators are the system under test from Step 7 on).
+  operators are the system under test from Step 8 on).
 - **harness-shape defect** — the state record incomplete (Step 1);
   the hydration pointer and the live cluster disagreeing (Step 2);
   a step here that disagrees with its layer script or skill. Stop;
@@ -244,14 +259,20 @@ the created cluster itself is `mco-rosa-create`'s to repair or delete.
   attachment and network openings for the state-derived VPC, the
   image namespace and puller identity on the created cluster, the
   control role and dp-admin trust append (the control side's
-  hydration only), part A's member operator + VIP on the hydrated
-  member cluster and its Dataplane + kubeconfig Secret on the
+  hydration only), cert-manager on the hydrated cluster (Step 7: the
+  upstream manifest's namespace, CRDs and three deployments —
+  unlabelled upstream infrastructure, deliberately outside the label
+  sweep: `mco-rosa-teardown` leaves them, and a created cluster's
+  deletion removes them with the cluster), part A's member operator +
+  VIP on the hydrated member cluster and its Dataplane + kubeconfig
+  Secret on the
   control-plane target (when the shape has a control member and the
   hydrated cluster is a member side), and part B's control operator +
   Dataplanes on the hydrated control-side cluster. Every object
   carries the `eqo.io/openshift=<plane>` label (the created clusters'
   `dp0-rosa`, `ROSA_DP_PLANE` in `scripts/openshift/params.env`) /
-  `eqo:openshift` tag as the layer skills scope it.
+  `eqo:openshift` tag as the layer skills scope it — cert-manager's
+  objects excepted above.
 - Never touches: the created cluster's Red Hat-managed control plane
   and node-SG rules beyond the layer's two additive rules, the VPC
   and bastion stacks (`mco-rosa-create`'s), the fleet's own EKS
