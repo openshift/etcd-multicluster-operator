@@ -1,6 +1,6 @@
 ---
 name: mco-aws-eks-cluster
-description: "Build the fleet's EKS Auto Mode clusters: the control member (mgmt) first, then every data plane in parallel, each in its own VPC on its three private subnets — render the eksctl config, create, kubeconfig, public-endpoint allowlist sync, cluster SG rules, the data planes' node access entry and dynamic member NodePool, with ACTIVE/nodepool/allowlist read-backs. Rebuild-one-plane runbook: references/selective-rebuild.md. CI equivalent: scripts/aws/clusters.sh."
+description: "Build the fleet's EKS Auto Mode clusters: the control member (mgmt, when the shape has one) first, then every data plane in parallel, each in its own VPC on its three private subnets — render the eksctl config, create, kubeconfig, public-endpoint allowlist sync, cluster SG rules, the data planes' node access entry and dynamic member NodePool, with ACTIVE/nodepool/allowlist read-backs. A mgmt-optional shape (no control member) skips the control-member steps. Rebuild-one-plane runbook: references/selective-rebuild.md. CI equivalent: scripts/aws/clusters.sh."
 ---
 
 # Fleet EKS clusters (control member + data planes)
@@ -17,6 +17,14 @@ uninned `eqo-member` NodePool (`$MEMBER_DYNAMIC_POOL`), so the plane
 scales from zero — a pending member pod is what makes Karpenter launch
 a node. Kubeconfig contexts `$FLEET-<c>` go to the binding's state dir
 (`$AWS_STATE_DIR/kubeconfig`), separate from the kind harness.
+
+**MgMt-optional shape (D2a, ADR-0047):** when `AWS_CLUSTERS` carries
+no member outside `DATA_PLANES`, the fleet has NO EKS control member —
+its control plane is an external cluster (the mixed shape's ROSA
+control cluster). The control-member steps (4–10) then each print
+their skip line and do nothing; the data-plane steps are the whole
+layer. The standing shape (a `mgmt` member present) runs every
+step exactly as before.
 
 A role parameter covers the two shapes: the control steps run once for
 the control member; the data-plane steps loop `DATA_PLANES` and may
@@ -110,6 +118,10 @@ Command:
     for m in "${AWS_CLUSTERS[@]}"; do
       case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
     done
+    if [ -z "$c" ]; then
+      echo "no EKS control member in the shape (mgmt-optional, ADR-0047 D2a) — the fleet's control plane is external; step skipped"
+      exit 0
+    fi
     echo "control member: $c"
     account="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
     vs="$FLEET-$c-vpc"
@@ -162,7 +174,7 @@ Command:
     $subnets
     EOF
     cat "$AWS_STATE_DIR/eksctl-$c.yaml"
-Expect: a `control member: <c>` line, then one ClusterConfig YAML document: `metadata.name` `$FLEET-<c>`, `autoModeConfig` with the two built-in pools and a `nodeRoleARN`, `vpc.id` the member's VPC, one `publicAccessCIDRs` entry per admin CIDR and bastion EIP, three private subnets keyed by AZ
+Expect: a `control member: <c>` line, then one ClusterConfig YAML document: (or, on a mgmt-optional shape, the single skip line and nothing else) `metadata.name` `$FLEET-<c>`, `autoModeConfig` with the two built-in pools and a `nodeRoleARN`, `vpc.id` the member's VPC, one `publicAccessCIDRs` entry per admin CIDR and bastion EIP, three private subnets keyed by AZ
 Success: the printed config names the control member, carries the built-in node pools (the control member keeps them), lists `$VPC_AZ_COUNT` private subnets of that member's VPC, and its `publicAccessCIDRs` include every `EKS_ADMIN_CIDRS` entry plus one `/32` per fleet bastion EIP — the config file is written to `$AWS_STATE_DIR/eksctl-<c>.yaml` for the dry-run and audit
 On failure: stop — a missing stack output or empty CIDR list means the network layer or binding is incomplete; report which value is empty
 Idempotent: yes (re-derives and rewrites the same file)
@@ -174,8 +186,12 @@ Command:
     for m in "${AWS_CLUSTERS[@]}"; do
       case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
     done
+    if [ -z "$c" ]; then
+      echo "no EKS control member in the shape (mgmt-optional, ADR-0047 D2a) — the fleet's control plane is external; step skipped"
+      exit 0
+    fi
     AWS_PROFILE="$AWS_PROFILE" eksctl create cluster -f "$AWS_STATE_DIR/eksctl-$c.yaml" --dry-run
-Expect: eksctl prints the fully rendered CloudFormation cluster template and exits 0
+Expect: eksctl prints the fully rendered CloudFormation cluster template and exits 0 (or, on a mgmt-optional shape, the single skip line and nothing else)
 Success: the dry run completes with no validation error — the config the operator just inspected is accepted field for field (`--profile` and `--dry-run` are mutually exclusive in eksctl, so the profile travels as an environment variable here; the region comes from the config's `metadata.region` — eksctl refuses `--region` together with `-f`)
 On failure: stop — a field the config spells wrong fails here, before any billable resource exists; report the eksctl error
 Idempotent: yes (renders only, creates nothing)
@@ -187,6 +203,10 @@ Command:
     for m in "${AWS_CLUSTERS[@]}"; do
       case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
     done
+    if [ -z "$c" ]; then
+      echo "no EKS control member in the shape (mgmt-optional, ADR-0047 D2a) — the fleet's control plane is external; step skipped"
+      exit 0
+    fi
     account="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
     vs="$FLEET-$c-vpc"
     vpc="$(aws cloudformation describe-stacks --profile "$AWS_PROFILE" --region "$AWS_REGION" --stack-name "$vs" \
@@ -245,7 +265,7 @@ Command:
       echo "$c: cluster $FLEET-$c exists ($st)"
       aws eks wait cluster-active --name "$FLEET-$c" --profile "$AWS_PROFILE" --region "$AWS_REGION"
     fi
-Expect: either the eksctl create output (a few CloudFormation stacks created; about 10–15 minutes, dominated by the control-plane wait) or `exists ACTIVE` on a re-run
+Expect: either the eksctl create output (a few CloudFormation stacks created; about 10–15 minutes, dominated by the control-plane wait) or `exists ACTIVE` on a re-run (or, on a mgmt-optional shape, the single skip line and nothing else)
 Success: the command finishes and Step 7 reads the cluster back as `ACTIVE`
 On failure: stop — report the eksctl/CloudFormation error; do NOT delete or retry the half-built stack yourself
 Idempotent: yes (an existing cluster is waited on, not recreated)
@@ -257,9 +277,13 @@ Command:
     for m in "${AWS_CLUSTERS[@]}"; do
       case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
     done
+    if [ -z "$c" ]; then
+      echo "no EKS control member in the shape (mgmt-optional, ADR-0047 D2a) — the fleet's control plane is external; step skipped"
+      exit 0
+    fi
     aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$c" \
       --query '[cluster.name,cluster.status,cluster.version]' --output text
-Expect: one line: `<fleet>-<c>  ACTIVE  <version>`
+Expect: one line: `<fleet>-<c>  ACTIVE  <version>` (or, on a mgmt-optional shape, the single skip line and nothing else)
 Success: the status is exactly `ACTIVE` and the version equals `$EKS_VERSION`
 On failure: retry once (a just-finished create can briefly read `UPDATING`), then stop
 Idempotent: yes (read-only)
@@ -272,6 +296,10 @@ Command:
     for m in "${AWS_CLUSTERS[@]}"; do
       case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
     done
+    if [ -z "$c" ]; then
+      echo "no EKS control member in the shape (mgmt-optional, ADR-0047 D2a) — the fleet's control plane is external; step skipped"
+      exit 0
+    fi
     aws eks update-kubeconfig --name "$FLEET-$c" --alias "$FLEET-$c" \
       --kubeconfig "$AWS_STATE_DIR/kubeconfig" --profile "$AWS_PROFILE" --region "$AWS_REGION"
     # update-kubeconfig pins AWS_PROFILE into the user's exec env; drop it
@@ -279,7 +307,7 @@ Command:
     user="arn:aws:eks:$AWS_REGION:$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text):cluster/$FLEET-$c"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" config set-credentials "$user" --exec-env=AWS_PROFILE-
     chmod 600 "$AWS_STATE_DIR/kubeconfig"
-Expect: one line `Updated context <fleet>-<c> in ...kubeconfig`, then `User "<cluster arn>" set.`
+Expect: one line `Updated context <fleet>-<c> in ...kubeconfig`, then `User "<cluster arn>" set.` (or, on a mgmt-optional shape, the single skip line and nothing else)
 Success: the context line names `$FLEET-<c>` and the file `$AWS_STATE_DIR/kubeconfig` — every later kubectl step in the fleet skills uses this file and these context names
 On failure: stop — the cluster is not addressable yet; re-run Step 7 first
 Idempotent: yes (update-kubeconfig overwrites the same context)
@@ -291,6 +319,10 @@ Command:
     for m in "${AWS_CLUSTERS[@]}"; do
       case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
     done
+    if [ -z "$c" ]; then
+      echo "no EKS control member in the shape (mgmt-optional, ADR-0047 D2a) — the fleet's control plane is external; step skipped"
+      exit 0
+    fi
     name="$FLEET-$c"
     want="$EKS_ADMIN_CIDRS"
     for m in "${AWS_CLUSTERS[@]}"; do
@@ -311,7 +343,7 @@ Command:
       aws eks wait cluster-active --name "$name" --profile "$AWS_PROFILE" --region "$AWS_REGION"
       echo "$c: allowlist updated and cluster active again"
     fi
-Expect: either `already <cidr-list>` or the `-> <cidr-list>` update lines followed by `cluster active again` (an update takes a minute or two)
+Expect: either `already <cidr-list>` or the `-> <cidr-list>` update lines followed by `cluster active again` (an update takes a minute or two) (or, on a mgmt-optional shape, the single skip line and nothing else)
 Success: the wanted list is the admin CIDRs plus every fleet bastion EIP as `/32` — the config set it at create, and this step converges it if a bastion EIP changed since; an EKS endpoint name resolves to its private addresses only inside its own VPC, so every other fleet member (and the reverse path) reaches the PUBLIC endpoint through its NAT instance, which is why the bastion EIPs must be on the allowlist
 On failure: stop — report the update-cluster-config error
 Idempotent: yes (an equal allowlist is skipped)
@@ -323,6 +355,10 @@ Command:
     for m in "${AWS_CLUSTERS[@]}"; do
       case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
     done
+    if [ -z "$c" ]; then
+      echo "no EKS control member in the shape (mgmt-optional, ADR-0047 D2a) — the fleet's control plane is external; step skipped"
+      exit 0
+    fi
     sg="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$c" \
       --query 'cluster.resourcesVpcConfig.clusterSecurityGroupId' --output text)"
     for spec in "$CLUSTER_SG_API_PORT:$CLUSTER_SG_API_PORT:eqo fleet API" "$NODEPORT_RANGE_START:$NODEPORT_RANGE_END:eqo fleet NodePorts" "2379:2379:eqo fleet pod client port (aws-nlb pod-IP targets)"; do
@@ -339,7 +375,7 @@ Command:
         echo "$c: $sg tcp/$from-$to from $FLEET_SUMMARY_CIDR (already)"
       fi
     done
-Expect: three lines, each `<c>: <sg> tcp/<range> from <summary-cidr>` with `(added)` or `(already)`
+Expect: three lines, each `<c>: <sg> tcp/<range> from <summary-cidr>` with `(added)` or `(already)` (or, on a mgmt-optional shape, the single skip line and nothing else)
 Success: the cluster SG admits the private API port (the control operator's path from mgmt), the whole NodePort range (members advertise allocator-assigned per-member NodePorts), and tcp/2379 (the aws-nlb pod-IP target path: NLB health checks and consumer traffic reach podIP:2379 directly from the VIP VPC) — all from `$FLEET_SUMMARY_CIDR` only
 On failure: stop
 Idempotent: yes (an equal rule is skipped)

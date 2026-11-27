@@ -13,12 +13,17 @@ from the repository root. Adapted from the harness README's runbook
 `scripts/aws/clusters.sh` and `scripts/aws/deploy.sh`, and the SOP form
 is `mco-aws-eks-cluster` (create) + `mco-aws-identity` (re-wire).
 
-1. **Retire the Dataplane object** on mgmt — first confirm no
-   EtcdCluster names the plane (`kubectl --kubeconfig
+1. **Retire the Dataplane object** on the control plane — first confirm
+   no EtcdCluster names the plane (`kubectl --kubeconfig
    "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get
    etcdclusters -A -o yaml`, look for the plane under
    `spec.dataplanes`), then delete `dataplane <plane>` and wait for it
-   to go. If a cluster did use the plane, the delete is held by the
+   to go. On a mgmt-optional shape (D2a, ADR-0047) the control plane is
+   external: address it by its own context (`CONTROL_PLANE_CTX`, in the
+   caller's kubeconfig — the ROSA control cluster's) instead of
+   `$FLEET-mgmt`, and the Dataplane retirement is the OpenShift
+   layer's verb there. If a cluster did use the plane, the delete is
+   held by the
    finalizer until the operator has evacuated the member (ADR-0027) —
    do it before step 2, while the plane is still reachable. In the
    original drill no EtcdCluster used the spare plane, so the delete
@@ -64,7 +69,9 @@ not.** The cluster ARN, the VPC and its three subnets, the public
 allowlist, the TGW attachment, and the Dataplane's Ready state.
 
 **`verify.sh` and a live quorum.** The SG checks and the mgmt→API
-checks always run; the member-path rows are read live from
+checks always run (on a mgmt-optional shape the control-plane-sourced
+rows are the external control plane's own layer's — see
+`mco-verify-fleet`); the member-path rows are read live from
 `status.endpoints` and are reported as skipped when no quorum exists
 — nothing is guessed — so verification is green before a quorum is
 launched and gains rows as one is. The checks themselves are
