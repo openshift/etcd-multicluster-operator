@@ -6,6 +6,9 @@
 #                                               control-plane target
 #   scripts/openshift/deploy.sh control         part B: control-operator on
 #                                               ROSA, Dataplanes (sts)
+#   scripts/openshift/deploy.sh cert-manager    cert-manager on the ACTIVE
+#                                               record's cluster (before
+#                                               either operator)
 #   scripts/openshift/deploy.sh vip up|down|sync  the HAProxy VIP on ROSA
 #                                               (part A endpoint tier)
 #
@@ -26,6 +29,14 @@
 # — on real web identity (projected SA token -> the control role ->
 # dp-admin -> the planes' access entries) with its OWN NLB pool, never
 # the fleet's (two operators must not co-own one NLB).
+#
+# The cert-manager verb is STANDALONE, not folded into member/control:
+# both existing deploy layers (kind, EKS) carry it as its own verb, and
+# the mixed fleet needs it on BOTH ROSA clusters before EITHER
+# operator starts (the admission webhooks and the member certificate
+# issuance) — one call per hydration, aimed at the active record's
+# cluster the way member and control are (see cert_manager below for
+# the manifest choice).
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"
 
@@ -34,6 +45,7 @@ usage() {
 usage: $0 <verb>
   member            part A: member-operator on ROSA, Dataplane rosa on the control-plane target
   control           part B: control-operator on ROSA, Dataplanes (sts)
+  cert-manager      cert-manager on the ACTIVE record's cluster (before either operator)
   vip up|down|sync  the HAProxy VIP on ROSA (part A endpoint tier)
 EOF
   exit 2
@@ -42,9 +54,47 @@ EOF
 cmd="$1"; shift
 case "$cmd" in
   member|control) [ $# -eq 0 ] || usage ;;
+  cert-manager)   [ $# -eq 0 ] || usage ;;
   vip)            [ $# -eq 1 ] || usage ;;
   *)              usage ;;
 esac
+
+# cert_manager — cert-manager on the ACTIVE record's cluster (rc): the
+# cluster being hydrated, whichever record the pointer names — the
+# mixed fleet runs the verb once per record (mgmt then dp), the way
+# mco-rosa-hydrate sequences it. The operators' admission webhooks and
+# the member certificate issuance need it at operator start on BOTH
+# sides, so the hydrate path installs it BEFORE launch (#9 C3e — the
+# gap Phase 1 never hit: the standing dev cluster already carried it).
+#
+# Method — the same pinned UPSTREAM manifest the kind and EKS layers
+# apply (scripts/lib.sh's CERT_MANAGER_VERSION, never latest), NOT the
+# OLM packaging: preflight.sh's log line and mco-rosa-preflight Step 7
+# read back the upstream object names (deployment/cert-manager in
+# namespace cert-manager), which the packaged operator's own names
+# (cert-manager-operator namespace) would not satisfy — one shape, one
+# read-back. The manifest's securityContexts satisfy OpenShift's
+# restricted-v2 SCC and its images are public (quay.io), so no
+# internal-registry copy: images.sh's ECR detour exists because ROSA
+# nodes cannot authenticate to the fleet ECR, not for public pulls.
+#
+# The namespace and CRDs carry NO layer label, deliberately: they are
+# upstream-owned infrastructure applied verbatim (the standing
+# cluster's pre-existing install is indistinguishable from this
+# verb's), so teardown's label sweep rightly leaves them — a created
+# cluster's deletion removes them with the cluster.
+cert_manager() {
+  if rc -n cert-manager get deployment cert-manager >/dev/null 2>&1; then
+    log "cert-manager already installed"
+  else
+    rc apply -f "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml" >/dev/null
+  fi
+  local d
+  for d in cert-manager cert-manager-webhook cert-manager-cainjector; do
+    rc -n cert-manager rollout status "deployment/$d" --timeout=300s >/dev/null
+  done
+  log "cert-manager ${CERT_MANAGER_VERSION} ready on ROSA (${ROSA_CONTEXT})"
+}
 
 member() {
   rosa_images
@@ -352,7 +402,8 @@ vip() {
 }
 
 case "$cmd" in
-  member)  member ;;
-  control) control ;;
-  vip)     vip "$1" ;;
+  member)       member ;;
+  control)      control ;;
+  cert-manager) cert_manager ;;
+  vip)          vip "$1" ;;
 esac
