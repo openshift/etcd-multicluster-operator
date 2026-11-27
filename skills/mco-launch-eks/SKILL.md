@@ -1,21 +1,35 @@
 ---
 name: mco-launch-eks
-description: "Launch the system under test on the fleet: cert-manager on mgmt, the etcd-gp3 StorageClass and the member operator per data plane, the control operator on mgmt with its aws-nlb/sts/tuning patches (kustomize overlays over the ECR digest images), and the Dataplane objects flipped to STS auth with gp3 volume templates, every step with rollout and condition read-backs. fleet-reset is the teardown procedure (#57 order). CI equivalent: scripts/aws/deploy.sh."
+description: "Launch the system under test on the fleet: cert-manager on the control plane, the etcd-gp3 StorageClass and the member operator per data plane, the control operator on the control plane with its aws-nlb/sts/tuning patches (kustomize overlays over the ECR digest images), and the Dataplane objects flipped to STS auth with gp3 volume templates, every step with rollout and condition read-backs. The control plane is the fleet's EKS control member, or CONTROL_PLANE_CTX (an external control cluster's context — the mixed shape's ROSA control cluster; the EKS-native control steps then skip to that cluster's own layer). fleet-reset is the teardown procedure (#57 order), running against the control-plane target. CI equivalent: scripts/aws/deploy.sh."
 ---
 
 # Launch the operators on the fleet (deploy)
 
 Deploys the system under test onto the clusters built by
-`mco-aws-eks-cluster`, in `deploy.sh`'s order: cert-manager on mgmt
-(the validating webhooks need it), the `etcd-gp3` StorageClass and the
-member operator on every data plane, the control operator on mgmt
-(from ECR, with the aws-nlb endpoint-tier flags, the STS assume-role
-flag and the throughput/resource tuning patched onto its Deployment),
-and the Dataplane objects — the shared registry shape, then the gp3
+`mco-aws-eks-cluster`, in `deploy.sh`'s order: cert-manager on the
+control plane (the validating webhooks need it), the `etcd-gp3`
+StorageClass and the member operator on every data plane, the control
+operator on the control plane (from ECR, with the aws-nlb
+endpoint-tier flags, the STS assume-role flag and the
+throughput/resource tuning patched onto its Deployment), and the
+Dataplane objects — the shared registry shape, then the gp3
 volume-template stamp and the atomic flip to STS auth, waited to
 `Ready`. The identity chain (`mco-aws-identity`) is a precondition,
 not a step here: its access entries, control RBAC and plane LBCs are
 what the operators run on.
+
+**Control-plane target (D2a, ADR-0047).** Every step that addresses
+the control plane resolves it the same way: `$CONTROL_PLANE_CTX` (an
+external control cluster's context in the caller's own kubeconfig —
+the mixed shape passes the ROSA control cluster's; the binding may
+carry it) wins; otherwise it is the fleet's own EKS control member
+(`$FLEET-mgmt`); neither — a mgmt-less shape with no target — fails
+closed. When the target is NOT the fleet's EKS control member, the
+EKS-native control steps (4, 5, 7, 8 and Step 9's control rows) print
+their skip line with a pointer to the external control plane's own
+layer (`mco-rosa-launch`); the member-operator half is identical in
+both shapes. The fleet-reset teardown steps run against the resolved
+target, whatever it is.
 
 Images come from `$AWS_STATE_DIR/images.env` (written by
 `mco-aws-registry`) as digest references; the kustomize overlays that
@@ -30,6 +44,10 @@ plan-print-and-confirm gate.
   runs the steps (Step 0 confirms; the control runner loads them via
   CLAUDE_ENV_FILE, a human operator sources them once in their own
   shell). This skill takes no other arguments.
+- The control-plane target: `CONTROL_PLANE_CTX` (optional; an external
+  control cluster's context in the caller's own kubeconfig — the mixed
+  shape's ROSA control cluster). Unset means the fleet's own EKS
+  control member; a shape with none REQUIRES it (the steps fail closed).
 - Shape values it relies on: `AWS_CLUSTERS`, `DATA_PLANES`,
   `DP_ADMIN_ROLE`, `VIP_VPC_NAME`.
 - State: `$AWS_STATE_DIR/kubeconfig` (contexts, from
@@ -109,35 +127,69 @@ On failure: stop — run `mco-aws-registry` first
 Idempotent: yes (read-only)
 CI equivalent: `scripts/aws/deploy.sh` `load_images`
 
-### Step 4: install cert-manager on mgmt
+### Step 4: install cert-manager on the control plane
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$c" ]; then
+      cp_ctx="$FLEET-$c"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
+    if [ "$cp_eks" != 1 ]; then
+      echo "control-plane target is not the fleet's EKS control member - cert-manager on the external control plane is its own layer's (mco-rosa-preflight checks it on ROSA); step skipped"
+      exit 0
+    fi
     ver="$(sed -n 's/^CERT_MANAGER_VERSION="\(.*\)"$/\1/p' scripts/lib.sh)"
     [ -n "$ver" ] || { echo "SHAPE-DEFECT: no CERT_MANAGER_VERSION in scripts/lib.sh"; exit 1; }
-    if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n cert-manager \
+    if kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n cert-manager \
          get deployment cert-manager >/dev/null 2>&1; then
       echo "cert-manager already installed"
     else
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" apply -f \
+      kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" apply -f \
         "https://github.com/cert-manager/cert-manager/releases/download/${ver}/cert-manager.yaml"
     fi
     for d in cert-manager cert-manager-webhook cert-manager-cainjector; do
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n cert-manager \
+      kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n cert-manager \
         rollout status "deployment/$d" --timeout=300s
     done
-    echo "cert-manager $ver ready on mgmt"
-Expect: either `cert-manager already installed` or the apply output, then three rollout lines, then the ready line
+    echo "cert-manager $ver ready on $cp_ctx"
+Expect: either `cert-manager already installed` or the apply output, then three rollout lines, then the ready line — or, on an external control-plane target, the single skip line instead
 Success: all three cert-manager Deployments report rollout complete — both operators' validating webhooks need cert-manager to inject their CAs, so nothing later converges without it
 On failure: stop — report the failing deployment
 Idempotent: yes (the apply is a no-op when present; the version is read from `scripts/lib.sh`, never restated)
 CI equivalent: `scripts/aws/deploy.sh cert-manager`
 
-### Step 5: create the quorum namespace on mgmt
+### Step 5: create the quorum namespace on the control plane
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$c" ]; then
+      cp_ctx="$FLEET-$c"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
+    if [ "$cp_eks" != 1 ]; then
+      echo "control-plane target is not the fleet's EKS control member - the quorum namespace there is the external control plane's own layer's (mco-rosa-launch); step skipped"
+      exit 0
+    fi
     ns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
     [ -n "$ns" ] || { echo "SHAPE-DEFECT: no QUORUM_NAMESPACE in scripts/lib.sh"; exit 1; }
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" create namespace "$ns" 2>/dev/null || true
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get namespace "$ns" -o name
-Expect: one line: `namespace/<quorum-namespace>`
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" create namespace "$ns" 2>/dev/null || true
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get namespace "$ns" -o name
+Expect: one line: `namespace/<quorum-namespace>` — or, on an external control-plane target, the single skip line instead
 Success: the namespace exists — the e2e suites' EtcdClusters live there; the per-quorum namespaces on the data planes are the operator's own (it creates one named after each EtcdCluster), so nothing is pre-created there
 On failure: stop
 Idempotent: yes (get-or-create)
@@ -187,8 +239,25 @@ On failure: stop — report the plane and the failing row
 Idempotent: yes (kubectl apply + rollout converge; the CA wait is bounded at 180s)
 CI equivalent: `scripts/aws/deploy.sh operators` (its per-plane member loop)
 
-### Step 7: deploy the control operator on mgmt
+### Step 7: deploy the control operator on the control plane
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$c" ]; then
+      cp_ctx="$FLEET-$c"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
+    if [ "$cp_eks" != 1 ]; then
+      echo "control-plane target is not the fleet's EKS control member - the control operator there is the external control plane's own layer's (mco-rosa-launch part B: internal-registry image, web identity, its own NLB pool); step skipped"
+      exit 0
+    fi
     img="$(sed -n 's/^IMAGE_CONTROL_OPERATOR=//p' "$AWS_STATE_DIR/images.env")"
     account="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
     vip_vpc="$(aws cloudformation describe-stacks --profile "$AWS_PROFILE" --region "$AWS_REGION" \
@@ -261,28 +330,28 @@ Command:
           kind: Deployment
           name: controller-manager
     EOF
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" apply -k "$dir"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" apply -k "$dir"
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" \
       -n etcd-multicluster-operator \
       rollout status deployment/etcd-multicluster-operator-controller-manager --timeout=300s
     cab=""
     for i in $(seq 1 90); do
-      cab="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get validatingwebhookconfiguration \
+      cab="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get validatingwebhookconfiguration \
         etcd-multicluster-operator-validating-webhook-configuration \
         -o jsonpath='{.webhooks[0].clientConfig.caBundle}' 2>/dev/null || true)"
       [ -n "$cab" ] && break
       sleep 2
     done
     echo "control webhook CA bundle ${#cab} chars"
-    found="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get deployments -A --no-headers \
+    found="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get deployments -A --no-headers \
       -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name 2>/dev/null \
       | awk -v n=etcd-multicluster-operator '$2 ~ (n "-controller-manager$") || $2 ~ /^quorum-(control|member)-operator-controller-manager$/' || true)"
     echo "control-operator deployments: $(printf '%s' "$found" | grep -c . || true)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" \
       -n etcd-multicluster-operator \
       logs deployment/etcd-multicluster-operator-controller-manager -c manager --tail=-1 2>/dev/null \
       | grep -m1 'FIPS 140-3 mode' || echo "FIPS-LINE-MISSING on mgmt"
-Expect: the kustomize apply, a rollout line, a non-zero CA-bundle length, a deployment count of `1`, and the FIPS startup line (or `FIPS-LINE-MISSING on mgmt` when the pod's log has rotated past startup)
+Expect: the kustomize apply, a rollout line, a non-zero CA-bundle length, a deployment count of `1`, and the FIPS startup line (or `FIPS-LINE-MISSING on mgmt` when the pod's log has rotated past startup) — or, on an external control-plane target, the single skip line instead (that cluster's control operator is its own layer's)
 Success: the control operator runs from the ECR digest with the endpoint-tier flags (`--aws-region`, `--aws-nlb-name=$FLEET-vip`, the VIP VPC and its private subnets — the NLB pool's placement, `--endpoint-port-range` defaulting to 2379-2428), the STS flag naming `$DP_ADMIN_ROLE` (the operator fails fast at startup when an STS Dataplane has no resolvable role), the throughput flags and the 250m/256Mi-requests-no-limits posture; its webhook's CA is injected and exactly one control operator Deployment runs. A `FIPS-LINE-MISSING` line means the log rotated, not that FIPS is off: `rollout restart` the Deployment and re-run the step (the CI verb restarts exactly so) — never accept the line as success. The retired `--max-members-per-node` flag is dropped by the CI verb on fleets predating its retirement — a re-apply of this overlay cannot remove an out-of-band patch, so it stays in the CI verb
 On failure: stop — report the failing row and the operator's logs
 Idempotent: yes (apply + rollout converge; the CA wait is bounded at 180s)
@@ -290,27 +359,44 @@ CI equivalent: `scripts/aws/deploy.sh operators` (its control-operator half)
 
 ### Step 8: register the Dataplane objects and wait for Ready
 Command:
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" wait --for=condition=Established \
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$c" ]; then
+      cp_ctx="$FLEET-$c"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
+    if [ "$cp_eks" != 1 ]; then
+      echo "control-plane target is not the fleet's EKS control member - the Dataplane objects there are the external control plane's own layer's (mco-rosa-launch part B); step skipped"
+      exit 0
+    fi
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" wait --for=condition=Established \
       crd/dataplanes.etcd-multicluster.managed.openshift.io --timeout=60s
     for c in "${DATA_PLANES[@]}"; do
-      if ! kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplane "$c" >/dev/null 2>&1; then
-        kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" apply -f \
+      if ! kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get dataplane "$c" >/dev/null 2>&1; then
+        kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" apply -f \
           "$PWD/kind/manifests/dataplanes.yaml" -l "harness-dataplane=$c"
       fi
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" patch dataplane "$c" --type=merge \
+      kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" patch dataplane "$c" --type=merge \
         --patch-file "$PWD/aws/manifests/dataplane-volume-templates.yaml"
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" patch dataplane "$c" --type=merge \
+      kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" patch dataplane "$c" --type=merge \
         -p "$(sed "s/__FLEET__/$FLEET/g" "$PWD/aws/manifests/dataplane-sts-$c.yaml.tpl")"
       ok=""
       for i in $(seq 1 90); do
-        ok="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplane "$c" \
+        ok="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get dataplane "$c" \
           -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
         [ "$ok" = True ] && break
         sleep 2
       done
       echo "$c: Dataplane Ready=$ok"
     done
-Expect: the CRD-established line, then per data plane the patch outputs and a `Dataplane Ready=True` line (the control operator assumes the dp-admin role and connects through the STS client; the wait is bounded at 180s)
+Expect: the CRD-established line, then per data plane the patch outputs and a `Dataplane Ready=True` line (the control operator assumes the dp-admin role and connects through the STS client; the wait is bounded at 180s) — or, on an external control-plane target, the single skip line instead
 Success: every `Dataplane <c>` reports `Ready=True` with the gp3 `data` claim template stamped and `spec.sts.clusterName` `$FLEET-<c>` carrying no `kubeconfigSecret` — the sts patch is a JSON merge patch whose explicit `null` removes the shared registry's kubeconfigSecret and installs `sts` in ONE atomic update, so the exactly-one-of webhook always sees one profile; the registry manifest is applied only to CREATE a missing plane (re-applying it on an sts-flipped plane would re-add `kubeconfigSecret` next to `sts` and be rejected)
 On failure: stop — report the plane; a Dataplane that never reaches Ready means the control operator cannot reach it (check its logs for the assume-role error)
 Idempotent: yes (patches are no-ops once converged)
@@ -318,19 +404,36 @@ CI equivalent: `scripts/aws/deploy.sh dataplanes`
 
 ### Step 9: read back the launched layer
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$c" ]; then
+      cp_ctx="$FLEET-$c"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
     for c in "${DATA_PLANES[@]}"; do
       kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" \
         -n etcd-multicluster-member-operator \
         get deployment etcd-multicluster-member-operator-controller-manager \
         -o jsonpath='{.status.readyReplicas}/{.status.replicas}{"\n"}'
     done
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n etcd-multicluster-operator \
-      get deployment etcd-multicluster-operator-controller-manager \
-      -o jsonpath='{.status.readyReplicas}/{.status.replicas}{"\n"}'
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplanes \
-      -o jsonpath='{range .items[*]}{.metadata.name}={.status.conditions[?(@.type=="Ready")].status}{" "}{end}{"\n"}'
-Expect: one `1/1` line per data plane's member operator, one `1/1` line for the control operator, and one line listing `<dp>=True` per data plane
+    if [ "$cp_eks" = 1 ]; then
+      kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" \
+        -n etcd-multicluster-operator \
+        get deployment etcd-multicluster-operator-controller-manager \
+        -o jsonpath='{.status.readyReplicas}/{.status.replicas}{"\n"}'
+      kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get dataplanes \
+        -o jsonpath='{range .items[*]}{.metadata.name}={.status.conditions[?(@.type=="Ready")].status}{" "}{end}{"\n"}'
+    else
+      echo "control-plane target is not the fleet's EKS control member - the control-operator and Dataplane rows are the external control plane's own layer's (mco-rosa-verify); skipped"
+    fi
+Expect: one `1/1` line per data plane's member operator, one `1/1` line for the control operator, and one line listing `<dp>=True` per data plane — or, on an external control-plane target, the member `1/1` lines plus the control-rows skip note instead of the control operator and Dataplane lines
 Success: every operator Deployment reports ready replicas equal to replicas, and every Dataplane reports `Ready=True`
 On failure: stop
 Idempotent: yes (read-only)
@@ -354,10 +457,23 @@ surface from this branch.
 
 ### Step 10: print the reset plan (read-only)
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$c" ]; then
+      cp_ctx="$FLEET-$c"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
     echo "PLAN — the following will be deleted:"
     echo "  EtcdClusters (mgmt, every namespace — their finalizers retire the"
     echo "  NLB listeners/target groups, the per-quorum namespaces and the member PVCs):"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get etcdclusters -A --no-headers 2>/dev/null | sed 's/^/    /' || echo "    (none)"
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get etcdclusters -A --no-headers 2>/dev/null | sed 's/^/    /' || echo "    (none)"
     for c in "${DATA_PLANES[@]}"; do
       echo "  Members on $c:"
       kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" get members -A --no-headers 2>/dev/null | sed 's/^/    /' || echo "    (none)"
@@ -378,15 +494,28 @@ CI equivalent: `scripts/aws/deploy.sh fleet-reset` (its plan print; the flag is 
 
 ### Step 11: delete every EtcdCluster with the operators live, and wait
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$c" ]; then
+      cp_ctx="$FLEET-$c"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
     while IFS=$'\t' read -r ns quorum; do
       [ -n "$quorum" ] || continue
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$ns" \
+      kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n "$ns" \
         delete etcdcluster "$quorum" --wait=false 2>/dev/null || true
-    done < <(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get etcdclusters -A -o json 2>/dev/null \
+    done < <(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get etcdclusters -A -o json 2>/dev/null \
       | jq -r '.items[] | [.metadata.namespace, .metadata.name] | @tsv')
     left=""
     for i in $(seq 1 450); do
-      left="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get etcdclusters -A -o name 2>/dev/null || true)"
+      left="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get etcdclusters -A -o name 2>/dev/null || true)"
       [ -z "$left" ] && break
       sleep 2
     done
@@ -421,14 +550,27 @@ CI equivalent: `scripts/aws/deploy.sh fleet-reset` phase 1 (its belt-and-braces 
 
 ### Step 13: scale both operators to 0 and wait for the pods to leave
 Command:
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n etcd-multicluster-operator \
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$c" ]; then
+      cp_ctx="$FLEET-$c"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n etcd-multicluster-operator \
       scale deployment etcd-multicluster-operator-controller-manager --replicas=0
     for c in "${DATA_PLANES[@]}"; do
       kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n etcd-multicluster-member-operator \
         scale deployment etcd-multicluster-member-operator-controller-manager --replicas=0
     done
     for i in $(seq 1 750); do
-      n="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n etcd-multicluster-operator \
+      n="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n etcd-multicluster-operator \
         get pods -l control-plane=controller-manager -o name 2>/dev/null || true | grep -c . || true)"
       for c in "${DATA_PLANES[@]}"; do
         n="$n$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n etcd-multicluster-member-operator \
@@ -446,7 +588,20 @@ CI equivalent: `scripts/aws/deploy.sh fleet-reset` `scale_operators_zero`
 
 ### Step 14: delete the validating webhook configurations
 Command:
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$c" ]; then
+      cp_ctx="$FLEET-$c"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
+    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" \
       delete validatingwebhookconfiguration \
       etcd-multicluster-operator-validating-webhook-configuration --ignore-not-found
     for c in "${DATA_PLANES[@]}"; do
@@ -463,6 +618,19 @@ CI equivalent: `scripts/aws/deploy.sh fleet-reset` `delete_webhook_configuration
 
 ### Step 15: strip the trivially-complete Dataplane finalizers
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$c" ]; then
+      cp_ctx="$FLEET-$c"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
     for c in "${DATA_PLANES[@]}"; do
       members="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" get members -A --no-headers 2>/dev/null | grep -c . || true)"
       pods="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" get pods -A -l app.kubernetes.io/name=etcd-member --no-headers 2>/dev/null | grep -c . || true)"
@@ -470,8 +638,8 @@ Command:
         echo "NON-TRIVIAL $c: still hosts ${members} Member(s) and ${pods} member pod(s) — its Dataplane finalizers are never stripped"
         continue
       fi
-      if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplane "$c" >/dev/null 2>&1; then
-        kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" patch dataplane "$c" --type=merge \
+      if kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get dataplane "$c" >/dev/null 2>&1; then
+        kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" patch dataplane "$c" --type=merge \
           -p '{"metadata":{"finalizers":[]}}'
         echo "$c: plane empty — Dataplane finalizers stripped"
       else
@@ -486,8 +654,27 @@ CI equivalent: `scripts/aws/deploy.sh fleet-reset` `strip_dataplane_finalizers` 
 
 ### Step 16: delete the CRDs, waited
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    cp_eks=0
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cp_ctx="$CONTROL_PLANE_CTX"; cp_cfg="$HOME/.kube/config"
+    elif [ -n "$c" ]; then
+      cp_ctx="$FLEET-$c"; cp_cfg="$AWS_STATE_DIR/kubeconfig"; cp_eks=1
+    else
+      echo "NO-CONTROL-PLANE-TARGET: the shape has no EKS control member and CONTROL_PLANE_CTX is unset - pass the external control cluster's context (the mixed shape passes the ROSA control cluster's)"
+      exit 1
+    fi
     for crd in etcdclusters members dataplanes; do
-      for group in mgmt "${DATA_PLANES[@]}"; do
+      if kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" \
+           delete crd "${crd}.etcd-multicluster.managed.openshift.io" --ignore-not-found --wait=true --timeout=600s; then
+        echo "$cp_ctx: CRD $crd deleted"
+      else
+        echo "CRD-STUCK $cp_ctx $crd (a finalizer holds it)"
+      fi
+      for group in "${DATA_PLANES[@]}"; do
         if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$group" \
              delete crd "${crd}.etcd-multicluster.managed.openshift.io" --ignore-not-found --wait=true --timeout=600s; then
           echo "$group: CRD $crd deleted"
