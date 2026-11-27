@@ -189,7 +189,7 @@ preflight() {
 account_roles() {
   local role
   # Idempotent: the four <prefix>-* roles exist => verify and proceed.
-  if rosa list account-roles 2>/dev/null | awk -v r="$FLEET-Installer-Role" '$1==r{f=1} END{exit !f}'; then
+  if rosa list account-roles 2>/dev/null | awk -v r="$FLEET-HCP-ROSA-Installer-Role" '$1==r{f=1} END{exit !f}'; then
     log "account roles under prefix $FLEET already exist"
   else
     # Prefix from $FLEET so repeated fleets in one account never collide.
@@ -198,9 +198,9 @@ account_roles() {
   fi
   # Verify the four roles create cluster's ARN flags name — a foreign or
   # partial set under the prefix stops here, never adopted.
-  for role in Installer-Role Support-Role ControlPlane-Role Worker-Role; do
-    awsx iam get-role --role-name "$FLEET-$role" >/dev/null 2>&1 \
-      || fail "account role $FLEET-$role is missing under the fleet's prefix — stop, never adopt a foreign set"
+  for role in Installer-Role Support-Role Worker-Role; do
+    awsx iam get-role --role-name "$FLEET-HCP-ROSA-$role" >/dev/null 2>&1 \
+      || fail "account role $FLEET-HCP-ROSA-$role is missing — rosa create account-roles --hosted-cp names them <prefix>-HCP-ROSA-* (three roles; HCP has no customer ControlPlane role — found live 2026-11-27)"
   done
   log "account roles verified: $FLEET-{Installer,Support,ControlPlane,Worker}-Role"
 }
@@ -510,7 +510,7 @@ delete_cluster() {
   if rosa list clusters 2>/dev/null | awk -v p="$FLEET-rosa-" 'index($2,p)==1{f=1} END{exit !f}'; then
     log "a $FLEET-rosa-* cluster still stands — account roles and the oidc config stay"
   else
-    if rosa list account-roles 2>/dev/null | awk -v r="$FLEET-Installer-Role" '$1==r{f=1} END{exit !f}'; then
+    if rosa list account-roles 2>/dev/null | awk -v r="$FLEET-HCP-ROSA-Installer-Role" '$1==r{f=1} END{exit !f}'; then
       rosa delete account-roles --prefix "$FLEET" --mode auto --yes
       log "account roles under prefix $FLEET deleted (no fleet cluster remains)"
     fi

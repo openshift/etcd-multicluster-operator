@@ -112,7 +112,7 @@ CI equivalent: this step IS the CI verb
 Command:
     bash scripts/openshift/create.sh account-roles
 Expect: either `account roles under prefix $FLEET already exist` or rosa's role-creation output ending `account roles created (prefix $FLEET, hosted-cp policies)`, then `account roles verified: $FLEET-{Installer,Support,ControlPlane,Worker}-Role`
-Success: re-read one role back — `aws iam get-role --profile "$AWS_PROFILE" --region "$AWS_REGION" --role-name "$FLEET-Installer-Role" --query 'Role.RoleName' --output text` prints the name — the four `$FLEET`-prefixed roles exist (the prefix from `$FLEET`, so repeated fleets in one account never collide; a FOREIGN pre-existing set under the prefix is a stop, never adopted)
+Success: re-read one role back — `aws iam get-role --profile "$AWS_PROFILE" --region "$AWS_REGION" --role-name "$FLEET-HCP-ROSA-Installer-Role" --query 'Role.RoleName' --output text` prints the name — the THREE `$FLEET-HCP-ROSA-*` roles exist (Installer, Support, Worker: `rosa create account-roles --hosted-cp` names them `<prefix>-HCP-ROSA-*` and creates no ControlPlane role — HCP's control plane is Red Hat-managed; found live 2026-11-27. The prefix from `$FLEET`, so repeated fleets in one account never collide; a FOREIGN pre-existing set under the prefix is a stop, never adopted)
 On failure: stop — report the rosa error; the raw form is `rosa create account-roles --mode auto --prefix "$FLEET" --hosted-cp --yes` (no `--region` flag exists on this verb — it runs under the binding's exported AWS_REGION)
 Idempotent: yes (an existing prefix is verified and reused)
 CI equivalent: `scripts/openshift/create.sh account-roles` (running `rosa create account-roles --mode auto --prefix "$FLEET" --hosted-cp --yes`)
