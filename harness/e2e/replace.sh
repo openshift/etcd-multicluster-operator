@@ -83,6 +83,21 @@ live_endpoints() {
 }
 voters_json() { etcd_client "$CERTDIR" "$(live_endpoints)" member list -w json; }
 
+# voter_present <member> — the live etcd membership counts <member> as a
+# voter. A convergence predicate (wait_for runs it in THIS shell, the #42
+# lesson), because the etcd-side membership of a healed member settles
+# AFTER the Kubernetes-side signals do: two full runs snapshot the member
+# list the instant QuorumHealthy, the placement and the re-advertised
+# address had settled, read a membership without the healed member, and
+# every LATER assertion (and the next act's preconditions) showed it back
+# as a voter with zero write failures — the snapshot raced the heal, the
+# end state was always correct.
+voter_present() {
+  local json
+  json="$(voters_json)"
+  printf '%s\n' "$json" | jq -e --arg m "$1" '[.members[].name] | contains([$m])' >/dev/null
+}
+
 # free_plane <current...> — the first fleet plane hosting no member.
 free_plane() {
   local dp
@@ -276,8 +291,11 @@ NEW_DEAD_IP="$(kubectl --context "$(kctx "$DEAD")" -n "$QUORUM_NAME" get member 
   -o jsonpath='{.spec.advertisement.address}')"
 assert "outage: member $DEAD_MEMBER healed in place and re-advertised ($OLD_DEAD_IP -> $NEW_DEAD_IP)" \
   member_address_ok "$DEAD" "$QUORUM_NAME" "$DEAD_MEMBER"
-assert "the quorum still counts $DEAD_MEMBER as a voter" \
-  bash -c "echo '$(voters_json)' | jq -e '[.members[].name] | contains([\"$DEAD_MEMBER\"])' >/dev/null"
+# A WAIT, not a snapshot (see voter_present): the membership converges
+# after the signals above — same predicate, bounded, failing the suite
+# outright if the heal never completes.
+wait_for "the quorum still counts $DEAD_MEMBER as a voter (etcd-side heal converged)" 120 \
+  voter_present "$DEAD_MEMBER"
 stop_writer
 writer_asserts "outage" 3
 
