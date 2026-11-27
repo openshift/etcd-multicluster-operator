@@ -155,7 +155,7 @@ preflight() {
     --quota-code L-F678F1CE --query 'Quota.Value' --output text 2>/dev/null || echo '?')"
   log "VPCs in $AWS_REGION: $used of quota $quota (a limit is an owner escalation)"
   used="$(awsx ec2 describe-addresses --query 'length(Addresses)' --output text)"
-  quota="$(awsx service-quotas get-service-quota --service-code vpc \
+  quota="$(awsx service-quotas get-service-quota --service-code ec2 \
     --quota-code L-0263D0A3 --query 'Quota.Value' --output text 2>/dev/null || echo '?')"
   log "VPC EIPs in $AWS_REGION: $used of quota $quota (a limit is an owner escalation)"
   # rosa's own quota verdict (VPCs, EIPs, internet gateways, running

@@ -92,7 +92,7 @@ CI equivalent: `scripts/openshift/create.sh preflight` (its version check)
 ### Step 2: read the VPC/EIP quota for the machine CIDR's needs (report only)
 Command:
     echo "VPCs: $(aws ec2 describe-vpcs --profile "$AWS_PROFILE" --region "$AWS_REGION" --query 'length(Vpcs)' --output text) of $(aws service-quotas get-service-quota --profile "$AWS_PROFILE" --region "$AWS_REGION" --service-code vpc --quota-code L-F678F1CE --query 'Quota.Value' --output text)"
-    echo "VPC EIPs: $(aws ec2 describe-addresses --profile "$AWS_PROFILE" --region "$AWS_REGION" --query 'length(Addresses)' --output text) of $(aws service-quotas get-service-quota --profile "$AWS_PROFILE" --region "$AWS_REGION" --service-code vpc --quota-code L-0263D0A3 --query 'Quota.Value' --output text)"
+    echo "VPC EIPs: $(aws ec2 describe-addresses --profile "$AWS_PROFILE" --region "$AWS_REGION" --query 'length(Addresses)' --output text) of $(aws service-quotas get-service-quota --profile "$AWS_PROFILE" --region "$AWS_REGION" --service-code ec2 --quota-code L-0263D0A3 --query 'Quota.Value' --output text)"
 Expect: two lines, each `<kind>: <used> of <quota>`
 Success: both quotas read — each created cluster adds one VPC and one bastion EIP; a limit is an owner escalation, never a workaround (report the two lines)
 On failure: stop — a quota read failure means the credentials or service-quotas access are broken; report the error
