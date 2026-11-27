@@ -23,7 +23,11 @@
 #                              and label keys, checked in
 # Run state is keyed by the AWS binding ($AWS_STATE_DIR/rosa), so a
 # second fleet or a second ROSA cluster gets its own rendered overlays,
-# tokens and image refs.
+# tokens and image refs. In hydrate mode a SECOND record may stand
+# beside the active one — the CONTROL record (cluster-mgmt.env, #9
+# C3c): the active record defines the member side, the control record
+# the cluster the fleet's control plane lives on (see the control-plane
+# target block below).
 
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
@@ -55,8 +59,13 @@ source "$ROSA_SITE_ENV"
 # cluster-<role>.env; re-pointing the layers at the other role is a
 # copy of that record over cluster.env). State is sourced AFTER the
 # binding so it wins on any overlap. Same scripts, same skills either
-# way — only the field source differs.
+# way — only the field source differs. The MODE is captured BEFORE the
+# record is sourced (the record sets ROSA_CLUSTER_ID itself): in
+# hydrate mode a SECOND record may stand beside the active one — the
+# CONTROL record below (#9 C3c, the mixed fleet).
+ROSA_HYDRATE=0
 if [ -z "${ROSA_CLUSTER_ID:-}" ]; then
+  ROSA_HYDRATE=1
   _cluster_env="$AWS_STATE_DIR/rosa/cluster.env"
   if [ ! -f "$_cluster_env" ]; then
     printf '[%s] FAIL: the OpenShift site binding declares no existing cluster (ROSA_CLUSTER_ID empty) and no created-cluster state exists at %s — either fill ROSA_CLUSTER_ID plus the cluster fields in %s (an existing cluster), or run scripts/openshift/create.sh create <role> first\n' \
@@ -83,12 +92,6 @@ for _v in ROSA_CONTEXT ROSA_API ROSA_INFRA_ID ROSA_VPC ROSA_NODE_SG \
   fi
 done
 unset _v
-
-# The mgmt VPC CIDR is DERIVED from the AWS fleet shape (VPC_CIDR[mgmt]
-# in scripts/aws/params.env) — never a literal here: which VPC plays
-# mgmt is the binding's, and the node-SG opening must follow it.
-MGMT_CIDR="${VPC_CIDR[mgmt]:-}"
-[ -n "$MGMT_CIDR" ] || fail "no mgmt VPC CIDR in the AWS shape (VPC_CIDR[mgmt])"
 
 # Run state keyed by the AWS binding (#45, Task 0.2): rendered overlays,
 # tokens, cordoned-node lists and the resolved ROSA-side image refs all
@@ -118,6 +121,115 @@ kc() { local c="$1"; shift; kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" "
 KCFG="$AWS_STATE_DIR/kubeconfig"
 [ -f "$KCFG" ] || fail "no fleet kubeconfig at $KCFG"
 
+# ---------------------------------------------------------------------------
+# The control record + the control-plane target (#9 C3c, the mixed
+# fleet). ONE binding, TWO clusters: the ACTIVE record above defines
+# the MEMBER side (the member operator, the VIP, that cluster's network
+# and images); the CONTROL record names the cluster the fleet's control
+# plane lives on — part B's control operator, every Dataplane CR (the
+# member plane's kubeconfigSecret one AND the EKS planes' sts ones),
+# and the OIDC issuer the control role's web-identity trust pins. The
+# target resolves exactly the way scripts/aws/deploy.sh resolves its
+# own (D2a, ADR-0047 — a parameter, never a fork), in order:
+#   1. CONTROL_PLANE_CTX — an explicit override: an external control
+#      cluster's context in the caller's own kubeconfig (the same
+#      parameter the EKS-side scripts take).
+#   2. the shape's EKS control member (has_mgmt) — phase 1's target;
+#      kcc then issues the same kubectl invocation `kc mgmt` did
+#      (byte-identical commands).
+#   3. the CONTROL RECORD — $ROSA_STATE/cluster-mgmt.env, the record
+#      create.sh wrote for the created mgmt cluster (the mixed fleet's
+#      ROSA control; its context resolves in the caller's own
+#      kubeconfig, the same file create.sh's oc login wrote).
+# In BINDING mode (a standing cluster) the control side IS the active
+# cluster — the control fields alias the active ones and no record is
+# read (phase 1, byte-identical). Nothing resolves → the control-side
+# steps fail closed; no step may guess where the control plane lives.
+
+# control_record — the control record's path (present iff create.sh
+# created the fleet's mgmt cluster; a standing binding has none).
+control_record() { echo "$ROSA_STATE/cluster-mgmt.env"; }
+
+# control_field <VAR> — one field of the control record, empty when the
+# record is absent. Read by sed, never sourced: the record's variable
+# names are the ACTIVE record's, and sourcing it would clobber the
+# member side's fields.
+control_field() {
+  if [ -f "$ROSA_STATE/cluster-mgmt.env" ]; then
+    sed -n "s/^$1=//p" "$ROSA_STATE/cluster-mgmt.env"
+  fi
+}
+
+CONTROL_CTX="" CONTROL_KCFG="" CONTROL_FROM_RECORD=0
+if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+  CONTROL_CTX="$CONTROL_PLANE_CTX"
+  CONTROL_KCFG="${CONTROL_PLANE_KUBECONFIG:-$HOME/.kube/config}"
+elif has_mgmt; then
+  CONTROL_CTX="$FLEET-$MGMT_CLUSTER"
+  CONTROL_KCFG="$KCFG"
+elif [ -f "$ROSA_STATE/cluster-mgmt.env" ]; then
+  CONTROL_CTX="$(control_field ROSA_CONTEXT)"
+  CONTROL_KCFG="${CONTROL_PLANE_KUBECONFIG:-$HOME/.kube/config}"
+  CONTROL_FROM_RECORD=1
+  [ -n "$CONTROL_CTX" ] \
+    || fail "the control record $ROSA_STATE/cluster-mgmt.env carries no ROSA_CONTEXT — re-run scripts/openshift/create.sh create mgmt"
+fi
+
+# The control side's cluster identity: the OIDC issuer the control
+# role's trust pins and the VPC the node-SG opening scopes to. Binding
+# mode aliases the active (standing) cluster; hydrate mode reads the
+# CONTROL record — never the active record's fields: with the pointer
+# at a dp record they would stamp the member plane's issuer into the
+# control role's trust (and a member plane is IAM-free — the
+# portability gate's own rule).
+if [ "$ROSA_HYDRATE" = 1 ]; then
+  CONTROL_ISSUER="$(control_field ROSA_OIDC_ISSUER)"
+  CONTROL_VPC="$(control_field ROSA_VPC)"
+else
+  CONTROL_ISSUER="$ROSA_OIDC_ISSUER"
+  CONTROL_VPC="$ROSA_VPC"
+fi
+
+# control_target_resolved — a control-plane target stands (part A's
+# Dataplane CR and the control role need one).
+control_target_resolved() { [ -n "$CONTROL_CTX" ]; }
+
+# control_is_fleet_eks — the target is the fleet's OWN EKS control
+# member: the quorum namespace there is the fleet launch's
+# (mco-launch-eks), not this layer's; an external target carries this
+# layer's own.
+control_is_fleet_eks() { [ -z "${CONTROL_PLANE_CTX:-}" ] && has_mgmt; }
+
+# control_is_active — the resolved target IS the active cluster (the
+# hydration pointer at the mgmt record): the active cluster plays
+# CONTROL, not member — part A does not register a control plane under
+# itself. An EKS control member or an explicit CONTROL_PLANE_CTX is
+# never the active ROSA cluster, so those target the record only.
+control_is_active() {
+  [ "$CONTROL_FROM_RECORD" = 1 ] \
+    && [ "$(control_field ROSA_CLUSTER_ID)" = "$ROSA_CLUSTER_ID" ]
+}
+
+# kcc <args...> — kubectl against the control-plane target: the fleet's
+# EKS control member (the binding kubeconfig) or the external control
+# cluster's context (the caller's own kubeconfig), per the resolution
+# above — the ROSA-side twin of scripts/aws/deploy.sh's kcc. Phase 1
+# resolves to the exact kubectl invocation `kc mgmt` issued.
+kcc() { kubectl --kubeconfig "$CONTROL_KCFG" --context "$CONTROL_CTX" "$@"; }
+
+# The control-plane VPC's CIDR — the node-SG opening's scope (which VPC
+# plays control follows the binding and the records, never a literal):
+# the EKS control member's VPC_CIDR entry when the shape has one
+# (phase 1); on a mgmt-less shape, the created control cluster's
+# machine CIDR (ROSA_MGMT_CIDR — the CIDR create.sh built its VPC from;
+# params is the one definition the same way VPC_CIDR[mgmt] is the EKS
+# shape's).
+MGMT_CIDR="${VPC_CIDR[mgmt]:-}"
+if [ -z "$MGMT_CIDR" ] && [ "$ROSA_HYDRATE" = 1 ] && [ -n "$CONTROL_VPC" ]; then
+  MGMT_CIDR="$ROSA_MGMT_CIDR"
+fi
+[ -n "$MGMT_CIDR" ] || fail "no control-plane VPC CIDR for the node-SG opening: no VPC_CIDR[mgmt] in the AWS shape and no control record stands at $ROSA_STATE/cluster-mgmt.env — a mgmt-less shape needs the created mgmt cluster (scripts/openshift/create.sh create mgmt)"
+
 # rosa_images — source the resolved ROSA-side image refs.
 rosa_images() {
   [ -f "$ROSA_IMAGES_ENV" ] || fail "no $ROSA_IMAGES_ENV — run scripts/openshift/images.sh up first"
@@ -136,13 +248,25 @@ rosa_role_arn() { printf 'arn:aws:iam::%s:role/%s' "$ACCOUNT_ID" "$ROSA_CONTROL_
 iam_role_arn()  { printf 'arn:aws:iam::%s:role/%s' "$ACCOUNT_ID" "$1"; }
 dp_admin_name() { echo "$DP_ADMIN_ROLE"; }
 
-# oidc_provider_arn_rosa — the ROSA cluster's IAM OIDC provider (created by
-# ROSA itself; already registered with clientIDs sts.amazonaws.com). The
-# issuer URL comes from the site binding — it is a cluster identifier.
+# oidc_provider_arn_rosa — the CONTROL side's IAM OIDC provider (created
+# by ROSA itself; already registered with clientIDs sts.amazonaws.com).
 oidc_provider_arn_rosa() {
   printf 'arn:aws:iam::%s:oidc-provider/%s' "$ACCOUNT_ID" "$(oidc_issuer_host_rosa)"
 }
-oidc_issuer_host_rosa() { echo "$ROSA_OIDC_ISSUER"; }
+
+# oidc_issuer_host_rosa — the CONTROL side's OIDC issuer (host/path):
+# the standing cluster's (binding mode) or the CONTROL record's
+# (hydrate mode — create.sh's mgmt record). NEVER the active member
+# record's: the control role's web-identity trust belongs to the
+# control plane's provider, and stamping a member plane's issuer would
+# break it (the member plane is IAM-free — the portability gate's own
+# rule).
+oidc_issuer_host_rosa() {
+  if [ -z "$CONTROL_ISSUER" ]; then
+    fail "no control-side OIDC issuer: no control record stands at $(control_record) and the binding names none — the control role's trust has nothing to pin (create the mgmt cluster: scripts/openshift/create.sh create mgmt)"
+  fi
+  echo "$CONTROL_ISSUER"
+}
 
 # overlay_rosa <name> <operator-dir> <image> [patch...] — render a kustomize
 # overlay for an operator's default config with its manager image swapped to
@@ -174,20 +298,51 @@ YAML
 # ---------------------------------------------------------------------------
 # Helpers shared by several layer scripts.
 
+# rosa_plane — the plane name this layer's objects carry: the standing
+# cluster's plane (binding mode — ROSA_PLANE, phase 1's concept,
+# untouched) or the CREATED cluster's (hydrate mode — ROSA_DP_PLANE).
+# Both are dp0-rosa today and the value is load-bearing either way (see
+# params.env: founding placement is name-ordered, and part A's member
+# must land on the ROSA plane); the distinct constants keep the binding
+# path's plane and the created clusters' independently movable.
+rosa_plane() {
+  if [ "$ROSA_HYDRATE" = 1 ]; then echo "$ROSA_DP_PLANE"; else echo "$ROSA_PLANE"; fi
+}
+
 ensure_ns() { # ensure_ns <name> — create namespace + the layer label, idempotent
   local ns="$1"
   rc create namespace "$ns" >/dev/null 2>&1 || true
-  rc label namespace "$ns" --overwrite "$OPENSHIFT_LABEL_KEY=$ROSA_PLANE" >/dev/null
+  rc label namespace "$ns" --overwrite "$OPENSHIFT_LABEL_KEY=$(rosa_plane)" >/dev/null
+}
+
+# puller_token — the puller SA's token for the cluster rc() targets.
+# images.sh caches ONE token per binding (the cluster it last ran
+# against); with two records in one binding (the mixed fleet) that
+# cache can name the OTHER cluster, so the token is verified against
+# THIS cluster and re-minted (the same SA images.sh created, another
+# 90d) when it does not authenticate there. Phase 1 (one cluster) the
+# cached token verifies and is used verbatim.
+puller_token() {
+  [ -f "$ROSA_STATE/puller-token" ] \
+    || fail "no puller token — run scripts/openshift/images.sh up first"
+  local token; token="$(cat "$ROSA_STATE/puller-token")"
+  if rc whoami --token="$token" >/dev/null 2>&1; then
+    printf '%s\n' "$token"
+  else
+    log "the cached puller token does not authenticate on this cluster — minting a fresh one (one binding, two clusters: the other record's token was cached)"
+    rc -n "$OPENSHIFT_IMAGE_NS" create token "$OPENSHIFT_PULLER_SA" --duration=2160h
+  fi
 }
 
 # link_pull_secret <namespace> — create the internal-registry docker-registry
 # secret in <namespace> (from the puller SA's token) and link it to the
 # namespace's default SA and the operator controller SA when present.
+# The token is only read when a secret must be created — an existing
+# secret carries its own (the verify-and-mint rule above).
 link_pull_secret() {
-  local ns="$1"
-  [ -f "$ROSA_STATE/puller-token" ] || fail "no puller token — run scripts/openshift/images.sh up first"
-  local token; token="$(cat "$ROSA_STATE/puller-token")"
+  local ns="$1" token
   if ! rc -n "$ns" get secret rosa-registry-pull >/dev/null 2>&1; then
+    token="$(puller_token)"
     rc -n "$ns" create secret docker-registry rosa-registry-pull \
       --docker-server="$(rosa_registry)" \
       --docker-username="$OPENSHIFT_PULLER_SA" --docker-password="$token" >/dev/null
@@ -206,10 +361,14 @@ link_pull_secret() {
 # cond_true helpers — passed to wait_for BY NAME (never as `bash -c`
 # strings: child shells cannot see functions, and nested jsonpath filter
 # quoting breaks; the skill's known wait_for pitfall).
+# mgmt_cond_true reads through kcc — the CONTROL-PLANE TARGET (the
+# fleet's EKS control member in phase 1, byte-identical to the old
+# `kc mgmt`, or the external control cluster): the Dataplane and
+# EtcdCluster conditions live there.
 mgmt_cond_true() { # <resource> <name> <condition> [namespace]
   local out
-  if [ -n "${4:-}" ]; then out="$(kc mgmt -n "$4" get "$1" "$2" -o json 2>/dev/null)"
-  else out="$(kc mgmt get "$1" "$2" -o json 2>/dev/null)"; fi
+  if [ -n "${4:-}" ]; then out="$(kcc -n "$4" get "$1" "$2" -o json 2>/dev/null)"
+  else out="$(kcc get "$1" "$2" -o json 2>/dev/null)"; fi
   echo "$out" | jq -e --arg c "$3" '.status.conditions[]? | select(.type==$c and .status=="True")' >/dev/null 2>&1
 }
 rosa_cond_true() { # <resource> <name> <condition> [namespace]

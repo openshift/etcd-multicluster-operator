@@ -6,8 +6,13 @@
 #                                  removed, the mgmt IRSA pin preserved)
 #
 # up creates the ROSA control operator's AWS role: web-identity trust on
-# the ROSA cluster's OIDC provider (already registered by ROSA with the
-# sts.amazonaws.com audience), one inline policy assuming the fleet's
+# the CONTROL side's OIDC provider (already registered by ROSA with the
+# sts.amazonaws.com audience) — the standing cluster's issuer in binding
+# mode, the CONTROL RECORD's (cluster-mgmt.env) in hydrate mode, NEVER
+# the active member record's (lib.sh's oidc_issuer_host_rosa fails
+# closed rather than stamp a member plane's issuer: a member plane is
+# IAM-free, the portability gate's own rule — a dp-role hydration skips
+# this layer entirely) — one inline policy assuming the fleet's
 # dp-admin role (the grant mgmt's IRSA role carries; the planes' access
 # entries already map dp-admin to the control ClusterRole group) and one
 # for the OpenShift-side NLB pool lifecycle, then APPENDS a trust
@@ -23,8 +28,11 @@ cmd="$1"
 
 iam_up() {
   local provider sub trust_file
+  # The trust's subject is the CONTROL side's provider and SA (lib.sh
+  # resolves the issuer; the SA name is the same on every cluster).
   provider="$(oidc_provider_arn_rosa)"
   sub="system:serviceaccount:etcd-multicluster-operator:etcd-multicluster-operator-controller-manager"
+  log "control role trusts the control side's OIDC issuer $(oidc_issuer_host_rosa)"
 
   trust_file="$ROSA_STATE/rosa-control-trust.json"
   cat > "$trust_file" <<EOF
@@ -52,7 +60,7 @@ EOF
   else
     awsx iam create-role --role-name "$ROSA_CONTROL_ROLE" \
       --assume-role-policy-document "file://$trust_file" \
-      --tags "Key=$OPENSHIFT_TAG_KEY,Value=$ROSA_PLANE" "Key=eqo:fleet,Value=$FLEET" >/dev/null
+      --tags "Key=$OPENSHIFT_TAG_KEY,Value=$(rosa_plane)" "Key=eqo:fleet,Value=$FLEET" >/dev/null
     log "IAM role $ROSA_CONTROL_ROLE created (web identity via ROSA OIDC)"
   fi
 

@@ -2,16 +2,28 @@
 # OpenShift layer deploy (#9). Run on the HOST.
 #
 #   scripts/openshift/deploy.sh member          part A: member-operator on
-#                                               ROSA, Dataplane rosa on mgmt
+#                                               ROSA, Dataplane rosa on the
+#                                               control-plane target
 #   scripts/openshift/deploy.sh control         part B: control-operator on
 #                                               ROSA, Dataplanes (sts)
 #   scripts/openshift/deploy.sh vip up|down|sync  the HAProxy VIP on ROSA
 #                                               (part A endpoint tier)
 #
-# Part A registers the ROSA cluster as a Dataplane on the fleet's EKS
-# mgmt through the kubeconfigSecret profile (OpenShift has no EKS access
-# entries — the recorded deviation); part B runs the control operator on
-# ROSA on real web identity (projected SA token -> the control role ->
+# Part A registers the ROSA cluster (the ACTIVE record's — the member
+# side) as a Dataplane on the fleet's CONTROL PLANE through the
+# kubeconfigSecret profile (OpenShift has no EKS access entries — the
+# recorded deviation). The control-plane target resolves the way
+# scripts/aws/deploy.sh resolves its own (D2a, ADR-0047 — a parameter,
+# never a fork): the shape's EKS control member (phase 1, byte-identical
+# — kcc issues the same kubectl `kc mgmt` did), an explicit
+# CONTROL_PLANE_CTX, or the CONTROL RECORD (cluster-mgmt.env — the
+# mixed fleet's created ROSA control cluster, whose quorum namespace is
+# this layer's own: no fleet launch ran there). Part B runs the control
+# operator on ROSA — the control side's cluster: the standing cluster
+# (binding mode) or the control record's (hydrate mode; run it with the
+# hydration pointer re-pointed at cluster-mgmt.env, `cp
+# $AWS_STATE_DIR/rosa/cluster-mgmt.env $AWS_STATE_DIR/rosa/cluster.env`)
+# — on real web identity (projected SA token -> the control role ->
 # dp-admin -> the planes' access entries) with its OWN NLB pool, never
 # the fleet's (two operators must not co-own one NLB).
 # shellcheck source-path=SCRIPTDIR
@@ -20,7 +32,7 @@ source "$(dirname "$0")/lib.sh"
 usage() {
   cat >&2 <<EOF
 usage: $0 <verb>
-  member            part A: member-operator on ROSA, Dataplane rosa on mgmt
+  member            part A: member-operator on ROSA, Dataplane rosa on the control-plane target
   control           part B: control-operator on ROSA, Dataplanes (sts)
   vip up|down|sync  the HAProxy VIP on ROSA (part A endpoint tier)
 EOF
@@ -36,7 +48,19 @@ esac
 
 member() {
   rosa_images
-  local token ca kubeconfig
+  local plane token ca kubeconfig
+  plane="$(rosa_plane)"
+
+  # 0. The control-plane target (D2a, ADR-0047, mirrored): part A
+  #    registers THIS cluster — the active record's, the member side —
+  #    as a member plane ON the fleet's control plane. Fail closed when
+  #    none stands, and when the active record IS the control record (a
+  #    control plane does not register under itself — re-point the
+  #    hydration pointer at the dp record).
+  control_target_resolved || fail "part A has no control-plane target: the shape has no EKS control member (AWS_CLUSTERS=${AWS_CLUSTERS[*]}), CONTROL_PLANE_CTX is unset and no control record stands at $(control_record) — create the mgmt cluster (scripts/openshift/create.sh create mgmt), pass CONTROL_PLANE_CTX, or add the control member back to the shape"
+  if control_is_active; then
+    fail "the active record is the CONTROL record — part A registers a member plane: re-point the hydration pointer at the dp record (cp $ROSA_STATE/cluster-dp.env $ROSA_STATE/cluster.env)"
+  fi
 
   # 1. member-operator on ROSA. The operator SA is pre-created so the pull
   #    secret can be linked before the first pod starts.
@@ -70,8 +94,14 @@ member() {
   ca="$(oc --context "$ROSA_CONTEXT" config view --raw --minify --flatten \
     -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')"
 
-  # 3. kubeconfig Secret on mgmt (ROSA's public API; mgmt egress rides the
-  #    fleet bastion).
+  # 3. kubeconfig Secret on the control-plane target (the member's public
+  #    API; an EKS control's egress rides the fleet bastion). An EXTERNAL
+  #    control cluster's quorum namespace is THIS layer's own — no fleet
+  #    launch ran there (the EKS control member's is mco-launch-eks's).
+  if ! control_is_fleet_eks; then
+    kcc create namespace "$QUORUM_NAMESPACE" >/dev/null 2>&1 || true
+    kcc label namespace "$QUORUM_NAMESPACE" --overwrite "$OPENSHIFT_LABEL_KEY=$plane" >/dev/null
+  fi
   kubeconfig="$(mktemp)"
   cat > "$kubeconfig" <<EOF
 apiVersion: v1
@@ -92,22 +122,23 @@ contexts:
     user: quorum-control
 current-context: rosa
 EOF
-  kc mgmt -n "$QUORUM_NAMESPACE" create secret generic rosa-kubeconfig \
+  kcc -n "$QUORUM_NAMESPACE" create secret generic rosa-kubeconfig \
     --from-file=kubeconfig="$kubeconfig" --dry-run=client -o yaml > "$ROSA_STATE/rosa-kubeconfig.yaml"
-  kc mgmt apply -f "$ROSA_STATE/rosa-kubeconfig.yaml" >/dev/null
-  kc mgmt -n "$QUORUM_NAMESPACE" label secret rosa-kubeconfig --overwrite "$OPENSHIFT_LABEL_KEY=$ROSA_PLANE" >/dev/null
+  kcc apply -f "$ROSA_STATE/rosa-kubeconfig.yaml" >/dev/null
+  kcc -n "$QUORUM_NAMESPACE" label secret rosa-kubeconfig --overwrite "$OPENSHIFT_LABEL_KEY=$plane" >/dev/null
   rm -f "$kubeconfig"
-  log "rosa-kubeconfig secret on mgmt ($ROSA_API)"
+  log "rosa-kubeconfig secret on the control plane $CONTROL_CTX ($ROSA_API)"
 
-  # 4. Dataplane rosa on mgmt: kubeconfigSecret profile (OpenShift has no
-  #    EKS access entries, so the sts profile cannot apply — recorded as the
-  #    deviation), gp3-csi PVC backing (ROSA's default StorageClass).
-  cat <<EOF | kc mgmt apply -f - >/dev/null
+  # 4. Dataplane on the control-plane target: kubeconfigSecret profile
+  #    (OpenShift has no EKS access entries, so the sts profile cannot
+  #    apply — recorded as the deviation), gp3-csi PVC backing (ROSA's
+  #    default StorageClass).
+  cat <<EOF | kcc apply -f - >/dev/null
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: Dataplane
 metadata:
-  name: $ROSA_PLANE
-  labels: {"$OPENSHIFT_LABEL_KEY": "$ROSA_PLANE"}
+  name: $plane
+  labels: {"$OPENSHIFT_LABEL_KEY": "$plane"}
 spec:
   kubeconfigSecret:
     name: rosa-kubeconfig
@@ -121,14 +152,15 @@ spec:
         requests:
           storage: 8Gi
 EOF
-  wait_for "Dataplane $ROSA_PLANE Ready on mgmt" 300 \
-    mgmt_cond_true dataplane "$ROSA_PLANE" Ready
-  log "Dataplane $ROSA_PLANE Ready on mgmt (kubeconfigSecret profile)"
+  wait_for "Dataplane $plane Ready on the control plane" 300 \
+    mgmt_cond_true dataplane "$plane" Ready
+  log "Dataplane $plane Ready on $CONTROL_CTX (kubeconfigSecret profile)"
 }
 
 control() {
   rosa_images
-  local vpc subnets dir patch_args patch_wi
+  local vpc subnets dir patch_args patch_wi plane
+  plane="$(rosa_plane)"
 
   # The control operator's flags: aws-nlb provider for its OWN NLB (never
   # the fleet's pool — two operators must not co-own one NLB), the
@@ -210,7 +242,7 @@ apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: Dataplane
 metadata:
   name: $dp
-  labels: {"$OPENSHIFT_LABEL_KEY": "$ROSA_PLANE"}
+  labels: {"$OPENSHIFT_LABEL_KEY": "$plane"}
 spec:
   sts:
     clusterName: $FLEET-$dp
@@ -264,9 +296,12 @@ vip() {
       log "VIP down"
       ;;
     sync)
-      # Render one frontend/backend pair per live mgmt quorum that declares
-      # an external endpoint, binding the port the operator published in
-      # status.endpoint (#36; mirrors scripts/kind/vip.sh for the ROSA side).
+      # Render one frontend/backend pair per live control-plane quorum that
+      # declares an external endpoint, binding the port the operator
+      # published in status.endpoint (#36; mirrors scripts/kind/vip.sh for
+      # the ROSA side). The quorum inventory reads through kcc — the
+      # control-plane target (phase 1: the EKS control member; the mixed
+      # fleet: the ROSA control record's cluster).
       local sections="" name_ port endpoints host sport
       while IFS=$'\t' read -r name_ port endpoints; do
         [ -n "$name_" ] || continue
@@ -275,7 +310,7 @@ vip() {
         for host in $endpoints; do
           sections+="  server member-$(echo "${host#https://}" | tr '.:' '--') ${host#https://} check inter 1s fall 2 rise 2 on-marked-down shutdown-sessions"$'\n'
         done
-      done < <(kc mgmt get etcdclusters -A -o json 2>/dev/null | jq -r '
+      done < <(kcc get etcdclusters -A -o json 2>/dev/null | jq -r '
         .items[]
         | select((.metadata.deletionTimestamp // null) == null)
         | select((.spec.endpoint.host // "") != "")

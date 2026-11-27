@@ -32,6 +32,25 @@ scripts and skills are the same, only the field source differs;
 OpenShift site binding (no cluster exists yet — the state file the seam
 reads is its output, not its input).
 
+**The control record + the control-plane target (#9 C3c, the mixed
+fleet).** One binding may carry TWO created clusters: the ACTIVE record
+(`cluster.env`, the seam's) defines the MEMBER side — the member
+operator, the VIP, that cluster's network and images — while the
+CONTROL record (`cluster-mgmt.env`, `lib.sh`'s `control_record()`/`
+control_field()`, read by sed, never sourced) names the cluster the
+fleet's control plane lives on. The control-plane TARGET resolves the
+way `scripts/aws/deploy.sh` resolves its own (D2a, ADR-0047 — a
+parameter, never a fork): `CONTROL_PLANE_CTX` (an external control
+cluster's context in the caller's own kubeconfig), else the shape's
+EKS control member (phase 1 — `kcc()` then issues the exact kubectl
+invocation `kc mgmt` did, byte-identical), else the control record's
+context. `kcc()` is the client; `mgmt_cond_true` reads through it; the
+control role's OIDC issuer and the node-SG opening's CIDR come from the
+control side, never the active member record's (a member plane is
+IAM-free). `lib.sh`'s `puller_token()` verifies the cached puller token
+against the cluster it is used on and re-mints it when the OTHER
+record's was cached (one token file per binding, two clusters).
+
 **Labels.** Every object these scripts create carries
 `eqo.io/openshift=<plane>` (k8s label — a colon is invalid in a k8s label
 key); AWS objects additionally carry the tag `eqo:openshift=<plane>` and the
@@ -49,8 +68,8 @@ the scripts are the interface.
 | `preflight.sh` | read-only pre-flight: AWS identity, the oc session (cluster-admin), the fleet kubeconfig, the ROSA VPC's summary-CIDR→TGW routing, the ROSA OIDC provider's IAM registration, the fleet image digests, cert-manager on ROSA |
 | `network.sh` | `attach`/`detach`: the ROSA VPC on the fleet TGW (delegated to the fleet's tgw layer — one path, any VPC ID attaches the same way); `up`/`down`: the additive node-SG ingress (the mgmt VPC CIDR only, derived from the fleet shape) and the EKS `publicAccessCidrs` append/remove of the ROSA bastion EIP |
 | `images.sh` | the fleet ECR images copied into the ROSA internal registry (skopeo, `--dest-creds` from the oc token), the puller SA + per-namespace pull secrets, `verify` read-back of the imagestreams |
-| `iam.sh` | `up`: the control operator's AWS role (web-identity trust on the ROSA OIDC provider + the sts and NLB-lifecycle inline policies) and the dp-admin trust append; `down`: the reversal — only the appended statement removed, the mgmt IRSA pin preserved verbatim |
-| `deploy.sh` | part A: member-operator on ROSA + `Dataplane/<plane>` on mgmt (kubeconfigSecret profile — the recorded deviation, OpenShift has no EKS access entries); part B: control-operator on ROSA (projected SA token → the control role → dp-admin → the planes' access entries) + the sts-profile Dataplanes in the fleet's gp3 shape; `vip up\|down\|sync`: the HAProxy VIP (part A's external endpoint tier) |
+| `iam.sh` | `up`: the control operator's AWS role (web-identity trust on the CONTROL side's OIDC provider — the standing cluster's or the control record's, never the active member record's — plus the sts and NLB-lifecycle inline policies) and the dp-admin trust append; `down`: the reversal — only the appended statement removed, the mgmt IRSA pin preserved verbatim |
+| `deploy.sh` | part A: member-operator on ROSA + `Dataplane/<plane>` on the control-plane target (the EKS control member, `CONTROL_PLANE_CTX`, or the control record; kubeconfigSecret profile — the recorded deviation, OpenShift has no EKS access entries); part B: control-operator on the control side's ROSA cluster (projected SA token → the control role → dp-admin → the planes' access entries) + the sts-profile Dataplanes in the fleet's gp3 shape; `vip up\|down\|sync`: the HAProxy VIP (part A's external endpoint tier; `sync` reads the quorum inventory through the control-plane target) |
 | `verify.sh` | the assertion battery for both parts (Dataplane/EtcdCluster conditions, member pods, PVCs, SCC posture, the NLB pool, consumer `etcdctl endpoint health` through both endpoint tiers) and the two pilot quorums: `pilot-a` (1 member on the ROSA plane, external VIP), `pilot-b` (3 members on the fleet's first three planes, `aws-nlb`) |
 | `teardown.sh` | label-scoped reversal of everything above (delegating to the layer `down` verbs the way the fleet lifecycle composes its layers), leaving the ROSA cluster standing and clean |
 
