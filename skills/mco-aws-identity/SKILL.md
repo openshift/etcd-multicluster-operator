@@ -1,6 +1,6 @@
 ---
 name: mco-aws-identity
-description: "Wire the fleet's AWS identities: the control operator's mgmt IRSA role (OIDC-pinned trust, NLB-lifecycle policy), the fleet dp-admin role it assumes, one EKS access entry per data plane from the member-operator template mapping it to the control group, the control ClusterRole/binding per plane, the per-plane LBC IRSA roles and helm installs — every document rendered by scripts/aws/iam-render.sh, shown before applying, and validated by Access Analyzer. CI equivalent: scripts/aws/sts.sh + scripts/aws/lbc.sh."
+description: "Wire the fleet's AWS identities: the control operator's mgmt IRSA role (OIDC-pinned trust, NLB-lifecycle policy — when the shape has an EKS control member), the fleet dp-admin role it assumes, one EKS access entry per data plane from the member-operator template mapping it to the control group, the control ClusterRole/binding per plane, the per-plane LBC IRSA roles and helm installs — every document rendered by scripts/aws/iam-render.sh, shown before applying, and validated by Access Analyzer. A mgmt-optional shape skips the EKS control-identity steps (the external control cluster's identity is mco-rosa-identity's) and renders the dp-admin trust empty for that layer to append to. CI equivalent: scripts/aws/sts.sh + scripts/aws/lbc.sh."
 ---
 
 # Fleet AWS identities (IRSA, dp-admin, access entries, plane LBCs)
@@ -20,6 +20,19 @@ rendered from the member-operator's `access-entry.json.tpl`) mapped
 to the member-operator repo's control ClusterRole. Each data plane
 also runs an AWS Load Balancer Controller under its own IRSA role
 (`$FLEET-<c>-lbc`, target-group membership only), installed by helm.
+
+**MgMt-optional shape (D2a, ADR-0047):** when `AWS_CLUSTERS` carries
+no member outside `DATA_PLANES`, the fleet has no EKS control member
+and the control identity lives on the EXTERNAL control cluster (the
+mixed shape's ROSA control cluster — web-identity trust on its OIDC
+provider, `mco-rosa-identity`'s scope). The EKS-side control steps
+(5, 6, 10, 13 and Step 16's mgmt row) then print their skip line and
+do nothing; Step 7 still creates the dp-admin role — the external
+control operator assumes it through the planes' access entries — but
+renders its trust EMPTY (the empty statement list, granting nothing),
+which the OpenShift layer's iam.sh appends the control role to. The
+per-plane steps (access entries, control RBAC, LBC roles and installs)
+are identical in both shapes.
 
 Every IAM document is a versioned template rendered by
 `scripts/aws/iam-render.sh` — the ONE rendering path; nothing inlines
@@ -127,6 +140,14 @@ CI equivalent: `scripts/aws/sts.sh` / `scripts/aws/lbc.sh` `ensure_oidc`
 
 ### Step 5: render and converge the mgmt control-operator role
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    if [ -z "$c" ]; then
+      echo "no EKS control member in the shape (mgmt-optional, ADR-0047 D2a) - the control identity is the external control cluster's (mco-rosa-identity); step skipped"
+      exit 0
+    fi
     account="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
     issuer="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-mgmt" \
       --query 'cluster.identity.oidc.issuer' --output text)"
@@ -153,7 +174,7 @@ Command:
     aws iam put-role-policy --role-name "$role" --policy-name nlb-lifecycle \
       --policy-document "$policy" --profile "$AWS_PROFILE" --region "$AWS_REGION"
     echo "=== $role converged (trust + nlb-lifecycle)"
-Expect: the two rendered JSON documents (shown before anything is applied), then either the converge or create output, then the converged line
+Expect: the two rendered JSON documents (shown before anything is applied), then either the converge or create output, then the converged line On a mgmt-optional shape the step prints its single skip line instead.
 Success: the printed trust pins the mgmt OIDC provider to the operator's ServiceAccount subject, the printed policy scopes the NLB lifecycle to `$FLEET-vip-*` with NO RegisterTargets/DeregisterTargets (target membership belongs to the plane LBC roles), and the role exists with that trust and that inline policy — `iam-render.sh` is the one rendering path, and it validates the document as JSON before printing
 On failure: stop — a render error names the placeholder that is wrong; a create error is reported with the role name
 Idempotent: yes (an existing role's trust is updated and `put-role-policy` replaces the inline policy)
@@ -161,6 +182,14 @@ CI equivalent: `scripts/aws/lbc.sh mgmt-role`
 
 ### Step 6: create and annotate the control operator's ServiceAccount
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    if [ -z "$c" ]; then
+      echo "no EKS control member in the shape (mgmt-optional, ADR-0047 D2a) - the control identity is the external control cluster's (mco-rosa-identity); step skipped"
+      exit 0
+    fi
     account="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
     arn="arn:aws:iam::$account:role/$FLEET-mgmt-control-operator"
     ns="etcd-multicluster-operator"
@@ -173,7 +202,7 @@ Command:
       "eks.amazonaws.com/role-arn=$arn" --overwrite
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$ns" get serviceaccount "$sa" \
       -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}{"\n"}'
-Expect: the annotation command's output, then one line: the role ARN just annotated
+Expect: the annotation command's output, then one line: the role ARN just annotated On a mgmt-optional shape the step prints its single skip line instead.
 Success: the printed ARN is `arn:aws:iam::<account>:role/$FLEET-mgmt-control-operator` — the ServiceAccount is created here when absent so the kustomize apply in `mco-launch-eks` adopts it with the annotation in place; the operator must be (re)started after a first-time annotation so IRSA is injected
 On failure: stop
 Idempotent: yes (`--overwrite` on the annotation; get-or-create on the objects)
@@ -181,21 +210,30 @@ CI equivalent: `scripts/aws/lbc.sh mgmt-role` (its ServiceAccount half)
 
 ### Step 7: render and converge the dp-admin role
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
     account="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
-    issuer="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-mgmt" \
-      --query 'cluster.identity.oidc.issuer' --output text)"
-    key="${issuer#https://}"
-    provider="arn:aws:iam::$account:oidc-provider/$key"
     sub="system:serviceaccount:etcd-multicluster-operator:etcd-multicluster-operator-controller-manager"
     role="$DP_ADMIN_ROLE"
+    if [ -n "$c" ]; then
+      issuer="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$c" \
+        --query 'cluster.identity.oidc.issuer' --output text)"
+      key="${issuer#https://}"
+      provider="arn:aws:iam::$account:oidc-provider/$key"
+      trust="$(scripts/aws/iam-render.sh control-operator/config/aws/iam/dataplane-admin.trust.json.tpl \
+        "CONTROL_ROLE_ARN=arn:aws:iam::$account:role/$FLEET-$c-control-operator" \
+        "OIDC_PROVIDER_ARN=$provider" "OIDC_ISSUER=$key" "CONTROL_SERVICE_ACCOUNT_SUBJECT=$sub")"
+    else
+      trust="$(jq -n '{Version: "2012-10-17", Statement: []}')"
+      echo "no EKS control member in the shape - dp-admin trust rendered EMPTY (grants nothing); the external control cluster's role is appended by mco-rosa-identity"
+    fi
     arns="$(printf '%s\n' "${DATA_PLANES[@]}" | jq -R -s -r \
       --arg region "$AWS_REGION" --arg account "$account" --arg prefix "$FLEET" \
       'split("\n")[:-1]
        | map("arn:aws:eks:" + $region + ":" + $account + ":cluster/" + $prefix + "-" + .)
        | "[\n" + (map("        \"" + . + "\"") | join(",\n")) + "\n      ]"')"
-    trust="$(scripts/aws/iam-render.sh control-operator/config/aws/iam/dataplane-admin.trust.json.tpl \
-      "CONTROL_ROLE_ARN=arn:aws:iam::$account:role/$FLEET-mgmt-control-operator" \
-      "OIDC_PROVIDER_ARN=$provider" "OIDC_ISSUER=$key" "CONTROL_SERVICE_ACCOUNT_SUBJECT=$sub")"
     policy="$(scripts/aws/iam-render.sh control-operator/config/aws/iam/dataplane-admin.policy.json.tpl \
       "DATAPLANE_CLUSTER_ARNS=$arns")"
     echo "=== $role trust (dataplane-admin.trust)"
@@ -214,7 +252,7 @@ Command:
       --policy-document "$policy" --profile "$AWS_PROFILE" --region "$AWS_REGION"
     echo "=== $role converged (trust + etcd-dataplane-admin)"
 Expect: the two rendered JSON documents (shown first), then the converge/create output and the converged line
-Success: the printed trust names exactly two identities — the control operator's IRSA role and, as the stated pin behind it, the mgmt OIDC provider with the same ServiceAccount subject; the printed policy grants `eks:DescribeCluster` on every data-plane cluster ARN of `$FLEET-<dp>` plus `ec2:DescribeSubnets`, and nothing else — Kubernetes permission comes exclusively from the access entry → group → ClusterRole chain, never from this role
+Success: the printed trust names exactly two identities — the control operator's IRSA role and, as the stated pin behind it, the mgmt OIDC provider with the same ServiceAccount subject; on a mgmt-optional shape instead: the single EMPTY-trust note line, and the printed trust is the empty statement list the printed policy grants `eks:DescribeCluster` on every data-plane cluster ARN of `$FLEET-<dp>` plus `ec2:DescribeSubnets`, and nothing else — Kubernetes permission comes exclusively from the access entry → group → ClusterRole chain, never from this role
 On failure: stop
 Idempotent: yes (converge + `put-role-policy`)
 CI equivalent: `scripts/aws/sts.sh up` (its role half)
@@ -268,6 +306,14 @@ CI equivalent: `scripts/aws/sts.sh up` (its `apply_control_rbac`)
 
 ### Step 10: grant the mgmt role sts:AssumeRole on the dp-admin role
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    if [ -z "$c" ]; then
+      echo "no EKS control member in the shape (mgmt-optional, ADR-0047 D2a) - the control identity is the external control cluster's (mco-rosa-identity); step skipped"
+      exit 0
+    fi
     account="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
     arn="arn:aws:iam::$account:role/$DP_ADMIN_ROLE"
     policy="$(scripts/aws/iam-render.sh control-operator/config/aws/iam/control-operator-assume-dataplane.policy.json.tpl \
@@ -277,7 +323,7 @@ Command:
     aws iam put-role-policy --role-name "$FLEET-mgmt-control-operator" --policy-name sts-assume-role \
       --policy-document "$policy" --profile "$AWS_PROFILE" --region "$AWS_REGION"
     echo "=== $FLEET-mgmt-control-operator may now assume $arn"
-Expect: the rendered policy document (one statement: `sts:AssumeRole` on the dp-admin role ARN), then the grant line
+Expect: the rendered policy document (one statement: `sts:AssumeRole` on the dp-admin role ARN), then the grant line On a mgmt-optional shape the step prints its single skip line instead.
 Success: the mgmt IRSA role now carries BOTH its inline policies — `nlb-lifecycle` from Step 5 and `sts-assume-role` from this step; this policy does not touch the NLB one
 On failure: stop — the mgmt role must exist (Step 5) before this grant
 Idempotent: yes (`put-role-policy` replaces)
@@ -350,6 +396,14 @@ CI equivalent: `scripts/aws/lbc.sh up` (its `install_lbc`; optional `LBC_TGB_CON
 
 ### Step 13: validate the mgmt documents (analyzer + live == rendered)
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    if [ -z "$c" ]; then
+      echo "no EKS control member in the shape (mgmt-optional, ADR-0047 D2a) - the control identity is the external control cluster's (mco-rosa-identity); step skipped"
+      exit 0
+    fi
     account="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
     issuer="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-mgmt" \
       --query 'cluster.identity.oidc.issuer' --output text)"
@@ -390,7 +444,7 @@ Command:
       [ "$(printf '%s' "$live" | jq -S .)" = "$(printf '%s' "$rendered" | jq -S .)" ] \
         && echo "ok live==rendered $role $spec" || echo "DRIFT $role $spec"
     done
-Expect: three `ok analyzer` lines, then `ok live==rendered` lines for the trust and both inline policies
+Expect: three `ok analyzer` lines, then `ok live==rendered` lines for the trust and both inline policies On a mgmt-optional shape the step prints its single skip line instead.
 Success: no `ANALYZER-FINDINGS` and no `DRIFT` line — Access Analyzer returns zero ERROR/SECURITY_WARNING findings on every rendered mgmt document, and the live trust and both live inline policies equal the renders for THIS binding in canonical JSON
 On failure: stop — a DRIFT line means the live role was changed outside the templates; report the role, the policy and the canonical diff
 Idempotent: yes (read-only)
@@ -398,16 +452,24 @@ CI equivalent: `scripts/aws/verify.sh` check group 4b (its mgmt rows)
 
 ### Step 14: validate the dp-admin documents (analyzer + live == rendered)
 Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
     account="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
-    issuer="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-mgmt" \
-      --query 'cluster.identity.oidc.issuer' --output text)"
-    key="${issuer#https://}"
     sub="system:serviceaccount:etcd-multicluster-operator:etcd-multicluster-operator-controller-manager"
     role="$DP_ADMIN_ROLE"
-    trust="$(scripts/aws/iam-render.sh control-operator/config/aws/iam/dataplane-admin.trust.json.tpl \
-      "CONTROL_ROLE_ARN=arn:aws:iam::$account:role/$FLEET-mgmt-control-operator" \
-      "OIDC_PROVIDER_ARN=arn:aws:iam::$account:oidc-provider/$key" "OIDC_ISSUER=$key" \
-      "CONTROL_SERVICE_ACCOUNT_SUBJECT=$sub")"
+    if [ -n "$c" ]; then
+      issuer="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$c" \
+        --query 'cluster.identity.oidc.issuer' --output text)"
+      key="${issuer#https://}"
+      trust="$(scripts/aws/iam-render.sh control-operator/config/aws/iam/dataplane-admin.trust.json.tpl \
+        "CONTROL_ROLE_ARN=arn:aws:iam::$account:role/$FLEET-$c-control-operator" \
+        "OIDC_PROVIDER_ARN=arn:aws:iam::$account:oidc-provider/$key" "OIDC_ISSUER=$key" \
+        "CONTROL_SERVICE_ACCOUNT_SUBJECT=$sub")"
+    else
+      trust="$(jq -n '{Version: "2012-10-17", Statement: []}')"
+    fi
     arns="$(printf '%s\n' "${DATA_PLANES[@]}" | jq -R -s -r \
       --arg region "$AWS_REGION" --arg account "$account" --arg prefix "$FLEET" \
       'split("\n")[:-1]
@@ -433,7 +495,7 @@ Command:
       --profile "$AWS_PROFILE" --region "$AWS_REGION")"
     [ "$(printf '%s' "$live" | jq -S .)" = "$(printf '%s' "$policy" | jq -S .)" ] \
       && echo "ok live==rendered $role etcd-dataplane-admin" || echo "DRIFT $role etcd-dataplane-admin"
-Expect: two `ok analyzer` lines and two `ok live==rendered` lines
+Expect: two `ok analyzer` lines and two `ok live==rendered` lines On a mgmt-optional shape the trust is the empty statement list and still matches the live role (the OpenShift layer's appended statement makes them differ only after that layer runs).
 Success: no `ANALYZER-FINDINGS` and no `DRIFT` line
 On failure: stop — as Step 13
 Idempotent: yes (read-only)
@@ -493,11 +555,19 @@ Command:
         get deployment aws-load-balancer-controller \
         -o jsonpath='{.status.readyReplicas}/{.status.replicas}{"\n"}'
     done
-    echo "=== mgmt SA annotation"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n etcd-multicluster-operator \
-      get serviceaccount etcd-multicluster-operator-controller-manager \
-      -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}{"\n"}'
-Expect: per data plane, an entry line `STANDARD  <control-group>  <control-group>`, two RBAC object names, and the LBC deployment's `ready/replicas`; then the mgmt SA's role ARN
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    if [ -n "$c" ]; then
+      echo "=== mgmt SA annotation"
+      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n etcd-multicluster-operator \
+        get serviceaccount etcd-multicluster-operator-controller-manager \
+        -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}{"\n"}'
+    else
+      echo "=== mgmt SA annotation: no EKS control member in the shape (the external control cluster's SA is mco-rosa-identity's)"
+    fi
+Expect: per data plane, an entry line `STANDARD  <control-group>  <control-group>`, two RBAC object names, and the LBC deployment's `ready/replicas`; then the mgmt SA's role ARNthen the mgmt SA's role ARN (on a mgmt-optional shape: the no-EKS-control-member note line instead)
 Success: every access entry is `STANDARD` with username and group `$CONTROL_K8S_GROUP`, both RBAC objects exist per plane, every LBC deployment reports `ready == replicas` (at least `1/1`), and the control SA's annotation names the mgmt control-operator role
 On failure: stop — report the plane and which row is wrong
 Idempotent: yes (read-only)
@@ -654,7 +724,11 @@ CI equivalent: `scripts/aws/sts.sh runner-down`
 
 ## Verification
 
-The converged end state, re-queried after the last step (build mode):
+The converged end state, re-queried after the last step (build mode;
+every EKS-control-identity row below is a mgmt-optional skip line
+instead when the shape has no EKS control member — the external
+control cluster's identity is `mco-rosa-identity`'s, and the dp-admin
+trust it appends to is this layer's Step 7 output):
 
 - Step 13: the mgmt control-operator role exists, its trust and both
   inline policies equal the templates rendered for this binding, and
@@ -701,7 +775,10 @@ with every row above.
   the control ClusterRole/binding per plane (from the member-operator
   submodule), the mgmt control SA and its annotation, and the
   per-plane LBC helm releases. Optionally (Step 17, operator
-  request) the `$FLEET-harness-runner` role.
+  request) the `$FLEET-harness-runner` role. On a mgmt-optional shape
+  the `$FLEET-mgmt-control-operator` role and the mgmt SA are NOT
+  created (their steps skip) and `$DP_ADMIN_ROLE` is created with the
+  empty trust instead of the EKS pin.
 - Never touches: any IAM role, OIDC provider or access entry not
   named for `$FLEET` (the account holds ~50 OIDC providers belonging
   to other people — providers are never pattern-deleted and are kept
