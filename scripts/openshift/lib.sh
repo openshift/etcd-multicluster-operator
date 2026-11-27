@@ -217,6 +217,96 @@ control_is_active() {
 # resolves to the exact kubectl invocation `kc mgmt` issued.
 kcc() { kubectl --kubeconfig "$CONTROL_KCFG" --context "$CONTROL_CTX" "$@"; }
 
+# ---------------------------------------------------------------------------
+# The member-side and control-side ROSA seams (#9 C3d, the mixed fleet).
+# verify.sh and teardown.sh address THREE clusters, never through the
+# hydration pointer's position (mco-rosa-launch Step 13 deliberately
+# leaves it at the CONTROL record for the CI verbs): kcc above — the
+# control-PLANE target; rmc — the MEMBER-side ROSA cluster (part A's
+# member operator, the VIP, the pilot member pods); crc — the
+# CONTROL-side ROSA cluster (part B's operator, its Dataplanes and
+# EtcdClusters). In BINDING mode both alias the standing cluster, so rmc
+# and crc issue rc's own invocations — phase 1, byte-identical.
+
+# MEMBER_CTX / MEMBER_NODE_SG — the member side: the DP RECORD's
+# (cluster-dp.env) when one stands, else the ACTIVE record's (the
+# single-created-cluster shape). A lone control record has no member
+# side: the part-A gate below refuses instead of aiming member-side
+# steps at the control cluster.
+MEMBER_CTX="$ROSA_CONTEXT"
+MEMBER_NODE_SG="$ROSA_NODE_SG"
+MEMBER_FROM_RECORD=0
+if [ "$ROSA_HYDRATE" = 1 ] && [ -f "$ROSA_STATE/cluster-dp.env" ]; then
+  MEMBER_CTX="$(sed -n 's/^ROSA_CONTEXT=//p' "$ROSA_STATE/cluster-dp.env")"
+  MEMBER_NODE_SG="$(sed -n 's/^ROSA_NODE_SG=//p' "$ROSA_STATE/cluster-dp.env")"
+  [ -n "$MEMBER_CTX" ] && [ -n "$MEMBER_NODE_SG" ] \
+    || fail "the dp record $ROSA_STATE/cluster-dp.env lacks ROSA_CONTEXT/ROSA_NODE_SG — re-run scripts/openshift/create.sh create dp"
+  MEMBER_FROM_RECORD=1
+fi
+
+# rmc <args...> — oc against the MEMBER-side cluster.
+rmc() { oc --context "$MEMBER_CTX" "$@"; }
+
+# CRC_CTX — the CONTROL-side ROSA cluster: the standing binding's
+# (binding mode — rc's own target) or the CONTROL record's (hydrate
+# mode). Empty when no control side stands (a dp-only hydration): part
+# B's steps refuse on part_b_applies instead of guessing.
+CRC_CTX="$ROSA_CONTEXT"
+if [ "$ROSA_HYDRATE" = 1 ]; then
+  CRC_CTX="$(control_field ROSA_CONTEXT)"
+fi
+
+# crc <args...> — oc against the CONTROL-side ROSA cluster.
+crc() {
+  [ -n "$CRC_CTX" ] \
+    || fail "no control-side ROSA cluster: no standing binding and no control record at $(control_record) — part B needs the control side (scripts/openshift/create.sh create mgmt)"
+  oc --context "$CRC_CTX" "$@"
+}
+
+# part_a_applies — part A (and the cross-plane pilot) run when a
+# control-plane target stands AND a member side exists that is not the
+# control itself: mco-rosa-launch's part-A gate, mirrored so the verify
+# and teardown verbs skip with a line instead of aiming at the wrong
+# cluster.
+part_a_applies() {
+  control_target_resolved || return 1
+  if [ "$ROSA_HYDRATE" = 0 ]; then return 0; fi
+  [ "$MEMBER_FROM_RECORD" = 1 ] && return 0
+  [ "$(control_field ROSA_CLUSTER_ID)" != "$ROSA_CLUSTER_ID" ]
+}
+
+# part_b_applies — part B runs when a control side stands: the standing
+# binding's or the control record's.
+part_b_applies() {
+  if [ "$ROSA_HYDRATE" = 0 ]; then return 0; fi
+  [ -n "$CRC_CTX" ]
+}
+
+# with_member_pointer <cmd...> — run a command with the hydration
+# pointer at the MEMBER record, restoring it after. The member-side
+# layer verbs (deploy.sh vip) read the ACTIVE record through rc, so a
+# verify that inherited the pointer at the control record (launch
+# Step 13's state) re-points for them — the same per-part rule
+# mco-rosa-launch's CI-verb re-runs follow. A no-op in binding mode and
+# on the single-created-cluster shape (the member side IS the active
+# record there).
+with_member_pointer() {
+  if [ "$MEMBER_FROM_RECORD" != 1 ]; then
+    "$@"
+    return
+  fi
+  local saved=""
+  [ -f "$ROSA_STATE/cluster.env" ] && saved="$(cat "$ROSA_STATE/cluster.env")"
+  cp "$ROSA_STATE/cluster-dp.env" "$ROSA_STATE/cluster.env"
+  local st=$?
+  if [ "$st" = 0 ]; then
+    "$@"
+    st=$?
+  fi
+  if [ -n "$saved" ]; then printf '%s\n' "$saved" > "$ROSA_STATE/cluster.env"; fi
+  return "$st"
+}
+
 # The control-plane VPC's CIDR — the node-SG opening's scope (which VPC
 # plays control follows the binding and the records, never a literal):
 # the EKS control member's VPC_CIDR entry when the shape has one
@@ -309,41 +399,47 @@ rosa_plane() {
   if [ "$ROSA_HYDRATE" = 1 ]; then echo "$ROSA_DP_PLANE"; else echo "$ROSA_PLANE"; fi
 }
 
-ensure_ns() { # ensure_ns <name> — create namespace + the layer label, idempotent
-  local ns="$1"
-  rc create namespace "$ns" >/dev/null 2>&1 || true
-  rc label namespace "$ns" --overwrite "$OPENSHIFT_LABEL_KEY=$(rosa_plane)" >/dev/null
+ensure_ns() { # ensure_ns <name> [client=rc] — namespace + the layer label, idempotent
+  local ns="$1" cli="${2:-rc}"
+  "$cli" create namespace "$ns" >/dev/null 2>&1 || true
+  "$cli" label namespace "$ns" --overwrite "$OPENSHIFT_LABEL_KEY=$(rosa_plane)" >/dev/null
 }
 
-# puller_token — the puller SA's token for the cluster rc() targets.
-# images.sh caches ONE token per binding (the cluster it last ran
-# against); with two records in one binding (the mixed fleet) that
-# cache can name the OTHER cluster, so the token is verified against
-# THIS cluster and re-minted (the same SA images.sh created, another
-# 90d) when it does not authenticate there. Phase 1 (one cluster) the
-# cached token verifies and is used verbatim.
-puller_token() {
+# puller_token [client=rc] — the puller SA's token for the cluster the
+# client targets. images.sh caches ONE token per binding (the cluster it
+# last ran against); with two records in one binding (the mixed fleet)
+# that cache can name the OTHER cluster, so the token is verified
+# against THAT cluster and re-minted (the same SA images.sh created,
+# another 90d) when it does not authenticate there. Phase 1 (one
+# cluster) the cached token verifies and is used verbatim. verify and
+# teardown pass rmc so the member side's secrets verify against the
+# MEMBER cluster whatever the pointer says.
+puller_token() { # [client=rc]
+  local cli="${1:-rc}"
   [ -f "$ROSA_STATE/puller-token" ] \
     || fail "no puller token — run scripts/openshift/images.sh up first"
   local token; token="$(cat "$ROSA_STATE/puller-token")"
-  if rc whoami --token="$token" >/dev/null 2>&1; then
+  if "$cli" whoami --token="$token" >/dev/null 2>&1; then
     printf '%s\n' "$token"
   else
     log "the cached puller token does not authenticate on this cluster — minting a fresh one (one binding, two clusters: the other record's token was cached)"
-    rc -n "$OPENSHIFT_IMAGE_NS" create token "$OPENSHIFT_PULLER_SA" --duration=2160h
+    "$cli" -n "$OPENSHIFT_IMAGE_NS" create token "$OPENSHIFT_PULLER_SA" --duration=2160h
   fi
 }
 
-# link_pull_secret <namespace> — create the internal-registry docker-registry
-# secret in <namespace> (from the puller SA's token) and link it to the
-# namespace's default SA and the operator controller SA when present.
-# The token is only read when a secret must be created — an existing
-# secret carries its own (the verify-and-mint rule above).
+# link_pull_secret <namespace> [client=rc] — create the internal-registry
+# docker-registry secret in <namespace> (from the puller SA's token) and
+# link it to the namespace's default SA and the operator controller SA
+# when present. The client defaults to rc (the ACTIVE record — the
+# launch verbs run with the pointer at the member record); verify passes
+# rmc for the member-side namespaces. The token is only read when a
+# secret must be created — an existing secret carries its own (the
+# verify-and-mint rule above).
 link_pull_secret() {
-  local ns="$1" token
-  if ! rc -n "$ns" get secret rosa-registry-pull >/dev/null 2>&1; then
-    token="$(puller_token)"
-    rc -n "$ns" create secret docker-registry rosa-registry-pull \
+  local ns="$1" cli="${2:-rc}" token
+  if ! "$cli" -n "$ns" get secret rosa-registry-pull >/dev/null 2>&1; then
+    token="$(puller_token "$cli")"
+    "$cli" -n "$ns" create secret docker-registry rosa-registry-pull \
       --docker-server="$(rosa_registry)" \
       --docker-username="$OPENSHIFT_PULLER_SA" --docker-password="$token" >/dev/null
   fi
@@ -351,8 +447,8 @@ link_pull_secret() {
   for sa in default \
             etcd-multicluster-member-operator-controller-manager \
             etcd-multicluster-operator-controller-manager; do
-    if rc -n "$ns" get serviceaccount "$sa" >/dev/null 2>&1; then
-      rc -n "$ns" patch serviceaccount "$sa" \
+    if "$cli" -n "$ns" get serviceaccount "$sa" >/dev/null 2>&1; then
+      "$cli" -n "$ns" patch serviceaccount "$sa" \
         -p '{"imagePullSecrets":[{"name":"rosa-registry-pull"}]}' >/dev/null
     fi
   done
@@ -363,8 +459,8 @@ link_pull_secret() {
 # quoting breaks; the skill's known wait_for pitfall).
 # mgmt_cond_true reads through kcc — the CONTROL-PLANE TARGET (the
 # fleet's EKS control member in phase 1, byte-identical to the old
-# `kc mgmt`, or the external control cluster): the Dataplane and
-# EtcdCluster conditions live there.
+# `kc mgmt`, or the external control cluster): part A's and the
+# cross-plane pilot's Dataplane and EtcdCluster conditions live there.
 mgmt_cond_true() { # <resource> <name> <condition> [namespace]
   local out
   if [ -n "${4:-}" ]; then out="$(kcc -n "$4" get "$1" "$2" -o json 2>/dev/null)"
@@ -377,25 +473,39 @@ rosa_cond_true() { # <resource> <name> <condition> [namespace]
   else out="$(rc get "$1" "$2" -o json 2>/dev/null)"; fi
   echo "$out" | jq -e --arg c "$3" '.status.conditions[]? | select(.type==$c and .status=="True")' >/dev/null 2>&1
 }
+# crc_cond_true — the CONTROL-SIDE ROSA cluster's conditions (part B's
+# Dataplanes and EtcdClusters): rc's target in binding mode (phase 1,
+# byte-identical to rosa_cond_true's invocation), the CONTROL record's
+# in the mixed fleet — never the hydration pointer's.
+crc_cond_true() { # <resource> <name> <condition> [namespace]
+  local out
+  if [ -n "${4:-}" ]; then out="$(crc -n "$4" get "$1" "$2" -o json 2>/dev/null)"
+  else out="$(crc get "$1" "$2" -o json 2>/dev/null)"; fi
+  echo "$out" | jq -e --arg c "$3" '.status.conditions[]? | select(.type==$c and .status=="True")' >/dev/null 2>&1
+}
 
-# quorum_wait <mgmt|rosa> <name> <condition> <timeout>
+# quorum_wait <mgmt|rosa> <name> <condition> <timeout> — mgmt reads the
+# CONTROL-PLANE TARGET (kcc), rosa the CONTROL-SIDE ROSA cluster (crc):
+# where each part's reconciler runs, not where the pointer sits.
 quorum_wait() {
   local cl="$1" name="$2" cond="$3" tmo="$4"
   case "$cl" in
     mgmt) wait_for "$name $cond" "$tmo" mgmt_cond_true etcdcluster "$name" "$cond" "$QUORUM_NAMESPACE" ;;
-    rosa) wait_for "$name $cond" "$tmo" rosa_cond_true etcdcluster "$name" "$cond" "$QUORUM_NAMESPACE" ;;
+    rosa) wait_for "$name $cond" "$tmo" crc_cond_true etcdcluster "$name" "$cond" "$QUORUM_NAMESPACE" ;;
     *) fail "unknown cluster $cl" ;;
   esac
 }
 
 # vip_node / vip_ip — the VIP pod's node and that node's internal IP
 # (the quorum's endpoint host; deploy.sh vip and the verify pilots share
-# them).
-vip_node() { rc -n "$QUORUM_NAMESPACE" get pod -l app="$ROSA_VIP_NAME" -o jsonpath='{.items[0].spec.nodeName}'; }
-vip_ip()   { rc get node "$(vip_node)" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}'; }
+# them). The VIP is the MEMBER side's object, so they read through rmc
+# — never rc, whose target follows the hydration pointer (launch
+# Step 13 leaves it at the control record).
+vip_node() { rmc -n "$QUORUM_NAMESPACE" get pod -l app="$ROSA_VIP_NAME" -o jsonpath='{.items[0].spec.nodeName}'; }
+vip_ip()   { rmc get node "$(vip_node)" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}'; }
 
 # wait_for predicates run as `bash -c` strings in CHILD shells, which cannot
 # see this shell's functions (the known wait_for pitfall): export the
 # wrappers and the variables they close over.
-export ROSA_CONTEXT KCFG FLEET QUORUM_NAMESPACE
-export -f rc kc
+export ROSA_CONTEXT KCFG FLEET QUORUM_NAMESPACE MEMBER_CTX CRC_CTX CONTROL_CTX CONTROL_KCFG
+export -f rc kc rmc kcc crc
