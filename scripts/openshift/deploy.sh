@@ -152,9 +152,22 @@ spec:
         requests:
           storage: 8Gi
 EOF
-  wait_for "Dataplane $plane Ready on the control plane" 300 \
-    mgmt_cond_true dataplane "$plane" Ready
-  log "Dataplane $plane Ready on $CONTROL_CTX (kubeconfigSecret profile)"
+  # The Ready wait's reconciler is the CONTROL PLANE's operator. On the
+  # fleet's EKS control member it is the fleet launch's (a precondition)
+  # — phase 1's unconditional wait, byte-identical. On an EXTERNAL
+  # control target the reconciler is part B's control operator
+  # (deploy.sh control; mco-rosa-launch orders it first): when it is
+  # not deployed there yet the CR stays applied and the wait defers to
+  # it — logged, never silent.
+  if control_is_fleet_eks \
+     || kcc -n etcd-multicluster-operator get deployment \
+          etcd-multicluster-operator-controller-manager >/dev/null 2>&1; then
+    wait_for "Dataplane $plane Ready on the control plane" 300 \
+      mgmt_cond_true dataplane "$plane" Ready
+    log "Dataplane $plane Ready on $CONTROL_CTX (kubeconfigSecret profile)"
+  else
+    log "Dataplane $plane applied on $CONTROL_CTX — no control operator deployed there yet; it reconciles when part B runs (scripts/openshift/deploy.sh control) and is proved by mco-rosa-verify"
+  fi
 }
 
 control() {

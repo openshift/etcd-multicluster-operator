@@ -48,7 +48,7 @@ record when one stands); a control plane never registers under itself,
 so a lone mgmt record with no other control member skips part A the
 same way. Part B runs on the control-side ROSA cluster — the standing
 binding's or the control record's — with the seam pointer re-pointed
-at it (Step 10) so the CI verb and the raw steps agree.
+at it (Step 9) so the CI verb and the raw steps agree.
 
 ## Inputs
 
@@ -298,49 +298,7 @@ On failure: stop — an empty API or CA means the record or the oc session is br
 Idempotent: yes (the dry-run render + apply converges; the token is re-read, not cached)
 CI equivalent: `scripts/openshift/deploy.sh member` (its kubeconfig half, through `kcc`)
 
-### Step 6: part A — the Dataplane on the control-plane target (kubeconfigSecret profile)
-Command:
-    c=""
-    for m in "${AWS_CLUSTERS[@]}"; do
-      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
-    done
-    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
-      cctx="$CONTROL_PLANE_CTX"; ckcfg="$HOME/.kube/config"
-    elif [ -n "$c" ]; then
-      cctx="$FLEET-$c"; ckcfg="$AWS_STATE_DIR/kubeconfig"
-    else
-      cctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; ckcfg="$HOME/.kube/config"
-    fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
-    if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
-    kubectl --kubeconfig "$ckcfg" --context "$cctx" apply -f - <<EOF
-    apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
-    kind: Dataplane
-    metadata:
-      name: $plane
-      labels: {"eqo.io/openshift": "$plane"}
-    spec:
-      kubeconfigSecret:
-        name: rosa-kubeconfig
-        namespace: $qns
-      volumeClaimTemplates:
-      - name: data
-        spec:
-          accessModes: [ReadWriteOnce]
-          storageClassName: gp3-csi
-          resources:
-            requests:
-              storage: 8Gi
-    EOF
-    kubectl --kubeconfig "$ckcfg" --context "$cctx" wait --for=condition=Ready \
-      "dataplane/$plane" --timeout=300s
-Expect: `dataplane.etcd-multicluster.managed.openshift.io/<plane> created` (or `configured`), then `dataplane.etcd-multicluster.managed.openshift.io/<plane> condition met`
-Success: the Dataplane `<plane>` is Ready on the CONTROL-PLANE TARGET through the kubeconfigSecret profile — the recorded deviation (OpenShift has no EKS access entries, so the sts profile cannot apply), with `gp3-csi` volumeClaimTemplates so members land on ROSA's default StorageClass, never hostPath. The plane NAME is load-bearing: founding placement is control-selected over Ready Dataplanes in NAME ORDER (#42 ND3'), `<plane>` is `dp0-rosa` and sorts before the fleet's dp1..dpN — the pilot's single member must land on the ROSA plane, whose internal-registry image resolves nowhere else
-On failure: stop — a Dataplane that never turns Ready is usually the kubeconfig Secret (Step 5) or the API path (network layer); read `kubectl ... describe dataplane <plane>` and the control operator's logs on the control plane before reporting
-Idempotent: yes (apply converges; the wait re-reads the condition)
-CI equivalent: `scripts/openshift/deploy.sh member` (its Dataplane apply + wait)
-
-### Step 7: VIP — the SCC grant and the pull secret in the shared namespace
+### Step 6: VIP — the SCC grant and the pull secret in the shared namespace
 Command:
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then mctx="$ROSA_CONTEXT"; else mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"; fi
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
@@ -364,7 +322,7 @@ On failure: stop — report the oc adm error
 Idempotent: yes (the grants converge)
 CI equivalent: `scripts/openshift/deploy.sh vip up` (its SCC + link half)
 
-### Step 8: VIP — seed the ConfigMap before the Deployment
+### Step 7: VIP — seed the ConfigMap before the Deployment
 Command:
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then mctx="$ROSA_CONTEXT"; else mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"; fi
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
@@ -382,7 +340,7 @@ On failure: stop — report the oc error
 Idempotent: yes (an existing ConfigMap is kept)
 CI equivalent: `scripts/openshift/deploy.sh vip up` (its ConfigMap seed)
 
-### Step 9: VIP — render and apply the Deployment
+### Step 8: VIP — render and apply the Deployment
 Command:
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then mctx="$ROSA_CONTEXT"; else mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"; fi
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
@@ -398,11 +356,11 @@ Command:
     oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qns" rollout status "deployment/$name" --timeout=180s
 Expect: `deployment/$FLEET-rosa-vip created` (or `configured`), then `deployment ... successfully rolled out`
 Success: the VIP Deployment runs on the MEMBER-side cluster from the internal-registry image with the kind template's nodeSelector/tolerations dropped (they name kind's control-plane node) — the pod is `Recreate` (hostNetwork: two pods would fight over the ports) and its node's InternalIP becomes the external quorums' endpoint host (the verify pilot reads it)
-On failure: stop — a pending pod is the SCC grant (Step 7); an ImagePullBackOff is the pull secret; report the pod's events
+On failure: stop — a pending pod is the SCC grant (Step 6); an ImagePullBackOff is the pull secret; report the pod's events
 Idempotent: yes (apply + rollout converge)
 CI equivalent: `scripts/openshift/deploy.sh vip up` (its render + rollout)
 
-### Step 10: part B — point the seam at the control record
+### Step 9: part B — point the seam at the control record
 Command:
     if [ -z "${ROSA_CLUSTER_ID:-}" ]; then
       [ -f "$AWS_STATE_DIR/rosa/cluster-mgmt.env" ] \
@@ -418,7 +376,7 @@ On failure: stop — no control record means the control side was never created 
 Idempotent: yes (a copy)
 CI equivalent: the re-point `deploy.sh control` reads (`cp $AWS_STATE_DIR/rosa/cluster-mgmt.env $AWS_STATE_DIR/rosa/cluster.env`)
 
-### Step 11: part B — render the control operator's arg and web-identity patches
+### Step 10: part B — render the control operator's arg and web-identity patches
 Command:
     account="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
     vip_vpc="$(aws cloudformation describe-stacks --profile "$AWS_PROFILE" --region "$AWS_REGION" \
@@ -477,7 +435,7 @@ On failure: stop — a `None`/empty VPC or subnet output means the fleet network
 Idempotent: yes (rewrites the same patches)
 CI equivalent: `scripts/openshift/deploy.sh control` (its patch render)
 
-### Step 12: part B — the control operator's namespace, SA and pull secret
+### Step 11: part B — the control operator's namespace, SA and pull secret
 Command:
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then crosa="$ROSA_CONTEXT"; else crosa="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; fi
     [ -n "$crosa" ] || { echo "SHAPE-DEFECT: no control-side context"; exit 1; }
@@ -510,7 +468,7 @@ On failure: stop — report the oc error; a failed mint means `mco-rosa-images` 
 Idempotent: yes (create-then-link converges)
 CI equivalent: `scripts/openshift/deploy.sh control` (its `ensure_ns` + `puller_token`/`link_pull_secret`)
 
-### Step 13: part B — deploy the control operator on the control-side cluster
+### Step 12: part B — deploy the control operator on the control-side cluster
 Command:
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then crosa="$ROSA_CONTEXT"; else crosa="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; fi
     img="$(sed -n 's/^ROSA_IMAGE_CONTROL_OPERATOR=//p' "$AWS_STATE_DIR/rosa/images.env")"
@@ -539,11 +497,11 @@ Command:
       rollout status deployment/etcd-multicluster-operator-controller-manager --timeout=300s
 Expect: kustomize's apply lines, then `deployment ... successfully rolled out`
 Success: the control operator runs on the CONTROL-side cluster from the internal-registry copy with the AWS flags, the projected token volume and the web-identity env — IRSA's mechanism on OpenShift, zero operator-code changes; the pod assumes `$FLEET-rosa-control` at first AWS call (the role's trust pins the CONTROL cluster's OIDC issuer — `mco-rosa-identity` scoped it there)
-On failure: stop — read `oc ... -n etcd-multicluster-operator logs deployment/etcd-multicluster-operator-controller-manager`: a web-identity failure names the role or provider (identity layer); an ImagePullBackOff is the pull secret (Step 12)
+On failure: stop — read `oc ... -n etcd-multicluster-operator logs deployment/etcd-multicluster-operator-controller-manager`: a web-identity failure names the role or provider (identity layer); an ImagePullBackOff is the pull secret (Step 11)
 Idempotent: yes (apply + rollout converge)
 CI equivalent: `scripts/openshift/deploy.sh control` (its overlay + rollout)
 
-### Step 14: part B — the sts-profile Dataplanes on the control-side cluster
+### Step 13: part B — the sts-profile Dataplanes on the control-side cluster
 Command:
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then crosa="$ROSA_CONTEXT"; else crosa="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
@@ -578,6 +536,48 @@ On failure: stop — read `oc ... describe dataplane <dp>` and the control opera
 Idempotent: yes (apply converges; the wait re-reads the condition)
 CI equivalent: `scripts/openshift/deploy.sh control` (its Dataplane loop + waits)
 
+### Step 14: part A — the member plane's Dataplane on the control-plane target (kubeconfigSecret profile)
+Command:
+    c=""
+    for m in "${AWS_CLUSTERS[@]}"; do
+      case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac
+    done
+    if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
+      cctx="$CONTROL_PLANE_CTX"; ckcfg="$HOME/.kube/config"
+    elif [ -n "$c" ]; then
+      cctx="$FLEET-$c"; ckcfg="$AWS_STATE_DIR/kubeconfig"
+    else
+      cctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; ckcfg="$HOME/.kube/config"
+    fi
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
+    kubectl --kubeconfig "$ckcfg" --context "$cctx" apply -f - <<EOF
+    apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
+    kind: Dataplane
+    metadata:
+      name: $plane
+      labels: {"eqo.io/openshift": "$plane"}
+    spec:
+      kubeconfigSecret:
+        name: rosa-kubeconfig
+        namespace: $qns
+      volumeClaimTemplates:
+      - name: data
+        spec:
+          accessModes: [ReadWriteOnce]
+          storageClassName: gp3-csi
+          resources:
+            requests:
+              storage: 8Gi
+    EOF
+    kubectl --kubeconfig "$ckcfg" --context "$cctx" wait --for=condition=Ready \
+      "dataplane/$plane" --timeout=300s
+Expect: `dataplane.etcd-multicluster.managed.openshift.io/<plane> created` (or `configured`), then `dataplane.etcd-multicluster.managed.openshift.io/<plane> condition met`
+Success: the Dataplane `<plane>` is Ready on the CONTROL-PLANE TARGET through the kubeconfigSecret profile — the recorded deviation (OpenShift has no EKS access entries, so the sts profile cannot apply), with `gp3-csi` volumeClaimTemplates so members land on ROSA's default StorageClass, never hostPath. The step is LAST because its reconciler is the CONTROL PLANE's operator: part B's on the mixed shape (Step 12 deployed it), the fleet launch's on the standing shape (`mco-launch-eks`, a precondition — which is why the wait holds there at any point in the sequence). The plane NAME is load-bearing: founding placement is control-selected over Ready Dataplanes in NAME ORDER (#42 ND3'), `<plane>` is `dp0-rosa` and sorts before the fleet's dp1..dpN — the pilot's single member must land on the ROSA plane, whose internal-registry image resolves nowhere else
+On failure: stop — a Dataplane that never turns Ready is usually the kubeconfig Secret (Step 5) or the API path (network layer); read `kubectl ... describe dataplane <plane>` and the control operator's logs on the control plane before reporting
+Idempotent: yes (apply converges; the wait re-reads the condition)
+CI equivalent: `scripts/openshift/deploy.sh member` (its Dataplane apply + wait — the verb defers the wait with a log line when no control operator is deployed on the target yet; this step orders it after part B instead, so the wait is strong)
+
 ## Verification
 
 The converged end state, re-queried after the last step (every oc
@@ -586,18 +586,18 @@ from the record the step derived it from — the standing shape's
 `$ROSA_CONTEXT`, the member record's for part A and the VIP, the
 control record's for part B):
 
-- Steps 3, 13: the member operator's Deployment available on the
+- Steps 3, 12: the member operator's Deployment available on the
   member-side cluster and the control operator's on the control-side
   cluster (`rollout status` re-runs clean on each), from the
   internal-registry `:main` refs in `$AWS_STATE_DIR/rosa/images.env`
   (the registry's service DNS resolves on every hydrated cluster).
-- Step 6: `Dataplane/<plane>` Ready on the control-plane target
+- Step 14: `Dataplane/<plane>` Ready on the control-plane target
   (kubeconfigSecret profile, `gp3-csi` volumeClaimTemplates).
-- Step 14: every `DATA_PLANES` member's Dataplane Ready on the
+- Step 13: every `DATA_PLANES` member's Dataplane Ready on the
   control-side cluster (sts profile, `$MEMBER_STORAGE_CLASS`
   volumeClaimTemplates).
-- Step 9: the VIP Deployment available in the member-side cluster's
-  shared quorum namespace, its ConfigMap seeded (Step 8).
+- Step 8: the VIP Deployment available in the member-side cluster's
+  shared quorum namespace, its ConfigMap seeded (Step 7).
 - Every namespace this skill created (`etcd-multicluster-member-operator`
   on the member side, `etcd-multicluster-operator` and — on an external
   control target — the shared quorum namespace on the control side)
@@ -607,9 +607,10 @@ control record's for part B):
 
 The CI verbs re-run clean on the same records with the seam pointer
 set per part — part A with `cluster.env` re-pointed at the member
-record (Step 1), part B at the control record (Step 10):
+record (Step 1), part B at the control record (Step 9):
 `scripts/openshift/deploy.sh member` + `vip up` + `control` (the layer
-is converged).
+is converged; `member`'s Ready wait holds — the control operator is
+already deployed).
 
 ## Failure taxonomy
 
@@ -636,9 +637,9 @@ is converged).
   on a cold node is not). Retry the step once, then stop.
 - **environment blip** — expired oc/AWS sessions (Step 0 names the
   record whose session expired); the control cluster's bastion EIP
-  off the planes' allowlists (Step 14's API timeouts — the network
+  off the planes' allowlists (Step 13's API timeouts — the network
   layer's Step 5, run for the CONTROL record); the VIP VPC stack
-  outputs unreadable (Step 11 — the fleet network layer is down).
+  outputs unreadable (Step 10 — the fleet network layer is down).
 
 The imagePullSecrets rule, verbatim from the PoC: the secret is
 injected at POD CREATION. A pod stuck in `ImagePullBackOff` after the
