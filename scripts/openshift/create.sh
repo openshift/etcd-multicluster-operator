@@ -86,6 +86,13 @@ ROSA_OIDC_ENV="$ROSA_STATE/oidc.env"          # operator-roles' oidc config id +
 # unbound-variable of the day (found live 2026-11-27).
 ACCOUNT_ID="$(awsx sts get-caller-identity --query Account --output text)"
 [ -n "$ACCOUNT_ID" ] || fail "cannot resolve the AWS account id"
+# The account installer role's ARN — RESOLVED BY LOOKUP, never composed by
+# string: the supervisor's second hotfix composed it with a '/' where the
+# resource ':' belongs (arn:aws:iam::ACCT/role/...) and rosa rejected it with
+# 'invalid ARN: arn: not enough sections' (found live 2026-11-27). Looking the
+# ARN up also carries any role path rosa set at account-role creation.
+INSTALLER_ROLE_ARN="$(awsx iam get-role --role-name "$FLEET-HCP-ROSA-Installer-Role" --query 'Role.Arn' --output text)"
+case "$INSTALLER_ROLE_ARN" in arn:aws:iam::*:role/*) ;; *) fail "cannot resolve the installer role ARN (got: $INSTALLER_ROLE_ARN)" ;; esac
 
 # role helpers — the role names the cluster's PART (ADR-0047): mgmt is
 # the fleet's ROSA control plane (the mgmt-optional shape's external
@@ -242,7 +249,7 @@ operator_roles() {
     else
       rosa create operator-roles --mode auto --prefix "$(role_prefix "$role")" \
         --hosted-cp --oidc-config-id "$ROSA_OIDC_CONFIG_ID" \
-        --role-arn "arn:aws:iam::$ACCOUNT_ID/role/$FLEET-HCP-ROSA-Installer-Role" --yes
+        --role-arn "$INSTALLER_ROLE_ARN" --yes
       log "$role: operator roles created (prefix $(role_prefix "$role"))"
     fi
   done
