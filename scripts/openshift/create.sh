@@ -235,7 +235,8 @@ operator_roles() {
       log "$role: operator roles under $(role_prefix "$role") already exist"
     else
       rosa create operator-roles --mode auto --prefix "$(role_prefix "$role")" \
-        --hosted-cp --oidc-config-id "$ROSA_OIDC_CONFIG_ID" --yes
+        --hosted-cp --oidc-config-id "$ROSA_OIDC_CONFIG_ID" \
+        --role-arn "arn:aws:iam::$ACCOUNT_ID/role/$FLEET-HCP-ROSA-Installer-Role" --yes
       log "$role: operator roles created (prefix $(role_prefix "$role"))"
     fi
   done
