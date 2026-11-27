@@ -30,6 +30,8 @@ not a prerequisite for it.
 | `mco-aws-identity` | the fleet's AWS identities: IRSA, dp-admin, access entries, LBCs | `scripts/aws/sts.sh` + `scripts/aws/lbc.sh` |
 | `mco-launch-eks` | the operators and Dataplanes on the fleet (deploy) | `scripts/aws/deploy.sh` |
 | `mco-verify-fleet` | the fleet's paths and policies, as raw read-only queries | `scripts/aws/verify.sh` |
+| `mco-rosa-create` | Phase 2 cluster creation: preflight (CLI, login, headroom, live version pin, quota, CIDR freedom, keep-set), account roles, managed OIDC + operator roles, then per role (mgmt\|dp) the VPC + bastion stacks and `rosa create cluster --hosted-cp` (amd64-only pool), polled to ready with the cluster-admin login and the run-state record (delete = teardown) | `scripts/openshift/create.sh` |
+| `mco-rosa-hydrate` | a created cluster through the SAME layers with the state-derived binding (`ROSA_CLUSTER_ID` empty → `lib.sh`'s seam reads run state): network, images, identity, launch — the layer skills' own sequencing | the `scripts/openshift` layer verbs |
 | `mco-rosa-preflight` | the OpenShift layers' read-only pre-flight: bindings, oc session, TGW routing, OIDC, images, cert-manager | `scripts/openshift/preflight.sh` |
 | `mco-rosa-network` | the ROSA VPC on the fleet TGW, the node-SG ingress, the API allowlist append (detach/revert in teardown) | `scripts/openshift/network.sh` |
 | `mco-rosa-images` | the fleet ECR images copied into the ROSA internal registry + the puller identity | `scripts/openshift/images.sh` |
@@ -54,7 +56,12 @@ the AWS fleet binding), keep their run state at
 printf above PLUS `oc --kubeconfig ~/.kube/config --context
 "$ROSA_CONTEXT" whoami` (OpenShift has no separate binding file:
 the context IS the binding, the way `scripts/openshift/lib.sh`
-pins oc to it).
+pins oc to it). The Phase 2 rows differ only in the field source:
+`mco-rosa-create` runs BEFORE any cluster exists (its Step 0 confirms
+the AWS binding plus the rosa login), and `mco-rosa-hydrate` runs the
+same layers with the binding in HYDRATE MODE — `ROSA_CLUSTER_ID`
+empty, so `lib.sh`'s seam sources the created cluster's fields from
+`$AWS_STATE_DIR/rosa/cluster.env` instead of the site binding.
 
 ## The contract (six sections, every skill)
 
