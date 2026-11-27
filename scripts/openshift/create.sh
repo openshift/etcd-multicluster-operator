@@ -222,6 +222,12 @@ operator_roles() {
     issuer="$(rosa list oidc-config 2>/dev/null | awk -v id="$oidc_id" '$1==id{print $3; exit}' || true)"
     [ -n "$issuer" ] || fail "cannot read the issuer URL of oidc config $oidc_id (rosa list oidc-config)"
     printf 'ROSA_OIDC_CONFIG_ID=%s\nROSA_OIDC_ISSUER_URL=%s\n' "$oidc_id" "$issuer" > "$ROSA_OIDC_ENV"
+    # Bind the variables in THIS shell too — the operator-roles loop below
+    # references $ROSA_OIDC_CONFIG_ID, and the record-exists branch gets it
+    # from sourcing the env file; the fresh-create branch must not rely on
+    # the local capture alone (unbound under set -u, found live 2026-11-27).
+    # shellcheck source=/dev/null
+    source "$ROSA_OIDC_ENV"
     log "managed oidc config $oidc_id created (issuer $issuer) — shared by every fleet cluster"
   fi
   for role in mgmt dp; do
