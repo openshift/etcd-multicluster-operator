@@ -1,6 +1,6 @@
 ---
 name: mco-rosa-hydrate
-description: "Hydrate a CREATED ROSA cluster through the existing OpenShift layers: with the site binding's ROSA_CLUSTER_ID empty, lib.sh's seam derives the cluster fields from run state (cluster.env, written by mco-rosa-create), and this skill runs the SAME layer sequence as Phase 1 — network (TGW attach, node-SG ingress, API allowlist), images (ECR -> internal registry), identity (web-identity role + dp-admin trust), launch (part A when the shape has an EKS control member, part B always, the VIP with part A) — one path, only the field source differs. The layer skills own the raw procedures; this skill is their sequencing with the state-derived binding. CI equivalent: the scripts/openshift layer verbs it sequences."
+description: "Hydrate a CREATED ROSA cluster through the existing OpenShift layers: with the site binding's ROSA_CLUSTER_ID empty, lib.sh's seam derives the cluster fields from run state (cluster.env, written by mco-rosa-create), and this skill runs the SAME layer sequence as Phase 1 — network (TGW attach, node-SG ingress, API allowlist), images (ECR -> internal registry), identity (the control role, scoped to the CONTROL record's issuer — a dp-role hydration skips it: the member plane is IAM-free), launch (part A when the shape has a control member — the EKS control member or the control record — and the hydrated cluster is a member side; part B when the hydrated cluster IS the control side; the VIP with part A) — one path, only the field source differs. The layer skills own the raw procedures; this skill is their sequencing with the state-derived binding. CI equivalent: the scripts/openshift layer verbs it sequences."
 ---
 
 # Hydrate a created ROSA cluster (the existing layers, state-derived binding)
@@ -20,6 +20,19 @@ cites. Do not fork a layer script or re-author a layer's raw steps
 here; a step that disagrees with its layer skill is a harness-shape
 defect.
 
+**The second record (#9 C3c, the mixed fleet).** One binding may carry
+TWO created clusters: the ACTIVE record (`cluster.env`, the seam's)
+defines the MEMBER side — this skill hydrates it — while the CONTROL
+record (`cluster-mgmt.env`, `mco-rosa-create ROLE=mgmt`'s) names the
+cluster the fleet's control plane lives on. The two records split the
+launch: hydrating the DP record runs part A (its member operator, its
+VIP, its Dataplane CR applied ON the control plane) and skips identity
+and part B; hydrating the MGMT record runs identity (the control role
+pinned to ITS OWN OIDC issuer) and part B (the control operator and
+the sts Dataplanes on it) and skips part A (a control plane registers
+as no member plane). `mco-rosa-launch` runs both parts in one pass
+when the fleet is otherwise ready.
+
 ## Inputs
 
 - The site binding and fleet shape, already loaded in the shell that
@@ -34,7 +47,10 @@ defect.
   `mco-rosa-create`; the seam's record — Steps 1–2 prove it complete
   before anything runs) and everything the layer skills consume
   (`$AWS_STATE_DIR/images.env`, `$AWS_STATE_DIR/kubeconfig`, the fleet
-  TGW). Writes exactly what the layer skills write.
+  TGW). The CONTROL record `$AWS_STATE_DIR/rosa/cluster-mgmt.env`
+  (when the fleet's control plane is a created cluster) is read by the
+  identity and launch steps — never sourced over the active record.
+  Writes exactly what the layer skills write.
 - Shape values it relies on: the fleet shape (`AWS_CLUSTERS`,
   `DATA_PLANES`, `TGW_NAME`, `FLEET_SUMMARY_CIDR`) and the OpenShift
   shape — the layer skills name them per step.
@@ -46,10 +62,16 @@ Step 9 recorded `cluster.env`), and the fleet below stands (the AWS
 network layer with the TGW, the EKS clusters, the registry's
 `images.env`, the fleet kubeconfig). Steps 1–2 prove the state file is
 complete and live BEFORE anything mutating runs: a failed precondition
-stops the skill before the first attach. Part A (Step 7) additionally
-requires the shape to carry an EKS control member — a mgmt-optional
-shape (ADR-0047) skips it, and that skip is the designed shape, not a
-failure.
+stops the skill before the first attach. The launch steps gate on the
+shape: part A (Step 7) requires a CONTROL MEMBER (the EKS control
+member, `CONTROL_PLANE_CTX`, or the control record) with the hydrated
+cluster on the member side — a lone control record with nothing else
+to register under skips it, and that skip is the designed shape, not a
+failure; part B (Step 8) requires the hydrated cluster to BE the
+control side — a dp-role hydration skips it (the control operator is
+the mgmt record's launch); identity (Step 6) is the control side's
+alone — a dp-role hydration skips it (the member plane is IAM-free,
+the portability gate's own rule).
 
 ## Procedure
 
@@ -116,38 +138,55 @@ On failure: retry once (skopeo's own `--retry-times 3` covers blob transients), 
 Idempotent: yes (an existing imagestream is skipped)
 CI equivalent: `scripts/openshift/images.sh up`
 
-### Step 6: wire the control operator's AWS identity
+### Step 6: wire the control operator's AWS identity — the control side's alone
 Command:
+    role="$(sed -n 's/^ROSA_ROLE=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
+    if [ "$role" = dp ]; then
+      echo "identity skipped: the active record is a dp role - the member plane is IAM-free (the portability gate's own rule); the control role is the mgmt record's hydration"
+      exit 0
+    fi
     bash scripts/openshift/iam.sh up
-Expect: per the script's logs: the role-creation/trust lines and the dp-admin trust-append line
-Success: the role resolves and its trust names the state-derived issuer — `aws iam get-role --profile "$AWS_PROFILE" --region "$AWS_REGION" --role-name "$FLEET-rosa-control" --query 'Role.AssumeRolePolicyDocument.Statement[0].Principal.Federated' --output text` prints an `arn:aws:iam::<account>:oidc-provider/<issuer>` whose `<issuer>` is exactly the `ROSA_OIDC_ISSUER` read from `$AWS_STATE_DIR/rosa/cluster.env` (the same procedure as `mco-rosa-identity`; the web-identity trust's subject is the CREATED cluster's OIDC issuer, read from run state)
+Expect: per the script's logs: the issuer line (`control role trusts the control side's OIDC issuer ...`), the role-creation/trust lines and the dp-admin trust-append line — or, on a dp-role hydration, the single skip line
+Success: the role resolves and its trust names the CONTROL record's issuer — `aws iam get-role --profile "$AWS_PROFILE" --region "$AWS_REGION" --role-name "$FLEET-rosa-control" --query 'Role.AssumeRolePolicyDocument.Statement[0].Principal.Federated' --output text` prints an `arn:aws:iam::<account>:oidc-provider/<issuer>` whose `<issuer>` is exactly the `ROSA_OIDC_ISSUER` read from the CONTROL record (`$AWS_STATE_DIR/rosa/cluster-mgmt.env` when the fleet's control plane is a created cluster; on the single-created-cluster shape that record IS the active one) — NEVER the active dp record's: `iam.sh` is scoped to the control side by `lib.sh`'s `oidc_issuer_host_rosa`, so a dp-pointer run cannot re-stamp the trust with a member plane's issuer (the same procedure as `mco-rosa-identity`)
 On failure: stop — report the step and the rendered document (`$AWS_STATE_DIR/rosa/rosa-control-trust.json`); the dp-admin append preserves the mgmt IRSA pin verbatim or it is a defect
 Idempotent: yes (an existing role and statement are skipped)
-CI equivalent: `scripts/openshift/iam.sh up`
+CI equivalent: `scripts/openshift/iam.sh up` (issuer-scoped via `scripts/openshift/lib.sh`)
 
-### Step 7: launch part A (member operator + Dataplane + VIP) — when the shape has an EKS control member
+### Step 7: launch part A (member operator + Dataplane + VIP) — when the shape has a control member and the hydrated cluster is a member side
 Command:
+    role="$(sed -n 's/^ROSA_ROLE=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     control=""
     for c in "${AWS_CLUSTERS[@]}"; do
       case " ${DATA_PLANES[*]} " in *" $c "*) ;; *) control="$c" ;; esac
     done
-    if [ -n "$control" ]; then
+    ctl="none"
+    if [ -n "${CONTROL_PLANE_CTX:-}" ] || [ -n "$control" ]; then ctl="resolved"; fi
+    if [ "$ctl" = none ] && [ -f "$AWS_STATE_DIR/rosa/cluster-mgmt.env" ]; then ctl="record"; fi
+    if [ "$ctl" = none ]; then
+      echo "part A skipped: no control member in this shape (no EKS control member, no CONTROL_PLANE_CTX, no control record)"
+    elif [ "$ctl" = record ] \
+         && [ "$(sed -n 's/^ROSA_CLUSTER_ID=//p' "$AWS_STATE_DIR/rosa/cluster.env")" = "$(sed -n 's/^ROSA_CLUSTER_ID=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")" ]; then
+      echo "part A skipped: the active record is the control record and no other control member stands - the control cluster registers as no member plane"
+    else
       bash scripts/openshift/deploy.sh member
       bash scripts/openshift/deploy.sh vip up
-    else
-      echo "no EKS control member in this shape — part A does not apply (mgmt-optional, ADR-0047)"
     fi
-Expect: with an EKS control member: the member-operator rollout line, the `rosa-kubeconfig secret` line, the `Dataplane dp0-rosa Ready on mgmt` line and the `VIP up` line; on a mgmt-optional shape: the single skip line
-Success: with an EKS control member: the Dataplane `dp0-rosa` reads Ready on the control member and the member operator's deployment is available on the created cluster — `kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$control" get dataplane dp0-rosa -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'` prints `True`; on a mgmt-optional shape the skip line IS the success (the created mgmt-role cluster plays the control part — Step 8 — and no Dataplane registers under it from this layer)
+Expect: with a control member: the member-operator rollout line, the `rosa-kubeconfig secret on the control plane ...` line, the `Dataplane <plane> Ready on ... (kubeconfigSecret profile)` line and the `VIP up` line; otherwise the single skip line
+Success: with a control member: the Dataplane `<plane>` (`dp0-rosa`) reads Ready ON THE CONTROL-PLANE TARGET — the EKS control member (`kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$control" get dataplane dp0-rosa -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'` prints `True`) or the control record's cluster (`oc --kubeconfig "$HOME/.kube/config" --context "$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")" get dataplane dp0-rosa -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'`) — and the member operator's deployment is available on the created cluster. The skip lines ARE the success in their shapes: no control member at all, or the hydrated cluster being the control itself (nothing registers under it from this layer — its launch is Step 8's part B)
 On failure: stop — report the failing half (the same procedures as `mco-rosa-launch` part A; the kubeconfigSecret profile is the recorded OpenShift deviation, OpenShift has no EKS access entries)
 Idempotent: yes (the layer verbs are idempotent)
-CI equivalent: `scripts/openshift/deploy.sh member` + `scripts/openshift/deploy.sh vip up`
+CI equivalent: `scripts/openshift/deploy.sh member` + `scripts/openshift/deploy.sh vip up` (its control-target resolution)
 
-### Step 8: launch part B (control operator + sts Dataplanes)
+### Step 8: launch part B (control operator + sts Dataplanes) — when the hydrated cluster is the control side
 Command:
+    role="$(sed -n 's/^ROSA_ROLE=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
+    if [ "$role" = dp ]; then
+      echo "part B skipped: the active record is a dp role - the control operator is the control side's launch (mco-rosa-launch part B, or the mgmt record's hydration)"
+      exit 0
+    fi
     bash scripts/openshift/deploy.sh control
-Expect: the control-operator rollout line (`web identity -> ...`) and the `Dataplanes dp1 ... dpN Ready on ROSA (sts profile, web identity)` line
-Success: the control operator runs on the created cluster over real web identity and every fleet data plane's Dataplane reads Ready on it — `oc --kubeconfig "$HOME/.kube/config" --context "$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")" get dataplanes --no-headers | wc -l` prints the data-plane count (the same procedure as `mco-rosa-launch` part B; on a mgmt-optional shape this created cluster IS the fleet's control plane, ADR-0047)
+Expect: the control-operator rollout line (`web identity -> ...`) and the `Dataplanes dp1 ... dpN Ready on ... (sts profile, web identity)` line — or, on a dp-role hydration, the single skip line
+Success: the control operator runs on the hydrated (control-side) cluster over real web identity and every fleet data plane's Dataplane reads Ready on it — `oc --kubeconfig "$HOME/.kube/config" --context "$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")" get dataplanes --no-headers | wc -l` prints the data-plane count (the same procedure as `mco-rosa-launch` part B; the created mgmt-role cluster IS the fleet's control plane, ADR-0047 — on the single-created-cluster shape outright, beside or instead of an EKS control member in the dual shape)
 On failure: stop — report the failing rollout or Dataplane with its conditions (the same taxonomy as `mco-rosa-launch` part B)
 Idempotent: yes (the layer verb is idempotent)
 CI equivalent: `scripts/openshift/deploy.sh control`
@@ -165,10 +204,14 @@ names `--kubeconfig "$HOME/.kube/config"` and the context read from
 - Step 5 (`mco-rosa-images`): `bash scripts/openshift/images.sh
   verify` prints `6/6 ok`.
 - Step 6 (`mco-rosa-identity`): the control role resolves with the
-  state-derived issuer trust and the dp-admin append in place.
-- Steps 7–8 (`mco-rosa-launch`): part A's Dataplane Ready on the EKS
-  control member (when the shape has one) and part B's Dataplanes
-  Ready on the created cluster.
+  CONTROL record's issuer trust and the dp-admin append in place — or
+  the step printed its dp-role skip line (the member plane is
+  IAM-free).
+- Steps 7–8 (`mco-rosa-launch`): part A's Dataplane Ready on the
+  control-plane target (the EKS control member or the control record's
+  cluster, when the hydrated cluster is a member side) and part B's
+  Dataplanes Ready on the created control-side cluster — or the
+  matching skip lines for the hydrated role.
 
 The end-to-end proof (the pilot quorums, the assertion battery, the
 consumer etcdctl probes) is `mco-rosa-verify` — run it next; this
@@ -200,11 +243,15 @@ the created cluster itself is `mco-rosa-create`'s to repair or delete.
 - Creates/destroys: exactly what the layer skills create — the TGW
   attachment and network openings for the state-derived VPC, the
   image namespace and puller identity on the created cluster, the
-  control role and dp-admin trust append, part A's member operator +
-  Dataplane + VIP (when the shape has an EKS control member) and
-  part B's control operator + Dataplanes. Every object carries the
-  `eqo.io/openshift=dp0-rosa` label / `eqo:openshift` tag as the
-  layer skills scope it.
+  control role and dp-admin trust append (the control side's
+  hydration only), part A's member operator + VIP on the hydrated
+  member cluster and its Dataplane + kubeconfig Secret on the
+  control-plane target (when the shape has a control member and the
+  hydrated cluster is a member side), and part B's control operator +
+  Dataplanes on the hydrated control-side cluster. Every object
+  carries the `eqo.io/openshift=<plane>` label (the created clusters'
+  `dp0-rosa`, `ROSA_DP_PLANE` in `scripts/openshift/params.env`) /
+  `eqo:openshift` tag as the layer skills scope it.
 - Never touches: the created cluster's Red Hat-managed control plane
   and node-SG rules beyond the layer's two additive rules, the VPC
   and bastion stacks (`mco-rosa-create`'s), the fleet's own EKS
