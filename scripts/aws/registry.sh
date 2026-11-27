@@ -17,8 +17,9 @@
 #
 # Creates and pushes; the only delete is `down`, which removes the
 # binding's own repositories (see below). The operators and the VIP are
-# built for IMAGE_PLATFORMS (mgmt is arm64,
-# the data planes amd64) as a manifest list and pushed with `podman
+# built for IMAGE_PLATFORMS (an EKS control member is arm64, a ROSA
+# control cluster amd64-only, the data planes amd64) as a manifest
+# list and pushed with `podman
 # manifest push --all`. The operand keeps the digests pinned in
 # scripts/lib.sh: `skopeo copy --all --preserve-digests` makes the ECR
 # copy addressable by the very same digest — and the respin copy (the
