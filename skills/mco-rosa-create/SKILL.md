@@ -194,10 +194,9 @@ Command:
       --subnet-ids "$pub,$priv" \
       --operator-roles-prefix "$FLEET-rosa-$ROLE" \
       --oidc-config-id "$oidc" \
-      --role-arn "arn:aws:iam::$acct:role/$FLEET-Installer-Role" \
-      --support-role-arn "arn:aws:iam::$acct:role/$FLEET-Support-Role" \
-      --controlplane-iam-role-arn "arn:aws:iam::$acct:role/$FLEET-ControlPlane-Role" \
-      --worker-iam-role-arn "arn:aws:iam::$acct:role/$FLEET-Worker-Role" \
+      --role-arn "$INSTALLER_ROLE_ARN" \
+      --support-role-arn "$SUPPORT_ROLE_ARN" \
+      --worker-iam-role-arn "$WORKER_ROLE_ARN" \
       --mode auto --yes
 Expect: a `Cluster '$FLEET-rosa-$ROLE' has been created.` line, then the CLI's own cluster description (ID, API URL, State: installing or pending)
 Success: the printed description names the cluster, its ID and an API URL on openshiftapps.com, and its OpenShift Version equals the pinned `$version` — the amd64-only machine pool (D7, m7i.xlarge x3 over the VPC's three private subnets) and the public endpoint are the created shape; the hosted control plane is multi-AZ by construction (rosa 1.2.68 deprecates `--multi-az` for hosted clusters)
@@ -239,7 +238,7 @@ teardown mode):
 
 - Step 0/1: the binding answers and `rosa whoami` names the OCM user.
 - Step 3: `$AWS_STATE_DIR/rosa/version` holds the live-read pin.
-- Steps 4–5: `$FLEET-Installer-Role` resolves in IAM; the role's
+- Steps 4–5: `$FLEET-HCP-ROSA-Installer-Role` resolves in IAM (its ARN, plus Support/Worker, resolved BY LOOKUP — `aws iam get-role --query Role.Arn` — never string-composed; `--controlplane-iam-role-arn` is NEVER passed: classic-instances-only, and HCP has no customer ControlPlane role — found live 2026-11-27 when `rosa create cluster` failed NoSuchEntity on the classic `$FLEET-Installer-Role` name); the role's
   operator-role prefix answers a non-zero `iam list-roles` count;
   `$AWS_STATE_DIR/rosa/oidc.env` holds the config id.
 - Steps 6–7: both stacks read `CREATE_COMPLETE`/`UPDATE_COMPLETE` with

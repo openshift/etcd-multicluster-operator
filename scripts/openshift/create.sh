@@ -93,6 +93,13 @@ ACCOUNT_ID="$(awsx sts get-caller-identity --query Account --output text)"
 # ARN up also carries any role path rosa set at account-role creation.
 INSTALLER_ROLE_ARN="$(awsx iam get-role --role-name "$FLEET-HCP-ROSA-Installer-Role" --query 'Role.Arn' --output text)"
 case "$INSTALLER_ROLE_ARN" in arn:aws:iam::*:role/*) ;; *) fail "cannot resolve the installer role ARN (got: $INSTALLER_ROLE_ARN)" ;; esac
+# Support and Worker, same lookup discipline; HCP has NO ControlPlane role
+# (Red Hat-managed control plane) so --controlplane-iam-role-arn is never
+# passed to rosa create cluster — it is a classic-instances-only flag.
+SUPPORT_ROLE_ARN="$(awsx iam get-role --role-name "$FLEET-HCP-ROSA-Support-Role" --query 'Role.Arn' --output text)"
+case "$SUPPORT_ROLE_ARN" in arn:aws:iam::*:role/*) ;; *) fail "cannot resolve the support role ARN (got: $SUPPORT_ROLE_ARN)" ;; esac
+WORKER_ROLE_ARN="$(awsx iam get-role --role-name "$FLEET-HCP-ROSA-Worker-Role" --query 'Role.Arn' --output text)"
+case "$WORKER_ROLE_ARN" in arn:aws:iam::*:role/*) ;; *) fail "cannot resolve the worker role ARN (got: $WORKER_ROLE_ARN)" ;; esac
 
 # role helpers — the role names the cluster's PART (ADR-0047): mgmt is
 # the fleet's ROSA control plane (the mgmt-optional shape's external
@@ -320,7 +327,6 @@ create_cluster() {
     absent)
       priv="$(stack_output "$vs" PrivateSubnetIds)"
       subnets="$pub_all,$priv"
-      acct="$(awsx sts get-caller-identity --query Account --output text)"
       log "$role: creating cluster $name ($version, $ROSA_COMPUTE_MACHINE_TYPE x$ROSA_COMPUTE_REPLICAS)"
       rosa create cluster --hosted-cp \
         --cluster-name "$name" \
@@ -332,10 +338,9 @@ create_cluster() {
         --subnet-ids "$subnets" \
         --operator-roles-prefix "$(role_prefix "$role")" \
         --oidc-config-id "$ROSA_OIDC_CONFIG_ID" \
-        --role-arn "arn:aws:iam::$acct:role/$FLEET-Installer-Role" \
-        --support-role-arn "arn:aws:iam::$acct:role/$FLEET-Support-Role" \
-        --controlplane-iam-role-arn "arn:aws:iam::$acct:role/$FLEET-ControlPlane-Role" \
-        --worker-iam-role-arn "arn:aws:iam::$acct:role/$FLEET-Worker-Role" \
+        --role-arn "$INSTALLER_ROLE_ARN" \
+        --support-role-arn "$SUPPORT_ROLE_ARN" \
+        --worker-iam-role-arn "$WORKER_ROLE_ARN" \
         --mode auto --yes >/dev/null
       log "$role: cluster $name created (provisioning started)"
       ;;
