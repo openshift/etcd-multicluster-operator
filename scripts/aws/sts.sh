@@ -412,14 +412,23 @@ up() {
     trust_text="$(dp_admin_trust_text "$sub" "$provider")"
   else
     # MgMt-optional shape (D2a, ADR-0047): no EKS control member, so the
-    # dp-admin trust starts with NO EKS-side control identity — the
-    # empty statement list, built with jq (it grants nothing; it is not
-    # an inlined permission). The external control cluster's role is
-    # APPENDED to this trust by the OpenShift layer (scripts/openshift/
-    # iam.sh) — the same append phase 1 part B proved live on the mixed
-    # trust — so the role must exist, with this placeholder trust,
-    # BEFORE that layer runs.
-    trust_text="$(jq -n '{Version: "2012-10-17", Statement: []}')"
+    # dp-admin trust starts with NO EKS-side control identity — a MARKED
+    # PLACEHOLDER statement (account-root principal, Sid
+    # PlaceholderUntilControlIdentity). IAM rejects a role whose trust
+    # Statement list is empty (MalformedPolicyDocument: Statement is
+    # empty — found live by the first mgmt-less identity run, #9), and
+    # EKS access entries cannot reference a role that does not exist
+    # (InvalidParameterException: invalid principal), so the role must
+    # be created HERE, before any principal exists. The account-root
+    # principal still requires iam:AssumeRole on the caller, and the
+    # OpenShift layer (scripts/openshift/iam.sh) DROPS the marked
+    # placeholder when it appends the external control cluster's role —
+    # the same append phase 1 part B proved live on the mixed trust —
+    # leaving the final trust holding real control identities only.
+    trust_text="$(jq -n --arg acct "$ACCOUNT_ID" \
+      '{Version: "2012-10-17", Statement: [{Sid: "PlaceholderUntilControlIdentity",
+        Effect: "Allow", Principal: {AWS: ("arn:aws:iam::" + $acct + ":root")},
+        Action: "sts:AssumeRole"}]}')"
   fi
   policy_text="$(dp_admin_policy_text "${PLANES[@]}")"
 

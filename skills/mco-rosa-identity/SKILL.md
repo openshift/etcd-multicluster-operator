@@ -209,7 +209,7 @@ Command:
       --query 'Role.AssumeRolePolicyDocument' --output json \
       | jq -r --arg arn "$arn" '[.Statement[] | select(.Effect=="Allow") | .Principal.AWS? // empty | select(. == $arn or (type=="array" and index($arn)))] | length'
 Expect: one `already grants` or `now also grants` line, then `1`
-Success: the read-back count is `1` — the appended statement grants the control role the AssumeRole on dp-admin, and the document's ORIGINAL statements (the mgmt IRSA pin from `sts.sh`) are still present beside it; the append is additive, the pin preserved verbatim
+Success: the read-back count is `1` — the appended statement grants the control role the AssumeRole on dp-admin, and the document's ORIGINAL statements (the mgmt IRSA pin from `sts.sh`) are still present beside it; the append is additive, the pin preserved verbatim; on a mgmt-less shape the marked placeholder (Sid PlaceholderUntilControlIdentity, from `sts.sh`) is DROPPED by this append — the final trust holds real control identities only
 On failure: retry once after ~20 s — a `MalformedPolicyDocument` / `Invalid principal in policy` on a role created moments ago is IAM's eventual consistency on new principals (the standing `awsx_iam_principal_retry` case), not a defect; a second failure stops
 Idempotent: yes (an already-present grant is skipped)
 CI equivalent: `scripts/openshift/iam.sh up` (its dp-admin append)

@@ -1,6 +1,6 @@
 ---
 name: mco-aws-identity
-description: "Wire the fleet's AWS identities: the control operator's mgmt IRSA role (OIDC-pinned trust, NLB-lifecycle policy — when the shape has an EKS control member), the fleet dp-admin role it assumes, one EKS access entry per data plane from the member-operator template mapping it to the control group, the control ClusterRole/binding per plane, the per-plane LBC IRSA roles and helm installs — every document rendered by scripts/aws/iam-render.sh, shown before applying, and validated by Access Analyzer. A mgmt-optional shape skips the EKS control-identity steps (the external control cluster's identity is mco-rosa-identity's) and renders the dp-admin trust empty for that layer to append to. CI equivalent: scripts/aws/sts.sh + scripts/aws/lbc.sh."
+description: "Wire the fleet's AWS identities: the control operator's mgmt IRSA role (OIDC-pinned trust, NLB-lifecycle policy — when the shape has an EKS control member), the fleet dp-admin role it assumes, one EKS access entry per data plane from the member-operator template mapping it to the control group, the control ClusterRole/binding per plane, the per-plane LBC IRSA roles and helm installs — every document rendered by scripts/aws/iam-render.sh, shown before applying, and validated by Access Analyzer. A mgmt-optional shape skips the EKS control-identity steps (the external control cluster's identity is mco-rosa-identity's) and renders the dp-admin trust with a MARKED PLACEHOLDER statement (account-root principal, Sid PlaceholderUntilControlIdentity) for that layer to replace on append — IAM rejects an empty Statement list (MalformedPolicyDocument, found live #9) and EKS access entries cannot reference a not-yet-existing role. CI equivalent: scripts/aws/sts.sh + scripts/aws/lbc.sh."
 ---
 
 # Fleet AWS identities (IRSA, dp-admin, access entries, plane LBCs)
@@ -29,7 +29,7 @@ provider, `mco-rosa-identity`'s scope). The EKS-side control steps
 (5, 6, 10, 13 and Step 16's mgmt row) then print their skip line and
 do nothing; Step 7 still creates the dp-admin role — the external
 control operator assumes it through the planes' access entries — but
-renders its trust EMPTY (the empty statement list, granting nothing),
+renders its trust with the MARKED PLACEHOLDER (Sid PlaceholderUntilControlIdentity, account-root principal — IAM rejects an empty Statement list), which mco-rosa-identity DROPS on append,
 which the OpenShift layer's iam.sh appends the control role to. The
 per-plane steps (access entries, control RBAC, LBC roles and installs)
 are identical in both shapes.
@@ -227,7 +227,7 @@ Command:
         "OIDC_PROVIDER_ARN=$provider" "OIDC_ISSUER=$key" "CONTROL_SERVICE_ACCOUNT_SUBJECT=$sub")"
     else
       trust="$(jq -n '{Version: "2012-10-17", Statement: []}')"
-      echo "no EKS control member in the shape - dp-admin trust rendered EMPTY (grants nothing); the external control cluster's role is appended by mco-rosa-identity"
+      echo "no EKS control member in the shape - dp-admin trust carries the marked placeholder (Sid PlaceholderUntilControlIdentity); the external control cluster's role replaces it in mco-rosa-identity"
     fi
     arns="$(printf '%s\n' "${DATA_PLANES[@]}" | jq -R -s -r \
       --arg region "$AWS_REGION" --arg account "$account" --arg prefix "$FLEET" \
@@ -252,7 +252,7 @@ Command:
       --policy-document "$policy" --profile "$AWS_PROFILE" --region "$AWS_REGION"
     echo "=== $role converged (trust + etcd-dataplane-admin)"
 Expect: the two rendered JSON documents (shown first), then the converge/create output and the converged line
-Success: the printed trust names exactly two identities — the control operator's IRSA role and, as the stated pin behind it, the mgmt OIDC provider with the same ServiceAccount subject; on a mgmt-optional shape instead: the single EMPTY-trust note line, and the printed trust is the empty statement list the printed policy grants `eks:DescribeCluster` on every data-plane cluster ARN of `$FLEET-<dp>` plus `ec2:DescribeSubnets`, and nothing else — Kubernetes permission comes exclusively from the access entry → group → ClusterRole chain, never from this role
+Success: the printed trust names exactly two identities — the control operator's IRSA role and, as the stated pin behind it, the mgmt OIDC provider with the same ServiceAccount subject; on a mgmt-optional shape instead: the single placeholder note line, and the printed trust is the single marked placeholder statement (Sid PlaceholderUntilControlIdentity, account-root principal — dropped by mco-rosa-identity's append) the printed policy grants `eks:DescribeCluster` on every data-plane cluster ARN of `$FLEET-<dp>` plus `ec2:DescribeSubnets`, and nothing else — Kubernetes permission comes exclusively from the access entry → group → ClusterRole chain, never from this role
 On failure: stop
 Idempotent: yes (converge + `put-role-policy`)
 CI equivalent: `scripts/aws/sts.sh up` (its role half)

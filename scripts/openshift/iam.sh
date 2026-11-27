@@ -139,21 +139,28 @@ EOF
   log "$ROSA_CONTROL_ROLE: rosa-sts + rosa-nlb policies attached"
 
   # dp-admin trust: APPEND a statement for the control role; the existing
-  # mgmt pin (sts.sh trust_pinned) is preserved verbatim.
-  local doc
-  doc="$(awsx iam get-role --role-name "$(dp_admin_name)" \
+  # mgmt pin (sts.sh trust_pinned) is preserved verbatim. A mgmt-less
+  # shape's MARKED PLACEHOLDER (sts.sh, Sid PlaceholderUntilControlIdentity)
+  # is DROPPED here — the real control identity replaces it, so the final
+  # trust holds real control identities only.
+  local doc doc0
+  doc0="$(awsx iam get-role --role-name "$(dp_admin_name)" \
     --query 'Role.AssumeRolePolicyDocument' --output json)"
+  doc="$(echo "$doc0" | jq \
+    '.Statement |= map(select(.Sid? != "PlaceholderUntilControlIdentity"))')"
   if echo "$doc" | jq -e --arg arn "$(rosa_role_arn)" \
       '.Statement[] | select(.Effect=="Allow") | .Principal.AWS? // empty | select(. == $arn or (type=="array" and index($arn)))' >/dev/null; then
     log "dp-admin trust already grants $ROSA_CONTROL_ROLE"
   else
     doc="$(echo "$doc" | jq --arg arn "$(rosa_role_arn)" \
       '.Statement += [{"Effect":"Allow","Principal":{"AWS":$arn},"Action":"sts:AssumeRole"}]')"
+    log "dp-admin trust now also grants $ROSA_CONTROL_ROLE"
+  fi
+  if [ "$doc" != "$doc0" ]; then
     echo "$doc" > "$ROSA_STATE/dp-admin-trust.json"
     python3 -m json.tool "$ROSA_STATE/dp-admin-trust.json" >/dev/null
     awsx iam update-assume-role-policy --role-name "$(dp_admin_name)" \
       --policy-document "file://$ROSA_STATE/dp-admin-trust.json" >/dev/null
-    log "dp-admin trust now also grants $ROSA_CONTROL_ROLE"
   fi
 }
 
