@@ -159,8 +159,21 @@ EOF
   if [ "$doc" != "$doc0" ]; then
     echo "$doc" > "$ROSA_STATE/dp-admin-trust.json"
     python3 -m json.tool "$ROSA_STATE/dp-admin-trust.json" >/dev/null
-    awsx iam update-assume-role-policy --role-name "$(dp_admin_name)" \
-      --policy-document "file://$ROSA_STATE/dp-admin-trust.json" >/dev/null
+    # IAM PROPAGATION: a role created seconds earlier in THIS verb can be
+    # rejected as a trust principal — MalformedPolicyDocument / Invalid
+    # principal — until it is visible to the policy validator (found live
+    # 2026-11-28: rosa-control created above, the update rejected, dp-admin
+    # left on its placeholder). Bounded retry, fail closed after it.
+    local attempt
+    for attempt in 1 2 3 4 5; do
+      if awsx iam update-assume-role-policy --role-name "$(dp_admin_name)" \
+          --policy-document "file://$ROSA_STATE/dp-admin-trust.json" >/dev/null 2>&1; then
+        break
+      fi
+      [ "$attempt" = 5 ] && fail "dp-admin trust update rejected by IAM 5 times (~80s) — the rosa-control principal is not visible; inspect $(dp_admin_name)'s trust"
+      log "dp-admin trust update rejected (attempt $attempt/5) — IAM propagation lag, retrying in 20s"
+      sleep 20
+    done
   fi
 }
 
