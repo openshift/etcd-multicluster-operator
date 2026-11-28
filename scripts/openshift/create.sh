@@ -270,7 +270,7 @@ create_cluster() {
   local role="$1"
   role_ok "$role" || fail "unknown role '$role' (mgmt|dp)"
   local name cidr vs bs vpc_id pub_all priv rtbs subnets version acct
-  local id api infra state node_sg eip issuer ctx user pass
+  local id api infra state node_sg eip issuer ctx user pass _sgn
   name="$(role_name "$role")"; cidr="$(role_cidr "$role")"
   vs="$(role_vpc_stack "$role")"; bs="$(role_bastion_stack "$role")"
 
@@ -378,18 +378,32 @@ create_cluster() {
   id="$(printf '%s\n' "$desc" | sed -n 's/^ID: *//p' | head -1 || true)"
   api="$(printf '%s\n' "$desc" | sed -n 's/^API URL: *//p' | head -1 || true)"
   infra="$(printf '%s\n' "$desc" | sed -n 's/^Infra ID: *//p' | head -1 || true)"
+  # HCP exposes NO Infra ID field (text or JSON — found live 2026-11-27 when
+  # the state record was never written); the equivalent is the infra NAME,
+  # the first label of the API URL host (api.<infra>.<domain>), which HCP
+  # worker names carry too (<infra>-workers-*).
+  [ -z "$infra" ] && infra="$(printf '%s\n' "$api" | sed -n 's|^https://api\.\([^.]*\)\..*|\1|p' | head -1 || true)"
   [ -n "$id" ] && [ -n "$api" ] && [ -n "$infra" ] \
-    || fail "$role: cannot read id/API URL/Infra ID from rosa describe cluster"
+    || fail "$role: cannot read id/API URL/infra name from rosa describe cluster"
 
   # The node SG: the security group on EVERY worker (the standing
   # cluster's is <infra>-default-sg, the phase-1 live fact — tried by
   # name first, then derived from the workers' own SG sets: the one SG
   # every worker carries).
-  node_sg="$(awsx ec2 describe-security-groups --filters "Name=vpc-id,Values=$vpc_id" \
-    --query "SecurityGroups[?GroupName=='$infra-default-sg'] | [0].GroupId" --output text 2>/dev/null || true)"
+  # The name prong takes BOTH shapes: classic clusters name it
+  # <infra>-default-sg, HCP clusters <cluster-id>-default-sg (live fact
+  # 2026-11-27: eqo-usw2-rosa-mgmt's is
+  # 2ubsnm55064eeejrvf23ls44bt4q63ln-default-sg).
+  for _sgn in "$infra-default-sg" "$id-default-sg"; do
+    [ -n "$node_sg" ] && [ "$node_sg" != None ] && [ "$node_sg" != "null" ] && break
+    node_sg="$(awsx ec2 describe-security-groups --filters "Name=vpc-id,Values=$vpc_id" \
+      --query "SecurityGroups[?GroupName=='$_sgn'] | [0].GroupId" --output text 2>/dev/null || true)"
+  done
   if [ -z "$node_sg" ] || [ "$node_sg" = None ] || [ "$node_sg" = "null" ]; then
+    # The tag prong likewise: classic tags the infra id, HCP the CLUSTER id
+    # (live: kubernetes.io/cluster/2ubsnm55064eeejrvf23ls44bt4q63ln = owned).
     node_sg="$(awsx ec2 describe-instances \
-      --filters "Name=vpc-id,Values=$vpc_id" "Name=tag-key,Values=kubernetes.io/cluster/$infra" \
+      --filters "Name=vpc-id,Values=$vpc_id" "Name=tag-key,Values=kubernetes.io/cluster/$id" \
       "Name=instance-state-name,Values=running,pending" \
       --output json \
       | jq -r '[.Reservations[].Instances[] | [.SecurityGroups[].GroupId]]
