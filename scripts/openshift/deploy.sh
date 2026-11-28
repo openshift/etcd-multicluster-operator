@@ -182,7 +182,20 @@ EOF
   # 4. Dataplane on the control-plane target: kubeconfigSecret profile
   #    (OpenShift has no EKS access entries, so the sts profile cannot
   #    apply — recorded as the deviation), gp3-csi PVC backing (ROSA's
-  #    default StorageClass).
+  #    default StorageClass). The CRD itself: on the fleet's EKS control
+  #    member the fleet launch installed it (a precondition), but on an
+  #    EXTERNAL control target running part A before part B nothing has —
+  #    `no matches for kind Dataplane` killed the apply (found live
+  #    2026-11-28 on the fresh eqo-rosa-mgmt). Apply the repo's own CRD
+  #    manifests first then: idempotent, byte-identical to what part B's
+  #    kustomize carries, so the CR lands and defers to part B's operator
+  #    exactly as the Ready-wait gate below designs.
+  if ! control_is_fleet_eks \
+     && ! kcc -n etcd-multicluster-operator get deployment \
+          etcd-multicluster-operator-controller-manager >/dev/null 2>&1; then
+    kcc apply -f "$ROOT/control-operator/config/crd/bases/" >/dev/null
+    log "CRDs applied on the external control target $CONTROL_CTX (no control operator there yet — part B carries the rest)"
+  fi
   cat <<EOF | kcc apply -f - >/dev/null
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: Dataplane
