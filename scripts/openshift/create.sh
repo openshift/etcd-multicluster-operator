@@ -270,7 +270,7 @@ create_cluster() {
   local role="$1"
   role_ok "$role" || fail "unknown role '$role' (mgmt|dp)"
   local name cidr vs bs vpc_id pub_all priv rtbs subnets version acct
-  local id api infra state node_sg eip issuer ctx user pass _sgn
+  local id api infra state node_sg="" eip issuer ctx user pass _sgn
   name="$(role_name "$role")"; cidr="$(role_cidr "$role")"
   vs="$(role_vpc_stack "$role")"; bs="$(role_bastion_stack "$role")"
 
