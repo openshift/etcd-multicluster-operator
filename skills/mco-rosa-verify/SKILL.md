@@ -633,7 +633,7 @@ Command:
     if [ "$ckcfg" = "$AWS_STATE_DIR/kubeconfig" ]; then
       img="$(sed -n 's/^ECR_ETCD_IMAGE_V3=//p' "$AWS_STATE_DIR/images.env")"
     else
-      img="$(sed -n 's/^ETCD_IMAGE_REPO="//p' scripts/lib.sh)@$(sed -n 's/^ETCD_IMAGE_V3_DIGEST="//p' scripts/lib.sh)"
+      img="$(sed -n 's/^ETCD_IMAGE_REPO="\([^"]*\)".*/\1/p' scripts/lib.sh)@$(sed -n 's/^ETCD_IMAGE_V3_DIGEST="\([^"]*\)".*/\1/p' scripts/lib.sh)"
     fi
     kubectl --kubeconfig "$ckcfg" --context "$cctx" apply -f - <<EOF
     apiVersion: v1
@@ -858,7 +858,7 @@ Command:
       "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qns" get pod -l app="$FLEET-rosa-vip" \
         -o jsonpath='{.items[0].spec.nodeName}')" \
       -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')"
-    img="$(sed -n 's/^ETCD_IMAGE_REPO="//p' scripts/lib.sh)@$(sed -n 's/^ETCD_IMAGE_V3_DIGEST="//p' scripts/lib.sh)"
+    img="$(sed -n 's/^ETCD_IMAGE_REPO="\([^"]*\)".*/\1/p' scripts/lib.sh)@$(sed -n 's/^ETCD_IMAGE_V3_DIGEST="\([^"]*\)".*/\1/p' scripts/lib.sh)"
     dv="$(sed -n 's/^ETCD_DELIVERED_V3="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
     kubectl --kubeconfig "$ckcfg" --context "$cctx" apply -f - <<EOF
     apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
@@ -1071,7 +1071,7 @@ Command:
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
     ep="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-cross-three -o jsonpath='{.status.endpoint}')"
     secret="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-cross-three -o jsonpath='{.status.clientSecretName}')"
-    img="$(sed -n 's/^ETCD_IMAGE_REPO="//p' scripts/lib.sh)@$(sed -n 's/^ETCD_IMAGE_V3_DIGEST="//p' scripts/lib.sh)"
+    img="$(sed -n 's/^ETCD_IMAGE_REPO="\([^"]*\)".*/\1/p' scripts/lib.sh)@$(sed -n 's/^ETCD_IMAGE_V3_DIGEST="\([^"]*\)".*/\1/p' scripts/lib.sh)"
     kubectl --kubeconfig "$ckcfg" --context "$cctx" apply -f - <<EOF
     apiVersion: v1
     kind: Pod
