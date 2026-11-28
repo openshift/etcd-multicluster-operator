@@ -5,8 +5,8 @@ down the fleet has a skill here: a step-by-step SOP a careful junior
 operator (human, CI runner, or agent) can follow literally, with raw
 commands first — the wrapper scripts are the CI equivalent, cited per
 step, not a prerequisite. Skills are versioned with the code they
-describe: a change to a `scripts/aws/` verb updates its skill in the
-same MR.
+describe: a change to a `scripts/aws/` or `scripts/openshift/` verb
+updates its skill in the same MR.
 
 Authoring conventions live in
 `skills/_template/SKILL.md`; the gate that enforces them is
@@ -30,6 +30,15 @@ not a prerequisite for it.
 | `mco-aws-identity` | the fleet's AWS identities: IRSA, dp-admin, access entries, LBCs | `scripts/aws/sts.sh` + `scripts/aws/lbc.sh` |
 | `mco-launch-eks` | the operators and Dataplanes on the fleet (deploy) | `scripts/aws/deploy.sh` |
 | `mco-verify-fleet` | the fleet's paths and policies, as raw read-only queries | `scripts/aws/verify.sh` |
+| `mco-rosa-create` | Phase 2 cluster creation: preflight (CLI, login, headroom, live version pin, quota, CIDR freedom, keep-set), account roles, managed OIDC + operator roles, then per role (mgmt\|dp) the VPC + bastion stacks and `rosa create cluster --hosted-cp` (amd64-only pool), polled to ready with the cluster-admin login and the run-state record (delete = teardown) | `scripts/openshift/create.sh` |
+| `mco-rosa-hydrate` | a created cluster through the SAME layers with the state-derived binding (`ROSA_CLUSTER_ID` empty → `lib.sh`'s seam reads run state): network, images, identity (the control side's, issuer-scoped to the control record — a dp-role hydration skips it), launch (part A against the control-plane target when the hydrated cluster is a member side, part B when it is the control side) — the layer skills' own sequencing | the `scripts/openshift` layer verbs |
+| `mco-rosa-preflight` | the OpenShift layers' read-only pre-flight: bindings, oc session, TGW routing, OIDC, images, cert-manager | `scripts/openshift/preflight.sh` |
+| `mco-rosa-network` | the ROSA VPC on the fleet TGW, the node-SG ingress, the API allowlist append (detach/revert in teardown) | `scripts/openshift/network.sh` |
+| `mco-rosa-images` | the fleet ECR images copied into the ROSA internal registry + the puller identity | `scripts/openshift/images.sh` |
+| `mco-rosa-identity` | the control operator's web-identity role + the dp-admin trust append (revert in teardown) | `scripts/openshift/iam.sh` |
+| `mco-rosa-launch` | both directions on the ROSA cluster(s): member operator + VIP on the member side, the kubeconfigSecret Dataplane on the control-plane target (part A — the EKS control member, `CONTROL_PLANE_CTX`, or the control record), control operator + sts Dataplanes on the control side (part B) | `scripts/openshift/deploy.sh` |
+| `mco-rosa-verify` | the three pilot quorums (part A on the member plane, part B clusterZone on the EKS planes, the cross-plane quorum with the public digest-pinned operand), the assertion battery and the consumer etcdctl probes | `scripts/openshift/verify.sh` |
+| `mco-rosa-teardown` | label-scoped reversal of the OpenShift layers per record (the created clusters' TGW detach included), leaving the ROSA clusters standing | `scripts/openshift/teardown.sh` |
 | `mco-quorum-lifecycle` | one EtcdCluster's lifecycle with raw kubectl (the pilot) | `launch/operate/stop` suites |
 | `mco-suite-run` | the e2e chain (smoke / merge-batch / explicit suites) | `harness/aws/e2e/run.sh` |
 | `mco-local-gates` | the local gates: test, api-lint, lint, meta-test, image-gate, fips-check | `make` targets |
@@ -37,8 +46,22 @@ not a prerequisite for it.
 | `mco-aws-teardown` | parking and tearing the fleet down (scripted and raw) | `scripts/aws/fleet.sh` |
 | `mco-aws-fleet-cycle` | whole-fleet create/teardown cycles: the footprint table, the light sanity check, down + cycle | `scripts/aws/fleet.sh` |
 
-OpenShift (ROSA or AWS IPI) is #9's scope, not this catalog's — the
-parked PoC tooling lives in `parked/openshift/`.
+The `mco-rosa-*` rows (#9) sit on a standing fleet: they attach an
+EXISTING ROSA HCP cluster whose identifiers live in the OpenShift
+site binding (`scripts/openshift/site.env`, gitignored, on top of
+the AWS fleet binding), keep their run state at
+`$AWS_STATE_DIR/rosa`, and scope every object they create to the
+`eqo.io/openshift=<plane>` label (AWS objects additionally carry the tag `eqo:openshift=<plane>` and
+`eqo:fleet`). Their Step 0 confirms BOTH bindings — the four-field
+printf above PLUS `oc --kubeconfig ~/.kube/config --context
+"$ROSA_CONTEXT" whoami` (OpenShift has no separate binding file:
+the context IS the binding, the way `scripts/openshift/lib.sh`
+pins oc to it). The Phase 2 rows differ only in the field source:
+`mco-rosa-create` runs BEFORE any cluster exists (its Step 0 confirms
+the AWS binding plus the rosa login), and `mco-rosa-hydrate` runs the
+same layers with the binding in HYDRATE MODE — `ROSA_CLUSTER_ID`
+empty, so `lib.sh`'s seam sources the created cluster's fields from
+`$AWS_STATE_DIR/rosa/cluster.env` instead of the site binding.
 
 ## The contract (six sections, every skill)
 

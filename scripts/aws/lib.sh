@@ -132,6 +132,28 @@ known_vpc_target() {
   [ "$1" = "$VIP_VPC_NAME" ]
 }
 
+# MGMT_CLUSTER — the fleet's EKS control-plane member: the one
+# AWS_CLUSTERS entry that is not a data plane (the standard shape's
+# "mgmt"). EMPTY in a mgmt-optional shape (#9 D2a, ADR-0047): the
+# fleet's control plane is then external — a ROSA control cluster,
+# supplied to deploy.sh as CONTROL_PLANE_CTX — and every step that
+# assumed $FLEET-mgmt must either skip or take the target explicitly.
+# Exactly one non-data-plane member is allowed; the standing shape has
+# exactly one and a shape with two is a params defect, not a fallback.
+MGMT_CLUSTER=""
+for _m in "${AWS_CLUSTERS[@]}"; do
+  if ! is_data_plane "$_m"; then
+    if [ -n "$MGMT_CLUSTER" ]; then
+      fail "shape: AWS_CLUSTERS has two non-data-plane members ($_m, $MGMT_CLUSTER) — the fleet carries exactly one EKS control plane, or none (mgmt-optional, ADR-0047)"
+    fi
+    MGMT_CLUSTER="$_m"
+  fi
+done
+unset _m
+
+# has_mgmt — exit 0 iff the shape carries the EKS control-plane member
+has_mgmt() { [ -n "$MGMT_CLUSTER" ]; }
+
 # stack_status <stack> — CloudFormation status, or NONE if absent
 stack_status() {
   awsx cloudformation describe-stacks --stack-name "$1" \

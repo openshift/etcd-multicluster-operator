@@ -9,6 +9,15 @@
 # etcd-multicluster-control. The member-operator repo owns the matching
 # ClusterRole and group binding; this script applies them per plane.
 #
+# MGMT-OPTIONAL (D2a, ADR-0047): when the shape has no EKS control
+# member, the control identity lives on the EXTERNAL control cluster
+# (phase-1 part B proved the pattern: web-identity trust on the ROSA
+# cluster's OIDC provider). This script then keeps the dp-admin role,
+# the per-plane access entries and the control RBAC, and renders the
+# dp-admin trust EMPTY — the OpenShift layer (scripts/openshift/iam.sh)
+# appends the external control role to it; the mgmt-policy verb and the
+# mgmt-side steps skip themselves with a pointer.
+#
 #   mgmt IRSA role --sts:AssumeRole--> <fleet>-dp-admin
 #     --EKS access entry (STANDARD, group etcd-multicluster-control)-->
 #     ClusterRole etcd-multicluster-control
@@ -78,7 +87,7 @@ usage: $0 up|down|render|decommission-static [plane...]
        $0 mgmt-policy
        $0 runner-up|runner-down|runner-render
        $0 status
-planes: ${AWS_CLUSTERS[*]} minus mgmt (default: every data plane)
+planes: every data plane in the shape (default: all of them)
 EOF
   exit 2
 }
@@ -100,7 +109,7 @@ fi
 for plane in "${PLANES[@]}"; do
   known_cluster "$plane" || fail "unknown cluster '$plane' (known: ${AWS_CLUSTERS[*]})"
   is_data_plane "$plane" \
-    || fail "'$plane' is not a data plane — STS access targets the data planes; mgmt keeps its own IRSA role"
+    || fail "'$plane' is not a data plane — STS access targets the data planes; the control plane keeps its own identity"
 done
 
 KCFG="$AWS_STATE_DIR/kubeconfig"
@@ -110,9 +119,13 @@ CONTROL_SA="etcd-multicluster-operator-controller-manager"
 # The retired static control identity (#7/ADR-0014), removed by
 # decommission-static once STS access is in place.
 QUORUM_SA="quorum-control"
-# The control operator's mgmt IRSA role, created by lbc.sh mgmt-role
-# (lbc.sh's mgmt_role_name). This script only adds a policy to it.
-MGMT_ROLE="$FLEET-mgmt-control-operator"
+# The control operator's EKS IRSA role, created by lbc.sh mgmt-role
+# (lbc.sh's mgmt_role_name) on the shape's control-plane member. This
+# script only adds a policy to it. On a mgmt-optional shape the member
+# does not exist: the name keeps its conventional form so the absence
+# paths (down/status) report it cleanly, and every verb that needs the
+# role skips itself.
+MGMT_ROLE="$FLEET-${MGMT_CLUSTER:-mgmt}-control-operator"
 DP_ADMIN_POLICY="etcd-dataplane-admin"
 MGMT_POLICY="sts-assume-role"
 # The environment harness-runner role (#45, D4): the identity the final
@@ -363,8 +376,12 @@ decommission_static_plane() {
   kc_del "$c" ""                   clusterrole "$QUORUM_SA"
   kc_del "$c" ""                   clusterrolebinding "$QUORUM_SA"
   kc_del "$c" "$QUORUM_NAMESPACE" secret "quorum-control-token"
-  # On mgmt, the kubeconfig Secret the control operator used for this plane.
-  kc_del mgmt "$QUORUM_NAMESPACE" secret "$c-kubeconfig"
+  # On the control plane, the kubeconfig Secret the control operator
+  # used for this plane — a mgmt-optional shape has no EKS control
+  # member to hold one.
+  if has_mgmt; then
+    kc_del "$MGMT_CLUSTER" "$QUORUM_NAMESPACE" secret "$c-kubeconfig"
+  fi
 }
 
 decommission_static() {
@@ -387,11 +404,32 @@ up() {
   role="$(dp_admin_name)"
   trust_doc="$DOCS_DIR/dp-admin-trust.json"
   policy_doc="$DOCS_DIR/dp-admin-describe.json"
-  provider="$(oidc_provider_arn mgmt)"
   sub="system:serviceaccount:$CONTROL_NS:$CONTROL_SA"
   arn="$(iam_role_arn "$role")"
 
-  trust_text="$(dp_admin_trust_text "$sub" "$provider")"
+  if has_mgmt; then
+    provider="$(oidc_provider_arn "$MGMT_CLUSTER")"
+    trust_text="$(dp_admin_trust_text "$sub" "$provider")"
+  else
+    # MgMt-optional shape (D2a, ADR-0047): no EKS control member, so the
+    # dp-admin trust starts with NO EKS-side control identity — a MARKED
+    # PLACEHOLDER statement (account-root principal, Sid
+    # PlaceholderUntilControlIdentity). IAM rejects a role whose trust
+    # Statement list is empty (MalformedPolicyDocument: Statement is
+    # empty — found live by the first mgmt-less identity run, #9), and
+    # EKS access entries cannot reference a role that does not exist
+    # (InvalidParameterException: invalid principal), so the role must
+    # be created HERE, before any principal exists. The account-root
+    # principal still requires iam:AssumeRole on the caller, and the
+    # OpenShift layer (scripts/openshift/iam.sh) DROPS the marked
+    # placeholder when it appends the external control cluster's role —
+    # the same append phase 1 part B proved live on the mixed trust —
+    # leaving the final trust holding real control identities only.
+    trust_text="$(jq -n --arg acct "$ACCOUNT_ID" \
+      '{Version: "2012-10-17", Statement: [{Sid: "PlaceholderUntilControlIdentity",
+        Effect: "Allow", Principal: {AWS: ("arn:aws:iam::" + $acct + ":root")},
+        Action: "sts:AssumeRole"}]}')"
+  fi
   policy_text="$(dp_admin_policy_text "${PLANES[@]}")"
 
   if [ "$DRY" = 1 ]; then
@@ -405,8 +443,12 @@ up() {
     check_json "$policy_doc"
   fi
 
-  log "mgmt: OIDC association for the dp-admin trust"
-  ensure_oidc mgmt
+  if has_mgmt; then
+    log "$MGMT_CLUSTER: OIDC association for the dp-admin trust"
+    ensure_oidc "$MGMT_CLUSTER"
+  else
+    log "no EKS control member in this shape — dp-admin trust carries no EKS-side identity; the external control cluster's role is appended by the OpenShift layer (scripts/openshift/iam.sh)"
+  fi
   ensure_role "$role" "$trust_doc" "$DP_ADMIN_POLICY" "$policy_doc"
 
   for c in "${PLANES[@]}"; do
@@ -418,6 +460,10 @@ up() {
 
 mgmt_policy() {
   local doc_text doc arn
+  if ! has_mgmt; then
+    log "no EKS control member in this shape — no mgmt assume policy to attach; the external control cluster's role carries the grant (scripts/openshift/iam.sh)"
+    return 0
+  fi
   arn="$(iam_role_arn "$(dp_admin_name)")"
   doc="$DOCS_DIR/mgmt-$MGMT_POLICY.json"
   doc_text="$(mgmt_policy_text)"
@@ -566,7 +612,11 @@ down() {
   else
     log "no IAM role $role"
   fi
-  log "mgmt $MGMT_POLICY policy left in place (it names $arn; delete it explicitly if the fleet is retired)"
+  if has_mgmt; then
+    log "$MGMT_CLUSTER $MGMT_POLICY policy left in place (it names $arn; delete it explicitly if the fleet is retired)"
+  else
+    log "no EKS control member — no $MGMT_POLICY policy exists (the external control cluster's grant is the OpenShift layer's)"
+  fi
 }
 
 status() {
@@ -587,15 +637,19 @@ status() {
   else
     printf '%-5s %s (missing)\n' role "$role"
   fi
-  if awsx iam get-role-policy --role-name "$(mgmt_role_name)" \
-      --policy-name "$MGMT_POLICY" >/dev/null 2>&1; then
-    policy=present
+  if has_mgmt; then
+    if awsx iam get-role-policy --role-name "$(mgmt_role_name)" \
+        --policy-name "$MGMT_POLICY" >/dev/null 2>&1; then
+      policy=present
+    else
+      policy=missing
+    fi
+    ann="$(kc "$MGMT_CLUSTER" -n "$CONTROL_NS" get serviceaccount "$CONTROL_SA" \
+      -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}' 2>/dev/null || true)"
+    printf '%-5s %-12s %s (SA %s)\n' "$MGMT_CLUSTER" "$policy" "$(mgmt_role_name)" "${ann:-unannotated}"
   else
-    policy=missing
+    printf '%-5s %-12s %s\n' control - "no EKS control member in this shape (the external control cluster's identity is the OpenShift layer's)"
   fi
-  ann="$(kc mgmt -n "$CONTROL_NS" get serviceaccount "$CONTROL_SA" \
-    -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}' 2>/dev/null || true)"
-  printf '%-5s %-12s %s (SA %s)\n' mgmt "$policy" "$(mgmt_role_name)" "${ann:-unannotated}"
 }
 
 case "$CMD" in

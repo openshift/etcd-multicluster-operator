@@ -72,6 +72,15 @@ sts_preflight() {
     if kc "$dp" -n "$QUORUM_NAMESPACE" get serviceaccount quorum-control >/dev/null 2>&1; then
       fail "$dp still carries the static quorum-control ServiceAccount (ADR-0035)"
     fi
+    # A mgmt-less shape carries no EKS control member: the Dataplane posture
+    # lives on the EXTERNAL control plane (the created ROSA cluster, ADR-0047
+    # D2a) — whose teardown the OpenShift layer owns, and by fleet-down time
+    # that plane is already deleted. The mgmt-side reads below would then read
+    # a context that never existed and fail every plane (found live 2026-11-28:
+    # the mixed fleet's first down stopped at quorums-zero, 'Dataplane dp1 is
+    # not on the sts profile'). They apply only to a shape with its own EKS
+    # control member.
+    has_mgmt || continue
     if kc mgmt -n "$QUORUM_NAMESPACE" get secret "$dp-kubeconfig" >/dev/null 2>&1; then
       fail "mgmt still stores the $dp-kubeconfig Secret (ADR-0035)"
     fi

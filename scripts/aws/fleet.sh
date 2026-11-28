@@ -9,7 +9,8 @@
 #   scripts/aws/fleet.sh up [--sanity]
 #                               preflight -> cluster VPCs (parallel) ->
 #                               vip VPC -> TGW -> attach (vip included) ->
-#                               clusters (mgmt first, data planes parallel)
+#                               clusters (the control member first when
+#                               the shape has one, data planes parallel)
 #                               -> registry -> deploy -> verify; with
 #                               --sanity the final step is the light
 #                               sanity check instead of verify.sh (plain
@@ -63,6 +64,15 @@
 # NAMED for $FLEET or tagged eqo:fleet=$FLEET, plus OIDC providers whose
 # exact ARNs were recorded in state before the clusters were deleted —
 # never a pattern delete.
+#
+# MGMT-OPTIONAL (D2a, ADR-0047): every verb enumerates the SHAPE
+# (AWS_CLUSTERS/DATA_PLANES), so a fleet without an EKS control member
+# builds, parks, tears down and status-checks correctly: up creates the
+# data planes only, park/down enumerate what exists, status/--expect-empty
+# count the same classes, and the keep-set logic is unchanged. sanity
+# skips the control-plane-sourced checks with a note when the shape has
+# no EKS control member (the external control plane's paths are the
+# OpenShift layer's).
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/../lib.sh"     # log, fail, wait_for
 # shellcheck source-path=SCRIPTDIR
@@ -143,14 +153,21 @@ network_vip()      { "$AWS_DIR/network.sh" create "$VIP_VPC_NAME"; }
 tgw_up_step()      { "$AWS_DIR/tgw.sh" up; }
 tgw_attach_step()  { "$AWS_DIR/tgw.sh" attach fleet; }
 
-# clusters_step — mgmt first (the control plane every data plane's
-# deploy talks to), then every data plane in parallel, all waited.
+# clusters_step — the control member first when the shape has one (the
+# control plane every data plane's deploy talks to), then every data
+# plane in parallel, all waited. A mgmt-optional shape (D2a, ADR-0047)
+# has no control member: the data planes are all there is, and the
+# control plane is the external cluster the launch passes to deploy.sh.
 clusters_step() {
   local c pid rc=0
   local -a pids=()
   local -a failed=()
   local i
-  "$AWS_DIR/clusters.sh" create mgmt
+  if has_mgmt; then
+    "$AWS_DIR/clusters.sh" create "$MGMT_CLUSTER"
+  else
+    log "no EKS control member in the shape — creating the data planes only (the control plane is external, D2a/ADR-0047)"
+  fi
   # Staggered starts: four eksctl processes refreshing the same `aws login`
   # session at once drew a 429 from Signin CreateOAuth2Token, and dp2's
   # eksctl died mid-wait while its stack went on to CREATE_COMPLETE (#45 L6,
@@ -172,7 +189,7 @@ clusters_step() {
     "$AWS_DIR/clusters.sh" create "$c" || rc=1
   done
   [ "$rc" -eq 0 ] || fail "one or more data-plane cluster creates failed after a retry (see the logs above)"
-  log "every cluster created (mgmt first, data planes parallel${failed[*]:+; retried: ${failed[*]}})"
+  log "every cluster created (${MGMT_CLUSTER:+$MGMT_CLUSTER first, }data planes parallel${failed[*]:+; retried: ${failed[*]}})"
 }
 registry_step()    { "$AWS_DIR/registry.sh" all; }
 deploy_step()      { "$AWS_DIR/deploy.sh" all; }
@@ -375,7 +392,11 @@ SANE_NS=eqo-sanity
 # range; on a fresh fleet nothing is bound there).
 SANITY_PORT="${SANITY_PORT:-31777}"
 KCFG="$AWS_STATE_DIR/kubeconfig"
-MGMT=mgmt
+# The EKS control member, EMPTY on a mgmt-optional shape (D2a,
+# ADR-0047): the control-plane-sourced checks below then skip with a
+# note — the external control plane's paths to the planes are the
+# OpenShift layer's (mco-rosa-preflight / mco-rosa-verify).
+MGMT="$MGMT_CLUSTER"
 # probe-lib.sh's run_pod/tcp_from/api_private_any read these
 NS="$SANE_NS"
 
@@ -403,7 +424,7 @@ sanity_check() {
 
 sanity_cleanup() {
   local c
-  for c in "$MGMT" "${DPS[@]}"; do
+  for c in ${MGMT:+"$MGMT"} "${DPS[@]}"; do
     kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" \
       delete namespace "$SANE_NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   done
@@ -427,6 +448,19 @@ deployment_available() { # <cluster> <namespace> <deployment> (bounded wait)
 control_deployed() {
   kc "$MGMT" -n etcd-multicluster-operator \
     get deployment etcd-multicluster-operator-controller-manager >/dev/null 2>&1
+}
+
+# member_deployed_count — planes whose member operator Deployment
+# exists (sanity's mgmt-optional gate: the member signal is plane-side
+# and survives a shape without an EKS control member).
+member_deployed_count() {
+  local c n=0
+  for c in "${DPS[@]}"; do
+    kc "$c" -n etcd-multicluster-member-operator \
+      get deployment etcd-multicluster-member-operator-controller-manager \
+      >/dev/null 2>&1 && n=$((n + 1))
+  done
+  echo "$n"
 }
 
 dataplane_ready() { # <plane>
@@ -484,7 +518,21 @@ sanity() {
 
   # 2. the deploy landed — the cheap signals, skipped with a note when
   #    up ran without deploy (sanity also serves as a mid-build check).
-  if control_deployed; then
+  #    On a mgmt-optional shape the control-operator and Dataplane
+  #    signals are the external control plane's own layer's; the
+  #    member-operator signal is plane-side and still checked when the
+  #    EKS-side deploy ran.
+  if ! has_mgmt; then
+    if [ "$(member_deployed_count)" -gt 0 ]; then
+      log "sanity: no EKS control member in the shape — the control-operator and Dataplane checks are the external control plane's own layer's; skipped"
+      for c in "${DPS[@]}"; do
+        sanity_check "$c: member operator Deployment Available" \
+          deployment_available "$c" etcd-multicluster-member-operator etcd-multicluster-member-operator-controller-manager
+      done
+    else
+      log "sanity: operators not deployed — deploy checks skipped (up without deploy, or mid-build)"
+    fi
+  elif control_deployed; then
     sanity_check "mgmt: control operator Deployment Available" \
       deployment_available "$MGMT" etcd-multicluster-operator etcd-multicluster-operator-controller-manager
     for c in "${DPS[@]}"; do
@@ -499,17 +547,21 @@ sanity() {
   # 3. mgmt -> every data-plane API private endpoint over the TGW: probe
   #    ALL in-use EKS API ENIs (EKS rotates them; any one answering
   #    passes, three tries each) — verify.sh's proven form, shared
-  #    through probe-lib.sh.
-  run_pod "$MGMT" client false "" 'exec sleep infinity'
-  for c in "${DPS[@]}"; do
-    ep="$(awsx eks describe-cluster --name "$FLEET-$c" --query cluster.endpoint --output text)"
-    host="${ep#https://}"
-    read -r -a pips <<<"$(awsx ec2 describe-network-interfaces \
-      --filters "Name=description,Values=Amazon EKS $FLEET-$c" "Name=status,Values=in-use" \
-      --query 'NetworkInterfaces[].PrivateIpAddress' --output text | tr '\t\n' '  ')"
-    sanity_check "mgmt -> $c API private endpoint over TGW (one of: ${pips[*]:-none})" \
-      api_private_any "$ep" "$host" "${pips[@]}"
-  done
+  #    through probe-lib.sh. Skipped on a mgmt-optional shape (no
+  #    in-fleet source for the probe; the external control plane's
+  #    reachability is proven by its own layer).
+  if has_mgmt; then
+    run_pod "$MGMT" client false "" 'exec sleep infinity'
+    for c in "${DPS[@]}"; do
+      ep="$(awsx eks describe-cluster --name "$FLEET-$c" --query cluster.endpoint --output text)"
+      host="${ep#https://}"
+      read -r -a pips <<<"$(awsx ec2 describe-network-interfaces \
+        --filters "Name=description,Values=Amazon EKS $FLEET-$c" "Name=status,Values=in-use" \
+        --query 'NetworkInterfaces[].PrivateIpAddress' --output text | tr '\t\n' '  ')"
+      sanity_check "mgmt -> $c API private endpoint over TGW (one of: ${pips[*]:-none})" \
+        api_private_any "$ep" "$host" "${pips[@]}"
+    done
+  fi
 
   # 4. the data-plane node-to-node ring over the TGW.
   sanity_ring

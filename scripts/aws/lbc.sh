@@ -39,6 +39,14 @@
 #                                        the policy JSON, changing nothing
 #                                        (mirrors clusters.sh render)
 #
+# MGMT-OPTIONAL (D2a, ADR-0047): when the shape has no EKS control
+# member, the control operator's IRSA identity lives on the EXTERNAL
+# control cluster (phase-1 part B: web-identity trust on the ROSA
+# cluster's OIDC provider, its own NLB pool). mgmt-role and the mgmt
+# half of status then skip themselves with a pointer to the OpenShift
+# layer (scripts/openshift/iam.sh); the per-plane LBC roles and helm
+# installs are unchanged.
+#
 # Optional: LBC_TGB_CONCURRENCY=<n> sets the chart's
 # targetgroupbindingMaxConcurrentReconciles on `up` (unset = chart default 3).
 #
@@ -64,7 +72,7 @@ usage: $0 up|down|render [plane...]
        $0 mgmt-role
        $0 mgmt-role-down
        $0 status
-planes: ${AWS_CLUSTERS[*]} minus mgmt (default: every data plane)
+planes: every data plane in the shape (default: all of them)
 EOF
   exit 2
 }
@@ -86,7 +94,7 @@ fi
 for plane in "${PLANES[@]}"; do
   known_cluster "$plane" || fail "unknown cluster '$plane' (known: ${AWS_CLUSTERS[*]})"
   is_data_plane "$plane" \
-    || fail "'$plane' is not a data plane — LBC runs on the data planes; mgmt gets only the control-operator role"
+    || fail "'$plane' is not a data plane — LBC runs on the data planes; the control plane gets only the control-operator role"
 done
 
 KCFG="$AWS_STATE_DIR/kubeconfig"
@@ -102,7 +110,10 @@ ACCOUNT_ID=""
 cluster_name()  { echo "$FLEET-$1"; }
 ctx_name()      { echo "$FLEET-$1"; }
 plane_role()    { echo "$FLEET-$1-lbc"; }
-mgmt_role_name() { echo "$FLEET-mgmt-control-operator"; }
+# The control operator's role name derives from the shape's control
+# member (byte-identical on the standing shape); a mgmt-optional shape
+# keeps the conventional name so the absence paths report it cleanly.
+mgmt_role_name() { echo "$FLEET-${MGMT_CLUSTER:-mgmt}-control-operator"; }
 iam_role_arn()  { printf 'arn:aws:iam::%s:role/%s' "$ACCOUNT_ID" "$1"; }
 
 # Versioned IAM templates (#45, R3): the control operator's documents
@@ -317,13 +328,19 @@ up() {
 # mgmt_role — the control operator's IRSA identity and NLB lifecycle role.
 # deploy.sh runs this before applying the operator, so the ServiceAccount
 # is created here when absent (the kustomize apply then adopts it and
-# leaves the annotation in place).
+# leaves the annotation in place). A mgmt-optional shape (D2a, ADR-0047)
+# has no EKS control member: the control identity is the external
+# control cluster's (the OpenShift layer's), and this verb is a no-op.
 mgmt_role() {
   local role trust_doc policy_doc provider sub arn
+  if ! has_mgmt; then
+    log "no EKS control member in this shape — no control-operator IRSA role to build; the external control cluster's identity is the OpenShift layer's (scripts/openshift/iam.sh)"
+    return 0
+  fi
   role="$(mgmt_role_name)"
   trust_doc="$DOCS_DIR/mgmt-control-operator-trust.json"
   policy_doc="$DOCS_DIR/mgmt-control-operator-nlb.json"
-  provider="$(oidc_provider_arn mgmt)"
+  provider="$(oidc_provider_arn "$MGMT_CLUSTER")"
   sub="system:serviceaccount:$CONTROL_NS:$CONTROL_SA"
   arn="$(iam_role_arn "$role")"
 
@@ -340,38 +357,40 @@ mgmt_role() {
     printf '\n## mgmt: commands\n'
   fi
 
-  log "mgmt: OIDC association + IAM role $role for $sub"
-  ensure_oidc mgmt
+  log "$MGMT_CLUSTER: OIDC association + IAM role $role for $sub"
+  ensure_oidc "$MGMT_CLUSTER"
   ensure_role "$role" "$trust_doc" nlb-lifecycle "$policy_doc"
 
   if [ "$DRY" = 1 ]; then
-    show kubectl --kubeconfig "$KCFG" --context "$(ctx_name mgmt)" \
+    show kubectl --kubeconfig "$KCFG" --context "$(ctx_name "$MGMT_CLUSTER")" \
       get namespace "$CONTROL_NS"
-    show kubectl --kubeconfig "$KCFG" --context "$(ctx_name mgmt)" \
+    show kubectl --kubeconfig "$KCFG" --context "$(ctx_name "$MGMT_CLUSTER")" \
       create namespace "$CONTROL_NS"
-    show kubectl --kubeconfig "$KCFG" --context "$(ctx_name mgmt)" -n "$CONTROL_NS" \
+    show kubectl --kubeconfig "$KCFG" --context "$(ctx_name "$MGMT_CLUSTER")" -n "$CONTROL_NS" \
       create serviceaccount "$CONTROL_SA"
-    show kubectl --kubeconfig "$KCFG" --context "$(ctx_name mgmt)" -n "$CONTROL_NS" \
+    show kubectl --kubeconfig "$KCFG" --context "$(ctx_name "$MGMT_CLUSTER")" -n "$CONTROL_NS" \
       annotate serviceaccount "$CONTROL_SA" \
       "eks.amazonaws.com/role-arn=$arn" --overwrite
     return 0
   fi
   [ -f "$KCFG" ] || fail "no fleet kubeconfig at $KCFG — run clusters.sh kubeconfig first"
-  kc mgmt get namespace "$CONTROL_NS" >/dev/null 2>&1 \
-    || kc mgmt create namespace "$CONTROL_NS" >/dev/null
-  kc mgmt -n "$CONTROL_NS" get serviceaccount "$CONTROL_SA" >/dev/null 2>&1 \
-    || kc mgmt -n "$CONTROL_NS" create serviceaccount "$CONTROL_SA" >/dev/null
-  kc mgmt -n "$CONTROL_NS" annotate serviceaccount "$CONTROL_SA" \
+  kc "$MGMT_CLUSTER" get namespace "$CONTROL_NS" >/dev/null 2>&1 \
+    || kc "$MGMT_CLUSTER" create namespace "$CONTROL_NS" >/dev/null
+  kc "$MGMT_CLUSTER" -n "$CONTROL_NS" get serviceaccount "$CONTROL_SA" >/dev/null 2>&1 \
+    || kc "$MGMT_CLUSTER" -n "$CONTROL_NS" create serviceaccount "$CONTROL_SA" >/dev/null
+  kc "$MGMT_CLUSTER" -n "$CONTROL_NS" annotate serviceaccount "$CONTROL_SA" \
     "eks.amazonaws.com/role-arn=$arn" --overwrite >/dev/null
-  log "mgmt: control-operator SA $CONTROL_NS/$CONTROL_SA -> $arn"
-  log "mgmt: restart the operator after a first-time annotation so IRSA is injected"
+  log "$MGMT_CLUSTER: control-operator SA $CONTROL_NS/$CONTROL_SA -> $arn"
+  log "$MGMT_CLUSTER: restart the operator after a first-time annotation so IRSA is injected"
 }
 
 # mgmt_role_down — remove the control operator's mgmt IRSA role and BOTH
 # its inline policies: nlb-lifecycle (this script) and sts-assume-role
 # (sts.sh mgmt-policy; the role cannot be deleted while any policy is
 # attached). fleet.sh down owns the call (#45, Task 0.6); the ServiceAccount
-# annotation it leaves behind dies with the mgmt cluster.
+# annotation it leaves behind dies with the mgmt cluster. On a
+# mgmt-optional shape the role was never built and the absence path
+# below reports exactly that.
 mgmt_role_down() {
   local role
   role="$(mgmt_role_name)"
@@ -434,14 +453,18 @@ status() {
     fi
     printf '%-5s %-14s %s\n' "$c" "$rel" "$role"
   done
-  if awsx iam get-role --role-name "$(mgmt_role_name)" >/dev/null 2>&1; then
-    role=present
+  if has_mgmt; then
+    if awsx iam get-role --role-name "$(mgmt_role_name)" >/dev/null 2>&1; then
+      role=present
+    else
+      role=missing
+    fi
+    ann="$(kc "$MGMT_CLUSTER" -n "$CONTROL_NS" get serviceaccount "$CONTROL_SA" \
+      -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}' 2>/dev/null || true)"
+    printf '%-5s %-14s %s (SA %s)\n' "$MGMT_CLUSTER" - "$role" "${ann:-unannotated}"
   else
-    role=missing
+    printf '%-5s %-14s %s\n' control - "no EKS control member in this shape (the external control cluster's identity is the OpenShift layer's)"
   fi
-  ann="$(kc mgmt -n "$CONTROL_NS" get serviceaccount "$CONTROL_SA" \
-    -o jsonpath='{.metadata.annotations.eks\.amazonaws\.com/role-arn}' 2>/dev/null || true)"
-  printf '%-5s %-14s %s (SA %s)\n' mgmt - "$role" "${ann:-unannotated}"
 }
 
 require_identity

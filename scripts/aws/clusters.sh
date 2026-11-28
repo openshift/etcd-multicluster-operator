@@ -12,7 +12,9 @@
 #
 # Each cluster is <fleet>-<cluster> in that member's VPC (network.sh), on
 # its three private subnets, private + allowlisted public API endpoint,
-# access entries only (no aws-auth). mgmt gets Auto Mode's built-in node
+# access entries only (no aws-auth). The control-plane member (mgmt —
+# when the shape has one; the shape is mgmt-optional, D2a/ADR-0047)
+# gets Auto Mode's built-in node
 # pools; each data plane gets the eqo-member NodeClass (all three private
 # subnets) and ONE dynamic, unpinned eqo-member NodePool (#8, ADR-0036),
 # MEMBER_INSTANCE_TYPE on-demand. There are no static pools and no node is
@@ -103,7 +105,9 @@ EOF
 # IP. An EKS endpoint name resolves to its private addresses only inside
 # the cluster's own VPC; from another fleet VPC it resolves to the public
 # endpoint, reached through that VPC's NAT instance. Allowlisting the NAT
-# addresses lets mgmt reach every data-plane API (and the reverse) without
+# addresses lets the control plane (an EKS mgmt member, or any cluster
+# attached to the fleet TGW — a ROSA control cluster included) reach
+# every data-plane API (and the reverse) without
 # a Route 53 Resolver per VPC.
 public_access_cidrs() {
   local c bs ip cidrs="$EKS_ADMIN_CIDRS"

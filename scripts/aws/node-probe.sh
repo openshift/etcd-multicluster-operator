@@ -48,7 +48,7 @@ NS=eqo-probe
 # The operand base image (#16): OKD etcd, amd64, has sh/bash/curl/findmnt/
 # dd. Pinned by digest; fio is not in it, so the fsync test uses dd
 # oflag=dsync.
-PROBE_IMAGE="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:fe4dcc438ae642dba935b36ae0dde513a649f323dd5d66c011c2e97eba26fb9c}"
+PROBE_IMAGE="${PROBE_IMAGE:-${ETCD_IMAGE_V3:-quay.io/openshift/origin-etcd@sha256:6209448df9ea6fced89736b4498aada2fad5561bcd91bed2a466db09f3a18537}}"
 MEMBER_DATA_ROOT="${MEMBER_DATA_ROOT:-/var/lib/etcd-quorum}"
 # Certificate paths inside a member pod (member-operator, ADR-0030); the
 # server certificate also authorises the readiness client, so it scrapes

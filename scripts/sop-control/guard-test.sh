@@ -12,6 +12,14 @@
 # blocked), scripts/aws wrappers with quoted operands, teardown-mode
 # allowances, and the file-edit tool matcher.
 #
+# #9 C2 adds the rosa and skopeo CLIs: rosa is region-pinned like aws
+# (missing/empty/wrong --region, --region as the last tokens of the
+# input, the global-flag-before-subcommand shape whose blanked value
+# would hide the verb) with kubectl's verb split (delete/uninstall
+# teardown-gated, create/edit build-ok, read-only always, version
+# exempt from --region), and skopeo's verb split is pinned as all
+# build-ok (copy/delete mutating, inspect read-only).
+#
 # The test binding is synthetic (scripts/ is machinery, not the
 # portable surface the portability gate scans). Runs inside the
 # devcontainer (make lint), bash + jq only.
@@ -228,6 +236,53 @@ allow@@build@@n="$(seq 1 $((5 * 3 / 2)))" && aws sts get-caller-identity --profi
 block@@build@@n="$(seq 1 $((5 * 3 / 2)))" && aws ec2 deregister-image --image-id ami-1
 # a case statement's ")" never pops the (empty) stack
 allow@@build@@case "$X" in one) n=1 ;; three) n=3 ;; esac && aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION"
+# --- #9 C2: rosa — region-pinned like aws, verbs split like kubectl ----------
+# read-only verbs always allowed, in both modes, when region-pinned
+allow@@build@@rosa list clusters --region "$AWS_REGION"
+allow@@teardown@@rosa list clusters --region "$AWS_REGION"
+allow@@build@@rosa describe cluster -c x --region "$AWS_REGION"
+allow@@build@@rosa whoami --region "$AWS_REGION"
+allow@@build@@rosa logs install -c x --region "$AWS_REGION"
+allow@@build@@rosa download installer --region "$AWS_REGION"
+allow@@build@@rosa verify permissions --region "$AWS_REGION"
+# rosa version is local — aws --version's exemption
+allow@@build@@rosa version
+# mutating verbs are build-ok (a Phase-2 skill creates clusters)
+allow@@build@@rosa create cluster --name x --region "$AWS_REGION" --hosted-cp
+allow@@build@@rosa edit cluster --cluster x --region "$AWS_REGION"
+# a global flag before the subcommand: the blanked --region value must
+# not pose as the verb and hide a destructive one
+allow@@build@@rosa --region "$AWS_REGION" list clusters
+# missing / empty / wrong / dangling --region (the fallback trap)
+block@@build@@rosa list clusters
+block@@teardown@@rosa describe cluster -c x
+block@@build@@rosa list clusters --region us-east-1
+block@@teardown@@rosa list clusters --region us-east-1
+block@@build@@rosa list clusters --region ""
+block@@build@@rosa list clusters --region
+block@@build@@rosa list clusters --region; echo next
+block@@build@@AWS_REGION=us-east-1 rosa list clusters
+# destructive verbs sit in kubectl's arm: blocked outside teardown
+block@@build@@rosa delete cluster --cluster=x --region "$AWS_REGION"
+allow@@teardown@@rosa delete cluster --cluster=x --region "$AWS_REGION"
+block@@build@@rosa uninstall account-roles --region "$AWS_REGION"
+allow@@teardown@@rosa uninstall account-roles --region "$AWS_REGION"
+block@@build@@rosa --region "$AWS_REGION" delete cluster -c x
+block@@teardown@@rosa delete cluster --cluster=x
+block@@build@@rosa delete cluster --cluster=x --region us-east-1
+block@@build@@echo $(rosa delete cluster -c x --region "$AWS_REGION")
+block@@build@@x=`rosa delete cluster -c x --region "$AWS_REGION"`
+# quoting: a rosa verb inside a quoted string is text, never an
+# invocation (a commit message or sed pattern may NAME rosa delete)
+allow@@build@@echo "never rosa delete cluster on the shared account"
+allow@@build@@sed -n 's/^ROSA_CONTEXT="\([^"]*\)".*$/\1/p' scripts/openshift/site.env.example
+block@@build@@git commit -m "rosa delete cluster and uninstall account-roles next"
+# --- #9 C2: skopeo — verb split all build-ok, no binding dependency ---------
+allow@@build@@skopeo copy --all --retry-times 3 --src-creds "AWS:$pass" --dest-creds "$dest_creds" docker://src docker://dst
+allow@@teardown@@skopeo copy --all docker://src docker://dst
+allow@@build@@skopeo inspect docker://x
+allow@@build@@skopeo delete docker://x
+allow@@build@@skopeo list-tags docker://x
 CASES
 
 # --- multi-line commands (the table is line-based; these are programmatic) --
@@ -259,10 +314,23 @@ run allow build 'aws ec2 describe-vpcs \
 # shellcheck disable=SC2016
 run block build 'aws ec2 describe-vpcs --profile "$AWS_PROFILE" \
   --region us-east-1'
+# #9 C2: a rosa continuation carries its --region on the wrapped line,
+# and a wrapped rosa delete still blocks in build mode
+# shellcheck disable=SC2016
+run allow build 'rosa create cluster --name x \
+  --region "$AWS_REGION" --hosted-cp'
+# shellcheck disable=SC2016
+run block build 'rosa delete cluster --cluster=x \
+  --region "$AWS_REGION"'
 
 # --- the guard's own binding must be loaded for cluster CLIs ----------------
 run_raw block build unbound 'aws ec2 describe-vpcs'
 run_raw block build unbound 'scripts/aws/tgw.sh status'
+run_raw block build unbound 'rosa list clusters --region us-west-2'
+run_raw block build unbound 'rosa version'
+# skopeo rides no AWS binding (its creds arrive as variables minted by
+# oc/aws in earlier steps) — it must not gain one
+run_raw allow build unbound 'skopeo inspect docker://x'
 run_raw allow build unbound 'echo hello'
 
 # --- tool matcher ------------------------------------------------------------

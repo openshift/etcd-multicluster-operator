@@ -7,9 +7,10 @@
 #   scripts/aws/tgw.sh down                detach everything, delete the TGW
 #   scripts/aws/tgw.sh status
 #
-# A <target> is a fleet VPC name (mgmt, dp1, ..., or vip for the
-# cluster-less VIP VPC that hosts the fleet NLB), "fleet" for every VPC
-# whose stack exists, or any VPC ID (vpc-...) — an existing VPC outside the
+# A <target> is a fleet VPC name (any AWS_CLUSTERS member — mgmt when
+# the shape has one, dp1, ... — or vip for the cluster-less VIP VPC
+# that hosts the fleet NLB), "fleet" for every VPC whose stack exists,
+# or any VPC ID (vpc-...) — an existing VPC outside the
 # fleet attaches the same way and is left otherwise untouched.
 #
 # One TGW route table (the TGW default): every attachment is associated

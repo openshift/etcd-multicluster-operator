@@ -65,7 +65,7 @@ ETCD_IMAGE_V1_DIGEST="sha256:8e2ec5973ea5bec500b2652e69eeb3a6a94fe6fd2ef4ac9aadc
 # (sha256:b8958953…) now 404s from quay and must not be pinned. 4.22 and
 # 5.1 are unchanged.
 ETCD_IMAGE_V2_DIGEST="sha256:330bdb7c6abfc7d9a06bf1f198ccffa7cb54e809f5b4fe095c7e66c66502e915" # tag 5.0, etcd 3.6.16 (measured 2026-11-14; the digest runs 3.6.16, not the 3.6.13 once declared — corrected by #42)
-ETCD_IMAGE_V3_DIGEST="sha256:b525b63b604620a2b6c851917f220c12d3dfe46f35fe8d98ed86e89d2abbf8e5" # tag 5.1, etcd 3.6.16 (measured 2026-11-14; top rung, #27)
+ETCD_IMAGE_V3_DIGEST="sha256:6209448df9ea6fced89736b4498aada2fad5561bcd91bed2a466db09f3a18537" # tag 5.1, etcd 3.6.16 (re-pinned 2026-11-26: upstream re-pointed the tag and removed the old digest, the same drift 5.0 hit on 2026-11-09; new digest proven live to run etcd 3.6.16, RH go1.26.10 strictfips, amd64 — no ladder-semantics change; top rung, #27)
 ETCD_IMAGE_V0="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V0_DIGEST"
 ETCD_IMAGE_V1="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V1_DIGEST"
 ETCD_IMAGE_V2="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V2_DIGEST"

@@ -16,8 +16,12 @@
 # PROBE_IMAGE may be overridden in the environment.
 
 # The digest-pinned probe image (same as node-probe.sh): has bash, curl,
-# getent, python3 and socat (nc is absent).
-PROBE_IMAGE="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:fe4dcc438ae642dba935b36ae0dde513a649f323dd5d66c011c2e97eba26fb9c}"
+# getent, python3 and socat (nc is absent). The default tracks the operand
+# ladder's TOP RUNG (ETCD_IMAGE_V3 from scripts/lib.sh, sourced by every
+# consumer); the literal fallback only applies without lib.sh and must be
+# kept current — fe4dcc… rotted upstream 2026-11-26 mid-L1 and failed the
+# verify battery's probe pods with ImagePullBackOff.
+PROBE_IMAGE="${PROBE_IMAGE:-${ETCD_IMAGE_V3:-quay.io/openshift/origin-etcd@sha256:6209448df9ea6fced89736b4498aada2fad5561bcd91bed2a466db09f3a18537}}"
 
 # run_pod <cluster> <name> <hostNetwork true|false> <node or ""> <script>
 # Starts a probe pod and waits for Ready; callers exec into it.
