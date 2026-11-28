@@ -309,12 +309,20 @@ with_member_pointer() {
 
 # The control-plane VPC's CIDR — the node-SG opening's scope (which VPC
 # plays control follows the binding and the records, never a literal):
-# the EKS control member's VPC_CIDR entry when the shape has one
+# the EKS control member's VPC_CIDR entry when the shape HAS one
 # (phase 1); on a mgmt-less shape, the created control cluster's
 # machine CIDR (ROSA_MGMT_CIDR — the CIDR create.sh built its VPC from;
 # params is the one definition the same way VPC_CIDR[mgmt] is the EKS
-# shape's).
-MGMT_CIDR="${VPC_CIDR[mgmt]:-}"
+# shape's). The EKS row is gated on has_mgmt because the mgmt-less
+# shape DELIBERATELY KEEPS the VPC_CIDR[mgmt] row (numbering stability,
+# params.env) — picking it up unconditionally opened the node SG to
+# 10.20.0.0/16, a CIDR with no VPC behind it, while the real control
+# plane stood in the ROSA mgmt VPC (found live 2026-11-28: pilot A's
+# probe timed out, VIPUnreachable dial tcp ...:2379 i/o timeout).
+MGMT_CIDR=""
+if has_mgmt; then
+  MGMT_CIDR="${VPC_CIDR[mgmt]:-}"
+fi
 if [ -z "$MGMT_CIDR" ] && [ "$ROSA_HYDRATE" = 1 ] && [ -n "$CONTROL_VPC" ]; then
   MGMT_CIDR="$ROSA_MGMT_CIDR"
 fi
