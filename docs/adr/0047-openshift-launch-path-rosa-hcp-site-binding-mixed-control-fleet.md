@@ -115,6 +115,10 @@ The phase-1 fleet is `eqo-use2` (us-east-2); phase 2 reuses `eqo-usw2`
 10.11.0.0/16 — inside the 10/8 summary, clear of the fleet's
 10.20–10.25 /16s. The ROSA plane registers as `dp0-rosa` so founding
 placement (Ready Dataplanes in name order, #42 ND3') takes it first.
+*(Amended by [ADR-0048](0048-load-aware-dataplane-and-zone-selection.md)
+(#53): selection is now load-aware with a name tie-break — `dp0-rosa`
+still founds first because it wins the tie at equal load, not by pure
+name order.)*
 
 ### D6: validation is the battery plus the pilots
 

@@ -2,7 +2,10 @@
 
 - **Status:** Accepted; amended 2026-11-15 (A1: a single-voter quorum's
   version update moves placement and can be refused for want of a second
-  plane; A2: the Dataplane finalizer's release is plane-scoped)
+  plane; A2: the Dataplane finalizer's release is plane-scoped); amended
+  2026-11-30 (A3: candidate selection orders by `(plane, zone)` load
+  before the name tie-break — see
+  [ADR-0048](0048-load-aware-dataplane-and-zone-selection.md), #53)
 - **Date:** 2026-11-14
 - **Work item:** #42
 - **Supersedes:** [ADR-0021](0021-member-replacement-data-plane-swap.md) (its
@@ -93,7 +96,17 @@ plane because another quorum hosts a member there, and imposes no per-plane
 member cap — density is the plane's scheduling problem (and the NodePort
 budget conversation of #5/#23), not a placement precondition. Three planes
 carrying hundreds of members from distinct quorums (ADR-0030) is the
-supported posture, not a test fixture.
+supported posture, not a test fixture. *(Amended 2026-11-30, A3, by
+[ADR-0048](0048-load-aware-dataplane-and-zone-selection.md) (#53):
+candidate selection now orders by `(plane, zone)` load before the name
+tie-break — founding, growth, gap and version replacement all pop from
+one reverse-sorted queue fed by `Dataplane.status.members` /
+`.zones[].members` plus this hub's unprojected targets. The selector
+still never reads another `EtcdCluster` for a per-quorum decision: the
+load inputs are aggregate plane-wide counts, every quorum's own
+constraints are unchanged, and no per-plane cap exists — load orders
+the candidates, it never refuses one. Pure name-order founding and
+replacement are retired.)*
 
 **A plane is retired by deleting the `Dataplane`** (ADR-0027's object, with
 its finalizer). Nothing edits any quorum's spec to react: each affected

@@ -126,7 +126,15 @@ zones and the free zones lacking nodes, and the cluster stays degraded
 rather than violate the policy. An existing member keeps its zone and, while
 Ready, its node (`mergeMemberSpec` takes the live value; zone changes roll
 out through replacement; Member admission-level immutability is owned by
-#41). Under `cluster` no zone is assigned.
+#41). Under `cluster` no zone is assigned. *(Amended by
+[ADR-0048](0048-load-aware-dataplane-and-zone-selection.md) (#53):
+under `cluster` a plane with reconciled `status.zones` now assigns
+`Member.spec.zone` opportunistically — the chosen `(plane, zone)`
+slot's zone — so single-member quorums spread across AZs instead of
+bin-packing into the first one, while unzoned planes (kind,
+kubeconfig-profile ROSA) stay eligible with `Zone: ""`, and
+`PlacementVerified` still checks `DistinctPlanes` only: the
+opportunistic zone is a spread input, not a verified invariant.)*
 
 **D6 — Placement is verified from observation, not declaration.**
 `memberStatuses[].zone` is the zone label of the member pod's node. The
