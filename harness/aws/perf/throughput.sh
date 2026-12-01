@@ -114,8 +114,7 @@ operator_top() {
 # each quorum's client mTLS material), for the member-ID sample
 perf_client_up() {
   local q k mounts="" volumes=""
-  kc "$CLIENT_DP" delete namespace "$CLIENT_NS" --ignore-not-found --wait >/dev/null
-  kc "$CLIENT_DP" create namespace "$CLIENT_NS" >/dev/null
+  recreate_client_ns "$CLIENT_DP" "$CLIENT_NS"
   for q in "$@"; do
     mkdir -p "$TMP/$q"
     for k in ca.crt tls.crt tls.key; do

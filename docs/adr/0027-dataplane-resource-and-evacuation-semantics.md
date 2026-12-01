@@ -47,7 +47,11 @@ used everywhere — kind, resource, Go types, field names.
   #36: it replaced `status.activeClusters`, a per-hub list of
   `namespace/name` capped at 64 entries — at 70 one-member quorums on one
   plane the list overflowed and every Dataplane status write was rejected,
-  and two hubs sharing the plane wrote two different lists.)*
+  and two hubs sharing the plane wrote two different lists. Amended by
+  [ADR-0048](0048-load-aware-dataplane-and-zone-selection.md) (#53): a
+  zoned plane also reports `status.zones[].members`, a per-zone
+  breakdown of the same plane-wide count — the load-aware selector's
+  zone input.)*
 
 **References, not embedding.** `EtcdCluster.spec.dataplanes` is a list
 of `DataplaneReference`, a dedicated struct holding the Dataplane's

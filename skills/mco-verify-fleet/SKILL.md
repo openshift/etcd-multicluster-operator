@@ -900,6 +900,19 @@ Command:
       [ -n "$ids" ] && [ "$got" = "$want" ] && [ "${bare:-1}" -eq 0 ] \
         && echo "PASS $c: Dataplane status.zones hydrated (the VPC's zone ids, with names and subnets)" \
         || echo "FAIL $c: Dataplane status.zones ($got vs $want, bare $bare)"
+      doc="$(kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get dataplane "$c" -o json 2>/dev/null || true)"
+      if [ -n "$doc" ] && printf '%s' "$doc" | jq -e '
+        if any(.status.conditions[]?; .type == "Ready" and .status == "True")
+        then (.status.members != null)
+             and (if ((.status.zones // []) | length) > 0
+                  then ([.status.zones[].members] | all(. != null))
+                       and (([.status.zones[].members] | add) == .status.members)
+                  else true end)
+        else true end' >/dev/null; then
+        echo "PASS $c: Ready Dataplane reports status.members (zoned planes: per-zone counts sum to it)"
+      else
+        echo "FAIL $c: Dataplane member counts (status.members / zones[].members)"
+      fi
       pools="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" get nodepools \
         -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)"
       replicas="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" get nodepool "$MEMBER_DYNAMIC_POOL" \
@@ -940,8 +953,8 @@ Command:
         || echo "FAIL $ns/$quorum: PlacementVerified ($status, gen $cgen/$gen)"
     done
     rm -rf "$tmp"
-Expect: the dp-admin action row, per data plane a zones row and a NodePool row, the flag row, and (when quorums are live) one PlacementVerified row per quorum — on an external control-plane target, the flag row is its skip note instead
-Success: zones are observed not declared (every Dataplane carries the three hydrated zone ids of its VPC — derived from its private subnets, region-agnostic), every plane runs exactly one dynamic unpinned member NodePool with no anchor residue, the control operator carries no retired density flag, and every live harness quorum reports `PlacementVerified=True` for its current generation; no node count is asserted anywhere — planes scale from zero
+Expect: the dp-admin action row, per data plane a zones row, a member-counts row and a NodePool row, the flag row, and (when quorums are live) one PlacementVerified row per quorum — on an external control-plane target, the flag row is its skip note instead
+Success: zones are observed not declared (every Dataplane carries the three hydrated zone ids of its VPC — derived from its private subnets, region-agnostic), every Ready Dataplane reports its plane-wide `status.members` with per-zone counts that sum to it on zoned planes (the load-aware selector's inputs, #53/ADR-0048), every plane runs exactly one dynamic unpinned member NodePool with no anchor residue, the control operator carries no retired density flag, and every live harness quorum reports `PlacementVerified=True` for its current generation; no node count is asserted anywhere — planes scale from zero
 On failure: stop — a zones FAIL means the dp-admin policy or the operator's zone hydration is broken; report the plane
 Idempotent: yes (read-only)
 CI equivalent: `scripts/aws/verify.sh` group 5
@@ -1196,7 +1209,8 @@ last step:
 - Steps 10–13: every identity row PASS — the STS chain, live ==
   rendered with zero analyzer findings, the simulator's allowed/denied
   answers, member pods IAM-free.
-- Steps 14–15: zones hydrated, one dynamic pool per plane,
+- Steps 14–15: zones hydrated, Ready planes reporting their member
+  counts (per-zone sums included), one dynamic pool per plane,
   `PlacementVerified=True`, placement settled.
 - Step 16: zero residue when zero quorums.
 - Step 17: the probe namespaces are gone.

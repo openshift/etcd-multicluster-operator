@@ -31,22 +31,25 @@ binding's). Each step derives its targets the way `mco-rosa-launch`'s
 steps do; the CI verb does the same through `scripts/openshift/lib.sh`'s
 `kcc`/`crc`/`rmc` seams.
 
-**Placement is deliberate (#42 ND3': founding is name-ordered over Ready
-Dataplanes; see `scripts/openshift/params.env`).** The ROSA plane's
-name `dp0-rosa` sorts FIRST, so pilot A's single member founds onto it
-(its internal-registry image resolves nowhere else — the phase-1 live
-ImagePullBackOff finding) and the cross-plane pilot's three members
-found onto `dp0-rosa` plus the first two EKS planes, deterministically.
-Pilot B must NOT include the ROSA plane (its ECR operand does not
-resolve there, and the operator's NLB targets member POD IPs, which on
-ROSA's OVN pod network are not routable from the NLB's VPC), so it
-excludes it by POLICY: `failureDomain: clusterZone` admits only planes
-with reconciled zones, and a kubeconfigSecret-profile Dataplane cannot
-report zones — the founding deterministically skips the ROSA plane and
-takes the fleet's first three EKS planes, each member in a distinct
-zone. Phase 1 lands the same three planes (they are the only sts
-Dataplanes there), so the pilot is one path across shapes and stronger
-for the policy: its battery asserts `PlacementVerified`.
+**Placement is deliberate (#53, ADR-0048: founding is load-aware over
+Ready Dataplanes with a NAME tie-break — the successor of #42 ND3'
+pure name order; see `scripts/openshift/params.env`).** The ROSA
+plane's name `dp0-rosa` sorts FIRST, so it wins the tie at equal load:
+pilot A's single member founds onto it (its internal-registry image
+resolves nowhere else — the phase-1 live ImagePullBackOff finding) and
+the cross-plane pilot's three members found onto `dp0-rosa` plus the
+two least-loaded EKS planes — whichever they are, read back from
+`status.placement.current`, never assumed. Pilot B must NOT include
+the ROSA plane (its ECR operand does not resolve there, and the
+operator's NLB targets member POD IPs, which on ROSA's OVN pod network
+are not routable from the NLB's VPC), so it excludes it by POLICY:
+`failureDomain: clusterZone` admits only planes with reconciled zones,
+and a kubeconfigSecret-profile Dataplane cannot report zones — the
+founding deterministically skips the ROSA plane and takes the fleet's
+zoned EKS planes (all three on the mixed fleet), each member in a
+distinct zone. Phase 1 lands the same three planes (they are the only
+sts Dataplanes there), so the pilot is one path across shapes and
+stronger for the policy: its battery asserts `PlacementVerified`.
 
 Two PoC-hardened mechanics live here and nowhere else: cordoning the
 member cluster's arm64 workers for the amd64-only operand ladder (the
@@ -342,7 +345,7 @@ Command:
         host: $vip_ip
     EOF
 Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-one created` (or `configured`)
-Success: the EtcdCluster stands on the CONTROL-PLANE TARGET with ONE member, the internal-registry operand and `provider: external` whose host is the VIP's node IP — the operator picks the quorum's PORT (published in `status.endpoint`; the VIP's first quorum takes the range's first port, 2379, which is exactly the port the network layer opened). Founding placement is name-ordered over Ready Dataplanes and `$plane` (`dp0-rosa`) sorts before the fleet's dp1..dpN, so the member lands on the ROSA plane — load-bearing: the internal-registry image ref resolves nowhere else (found live 2026-11-26 when placement took dp1 and the member sat in ImagePullBackOff)
+Success: the EtcdCluster stands on the CONTROL-PLANE TARGET with ONE member, the internal-registry operand and `provider: external` whose host is the VIP's node IP — the operator picks the quorum's PORT (published in `status.endpoint`; the VIP's first quorum takes the range's first port, 2379, which is exactly the port the network layer opened). Founding placement is load-aware with a name tie-break (#53, ADR-0048) and `$plane` (`dp0-rosa`) sorts before the fleet's dp1..dpN, so it wins the tie at load 0 and the member lands on the ROSA plane — load-bearing: the internal-registry image ref resolves nowhere else (found live 2026-11-26 when placement took dp1 and the member sat in ImagePullBackOff)
 On failure: stop — report the apply error
 Idempotent: yes (apply converges)
 CI equivalent: `scripts/openshift/verify.sh pilot-a` (its EtcdCluster apply, through kcc)
@@ -498,7 +501,7 @@ Command:
         provider: aws-nlb
     EOF
 Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-b-three created` (or `configured`)
-Success: the EtcdCluster stands on the CONTROL side with THREE members, the ECR operand ref and `failureDomain: clusterZone` — the load-bearing re-scope for the mixed fleet (#9 C3d): under one control plane carrying the whole plane set, a default-policy founding would name-order onto the ROSA plane plus the first two EKS planes, and the ROSA-plane member could neither pull the ECR operand (ROSA nodes have no ECR credentials) nor be fronted by the operator's NLB (aws-nlb targets member POD IPs, not routable from the NLB's VPC on ROSA's OVN pod network). clusterZone excludes it by product rule: the founding selector admits only planes with reconciled zones and a kubeconfigSecret-profile Dataplane cannot report zones, so placement deterministically takes the fleet's first three EKS planes, each member in a distinct zone. `provider: aws-nlb` with no host and no port: the operator assigns the slot in its OWN pool `$FLEET-rosa-vip`
+Success: the EtcdCluster stands on the CONTROL side with THREE members, the ECR operand ref and `failureDomain: clusterZone` — the load-bearing re-scope for the mixed fleet (#9 C3d): under one control plane carrying the whole plane set, a default-policy founding would take the ROSA plane (it wins the load-aware tie-break, #53) plus two EKS planes, and the ROSA-plane member could neither pull the ECR operand (ROSA nodes have no ECR credentials) nor be fronted by the operator's NLB (aws-nlb targets member POD IPs, not routable from the NLB's VPC on ROSA's OVN pod network). clusterZone excludes it by product rule: the founding selector admits only planes with reconciled zones and a kubeconfigSecret-profile Dataplane cannot report zones, so placement deterministically skips the ROSA plane and takes the fleet's zoned EKS planes (all three on the mixed fleet), each member in a distinct zone. `provider: aws-nlb` with no host and no port: the operator assigns the slot in its OWN pool `$FLEET-rosa-vip`
 On failure: stop — report the apply error
 Idempotent: yes (apply converges; the failureDomain field is immutable after creation — a shape change is a delete-and-recreate, teardown mode)
 CI equivalent: `scripts/openshift/verify.sh pilot-b` (its EtcdCluster apply, through crc)
@@ -601,7 +604,7 @@ Command:
         --query 'LoadBalancers[0].LoadBalancerArn' --output text | grep -q arn; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: pool NLB $FLEET-rosa-vip-0 exists"; fi
     echo "part B: $pass passed, $failn failed"
 Expect: `part B: 14 passed, 0 failed`
-Success: all fourteen part-B assertions hold — the control operator runs on the control side, each of the first three EKS planes carries a Running member on a Bound `$MEMBER_STORAGE_CLASS` PVC (member NAMES read from the control operator's own `status.placement.current`), the quorum conditions hold, `PlacementVerified` proves the clusterZone policy (each member in a distinct availability zone of its plane), and the operator's OWN pool NLB `$FLEET-rosa-vip-0` exists (distinct from the fleet's — two operators must not co-own one NLB)
+Success: all fourteen part-B assertions hold — the control operator runs on the control side, each of the fleet's EKS planes (all three on the mixed fleet, the only zoned ones) carries a Running member on a Bound `$MEMBER_STORAGE_CLASS` PVC (member NAMES read from the control operator's own `status.placement.current`), the quorum conditions hold, `PlacementVerified` proves the clusterZone policy (each member in a distinct availability zone of its plane), and the operator's OWN pool NLB `$FLEET-rosa-vip-0` exists (distinct from the fleet's — two operators must not co-own one NLB)
 On failure: stop — each `FAIL` line names its assertion and plane; report the lines
 Idempotent: yes (read-only)
 CI equivalent: `scripts/openshift/verify.sh verify` (its part B group)
@@ -805,7 +808,7 @@ Command:
     fi
     mkdir -p "$AWS_STATE_DIR/rosa"
     : > "$AWS_STATE_DIR/rosa/pilot-c-sg"
-    for dp in "${DATA_PLANES[@]:0:2}"; do
+    for dp in "${DATA_PLANES[@]}"; do
       cidr="${VPC_CIDR[$dp]}"
       if aws ec2 describe-security-groups --profile "$AWS_PROFILE" --region "$AWS_REGION" --group-ids "$sg" --output json \
           | jq -e --arg c "$cidr" --arg p "30000-32767" \
@@ -819,8 +822,8 @@ Command:
       printf 'peer %s 30000-32767 %s\n' "$sg" "$cidr" >> "$AWS_STATE_DIR/rosa/pilot-c-sg"
     done
     echo "peer ingress recorded in $AWS_STATE_DIR/rosa/pilot-c-sg"
-Expect: one `peer ingress` (or `already allows`) line per co-member plane, then the recorded line
-Success: the MEMBER plane's node SG admits the member NodePort range from the first two EKS planes' VPC CIDRs — the co-members' node-SNAT'd peer dials at the ROSA member's advertised node IP (ADR-0041's cross-plane address model: cross-plane peers arrive SNAT'd to the dialing node's IP). The network layer's own node-SG opening deliberately covers only the CONTROL VPC's path (consumers and the control operator), so the co-member path is this pilot's own: recorded in `$AWS_STATE_DIR/rosa/pilot-c-sg` (the exact triples) and revoked by `mco-rosa-teardown` — the cordon-list precedent. The reverse direction needs nothing: the EKS planes' cluster SGs already admit the whole NodePort range from `FLEET_SUMMARY_CIDR`
+Expect: one `peer ingress` (or `already allows`) line per EKS data plane, then the recorded line
+Success: the MEMBER plane's node SG admits the member NodePort range from EVERY EKS plane's VPC CIDR — not just the two the cross-plane quorum ends up on: load-aware selection (#53) picks the two least-loaded EKS planes at founding (pilot B already placed one member on each), and the SG must be open before the quorum forms — which planes host its co-members is only known afterwards. The co-members' node-SNAT'd peer dials arrive at the ROSA member's advertised node IP (ADR-0041's cross-plane address model: cross-plane peers arrive SNAT'd to the dialing node's IP). The network layer's own node-SG opening deliberately covers only the CONTROL VPC's path (consumers and the control operator), so the co-member path is this pilot's own: recorded in `$AWS_STATE_DIR/rosa/pilot-c-sg` (the exact triples) and revoked by `mco-rosa-teardown` — the cordon-list precedent. The reverse direction needs nothing: the EKS planes' cluster SGs already admit the whole NodePort range from `FLEET_SUMMARY_CIDR`
 On failure: stop — report the authorize error; never widen the CIDR set beyond the co-member planes' own /16s
 Idempotent: yes (an existing exact rule is skipped; the record file is rebuilt, never appended)
 CI equivalent: `scripts/openshift/verify.sh pilot-c` (its peer-ingress loop)
@@ -876,7 +879,7 @@ Command:
         host: $vip_ip
     EOF
 Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-cross-three created` (or `configured`)
-Success: the EtcdCluster stands on the CONTROL-PLANE TARGET with THREE members under the DEFAULT cluster policy — the founding is exactly the name-order set: the ROSA plane (`dp0-rosa`, which sorts first) plus the fleet's first two EKS planes, one quorum with members on BOTH plane types. The single `spec.image` is the ladder's PUBLIC source ref, digest-pinned — `quay.io/openshift/origin-etcd@<the V3 rung digest>` — the same manifest the ECR mirror and the internal-registry copies carry, the one ref that resolves on BOTH plane types (ROSA nodes have no ECR credentials; EKS nodes cannot resolve the ROSA internal registry), and the `@sha256` form satisfies the EtcdCluster CRD's digest-pin CEL (#44 OD-2). The endpoint is the member cluster's external VIP (never the operator's NLB — aws-nlb targets member POD IPs, not routable from the NLB's VPC on ROSA's OVN pod network)
+Success: the EtcdCluster stands on the CONTROL-PLANE TARGET with THREE members under the DEFAULT cluster policy — the founding is the ROSA plane (`dp0-rosa`, which wins the load-aware tie-break at equal load, #53) plus the two least-loaded EKS planes, read back from `status.placement.current`: one quorum with members on BOTH plane types. The single `spec.image` is the ladder's PUBLIC source ref, digest-pinned — `quay.io/openshift/origin-etcd@<the V3 rung digest>` — the same manifest the ECR mirror and the internal-registry copies carry, the one ref that resolves on BOTH plane types (ROSA nodes have no ECR credentials; EKS nodes cannot resolve the ROSA internal registry), and the `@sha256` form satisfies the EtcdCluster CRD's digest-pin CEL (#44 OD-2). The endpoint is the member cluster's external VIP (never the operator's NLB — aws-nlb targets member POD IPs, not routable from the NLB's VPC on ROSA's OVN pod network)
 On failure: stop — report the apply error; a CEL rejection of the image means the ref is not digest-pinned (re-read the ladder digest from scripts/lib.sh, never hand-type it)
 Idempotent: yes (apply converges)
 CI equivalent: `scripts/openshift/verify.sh pilot-c` (its EtcdCluster apply, through kcc)
@@ -1033,16 +1036,17 @@ Command:
     if [ -n "$qc_member" ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: member placed on the ROSA plane ($plane)"; fi
     if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n rosa-cross-three get pod "$qc_member" -o jsonpath='{.status.phase}')" = Running ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: ROSA-plane member pod Running"; fi
     if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n rosa-cross-three get pvc "$qc_member-data" -o jsonpath='{.status.phase}')" = Bound ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: ROSA-plane member data PVC Bound"; fi
-    for dp in "${DATA_PLANES[@]:0:2}"; do
+    for dp in $(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-cross-three \
+        -o jsonpath='{range .status.placement.current[*]}{.name}{"\n"}{end}' | grep -vx "$plane"); do
       m="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-cross-three \
         -o jsonpath="{.status.placement.current[?(@.name==\"$dp\")].member}")"
-      if [ -n "$m" ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: $dp member placed (the name-order founding set)"; fi
+      if [ -n "$m" ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: $dp member placed (the load-aware founding set)"; fi
       if [ "$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n rosa-cross-three get pod "$m" -o jsonpath='{.status.phase}')" = Running ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: $dp member pod Running"; fi
       if [ "$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n rosa-cross-three get pvc "$m-data" -o jsonpath='{.status.phase}')" = Bound ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: $dp member data PVC Bound"; fi
     done
     echo "cross-plane: $pass passed, $failn failed"
 Expect: `cross-plane: 11 passed, 0 failed`
-Success: all eleven cross-plane assertions hold — the quorum conditions on the control-plane target, a member placed AND Running AND PVC-Bound on the ROSA plane (gp3-csi, the kubeconfigSecret Dataplane's volumeClaimTemplates), and one member each placed/Running/PVC-Bound on the first two EKS planes (`$MEMBER_STORAGE_CLASS`, the sts Dataplanes') — the placement assertions assert exactly the name-order founding set, never a weakened "some members somewhere"
+Success: all eleven cross-plane assertions hold — the quorum conditions on the control-plane target, a member placed AND Running AND PVC-Bound on the ROSA plane (gp3-csi, the kubeconfigSecret Dataplane's volumeClaimTemplates), and one member each placed/Running/PVC-Bound on the two EKS planes the quorum actually holds (`$MEMBER_STORAGE_CLASS`, the sts Dataplanes') — the EKS planes are read from `status.placement.current` (the load-aware founding set, #53: the two least-loaded at founding, whichever they are), and the placement assertions assert exactly that set, never a weakened "some members somewhere"
 On failure: stop — each `FAIL` line names its assertion and plane; report the lines and the members' names
 Idempotent: yes (read-only)
 CI equivalent: `scripts/openshift/verify.sh verify` (its cross-plane group)
@@ -1189,7 +1193,7 @@ their shapes, never a silent omission).
   assertions or the fleet's shape (e.g. a member NAME derived from the
   plane instead of `status.placement.current` — ND11, ADR-0039), a
   pilot landing somewhere other than its documented founding set (the
-  name-order contract — check the plane names in
+  load-aware-with-tie-break contract, #53 — check the plane names in
   `scripts/openshift/params.env` before anything else), a probe pod
   image the registry layers did not record, or a mixed-shape step
   aimed at the wrong record (the member-side reads on the control

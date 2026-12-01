@@ -12,8 +12,10 @@
 #   pool.csv           ts,nlb,state,listeners                        (60 s)
 #   operator.csv       ts,pod,cpu,memory,restarts,oomkilled
 #   certmanager.csv    ts,pod,cpu,memory
-#   members.csv        ts,plane,pod,cpu,memory     (every data plane: 1-member
-#                      quorums land on dp1, three-member ones on dp1-dp3)
+#   members.csv        ts,plane,pod,cpu,memory     (every data plane — the
+#                      load-aware spread, #53, puts 1-member quorums on the
+#                      least-loaded planes and 3-member ones across distinct
+#                      planes, so every plane can host members of either)
 #   nodes.csv          ts,plane,nodes
 #   metrics.tsv        ts<TAB>series line  (workqueue depth and queue
 #                      duration, reconcile time and errors, REST client
@@ -84,7 +86,7 @@ sample_certmanager() { # <ts>
 
 sample_members() { # <ts> — every data plane's member pods and node count
   local dp n
-  for dp in dp1 dp2 dp3 dp4; do
+  for dp in "${DATA_PLANES[@]}"; do
     kc "$dp" top pod -A -l app.kubernetes.io/name=etcd-member --no-headers 2>/dev/null \
       | awk -v ts="$1" -v dp="$dp" '{print ts "," dp "," $2 "," $3 "," $4}' >> "$OUT/members.csv" || true
     n="$(kc "$dp" get nodes --no-headers 2>/dev/null | grep -c . || true)"

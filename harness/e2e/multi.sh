@@ -1,31 +1,40 @@
 #!/usr/bin/env bash
 # E2E suite: multi — K independent quorums sharing the SAME data planes
 # and ONE shared VIP (#5 acceptance, ADR-0030). Acts:
-#   1. create q1,q2,q3 sequentially on dp1-dp3 (spare dp4), each with its
-#      own VIP listener port (picked by the operator, never declared), CA,
-#      namespace, data paths and NodePorts
+#   1. create q1,q2,q3 sequentially, each with its own VIP listener port
+#      (picked by the operator, never declared), CA, namespace, data paths
+#      and NodePorts. Placement is load-aware (#53, ADR-0048): the three
+#      3-member quorums spread across ALL FOUR planes (q1 on dp1,dp2,dp3;
+#      q2 on dp1,dp2,dp4; q3 on dp1,dp3,dp4) — dp4 hosts members from
+#      Act 1, no longer an idle spare
 #   1b. allocator picks (#36, ADR-0043): scratch quorums pk-a/pk-b take the
 #      next two ports; pk-a is removed and a fresh pk-c takes exactly the
-#      freed port while pk-b keeps its own
+#      freed port while pk-b keeps its own. The 1-member scratch quorums
+#      land on the least-loaded planes, never stacked onto the busiest one
 #   2. lifecycle isolation: writers on q2/q3 while q1 is rolled up the
 #      ladder (a per-quorum in-place roll under the measured-line
 #      classifier, #44: V1 -> V3 is an etcd patch move, so members
 #      restart on their own planes and placement is unmoved) and its
 #      member pod is killed, then q1 is deleted — zero failed writes and
-#      zero lost writes for q2/q3, no q1 residue
+#      zero lost writes for q2/q3, no q1 residue. q2/q3 keep their own
+#      settled plane sets (read from status, never hardcoded)
 #   3. two simulated hubs: a second control operator scoped to its own
 #      namespace owns hq on the same planes and the same VIP host (its port
 #      is one no hub-1 quorum holds); the NodePort allocator keeps every
-#      member port distinct. The hub churn is a SHARED evacuation
-#      (#42, ADR-0039 ND10): deleting dp3's Dataplane moves hq's, q2's
-#      and q3's dp3 members onto dp4 through one finalizer-gated path,
-#      and one hub's churn does not disturb the other's writer
+#      member port distinct, and hq's projected Members carry
+#      spec.owner provenance (#53, ADR-0048). The hub churn is a SHARED
+#      evacuation (#42, ADR-0039 ND10): a Dataplane hosting members of
+#      BOTH hubs is deleted (picked dynamically from the live placement),
+#      every quorum with a member there evacuates onto its missing 4th
+#      plane through one finalizer-gated path, any quorum not on the
+#      plane stays put, and one hub's churn does not disturb the other's
+#      writer
 #   4. VIP death: the shared frontend removed for 15s; every quorum's
 #      writer loses no acknowledged write and each recovery stretch is
 #      measured
-#   5. density probe: K=3 members per kind node on dp1-dp3; WAL-shaped
-#      fsync latency and commit percentiles are recorded as smoke numbers
-#      (no bounds — the measured cloud version is Chunk 4)
+#   5. density probe: K=3 members per kind node; WAL-shaped fsync latency
+#      and commit percentiles are recorded as smoke numbers (no bounds —
+#      the measured cloud version is Chunk 4)
 # Run inside the devcontainer after 'make deploy'. Members of different
 # quorums share each plane's single kind node: the control operator selects
 # no node (ADR-0036), so the only spread is the soft pod anti-affinity,
@@ -36,7 +45,6 @@ source "$(dirname "$0")/lib.sh"
 
 MGMT="$(kctx mgmt)"
 QUORUMS=(q1 q2 q3)
-PLANES=(dp1 dp2 dp3)
 HUB2_NS="hub2"
 HUB2_QUORUM="hq"
 # Scratch 1-member quorums for the allocator's pick witness (act 1b); they
@@ -107,9 +115,11 @@ wait_planes() { # namespace name timeout plane...
 create_quorum() { # namespace name [members]
   # No planes are named: placement is the control operator's, selected
   # from the Ready Dataplanes and reported in status.placement.current
-  # (#42, ADR-0039). The founding set is the first eligible planes in
-  # name order — dp1,dp2,dp3 on this fleet — which PLANES below records
-  # as the expected set. No port is declared either (#36, ADR-0043): the
+  # (#42, ADR-0039). Selection is load-aware (#53, ADR-0048): candidates
+  # order by (zone overlap, plane load, plane-zone load, fleet-zone load,
+  # plane name, zone name), so sequential quorums spread across every
+  # plane — the expected sets are asserted per quorum in Act 1, never
+  # assumed by name order. No port is declared either (#36, ADR-0043): the
   # operator picks the lowest free port of its range on the VIP host.
   local ns="$1" name="$2" members="${3:-3}"
   kubectl --context "$MGMT" -n "$ns" apply -f - >/dev/null <<EOF
@@ -253,10 +263,10 @@ ports_of_quorums() {
 
 # --- Act 1: create three quorums on the same planes -----------------------
 act_create() {
-  local i q port
+  local i q port dp want
   for i in "${!QUORUMS[@]}"; do
     q="${QUORUMS[$i]}"
-    log "creating $q on ${PLANES[*]} (the operator picks the VIP port)"
+    log "creating $q (the operator picks the planes and the VIP port)"
     create_quorum "$QUORUM_NAMESPACE" "$q"
     wait_healthy "$QUORUM_NAMESPACE" "$q" 600
     wait_endpoint "$QUORUM_NAMESPACE" "$q" 180
@@ -278,8 +288,27 @@ act_create() {
   done
   assert "three quorums hold three distinct ports from the range (got $(ports_of_quorums | paste -sd, -))" \
     test "$(ports_of_quorums | sort -u | wc -l)" = 3
-  local dp
-  for dp in "${PLANES[@]}"; do nodeport_check "$dp"; done
+  # The load-aware spread (#53, ADR-0048): three 3-member quorums over
+  # four planes leave every quorum on three distinct planes and dp4
+  # hosting members of q2 and q3 — the founding sequence pops the
+  # least-loaded (plane, zone) each time, so the sets are deterministic
+  # at equal load and asserted exactly.
+  assert "q1 spread across dp1,dp2,dp3 (the load-aware founding set)" \
+    planes_are "$QUORUM_NAMESPACE" q1 dp1 dp2 dp3
+  assert "q2 spread across dp1,dp2,dp4" planes_are "$QUORUM_NAMESPACE" q2 dp1 dp2 dp4
+  assert "q3 spread across dp1,dp3,dp4 (dp4 hosts members from Act 1 — no idle spare)" \
+    planes_are "$QUORUM_NAMESPACE" q3 dp1 dp3 dp4
+  # The planes' own Member counts (every hub, #36) reflect the same
+  # spread: 3/2/2/2 across dp1..dp4, dp4 included.
+  for dp in "${DATA_PLANES[@]}"; do
+    want=2; [ "$dp" = dp1 ] && want=3
+    wait_for "Dataplane $dp status.members reflects the spread ($want)" 180 bash -c "
+      [ \"\$(kubectl --context $MGMT get dataplane $dp -o jsonpath='{.status.members}')\" = '$want' ]"
+    assert "Dataplane $dp status.members is $want (every plane hosts members of the spread)" \
+      bash -c "
+      [ \"\$(kubectl --context $MGMT get dataplane $dp -o jsonpath='{.status.members}')\" = '$want' ]"
+  done
+  for dp in "${DATA_PLANES[@]}"; do nodeport_check "$dp"; done
   assert "all three quorums are healthy concurrently" bash -c "
     for q in q1 q2 q3; do
       [ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster \$q \
@@ -294,8 +323,12 @@ act_create() {
 # hole below the second, and the next fresh quorum must take exactly that
 # freed port while the second keeps its own (sticky, no rebalancing). The
 # scratch quorums are one member each and are gone before the next act.
+# Placement is load-aware here too (#53, ADR-0048): each 1-member scratch
+# quorum lands on a least-loaded plane — off the busiest plane (dp1, which
+# hosts three members after Act 1) and distinct from any coexisting
+# scratch quorum's — never stacked onto one plane by name.
 act_port_picking() {
-  local pa pb pc q held
+  local pa pb pc q held pa_plane pb_plane pc_plane
   log "act 1b: allocator pick witness on scratch quorums ${PICK_QUORUMS[*]}"
   create_quorum "$QUORUM_NAMESPACE" pk-a 1
   wait_healthy "$QUORUM_NAMESPACE" pk-a 300
@@ -309,6 +342,10 @@ act_port_picking() {
   assert "pk-a's port :$pa is in $VIP_PORT_FIRST-$VIP_PORT_LAST" port_in_range "$pa"
   assert "pk-b's port :$pb is in $VIP_PORT_FIRST-$VIP_PORT_LAST" port_in_range "$pb"
   assert "pk-a's port :$pa is lower than pk-b's :$pb (lowest free first)" test "$pa" -lt "$pb"
+  pa_plane="$(placement_planes "$QUORUM_NAMESPACE" pk-a)"
+  pb_plane="$(placement_planes "$QUORUM_NAMESPACE" pk-b)"
+  assert "pk-a and pk-b landed on distinct planes off the busiest (got $pa_plane, $pb_plane — the load-aware spread, not name stacking)" \
+    test "$pa_plane" != "$pb_plane" -a "$pa_plane" != dp1 -a "$pb_plane" != dp1
 
   delete_quorum "$QUORUM_NAMESPACE" pk-a
   wait_quorum_gone "$QUORUM_NAMESPACE" pk-a
@@ -321,6 +358,9 @@ act_port_picking() {
   assert "pk-b kept its port :$pb through the churn (got :$(url_port "$(quorum_endpoint "$QUORUM_NAMESPACE" pk-b 30)"))" \
     test "$(url_port "$(quorum_endpoint "$QUORUM_NAMESPACE" pk-b 30)")" = "$pb"
   wait_healthy "$QUORUM_NAMESPACE" pk-c 300
+  pc_plane="$(placement_planes "$QUORUM_NAMESPACE" pk-c)"
+  assert "pk-c also landed off the busiest plane (got $pc_plane) and off coexisting pk-b's $pb_plane" \
+    test "$pc_plane" != dp1 -a "$pc_plane" != "$pb_plane"
 
   for q in pk-b pk-c; do
     delete_quorum "$QUORUM_NAMESPACE" "$q"
@@ -335,6 +375,8 @@ act_port_picking() {
 # --- Act 2: lifecycle isolation -------------------------------------------
 act_isolation() {
   local q1cd q2cd q3cd q2eps q3eps q2_prefix q3_prefix old_uid
+  local q1_victim_plane q1_victim_member
+  local q2_planes_before q3_planes_before
   q1cd="$(quorum_cert_dir "$QUORUM_NAMESPACE" q1)"
   q2cd="$(quorum_cert_dir "$QUORUM_NAMESPACE" q2)"
   q3cd="$(quorum_cert_dir "$QUORUM_NAMESPACE" q3)"
@@ -343,6 +385,11 @@ act_isolation() {
   q2_prefix="e2e-multi/q2"; q3_prefix="e2e-multi/q3"
   etcd_client "$q2cd" "$(endpoints_of "$QUORUM_NAMESPACE" q2)" del "$q2_prefix/" --prefix >/dev/null 2>&1 || true
   etcd_client "$q3cd" "$(endpoints_of "$QUORUM_NAMESPACE" q3)" del "$q3_prefix/" --prefix >/dev/null 2>&1 || true
+  # Each quorum's settled plane set is its own (load-aware founding, Act
+  # 1): snapshot q2's and q3's before the churn and assert each keeps
+  # ITS set — never a hardcoded dp1-dp3, which the spread made wrong.
+  q2_planes_before="$(placement_planes "$QUORUM_NAMESPACE" q2)"
+  q3_planes_before="$(placement_planes "$QUORUM_NAMESPACE" q3)"
 
   start_writer q2-isolation "$q2cd" "$q2eps" "$q2_prefix"
   start_writer q3-isolation "$q3cd" "$q3eps" "$q3_prefix"
@@ -374,17 +421,21 @@ act_isolation() {
   assert_placement "after q1's in-place roll" "$QUORUM_NAMESPACE" q1
 
   # A member pod dies and is recreated in place (the plane keeps hosting
-  # it): pure member churn with no placement change.
-  q1_dp2_member="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster q1 \
-    -o jsonpath='{.status.placement.current[?(@.name=="dp2")].member}')"
-  [ -n "$q1_dp2_member" ] || fail "act 2: no member of q1 on dp2 (status.placement.current)"
-  log "act 2: killing q1's member pod $q1_dp2_member on dp2"
-  old_uid="$(kubectl --context "$(kctx dp2)" -n q1 get pod "$q1_dp2_member" -o jsonpath='{.metadata.uid}')"
-  kubectl --context "$(kctx dp2)" -n q1 delete pod "$q1_dp2_member" --wait=false >/dev/null
-  wait_for "$q1_dp2_member restarted with a new identity" 180 bash -c "
-    uid=\$(kubectl --context $(kctx dp2) -n q1 get pod $q1_dp2_member -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+  # it): pure member churn with no placement change. The victim is read
+  # from q1's own status.placement.current[0] — its plane is whatever
+  # the load-aware founding picked, never a hardcoded one.
+  q1_victim_plane="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster q1 \
+    -o jsonpath='{.status.placement.current[0].name}')"
+  q1_victim_member="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster q1 \
+    -o jsonpath='{.status.placement.current[0].member}')"
+  [ -n "$q1_victim_member" ] || fail "act 2: no member of q1 in status.placement.current"
+  log "act 2: killing q1's member pod $q1_victim_member on $q1_victim_plane"
+  old_uid="$(kubectl --context "$(kctx "$q1_victim_plane")" -n q1 get pod "$q1_victim_member" -o jsonpath='{.metadata.uid}')"
+  kubectl --context "$(kctx "$q1_victim_plane")" -n q1 delete pod "$q1_victim_member" --wait=false >/dev/null
+  wait_for "$q1_victim_member restarted with a new identity" 180 bash -c "
+    uid=\$(kubectl --context $(kctx "$q1_victim_plane") -n q1 get pod $q1_victim_member -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
     [ -n \"\$uid\" ] && [ \"\$uid\" != '$old_uid' ] &&
-    [ \"\$(kubectl --context $(kctx dp2) -n q1 get member $q1_dp2_member \
+    [ \"\$(kubectl --context $(kctx "$q1_victim_plane") -n q1 get member $q1_victim_member \
         -o jsonpath='{.status.conditions[?(@.type==\"PodRunning\")].status}')\" = True ]"
   wait_healthy "$QUORUM_NAMESPACE" q1 180
   assert "q1's placement still did not move after the pod kill" \
@@ -404,8 +455,13 @@ act_isolation() {
     "$q3cd" "$(endpoints_of "$QUORUM_NAMESPACE" q3)" "$q3_prefix" q3-isolation
   wait_healthy "$QUORUM_NAMESPACE" q2 180
   wait_healthy "$QUORUM_NAMESPACE" q3 180
-  assert "q2 still has 3 members on dp1-dp3" planes_are "$QUORUM_NAMESPACE" q2 dp1 dp2 dp3
-  assert "q3 still has 3 members on dp1-dp3" planes_are "$QUORUM_NAMESPACE" q3 dp1 dp2 dp3
+  # shellcheck disable=SC2086 # one plane name per word: planes_are takes
+  # the snapshot as arguments and sorts internally
+  assert "q2 kept its own settled 3-plane set through q1's churn ({$q2_planes_before})" \
+    planes_are "$QUORUM_NAMESPACE" q2 $q2_planes_before
+  # shellcheck disable=SC2086
+  assert "q3 kept its own settled 3-plane set through q1's churn ({$q3_planes_before})" \
+    planes_are "$QUORUM_NAMESPACE" q3 $q3_planes_before
 }
 
 # --- Act 3: two simulated hubs -------------------------------------------
@@ -539,8 +595,18 @@ hub2_down() {
   kubectl --context "$MGMT" delete namespace "$HUB2_NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
 }
 
+# quorum_holds_plane <namespace> <name> <plane> — the quorum has a
+# settled member on the plane (status.placement.current, set-wise).
+quorum_holds_plane() {
+  # shellcheck disable=SC2086,SC2046 # intentional: one plane name per word
+  printf '%s\n' $(placement_planes "$1" "$2") | grep -qx "$3"
+}
+
 act_two_hubs() {
   local q2cd q2eps q2_prefix
+  local kube_system_uid plane member evac_dp dp q ns
+  local moved=() untouched=() remaining=()
+  local -A before=()
   hub2_up
   log "act 3: creating $HUB2_QUORUM in hub2's namespace (hub 2's operator picks its VIP port)"
   create_quorum "$HUB2_NS" "$HUB2_QUORUM"
@@ -554,8 +620,27 @@ act_two_hubs() {
   assert "hq's port :$HUB2_PORT is in $VIP_PORT_FIRST-$VIP_PORT_LAST and held by no hub-1 quorum" \
     endpoint_port_ok "$HUB2_NS" "$HUB2_QUORUM"
 
+  # Cross-cluster provenance (#53, ADR-0048): every Member hub 2 projects
+  # carries spec.owner.namespace == hub2's namespace and
+  # spec.owner.clusterID == the management cluster's kube-system Namespace
+  # uid — the SAME uid hub 1 stamps (one management cluster, two hub
+  # namespaces), which is what #54's cross-hub ownership comparisons key on.
+  kube_system_uid="$(kubectl --context "$MGMT" get ns kube-system -o jsonpath='{.metadata.uid}')"
+  [ -n "$kube_system_uid" ] || fail "act 3: no kube-system Namespace uid on $MGMT"
+  while read -r plane member; do
+    [ -n "$member" ] || continue
+    assert "hq's Member $member on $plane carries spec.owner.namespace=$HUB2_NS (hub 2's projection)" \
+      bash -c "
+      [ \"\$(kubectl --context $(kctx "$plane") -n $HUB2_QUORUM get member $member \
+          -o jsonpath='{.spec.owner.namespace}')\" = '$HUB2_NS' ]"
+    assert "hq's Member $member on $plane carries spec.owner.clusterID — the mgmt kube-system uid both hubs stamp" \
+      bash -c "
+      [ \"\$(kubectl --context $(kctx "$plane") -n $HUB2_QUORUM get member $member \
+          -o jsonpath='{.spec.owner.clusterID}')\" = '$kube_system_uid' ]"
+  done < <(placement_members "$HUB2_NS" "$HUB2_QUORUM")
+
   local dp
-  for dp in "${PLANES[@]}"; do nodeport_check "$dp"; done
+  for dp in "${DATA_PLANES[@]}"; do nodeport_check "$dp"; done
   assert "both hubs' quorums are healthy on the same planes" bash -c "
     for q in q2 q3; do
       [ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster \$q \
@@ -570,27 +655,61 @@ act_two_hubs() {
   etcd_client "$q2cd" "$(endpoints_of "$QUORUM_NAMESPACE" q2)" del "$q2_prefix/" --prefix >/dev/null 2>&1 || true
   start_writer q2-two-hubs "$q2cd" "$q2eps" "$q2_prefix"
 
-  # Second-hub churn: hq's dp3 member is evacuated by deleting dp3's
-  # Dataplane. q2 and q3 also host a member on dp3 — shared hosting means
-  # the deletion moves all three (ND10); the act's writer (on q2) proves
-  # the isolation, and dp3 is re-registered afterwards so the fleet ends
-  # whole.
-  log "act 3: deleting Dataplane dp3 — hq's, q2's and q3's dp3 members evacuate onto dp4 (second hub churn)"
-  kubectl --context "$MGMT" delete dataplane dp3 --wait=false >/dev/null
-  wait_planes "$HUB2_NS" "$HUB2_QUORUM" 900 dp1 dp2 dp4
-  wait_planes "$QUORUM_NAMESPACE" q2 900 dp1 dp2 dp4
-  wait_planes "$QUORUM_NAMESPACE" q3 900 dp1 dp2 dp4
+  # Second-hub churn: a Dataplane hosting members of BOTH hubs is deleted
+  # — the plane is picked dynamically from hq's live placement (the
+  # load-aware spread puts hq on planes no suite hardcodes), preferring
+  # one a hub-1 quorum also holds so the churn is shared. Every quorum
+  # with a member there evacuates onto its own missing 4th plane through
+  # one finalizer-gated path (shared hosting, ND10); any quorum NOT on
+  # the plane must stay put, undisturbed. The act's writer (on q2) proves
+  # the isolation, and the plane is re-registered afterwards so the fleet
+  # ends whole.
+  evac_dp=""
+  for dp in $(placement_planes "$HUB2_NS" "$HUB2_QUORUM"); do
+    for q in q2 q3; do
+      if quorum_holds_plane "$QUORUM_NAMESPACE" "$q" "$dp"; then evac_dp="$dp"; break 2; fi
+    done
+  done
+  if [ -z "$evac_dp" ]; then
+    # hq shares no plane with a hub-1 quorum (a shape this fleet cannot
+    # produce with three 3-member quorums over four planes): fall back to
+    # hq's first plane so the evacuation churn still runs.
+    evac_dp="$(placement_planes "$HUB2_NS" "$HUB2_QUORUM")"
+    evac_dp="${evac_dp%% *}"
+  fi
+  [ -n "$evac_dp" ] || fail "act 3: no evacuation plane in hq's status.placement.current"
+  for q in "$HUB2_QUORUM" q2 q3; do
+    ns="$HUB2_NS"; [ "$q" = "$HUB2_QUORUM" ] || ns="$QUORUM_NAMESPACE"
+    if quorum_holds_plane "$ns" "$q" "$evac_dp"; then
+      moved+=("$q")
+    else
+      untouched+=("$q")
+      before[$q]="$(placement_planes "$ns" "$q")"
+    fi
+  done
+  for dp in "${DATA_PLANES[@]}"; do
+    [ "$dp" != "$evac_dp" ] && remaining+=("$dp")
+  done
+  log "act 3: deleting Dataplane $evac_dp — quorums $(paste -sd' ' <<< "${moved[*]}") evacuate onto their missing 4th plane (second hub churn)"
+  kubectl --context "$MGMT" delete dataplane "$evac_dp" --wait=false >/dev/null
+  for q in "${moved[@]}"; do
+    ns="$HUB2_NS"; [ "$q" = "$HUB2_QUORUM" ] || ns="$QUORUM_NAMESPACE"
+    wait_planes "$ns" "$q" 900 "${remaining[@]}"
+    wait_healthy "$ns" "$q" 300
+    assert "$q evacuated off $evac_dp onto the remaining planes {${remaining[*]}}" \
+      planes_are "$ns" "$q" "${remaining[@]}"
+  done
   wait_healthy "$QUORUM_NAMESPACE" q2 300
   wait_healthy "$QUORUM_NAMESPACE" q3 300
-  assert "hq replacement joined on dp4" planes_are "$HUB2_NS" "$HUB2_QUORUM" dp1 dp2 dp4
-  assert "q2's dp3 member also evacuated onto dp4 (shared hosting)" \
-    planes_are "$QUORUM_NAMESPACE" q2 dp1 dp2 dp4
-  assert "q3's dp3 member also evacuated onto dp4 (shared hosting)" \
-    planes_are "$QUORUM_NAMESPACE" q3 dp1 dp2 dp4
+  for q in "${untouched[@]}"; do
+    # shellcheck disable=SC2086 # one plane name per word (planes_are sorts)
+    assert "$q (no member on $evac_dp) stayed put, undisturbed ({$(printf '%s' "${before[$q]}")})" \
+      planes_are "$QUORUM_NAMESPACE" "$q" ${before[$q]}
+  done
   assert_placement "after hq's evacuation" "$HUB2_NS" "$HUB2_QUORUM"
-  wait_for "Dataplane dp3 gone (finalizer released)" 420 \
-    bash -c "! kubectl --context $MGMT get dataplane dp3 2>/dev/null"
-  "$(dirname "$0")/../../scripts/kind/deploy.sh" dataplanes dp3 >/dev/null
+  wait_for "Dataplane $evac_dp gone (finalizer released)" 420 \
+    bash -c "! kubectl --context $MGMT get dataplane $evac_dp 2>/dev/null"
+  "$(dirname "$0")/../../scripts/kind/deploy.sh" dataplanes "$evac_dp" >/dev/null
 
   stop_writer q2-two-hubs
   assert_no_gaps "q2 during hub2 member replace" clean \
@@ -654,29 +773,34 @@ pct() { # file percentile
 }
 
 density_probe() {
-  local q dp avg cd eps tmp p50 p99 i start end ms
+  local q dp avg cd eps tmp p50 p99 i start end ms q_probe_member q_probe_plane
   {
     echo ""
-    echo "## density probe — 3 members per kind node (dp1-dp3), $(date -Is)"
+    echo "## density probe — 3 members per kind node, $(date -Is)"
     echo ""
-    echo "| quorum | member on dp1 | avg fdatasync write (us) | commit p50 (ms) | commit p99 (ms) |"
+    echo "| quorum | probed member (plane) | avg fdatasync write (us) | commit p50 (ms) | commit p99 (ms) |"
     echo "|---|---|---|---|---|"
   } >> "$FINDINGS"
 
   for q in q2 q3 "$HUB2_QUORUM"; do
     local ns="$QUORUM_NAMESPACE"
     [ "$q" = "$HUB2_QUORUM" ] && ns="$HUB2_NS"
-    q_dp1_member="$(kubectl --context "$MGMT" -n "$ns" get etcdcluster "$q" \
-      -o jsonpath='{.status.placement.current[?(@.name=="dp1")].member}')"
-    [ -n "$q_dp1_member" ] || fail "density probe: no member of $q on dp1 (status.placement.current)"
-    avg="$(kubectl --context "$(kctx dp1)" -n "$q" exec "$q_dp1_member" -- /usr/bin/sh -c '
+    # The probed member is read from the quorum's own placement (the
+    # load-aware spread and Act 3's evacuation leave no guaranteed member
+    # on any one plane — the first settled member is the probe).
+    q_probe_plane="$(kubectl --context "$MGMT" -n "$ns" get etcdcluster "$q" \
+      -o jsonpath='{.status.placement.current[0].name}')"
+    q_probe_member="$(kubectl --context "$MGMT" -n "$ns" get etcdcluster "$q" \
+      -o jsonpath='{.status.placement.current[0].member}')"
+    [ -n "$q_probe_member" ] || fail "density probe: no member of $q (status.placement.current)"
+    avg="$(kubectl --context "$(kctx "$q_probe_plane")" -n "$q" exec "$q_probe_member" -- /usr/bin/sh -c '
       d=/var/lib/etcd-member/.fsync-probe; mkdir -p "$d"
       s=$(date +%s%N)
       dd if=/dev/zero of="$d/wal" bs=2300 count=1000 oflag=dsync 2>/dev/null
       e=$(date +%s%N)
       echo $(( (e-s)/1000/1000 ))
       rm -rf "$d"' 2>/dev/null || true)"
-    [ -n "$avg" ] || fail "density probe: no fsync number from $q_dp1_member"
+    [ -n "$avg" ] || fail "density probe: no fsync number from $q_probe_member"
 
     cd="$(quorum_cert_dir "$ns" "$q")"
     eps="$(quorum_endpoint "$ns" "$q")"
@@ -693,7 +817,7 @@ density_probe() {
     p99="$(pct "$tmp" 99)"
     rm -f "$tmp"
     etcd_client "$cd" "$(endpoints_of "$ns" "$q")" del "e2e-multi/bench/" --prefix >/dev/null 2>&1 || true
-    echo "| $q | $q_dp1_member | $avg | $p50 | $p99 |" >> "$FINDINGS"
+    echo "| $q | $q_probe_member ($q_probe_plane) | $avg | $p50 | $p99 |" >> "$FINDINGS"
     log "density: $q (3 members/node) fsync=${avg}us commit p50=${p50}ms p99=${p99}ms"
   done
   echo "" >> "$FINDINGS"
@@ -709,16 +833,16 @@ cleanup() {
 trap cleanup EXIT
 
 # --- suite ----------------------------------------------------------------
-[ "${#DATA_PLANES[@]}" -ge 4 ] || fail "the harness needs a spare plane (dp4)"
-log "multi-quorum suite: K=3 quorums on ${PLANES[*]}, spare dp4, VIP ports from the operator's range $VIP_PORT_FIRST-$VIP_PORT_LAST"
+[ "${#DATA_PLANES[@]}" -ge 4 ] || fail "the harness needs four data planes for the load-aware spread"
+log "multi-quorum suite: K=3 quorums spread across ${DATA_PLANES[*]} (load-aware, #53), VIP ports from the operator's range $VIP_PORT_FIRST-$VIP_PORT_LAST"
 ensure_clean
 
 {
   echo "# Multi-quorum findings — #5 / ADR-0030"
   echo ""
   echo "- date: $(date -Is)"
-  echo "- quorums: q1 q2 q3 on ${PLANES[*]} (spare dp4), VIP ports picked by the operator from $VIP_PORT_FIRST-$VIP_PORT_LAST"
-  echo "- second hub: namespace $HUB2_NS, quorum $HUB2_QUORUM on ${PLANES[*]}, VIP port picked by hub 2's operator on the same host"
+  echo "- quorums: q1 q2 q3 spread across ${DATA_PLANES[*]} (load-aware selection, #53/ADR-0048), VIP ports picked by the operator from $VIP_PORT_FIRST-$VIP_PORT_LAST"
+  echo "- second hub: namespace $HUB2_NS, quorum $HUB2_QUORUM on the same planes, VIP port picked by hub 2's operator on the same host"
 } > "$FINDINGS"
 
 act_create

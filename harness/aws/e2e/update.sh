@@ -213,6 +213,7 @@ placement_members_q() {
 client_pod_for() { # <quorum>
   local q="$1" dir="$TMP/$1" k
   kc "$CLIENT_DP" create namespace "$CLIENT_NS" >/dev/null 2>&1 || true
+  wait_default_sa "$CLIENT_DP" "$CLIENT_NS"
   mkdir -p "$dir"
   kc "$CLIENT_DP" -n "$CLIENT_NS" delete pod "etcd-client-$q" --ignore-not-found --force --grace-period=0 >/dev/null 2>&1 || true
   for k in ca.crt tls.crt tls.key; do
@@ -820,10 +821,12 @@ l0_sampler_stop() {
 
 create_scratch_quorum() { # <name> [members]
   # No planes are named (ADR-0039): a fresh 1-member quorum lands on the
-  # first Ready plane in name order — dp1, shared with the main quorum,
-  # which is exactly what the R1 witness wants (the fleet's other planes
-  # stay untouched; a same-plane replacement needs no spare, ND8/ND9). A
-  # 3-member one (R3) shares three of the fleet's planes (ND10: planes
+  # least-loaded Ready plane (#53, ADR-0048 — with the main quorum
+  # settled on three planes that is the fleet's least-loaded fourth
+  # plane, not dp1 by name), and its conservative replacement moves it
+  # onto another plane, which is exactly what the R1 witness wants (a
+  # same-plane replacement needs no spare, ND8/ND9). A 3-member one (R3)
+  # spreads over three planes shared with the main quorum (ND10: planes
   # are shared hosting).
   kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<EOF
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
@@ -1561,7 +1564,7 @@ assert "no lost writes: last acknowledged counter durable (got '$FINAL', >= '${L
 # ============================================================================
 # R1: conservative-wins witness on a second 1-member quorum.
 # ============================================================================
-log "act R1: 1-member quorum $R1 at 4.20 (control-selected plane, shared with $NAME)"
+log "act R1: 1-member quorum $R1 at 4.20 (load-aware pick of the least-loaded plane; the conservative replace moves it onto another)"
 create_scratch_quorum "$R1"
 R1_PLANE="$(q_field "$R1" '{.status.placement.current[0].name}')"
 R1_MEMBER="$(q_field "$R1" '{.status.placement.current[0].member}')"

@@ -15,10 +15,15 @@
 # EndpointReady and read the consumer URL from status.endpoint.
 #
 # Profiles (the EtcdCluster name is also its namespace on the data planes):
-#   one    eqo-one    1 member on dp1
-#   three  eqo-three  3 members on dp1, dp2, dp3 (one per AZ)
-# dp4 is the client side of the operation checks: it hosts no member, so
-# its pod reaches the quorum across the Transit Gateway like a consumer.
+#   one    eqo-one    1 member
+#   three  eqo-three  3 members
+# Placement is load-aware (#53, ADR-0048): the control operator picks the
+# least-loaded Ready (plane, zone) slots, so a profile's members land on
+# whatever planes are least loaded — never a name-ordered set, and dp4 is
+# a hosting plane like any other, not a designated spare. The client side
+# of the operation checks (CLIENT_DP) is whatever plane hosts no member of
+# the quorum under test, so its pod reaches the quorum across the Transit
+# Gateway like a consumer.
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/lib.sh"
@@ -93,7 +98,11 @@ sts_preflight() {
 }
 sts_preflight
 
-# profile <one|three> — sets NAME and PLANES for the profile
+# profile <one|three> — sets NAME and PLANES for the profile. PLANES is
+# the MEMBER COUNT vehicle only (the manifest's spec.members and the
+# per-member assertions): which planes actually host them is the control
+# operator's load-aware pick (#53, ADR-0048), read back from
+# status.placement.current — never these names.
 profile() {
   case "${1:-}" in
     one)   NAME=eqo-one;   PLANES=(dp1) ;;
@@ -504,7 +513,9 @@ data_dir_state() {
 # teardown_cluster — delete the EtcdCluster and wait for everything it
 # projected to go (the stop semantics, shared by stop.sh and launch.sh's
 # clean slate). Returns after the finalizer, the per-plane namespaces and
-# the mgmt Secrets are gone.
+# the mgmt Secrets are gone. The namespace wait covers EVERY data plane:
+# placement is load-aware (#53), so the quorum's namespaces can sit on
+# any planes — waiting on a plane that never hosted one returns at once.
 teardown_cluster() {
   local dp
   if cluster_exists; then
@@ -512,7 +523,7 @@ teardown_cluster() {
   fi
   wait_for "EtcdCluster $NAME removed" 300 bash -c "
     ! kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME"
-  for dp in "${PLANES[@]}"; do
+  for dp in "${DATA_PLANES[@]}"; do
     wait_for "namespace $NAME gone on $dp" 300 bash -c "
       ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace $NAME"
   done
@@ -531,15 +542,23 @@ teardown_cluster() {
 # never touched. Lifted from update.sh's clean-slate block; the suites'
 # inline copies collapse onto this helper in #39's chunk.
 clear_harness_quorums() {
-  local standing ns q dp
-  # "<namespace> <name>" per quorum: `get -A -o name` drops the namespace
-  # (a delete of it is NotFound) and prints the plural group-qualified
-  # resource, so neither the delete nor the per-plane namespace wait can
-  # be driven from it (both were dead code until a chain ended with a
-  # quorum standing — #45 L4's first merge-batch stop).
-  standing="$(kc mgmt get etcdclusters -A -l "$HARNESS_QUORUM_LABEL" \
-    -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}' \
-    2>/dev/null | grep . || true)"
+  local standing="" listed=0 _ ns q dp
+  # Retry listing briefly so a transient exec-plugin or apiserver blip is
+  # never misread as "no harness quorums to clear" (found live in #53 when a
+  # background brew upgrade unlinked aws for ~2s during teardown).
+  for _ in 1 2 3 4 5 6; do
+    if standing="$(kc mgmt get etcdclusters -A -l "$HARNESS_QUORUM_LABEL" \
+      -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')"; then
+      listed=1
+      break
+    fi
+    sleep 5
+  done
+  if [ "$listed" -ne 1 ]; then
+    log "ERROR: failed to list harness EtcdClusters on mgmt after retries"
+    return 1
+  fi
+  standing="$(printf '%s\n' "$standing" | grep . || true)"
   if [ -z "$standing" ]; then
     log "no harness quorums to clear"
     return 0
@@ -631,4 +650,23 @@ assert_fleet_zero() {
   assert "no available EBS orphans tagged kubernetes.io/created-for/pvc/name" no_orphan_volumes
   wait_for "every pool NLB is gone with its last listener" 300 pool_empty
   assert "no pool NLB remains (the operator deleted each with its last listener)" pool_empty
+}
+
+# wait_default_sa <cluster> <namespace> — wait until kube-controller-manager
+# mints ServiceAccount/default in a freshly created namespace, closing the
+# Kubernetes #66689 race where an immediate Pod create fails admission with
+# 'error looking up service account <ns>/default: serviceaccount "default" not found'.
+wait_default_sa() {
+  local cluster="$1" ns="$2"
+  wait_for "default ServiceAccount in $cluster/$ns" 30 \
+    kc "$cluster" -n "$ns" get serviceaccount default
+}
+
+# recreate_client_ns <cluster> <namespace> — delete if present, create fresh,
+# and wait for ServiceAccount/default before callers apply a client Pod.
+recreate_client_ns() {
+  local cluster="$1" ns="$2"
+  kc "$cluster" delete namespace "$ns" --ignore-not-found --wait >/dev/null 2>&1 || true
+  kc "$cluster" create namespace "$ns" >/dev/null
+  wait_default_sa "$cluster" "$ns"
 }

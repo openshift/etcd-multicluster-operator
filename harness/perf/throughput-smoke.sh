@@ -140,6 +140,33 @@ done | kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply --server-side --fi
 wait_for "all $N smoke quorums EndpointReady and QuorumHealthy" "$BUDGET_S" smoke_ready
 assert "the operator assigned $N distinct ports, all in $VIP_PORT_FIRST-$VIP_PORT_LAST (got $(smoke_ports | sort -n | paste -sd' ' -))" \
   ports_distinct_in_range
+# Batch-load spread threshold (#53, ADR-0048): all N quorums arrived in one
+# SSA batch across concurrent reconciler workers; every plane in DATA_PLANES
+# must host within [floor(N/N_DP)-1, ceil(N/N_DP)+1] (clamped >=1 when N>=N_DP)
+# with max-min <= 2 (1..3 per plane for N=8 over 4 planes), and Dataplane
+# status.members must catch up to >= N.
+smoke_spread_summary() {
+  smoke_json | jq -r --argjson dps "$(printf '%s\n' "${DATA_PLANES[@]}" | jq -R . | jq -s .)" '
+    ([.items[].status.placement.current[]?.name]) as $placed
+    | [ $dps[] as $dp | "\($dp)=\([ $placed[] | select(. == $dp) ] | length)" ] | join(",")'
+}
+smoke_spread_ok() {
+  local n_dp="${#DATA_PLANES[@]}" lo hi
+  lo=$(( N / n_dp - 1 ))
+  if [ "$N" -ge "$n_dp" ] && [ "$lo" -lt 1 ]; then lo=1; fi
+  hi=$(( (N + n_dp - 1) / n_dp + 1 ))
+  smoke_json | jq -e --argjson dps "$(printf '%s\n' "${DATA_PLANES[@]}" | jq -R . | jq -s .)" \
+    --argjson lo "$lo" --argjson hi "$hi" '
+    ([.items[].status.placement.current[]?.name]) as $placed
+    | ([ $dps[] as $dp | ([ $placed[] | select(. == $dp) ] | length) ]) as $counts
+    | (all($counts[]; . >= $lo and . <= $hi)) and ((($counts | max) - ($counts | min)) <= 2)' >/dev/null
+}
+assert "simultaneous $N-quorum batch spread within threshold across ${DATA_PLANES[*]} (got $(smoke_spread_summary))" \
+  smoke_spread_ok
+wait_for "Dataplane status.members sum >= $N across ${DATA_PLANES[*]}" 90 bash -c "
+  [ \"\$(kubectl --context '$MGMT' get dataplanes -o json | jq '[.items[].status.members // 0] | add // 0')\" -ge '$N' ]"
+assert "Dataplane status.members reflects all $N batch members" bash -c "
+  [ \"\$(kubectl --context '$MGMT' get dataplanes -o json | jq '[.items[].status.members // 0] | add // 0')\" -ge '$N' ]"
 
 # --- waves: patch all at once, in place ---------------------------------------------
 for ((w = 1; w <= WAVES; w++)); do

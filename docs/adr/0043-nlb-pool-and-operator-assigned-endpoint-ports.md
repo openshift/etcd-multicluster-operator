@@ -169,7 +169,12 @@ this change, and the one an IaC NLB or HAProxy owner follows in production.
   keyed by the quorum name alone, so same-named quorums in two hub namespaces
   collide on `<quorum>-tg` and the `etcdcluster` tag (#54).
   Every one-member quorum lands on the first Ready plane in name order
-  (#53).
+  (#53). *(Amended by [ADR-0048](0048-load-aware-dataplane-and-zone-selection.md):
+  #53's load-aware `(plane, zone)` selection spreads those quorums across
+  every Ready plane, and the temporary `dp1` NodePool cap bump this run's
+  supervisor step needed (8 → 12, OD-5) is retired —
+  `MEMBER_DYNAMIC_MAX_NODES=8` stands on every plane, with the even plane
+  and AZ spread gated in `density.sh`.)*
 - The `EtcdCluster` CRD loses a field: a manifest still carrying
   `spec.endpoint.port` is rejected under strict field validation and pruned
   otherwise (asserted by the admission suite).
@@ -197,4 +202,7 @@ marked otherwise.
 Every member measured was PVC-backed (`etcd-gp3`); hostPath members were not
 exercised at this scale. The skew that piles every one-member quorum onto the
 first plane by name (#53) is what produced 110 members on one plane; the pool
-and status claims above are independent of it.
+and status claims above are independent of it. *(The skew itself is since
+retired by [ADR-0048](0048-load-aware-dataplane-and-zone-selection.md)
+(#53): load-aware selection spreads the 110 across every Ready plane,
+and the density run re-witnesses without the `dp1` cap bump.)*

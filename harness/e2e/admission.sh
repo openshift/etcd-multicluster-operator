@@ -25,6 +25,14 @@
 # quorum and member names and must follow them: a scratch Member keeping
 # the live dataDir would have its cleanup finalizer wipe the LIVE member's
 # data directory (cleanup.go mounts spec.dataDir on the advertised node).
+#
+# A final section asserts the Member's cross-cluster provenance (#53,
+# ADR-0048): spec.owner carries the owning EtcdCluster's namespace, name
+# and uid plus the management cluster's identity (its kube-system
+# Namespace uid, the standard cluster-ID convention), and admission
+# freezes it — native metadata.ownerReferences cannot cross clusters
+# (the plane's garbage collector would treat the remote owner as missing
+# and delete the Member), so spec.owner is the only provenance surface.
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -94,6 +102,38 @@ assert "none of the denied writes landed ($MEMBER still runs $ETCD_IMAGE_V0)" ba
   [ \"\$(kubectl --context $DCTX -n $QUORUM_NAME get member $MEMBER \
       -o jsonpath='{.spec.image}')\" = '$ETCD_IMAGE_V0' ]"
 
+# --- spec.owner provenance (#53, ADR-0048) ----------------------------------
+# The projected Member names the EtcdCluster that owns it (namespace,
+# name, uid) and the management cluster that reconciles it (the
+# kube-system Namespace uid — present on every cluster, no endpoint
+# leaked onto the shared data plane). The same uid serves every hub on
+# one management cluster, so #54's cross-hub identity comparisons have a
+# stable key.
+KUBE_SYSTEM_UID="$(kubectl --context "$MGMT" get ns kube-system -o jsonpath='{.metadata.uid}')"
+QUORUM_UID="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
+  -o jsonpath='{.metadata.uid}')"
+[ -n "$KUBE_SYSTEM_UID" ] || fail "no kube-system Namespace uid on $MGMT"
+[ -n "$QUORUM_UID" ] || fail "no EtcdCluster uid on $MGMT for $QUORUM_NAMESPACE/$QUORUM_NAME"
+assert "$MEMBER carries spec.owner.clusterID — the mgmt cluster's kube-system Namespace uid" bash -c "
+  [ \"\$(kubectl --context $DCTX -n $QUORUM_NAME get member $MEMBER \
+      -o jsonpath='{.spec.owner.clusterID}')\" = '$KUBE_SYSTEM_UID' ]"
+assert "$MEMBER carries spec.owner.namespace/name ($QUORUM_NAMESPACE/$QUORUM_NAME)" bash -c "
+  [ \"\$(kubectl --context $DCTX -n $QUORUM_NAME get member $MEMBER \
+      -o jsonpath='{.spec.owner.namespace}')\" = '$QUORUM_NAMESPACE' ] &&
+  [ \"\$(kubectl --context $DCTX -n $QUORUM_NAME get member $MEMBER \
+      -o jsonpath='{.spec.owner.name}')\" = '$QUORUM_NAME' ]"
+assert "$MEMBER carries spec.owner.uid — the owning EtcdCluster's uid" bash -c "
+  [ \"\$(kubectl --context $DCTX -n $QUORUM_NAME get member $MEMBER \
+      -o jsonpath='{.spec.owner.uid}')\" = '$QUORUM_UID' ]"
+# Provenance is immutable like every identity-pinning field: a merge
+# patch touching only clusterID still changes the owner struct, and the
+# denial must name spec.owner (the same message shape as the image and
+# dataDir guards above).
+rejected "tampering spec.owner.clusterID on $MEMBER is denied" \
+  "spec.owner is immutable" \
+  kubectl --context "$DCTX" -n "$QUORUM_NAME" patch member "$MEMBER" --type=merge \
+    -p '{"spec":{"owner":{"clusterID":"tampered"}}}'
+
 # --- admitted: control's own re-publish of the live member ------------------
 LIVE="$(mktemp /tmp/quorum-admission-member-XXXXXX.json)"
 SCRATCH_JSON="$(mktemp /tmp/quorum-admission-scratch-XXXXXX.json)"
@@ -133,6 +173,11 @@ kubectl --context "$DCTX" create namespace "$SCRATCH_NS" >/dev/null 2>&1 || true
 # Derive the scratch Member from the live one: spec verbatim, identity
 # renamed, status dropped. The dataDir rewrite rewrites the two trailing
 # path segments (quorum, member) the way DefaultDataDir builds them.
+# spec.owner is dropped with the rename: the webhook requires
+# owner.name == spec.quorumName when owner is set (#53), and the scratch
+# quorumName is the scratch namespace — an owner copied verbatim would be
+# rejected at creation. owner is optional, so the scratch Member simply
+# carries no provenance.
 LIVE_DATADIR="$(kubectl --context "$DCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o jsonpath='{.spec.dataDir}')"
 kubectl --context "$DCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o json | jq \
   --arg ns "$SCRATCH_NS" --arg name "$SCRATCH" '
@@ -140,6 +185,7 @@ kubectl --context "$DCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o json | jq \
   | .spec.memberName = $name
   | .spec.quorumName = $ns
   | .spec.dataDir |= sub("/[^/]+/[^/]+$"; "/" + $ns + "/" + $name)
+  | del(.spec.owner)
   | del(.status)' > "$SCRATCH_JSON"
 # The dataDir guard is the safety line of this fixture: a scratch Member
 # whose dataDir still aliases the live member's would have its cleanup

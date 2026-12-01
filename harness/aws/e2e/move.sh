@@ -136,8 +136,7 @@ for k in ca.crt tls.crt tls.key; do
   kc mgmt -n "$QUORUM_NAMESPACE" get secret "$NAME-client-tls" -o jsonpath="{.data.${k//./\\.}}" | base64 -d > "$TMP/$k"
   [ -s "$TMP/$k" ] || fail "client secret lacks $k"
 done
-kc "$SPARE" delete namespace "$CLIENT_NS" --ignore-not-found --wait >/dev/null
-kc "$SPARE" create namespace "$CLIENT_NS" >/dev/null
+recreate_client_ns "$SPARE" "$CLIENT_NS"
 kc "$SPARE" -n "$CLIENT_NS" create secret generic client-tls \
   --from-file="$TMP/ca.crt" --from-file="$TMP/tls.crt" --from-file="$TMP/tls.key" >/dev/null
 kc "$SPARE" -n "$CLIENT_NS" apply -f - >/dev/null <<YAML
