@@ -18,7 +18,14 @@
 #     #100 it is 50,50, after #101 eqo-vip-2 appears (50,50,1), after #110
 #     it is 50,50,10. GATED at every boundary.
 #  2. all 110 EndpointReady and QuorumHealthy; every (NLB, port) endpoint is
-#     unique and every port lies in the operator's range. GATED.
+#     unique and every port lies in the operator's range. GATED. The
+#     load-aware spread (#53, ADR-0048) is gated too: the TARGET members
+#     spread within a ~10% threshold band across the Ready Dataplanes (24..31
+#     for 110 over 4 planes), every Ready STS Dataplane reports non-null
+#     per-zone counts summing to status.members, and the fleet-wide AZ totals
+#     lie within their ~10% band (32..41 for 110 over 3 AZs) — the run that
+#     once needed dp1's NodePool cap raised to 12 now proves the cap
+#     unnecessary (MEMBER_DYNAMIC_MAX_NODES=8 stands).
 #  3. reuse: 10 quorums holding eqo-vip-0 ports are deleted and 10 new ones
 #     created: GATED that the new ones take exactly those ports on the same
 #     NLB and that every other quorum keeps its endpoint (no rebalancing).
@@ -27,8 +34,7 @@
 #     quorums/30 = 3.7) with the reconcile p99.
 #
 # Needs the operator deployed with the default range (ENDPOINT_PORT_RANGE
-# 2379-2428: 50 listeners per NLB) and the dp1 NodePool cap raised to 12 for
-# the run (OD-5, supervisor step). Run sample.sh beside it. Results land in
+# 2379-2428: 50 listeners per NLB). Run sample.sh beside it. Results land in
 # $PERF_OUT/density.md.
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
@@ -156,10 +162,36 @@ assert "GATED: no cert-manager CA Certificate or self-signed Issuer for any perf
 assert "GATED: zero CertificateReissued events (a quorum's leaves all chain to its one CA; got $(cert_reissued_events))" \
   test "$(cert_reissued_events)" = 0
 wait_for "every Ready Dataplane reports status.members" 120 every_dataplane_counted
+wait_for "Dataplane status.members catches up to all $TARGET perf members" 90 \
+  dataplane_total_reached "$TARGET"
 assert "GATED: every Ready Dataplane's status lands (no count on: '$(dataplanes_without_count)')" \
   test -z "$(dataplanes_without_count)"
 assert "GATED: the Dataplane member counts sum to at least the $TARGET perf members (got $(dataplane_member_total))" \
   test "$(dataplane_member_total)" -ge "$TARGET"
+# --- the load-aware spread (#53, ADR-0048) --------------------------------
+# Plane spread: every Ready Dataplane hosts a bounded share of the TARGET
+# members (~10% threshold band around ideal; 24..31 for 110 over 4 planes).
+READY_DPS="$(ready_dataplanes_json)"
+N_DP="$(printf '%s' "$READY_DPS" | jq 'length')"
+[ "$N_DP" -gt 0 ] || fail "no Ready Dataplane to gate the plane spread on"
+read -r PLANE_LO PLANE_HI <<< "$(spread_bounds "$TARGET" "$N_DP" 2)"
+assert "GATED: plane spread within threshold across the $N_DP Ready Dataplanes (status.members within $PLANE_LO..$PLANE_HI; offenders: '$(planes_out_of_bounds "$READY_DPS" "$PLANE_LO" "$PLANE_HI")')" \
+  test -z "$(planes_out_of_bounds "$READY_DPS" "$PLANE_LO" "$PLANE_HI")"
+# Per-zone integrity: a zoned (STS) plane reports one non-null count per
+# zone, and they sum to the plane's own status.members.
+assert "GATED: per-zone counts intact on every Ready STS Dataplane (non-null, summing to status.members; broken: '$(zones_broken "$READY_DPS")')" \
+  test -z "$(zones_broken "$READY_DPS")"
+# Fleet-wide AZ spread: each AZ's total across the Ready STS Dataplanes
+# lies within its ~10% threshold band (32..41 for 110 over 3 AZs).
+N_AZ="$(printf '%s' "$READY_DPS" | jq '[.[].status.zones[]?.name] | unique | length')"
+if [ "$N_AZ" -gt 0 ]; then
+  read -r AZ_LO AZ_HI <<< "$(spread_bounds "$TARGET" "$N_AZ" 2)"
+  assert "GATED: fleet-wide AZ spread even across the $N_AZ AZs (per-AZ totals within $AZ_LO..$AZ_HI; offenders: '$(az_out_of_bounds "$READY_DPS" "$AZ_LO" "$AZ_HI")')" \
+    test -z "$(az_out_of_bounds "$READY_DPS" "$AZ_LO" "$AZ_HI")"
+  res "- spread (#53): planes $(printf '%s' "$READY_DPS" | jq -r '[.[] | "\(.metadata.name)=\(.status.members)"] | join(",")'); AZs $(printf '%s' "$READY_DPS" | jq -r '[ .[] | .status.zones[]? | select(.members != null) ] | group_by(.name) | map("\(.[0].name)=\([.[].members] | add)") | join(",")')"
+else
+  log "no zoned Ready Dataplane: the AZ-spread gate is skipped (unzoned fleet)"
+fi
 assert "GATED: all $TARGET (NLB, port) endpoints are distinct" \
   test "$(endpoint_map | awk -F'\t' '{print $2}' | sort -u | wc -l)" = "$TARGET"
 assert "GATED: every published port lies in $ENDPOINT_PORT_RANGE" \

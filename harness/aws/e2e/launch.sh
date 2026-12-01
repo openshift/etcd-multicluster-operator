@@ -22,7 +22,7 @@ profile "${1:-}"
 FAILURE_DOMAIN="$(policy_arg "${2:-${FAILURE_DOMAIN:-cluster}}")"
 
 assert "all data planes registered Ready" bash -c "
-  for dp in dp1 dp2 dp3 dp4; do
+  for dp in ${DATA_PLANES[*]}; do
     [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt get dataplane \$dp \
         -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}')\" = True ] || exit 1
   done"
@@ -33,8 +33,17 @@ assert "all data planes registered Ready" bash -c "
 # own previous cluster included); foreign quorums are never touched.
 # This suite's quorum SURVIVES the suite (interactive use: operate.sh
 # and stop.sh expect it standing); the chain runner owns its teardown.
+# The wipe covers the planes the PREVIOUS run's cluster actually placed
+# on — snapshotted before the clean slate deletes the status that names
+# them (load-aware placement, #53: any Ready plane, never a fixed set).
+WIPE_PLANES=()
+if cluster_exists; then
+  # shellcheck disable=SC2207 # one plane name per word from the status
+  WIPE_PLANES=($(placement_planes "$NAME"))
+fi
+[ "${#WIPE_PLANES[@]}" -gt 0 ] || WIPE_PLANES=("${DATA_PLANES[@]}")
 clear_harness_quorums
-for dp in "${PLANES[@]}"; do wipe_data_dir "$dp"; done
+for dp in "${WIPE_PLANES[@]}"; do wipe_data_dir "$dp"; done
 
 # The client endpoint is the operator's, never the harness's. With
 # provider aws-nlb the control operator owns the fleet's NLB pool, this
@@ -51,10 +60,11 @@ log "endpoint: provider aws-nlb, port assigned by the operator"
 
 # No planes are named in the spec: placement is the control operator's,
 # selected from the Ready Dataplanes and reported in
-# status.placement.current (#42, ADR-0039). The founding set is the
-# first eligible planes in name order — the profile's PLANES on this
-# fleet — which the assertions below treat as the expected set.
-log "creating EtcdCluster $NAME (${#PLANES[@]} member(s), placement control-selected; failureDomain $FAILURE_DOMAIN)"
+# status.placement.current (#42, ADR-0039). Selection is load-aware
+# (#53, ADR-0048): the least-loaded eligible (plane, zone) slots, so the
+# founding set is whatever the fleet's live load says — read back below
+# into PLACED and asserted there, never assumed by name.
+log "creating EtcdCluster $NAME (${#PLANES[@]} member(s), placement load-aware and control-selected; failureDomain $FAILURE_DOMAIN)"
 START="$(date +%s)"
 kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<YAML
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
@@ -100,7 +110,15 @@ assert "spec.failureDomain is $FAILURE_DOMAIN as declared" bash -c "
 assert "status.placement.current counts spec.members and equals target (settled)" \
   placement_settled "$NAME"
 assert_placement "launch"
-for dp in "${PLANES[@]}"; do
+# The placed planes are read from the quorum's own status (load-aware
+# selection, #53): every per-plane assertion below runs against them,
+# never the profile's names.
+# shellcheck disable=SC2207 # one plane name per word from the status
+mapfile -t PLACED < <(placement_planes "$NAME")
+[ "${#PLACED[@]}" -eq "$N" ] \
+  || fail "$NAME placed ${#PLACED[@]} member(s), expected $N (status.placement.current: ${PLACED[*]:-none})"
+log "$NAME placed on: ${PLACED[*]}"
+for dp in "${PLACED[@]}"; do
   pod="$(member_pod "$dp")"
   # A plane runs whatever nodes Karpenter launched: the member's own node,
   # not the plane's first one.
@@ -168,14 +186,14 @@ for dp in "${PLANES[@]}"; do
         -l 'kubernetes.io/service-name=$pod' -o jsonpath='{.items[*].endpoints[*].addresses[*]}' 2>/dev/null)\" ]"
 done
 
-MEMBERS="$(etcdctl_in dp1 member list -w json)"
+MEMBERS="$(etcdctl_in "${PLACED[0]}" member list -w json)"
 assert "member list has exactly $N voter(s), no learners" bash -c "
   echo '$MEMBERS' | jq -e '(.members | length) == $N and ([.members[] | select(.isLearner)] | length) == 0'"
 
-healthy="$(etcdctl_in dp1 endpoint health --cluster 2>&1 | grep -c 'is healthy' || true)"
+healthy="$(etcdctl_in "${PLACED[0]}" endpoint health --cluster 2>&1 | grep -c 'is healthy' || true)"
 assert "all $N endpoint(s) healthy (got $healthy)" test "$healthy" -eq "$N"
 
-STATUS="$(etcdctl_in dp1 endpoint status --cluster -w json)"
+STATUS="$(etcdctl_in "${PLACED[0]}" endpoint status --cluster -w json)"
 assert "endpoint status: $N member(s), one leader, same raft term" bash -c "
   echo '$STATUS' | jq -e 'length == $N and ([.[].Status.leader] | unique | length) == 1
       and (.[0].Status.leader != 0) and ([.[].Status.raftTerm] | unique | length) == 1'"
@@ -198,6 +216,6 @@ assert "spec.endpoint.host is empty for provider aws-nlb (resolved in status onl
 assert "target group targets are the member pod IPs on :2379 (got $(nlb_targets "$NAME" | paste -sd, -))" \
   tg_tracks_pods "$NAME"
 
-echo "-- member list:";  etcdctl_in dp1 member list -w table
-echo "-- endpoint status:"; etcdctl_in dp1 endpoint status --cluster -w table
+echo "-- member list:";  etcdctl_in "${PLACED[0]}" member list -w table
+echo "-- endpoint status:"; etcdctl_in "${PLACED[0]}" endpoint status --cluster -w table
 finish

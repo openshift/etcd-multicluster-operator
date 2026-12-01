@@ -216,11 +216,8 @@ on_exit() {
   if [ "${TEARDOWN:-1}" = 1 ]; then
     printf '[chain] teardown: clearing harness quorums and asserting the fleet zero state\n'
     before_failures="$E2E_FAILURES"
-    clear_harness_quorums || residue=1
-    assert_fleet_zero
-    if [ "$E2E_FAILURES" -gt "$before_failures" ]; then
-      residue=1
-    fi
+    ( clear_harness_quorums ) || residue=1
+    ( assert_fleet_zero && [ "$E2E_FAILURES" -eq "$before_failures" ] ) || residue=1
     if [ "$residue" = 0 ]; then
       printf '[chain] teardown: the zero state holds\n'
     else

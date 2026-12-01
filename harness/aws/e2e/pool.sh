@@ -134,8 +134,7 @@ delete_pool_quorum() { # <quorum> — delete and wait the finalizer + planes' na
 # path: it reaches the quorum across the Transit Gateway through the NLB.
 client_up() {
   local q k mounts="" volumes=""
-  kc "$CLIENT_DP" delete namespace "$CLIENT_NS" --ignore-not-found --wait >/dev/null
-  kc "$CLIENT_DP" create namespace "$CLIENT_NS" >/dev/null
+  recreate_client_ns "$CLIENT_DP" "$CLIENT_NS"
   for q in "$@"; do
     mkdir -p "$TMP/$q"
     for k in ca.crt tls.crt tls.key; do

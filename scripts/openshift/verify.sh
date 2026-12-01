@@ -30,13 +30,19 @@
 #     deploy.sh vip reads the ACTIVE record, so the pilots invoke it
 #     through with_member_pointer (re-point, run, restore).
 #
-# Placement is deliberate (#42 ND3', name-order founding — see
-# params.env): pilot A's single member founds onto the ROSA plane (the
-# only plane its internal-registry image resolves on); pilot B pins
-# failureDomain clusterZone so its founding skips the kubeconfigSecret
-# plane (which cannot report zones) and lands on the fleet's first
-# three EKS planes with the ECR operand; pilot C's default-policy
-# founding takes the ROSA plane plus the first two EKS planes with the
+# Placement is deliberate (#53, ADR-0048 — load-aware selection with a
+# name tie-break; see params.env): the candidate queue orders by (zone
+# overlap, plane load, plane-zone load, fleet-zone load, plane name,
+# zone name), so at equal load the name tie-break decides and dp0-rosa
+# still sorts before dp1. Pilot A's single member founds onto the ROSA
+# plane (the only plane its internal-registry image resolves on — it
+# wins the tie at load 0, and stays least-loaded once the EKS planes
+# host members); pilot B pins failureDomain clusterZone so its founding
+# skips the kubeconfigSecret plane (which cannot report zones) and
+# lands on the fleet's EKS planes — all three on the mixed fleet, the
+# only zoned ones — with the ECR operand; pilot C's default-policy
+# founding takes the ROSA plane plus the two least-loaded EKS planes
+# (read back from its status.placement.current, never assumed) with the
 # ladder's PUBLIC digest-pinned operand — the same manifest the ECR
 # mirror and the internal-registry copies carry.
 # shellcheck source-path=SCRIPTDIR
@@ -188,7 +194,7 @@ spec:
     provider: external
     host: $vip_ip
 EOF
-  log "EtcdCluster $QUORUM_A created on the control-plane target (1 member: founding placement is name-ordered over Ready Dataplanes and $plane sorts first — its internal-registry image resolves nowhere else)"
+  log "EtcdCluster $QUORUM_A created on the control-plane target (1 member: founding placement is load-aware with a name tie-break and $plane wins the tie at load 0 — its internal-registry image resolves nowhere else)"
   quorum_wait mgmt "$QUORUM_A" QuorumHealthy 900
   with_member_pointer "$OPENSHIFT_DIR/deploy.sh" vip sync
   quorum_wait mgmt "$QUORUM_A" EndpointReady 300
@@ -213,7 +219,7 @@ spec:
   endpoint:
     provider: aws-nlb
 EOF
-  log "EtcdCluster $QUORUM_B created on the control side (3 members, failureDomain clusterZone: the founding selector skips the kubeconfigSecret plane — it cannot report zones — so placement takes the fleet's first three EKS planes, each member in a distinct zone; provider aws-nlb)"
+  log "EtcdCluster $QUORUM_B created on the control side (3 members, failureDomain clusterZone: the founding selector skips the kubeconfigSecret plane — it cannot report zones — so placement takes the fleet's EKS planes, all three on the mixed fleet, each member in a distinct zone; provider aws-nlb)"
   # First aws-nlb quorum creates the NLB (~2-5 min) before targets register.
   quorum_wait rosa "$QUORUM_B" QuorumHealthy 1800
   quorum_wait rosa "$QUORUM_B" EndpointReady 900
@@ -225,14 +231,18 @@ pilot_c() {
   plane="$(rosa_plane)"; member_sg="$MEMBER_NODE_SG"
 
   # 1. The cross-plane PEER ingress: the member plane's node SG admits
-  #    the member NodePort range from the co-member EKS planes' VPC
-  #    CIDRs — the peers' node-SNAT'd dials at the ROSA member's
-  #    advertised node IP (ADR-0041's cross-plane address model). The
+  #    the member NodePort range from EVERY EKS plane's VPC CIDR — the
+  #    peers' node-SNAT'd dials at the ROSA member's advertised node IP
+  #    (ADR-0041's cross-plane address model). Every plane, not just the
+  #    two pilot C ends up on: load-aware selection (#53) picks the two
+  #    least-loaded EKS planes at founding (pilot B already placed one
+  #    member on each), and the SG must be open before the quorum forms —
+  #    which planes host its co-members is only known afterwards. The
   #    network layer's own opening deliberately covers only the control
   #    VPC's path; the co-member path is the cross-plane pilot's own,
   #    recorded here and revoked by teardown (the cordon precedent).
   : > "$PILOT_C_SG"
-  for dp in "${DATA_PLANES[@]:0:2}"; do
+  for dp in "${DATA_PLANES[@]}"; do
     cidr="${VPC_CIDR[$dp]}"
     if sg_allows "$member_sg" "$NODEPORT_RANGE_START-$NODEPORT_RANGE_END" "$cidr"; then
       log "peer ingress from $dp ($cidr) already allows $NODEPORT_RANGE_START-$NODEPORT_RANGE_END"
@@ -245,12 +255,13 @@ pilot_c() {
   done
 
   # 2. The EtcdCluster on the control-plane target: 3 members, default
-  #    cluster policy (the founding is exactly the name-order set
-  #    $plane + the first two EKS planes), the ladder's PUBLIC
-  #    digest-pinned operand (the one ref that resolves on BOTH plane
-  #    types — ROSA nodes have no ECR credentials, EKS nodes cannot
-  #    resolve the ROSA internal registry), external endpoint on the
-  #    member cluster's VIP.
+  #    cluster policy (the founding is $plane — the unzoned plane wins
+  #    the load-aware tie-break, #53 — plus the two least-loaded EKS
+  #    planes, read back from status.placement.current), the ladder's
+  #    PUBLIC digest-pinned operand (the one ref that resolves on BOTH
+  #    plane types — ROSA nodes have no ECR credentials, EKS nodes
+  #    cannot resolve the ROSA internal registry), external endpoint on
+  #    the member cluster's VIP.
   cat <<EOF | kcc apply -f - >/dev/null
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
@@ -266,7 +277,7 @@ spec:
     provider: external
     host: $(vip_ip)
 EOF
-  log "EtcdCluster $QUORUM_C created on the control-plane target (3 members, the public digest-pinned operand: founding name-orders onto $plane + ${DATA_PLANES[0]}, ${DATA_PLANES[1]})"
+  log "EtcdCluster $QUORUM_C created on the control-plane target (3 members, the public digest-pinned operand: founding takes $plane + the two least-loaded EKS planes, load-aware #53)"
   quorum_wait mgmt "$QUORUM_C" QuorumHealthy 1800
 
   # 3. The VIP's port for this quorum: the operator publishes it in
@@ -377,10 +388,15 @@ verify() {
       "[ \"\$(rmc -n $QUORUM_C get pod $qc_member -o jsonpath='{.status.phase}')\" = Running ]"
     v "ROSA-plane member data on a gp3-csi PVC (Bound)" \
       "[ \"\$(rmc -n $QUORUM_C get pvc $qc_member-data -o jsonpath='{.status.phase}')\" = Bound ]"
-    for dp in "${DATA_PLANES[@]:0:2}"; do
+    # QUORUM_C's two EKS planes are read from its own placement — the
+    # load-aware founding (#53) takes the two least-loaded EKS planes,
+    # whichever they are, so the battery never assumes a fixed pair.
+    for dp in $(kcc -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_C" \
+        -o jsonpath='{range .status.placement.current[*]}{.name}{"\n"}{end}' \
+        | grep -vx "$plane"); do
       m="$(kcc -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_C" \
         -o jsonpath="{.status.placement.current[?(@.name==\"$dp\")].member}")"
-      v "$dp: member placed (the name-order founding set)" "[ -n \"$m\" ]"
+      v "$dp: member placed (the load-aware founding set)" "[ -n \"$m\" ]"
       v "$dp: member pod Running" \
         "[ \"\$(kc $dp -n $QUORUM_C get pod $m -o jsonpath='{.status.phase}')\" = Running ]"
       v "$dp: member data on etcd-gp3 PVC (Bound)" \

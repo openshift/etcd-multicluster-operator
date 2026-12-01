@@ -3,26 +3,33 @@
 # internal NLB (#5 / ADR-0030). CODE ONLY in the Chunk 3 code drop: this
 # suite is NOT run until Steve's cue point rebuilds the fleet.
 #
-# Shape (2-3 quorums on dp1-dp3, spare dp4):
+# Shape (2-3 quorums spread across the fleet's planes, load-aware #53):
 #   1. K quorums created sequentially, each with its own endpoint listener
 #      slot on the operator-owned NLB pool (the operator picks the lowest
 #      free port; the suite declares none), its own CA/namespace/NodePorts. Every member port is
 #      distinct on every plane — the plane's API server is the allocator.
+#      Placement is load-aware (#53, ADR-0048): the quorums spread across
+#      every Ready plane — no designated spare, no name-ordered founding.
 #   2. Lifecycle isolation: writers on the other quorums while q1's
 #      member pod is killed and heals in place, then q1 is deleted; zero
 #      failed writes and zero data gaps, no residue, then q1's listener
 #      removed by the operator's finalizer. (Per-quorum churn is a
 #      version move or a pod kill now — a Dataplane deletion moves every
-#      quorum's member on the plane, which is act 3.)
+#      quorum's member on the plane, which is act 3.) The victim member
+#      is read from q1's own status.placement.current, never hardcoded.
 #   3. Shared evacuation (#42, ADR-0039 ND10): dp2's Dataplane is
 #      deleted, so EVERY quorum's member on dp2 — this suite's and any
-#      harness quorum sharing the fleet — re-selects onto dp4 through
-#      one finalizer-gated evacuation; the LBC retargets the target
-#      groups from member EndpointSlices, so each TG must equal the
-#      union of its member pod IPs on 2379. dp2 is restored afterwards.
+#      harness quorum sharing the fleet — re-selects onto its own
+#      missing plane through one finalizer-gated evacuation (which
+#      quorums hold a dp2 member is identified dynamically from the live
+#      placement; any quorum not on dp2 stays put, undisturbed); the LBC
+#      retargets the target groups from member EndpointSlices, so each
+#      TG must equal the union of its member pod IPs on 2379. dp2 is
+#      restored afterwards.
 #   4. Failover on q1 ONLY: its follower's etcd is held down; q1 recovers
 #      through its own listener while q2's writer through the shared NLB
-#      is unaffected (shared blast domain measured, not hidden).
+#      is unaffected (shared blast domain measured, not hidden). The
+#      victim plane is read from q1's own placement, never hardcoded.
 #   5. Teardown: delete every suite quorum and wipe node data. The
 #      operator's aws-nlb finalizer removes each listener/TG; the fleet
 #      NLB itself stays up for other quorums.
@@ -50,6 +57,10 @@ FAILURE_DOMAIN="$(policy_arg "${FAILURE_DOMAIN:-cluster}")"
 NLB="$(dirname "$0")/../../../scripts/aws/nlb.sh"
 QUORUM_COUNT="${QUORUM_COUNT:-3}"
 QUORUM_PREFIX="${QUORUM_PREFIX:-awsq}"
+# PLANES is the MEMBER COUNT vehicle only (the manifest's spec.members):
+# which planes host them is the control operator's load-aware pick (#53),
+# read back from status.placement.current. SPARE is the client side of
+# the operation checks (the writer pod's plane), not a placement spare.
 PLANES=(dp1 dp2 dp3)
 SPARE=dp4
 WRITER_NS="eqo-multi-client"
@@ -145,8 +156,9 @@ create_quorum() { # q
     done
   fi
   # No planes are named: placement is the control operator's (#42,
-  # ADR-0039); the founding set is the first eligible planes in name
-  # order — PLANES on this fleet.
+  # ADR-0039), load-aware over (plane, zone) slots (#53, ADR-0048) — the
+  # founding set is whatever the fleet's live load says, read back from
+  # status.placement.current, never PLANES' names (the member count).
   kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<YAML
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
@@ -192,8 +204,7 @@ delete_quorum() { # q
 # --- client pod on dp4 (hosts a member only during the move acts) ---------
 client_setup() {
   local q k
-  kc "$SPARE" delete namespace "$WRITER_NS" --ignore-not-found --wait >/dev/null 2>&1 || true
-  kc "$SPARE" create namespace "$WRITER_NS" >/dev/null
+  recreate_client_ns "$SPARE" "$WRITER_NS"
   for q in "${QUORUMS[@]}"; do
     local dir="$TMP/$q"; mkdir -p "$dir"
     for k in ca.crt tls.crt tls.key; do
@@ -350,11 +361,28 @@ act_create() {
     assert "$q TG targets are its member pod IPs on :2379" tg_tracks_pods "$q"
     assert_placement "launch ($FAILURE_DOMAIN)" "$q"
   done
-  for dp in "${PLANES[@]}"; do nodeports_distinct "$dp"; done
+  for dp in "${DATA_PLANES[@]}"; do nodeports_distinct "$dp"; done
   assert "the pool holds a tagged listener for each of the $QUORUM_COUNT quorums (got $(tagged_listener_count))" \
     test "$(tagged_listener_count)" = "$QUORUM_COUNT"
   assert "the $QUORUM_COUNT quorums publish $QUORUM_COUNT distinct endpoints (got $(distinct_endpoint_count))" \
     test "$(distinct_endpoint_count)" = "$QUORUM_COUNT"
+  # Bounded load-spread threshold across DATA_PLANES (#53, ADR-0048): 3x3=9
+  # suite members over 4 planes must populate every plane (>=1; dp4 active,
+  # never starved) with max-min <= 2 (1..3 suite members per plane).
+  local spread_counts
+  spread_counts="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdclusters -o json \
+    | jq -r --argjson qs "$(printf '%s\n' "${QUORUMS[@]}" | jq -R . | jq -s .)" \
+            --argjson dps "$(printf '%s\n' "${DATA_PLANES[@]}" | jq -R . | jq -s .)" '
+      ([.items[] | select(.metadata.name as $n | ($qs | index($n)) != null) | .status.placement.current[]?.name]) as $p
+      | [ $dps[] as $dp | "\($dp)=\([ $p[] | select(. == $dp) ] | length)" ] | join(",")')"
+  assert "multi-quorum members spread across all ${#DATA_PLANES[@]} planes within threshold (each >=1, max-min<=2; got $spread_counts)" \
+    bash -c "
+      kubectl --kubeconfig '$KCFG' --context '$FLEET-mgmt' -n '$QUORUM_NAMESPACE' get etcdclusters -o json \
+        | jq -e --argjson qs '$(printf '%s\n' "${QUORUMS[@]}" | jq -R . | jq -s .)' \
+                --argjson dps '$(printf '%s\n' "${DATA_PLANES[@]}" | jq -R . | jq -s .)' '
+          ([.items[] | select(.metadata.name as \$n | (\$qs | index(\$n)) != null) | .status.placement.current[]?.name]) as \$p
+          | ([ \$dps[] as \$dp | ([ \$p[] | select(. == \$dp) ] | length) ]) as \$c
+          | (all(\$c[]; . >= 1 and . <= 3)) and (((\$c | max) - (\$c | min)) <= 2)' >/dev/null"
   client_setup
 }
 
@@ -367,16 +395,20 @@ act_isolation() {
     wait_writer "$q"
   done
   # Per-quorum churn with no spec edit and no fleet-wide move: one of
-  # q1's member pods is killed and heals in place on its own plane.
-  victim=dp3
+  # q1's member pods is killed and heals in place on its own plane. The
+  # victim is q1's first settled member — plane and name read from its
+  # own status.placement.current (load-aware placement, #53: never a
+  # hardcoded plane).
+  victim="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "${QUORUMS[0]}" \
+    -o jsonpath='{.status.placement.current[0].name}')"
   member="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "${QUORUMS[0]}" \
-    -o jsonpath='{.status.placement.current[?(@.name=="dp3")].member}')"
-  [ -n "$member" ] || fail "act 2: no member of ${QUORUMS[0]} on dp3 (status.placement.current)"
-  log "act 2: killing ${QUORUMS[0]}'s member pod $member on dp3 while the others serve"
-  old_uid="$(kc dp3 -n "${QUORUMS[0]}" get pod "$member" -o jsonpath='{.metadata.uid}')"
-  kc dp3 -n "${QUORUMS[0]}" delete pod "$member" --wait=false >/dev/null
+    -o jsonpath='{.status.placement.current[0].member}')"
+  [ -n "$member" ] || fail "act 2: no member of ${QUORUMS[0]} in status.placement.current"
+  log "act 2: killing ${QUORUMS[0]}'s member pod $member on $victim while the others serve"
+  old_uid="$(kc "$victim" -n "${QUORUMS[0]}" get pod "$member" -o jsonpath='{.metadata.uid}')"
+  kc "$victim" -n "${QUORUMS[0]}" delete pod "$member" --wait=false >/dev/null
   wait_for "$member restarted with a new identity" 300 bash -c "
-    uid=\$(kubectl --kubeconfig '$KCFG' --context $FLEET-dp3 -n ${QUORUMS[0]} get pod $member \
+    uid=\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$victim -n ${QUORUMS[0]} get pod $member \
         -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
     [ -n \"\$uid\" ] && [ \"\$uid\" != '$old_uid' ]"
   wait_healthy "${QUORUMS[0]}" 900
@@ -393,25 +425,65 @@ act_isolation() {
 }
 
 # --- Act 3: shared evacuation — one Dataplane deletion moves every quorum --
+# quorum_holds <quorum> <plane> — the quorum has a settled member on the
+# plane (status.placement.current, set-wise; load-aware placement, #53).
+quorum_holds() {
+  # shellcheck disable=SC2086,SC2046 # intentional: one plane name per word
+  printf '%s\n' $(placement_planes "$1") | grep -qx "$2"
+}
+
 act_shared_evacuation() {
-  local q observer="" cand prefix
-  for cand in "${QUORUMS[@]}"; do [ "$cand" != "${QUORUMS[0]}" ] && observer="$cand"; done
+  local q observer="" cand prefix evac=dp2 dp
+  local on_evac=() untouched=() remaining=()
+  local -A before=()
+  # Which quorums hold a dp2 member is read from the LIVE placement —
+  # the load-aware founding spreads the suite's quorums over every plane,
+  # so the on/off split is fleet state, never a hardcoded list. The
+  # writer rides a quorum that DOES lose a member (the restart window it
+  # budgets is the evacuation's own), preferring one that is not act 4's
+  # failover subject.
+  for q in "${QUORUMS[@]}"; do
+    if quorum_holds "$q" "$evac"; then
+      on_evac+=("$q")
+      [ -z "$observer" ] && [ "$q" != "${QUORUMS[0]}" ] && observer="$q"
+    else
+      untouched+=("$q")
+      before[$q]="$(placement_planes "$q" | paste -sd, -)"
+    fi
+  done
+  [ -z "$observer" ] && [ "${#on_evac[@]}" -gt 0 ] && observer="${on_evac[0]}"
+  [ "${#on_evac[@]}" -gt 0 ] || fail "act 3: no suite quorum holds a member on $evac (placement: $(for q in "${QUORUMS[@]}"; do printf '%s=%s ' "$q" "$(placement_planes "$q" | paste -sd, -)"; done))"
   if [ -n "$observer" ]; then
     prefix="multi/$observer/evac"
     start_writer "$observer" "$prefix"
     wait_writer "$observer"
   fi
-  log "act 3: deleting Dataplane dp2 — every quorum's dp2 member re-selects onto $SPARE (shared hosting, ND10)"
-  kc mgmt delete dataplane dp2 --wait=false >/dev/null
-  for q in "${QUORUMS[@]}"; do
-    wait_planes "$q" dp1 dp4 dp3
+  # Each evacuated 3-member quorum re-selects onto its own missing
+  # plane: over a four-plane fleet the replacement is the one plane it
+  # did not hold, so every moved quorum converges on the remaining set.
+  for dp in "${DATA_PLANES[@]}"; do
+    [ "$dp" != "$evac" ] && remaining+=("$dp")
+  done
+  log "act 3: deleting Dataplane $evac — quorums $(paste -sd' ' <<< "${on_evac[*]}") re-select off it (shared hosting, ND10); $(paste -sd' ' <<< "${untouched[*]:-none}") stay put"
+  kc mgmt delete dataplane "$evac" --wait=false >/dev/null
+  for q in "${on_evac[@]}"; do
+    wait_planes "$q" "${remaining[@]}"
     wait_healthy "$q" 900
     wait_endpoint_ready 900 "$q"
     "$NLB" wait "$q" >/dev/null
     assert "act 3: TG targets equal the member pod IPs on :2379 for $q" tg_tracks_pods "$q"
-    assert_placement "after $q's evacuation onto $SPARE" "$q"
+    assert_placement "after $q's evacuation off $evac" "$q"
     assert "act 3: $q still publishes three member endpoints" \
       test "$(endpoints_of "$q" | wc -w)" -eq 3
+  done
+  for q in "${untouched[@]}"; do
+    wait_healthy "$q" 900
+    # A quorum with no member on the evacuated plane keeps its settled
+    # set — the deletion must not disturb it (snapshotted before the
+    # delete; its TG is re-asserted too, same as the movers').
+    assert "act 3: $q (no member on $evac) kept its settled planes (${before[$q]})" \
+      test "$(placement_planes "$q" | paste -sd, -)" = "${before[$q]}"
+    assert "act 3: TG targets equal the member pod IPs on :2379 for $q" tg_tracks_pods "$q"
   done
   dp_gone() { ! kc mgmt get dataplane dp2 >/dev/null 2>&1; }
   wait_for "Dataplane dp2 gone after the finalizer" 420 dp_gone
@@ -459,12 +531,15 @@ act_failover() {
   prefix="multi/$other/failover"
   start_writer "$other" "$prefix"
   wait_writer "$other"
-  for dp in dp3 dp2; do
-    ep="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
-      -o jsonpath="{.status.memberStatuses[?(@.dataPlane==\"$dp\")].clientEndpoint}" 2>/dev/null || true)"
-    [ -n "$ep" ] && { victim="$dp"; break; }
-  done
-  [ -n "$victim" ] || fail "act 4: no victim member for $q"
+  # The victim is q1's first settled member, read from its own
+  # status.placement.current (load-aware placement, #53: never a
+  # hardcoded plane preference).
+  victim="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
+    -o jsonpath='{.status.placement.current[0].name}')"
+  ep="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
+    -o jsonpath="{.status.memberStatuses[?(@.dataPlane==\"$victim\")].clientEndpoint}" 2>/dev/null || true)"
+  [ -n "$victim" ] || fail "act 4: no victim member for $q (status.placement.current)"
+  [ -n "$ep" ] || fail "act 4: no client endpoint for $q-$victim"
   # The killer shares the victim pod's node (hostPID reaches its etcd); a
   # plane runs whatever nodes Karpenter launched, so it is pinned, never left
   # to the scheduler.
@@ -507,7 +582,7 @@ YAML
   assert_placement "after $q's failover" "$q"
 }
 
-log "AWS multi-quorum suite: K=$QUORUM_COUNT on ${PLANES[*]} through $FLEET-vip"
+log "AWS multi-quorum suite: K=$QUORUM_COUNT 3-member quorums, load-aware spread across ${DATA_PLANES[*]}, through $FLEET-vip"
 log "NOTE: code-only drop; run only after the Chunk 3 cue point rebuilds the fleet"
 # Clean slate (#39): every harness-owned standing quorum goes, with the
 # operators live so their finalizers do the cleaning; foreign quorums are

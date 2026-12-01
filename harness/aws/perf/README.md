@@ -19,10 +19,12 @@ shape at 8 quorums on kind: it proves the mechanics for free before AWS.
 
 ## Order of a run (CP-C)
 
-1. The supervisor raises dp1's NodePool cap 8 -> 12 for the run (OD-5;
-   `MEMBER_DYNAMIC_MAX_NODES=12 clusters.sh member-pools dp1`) and confirms
-   `kubectl top` answers on every plane (metrics-server is known live on
-   mgmt and dp1; dp2-dp4 are unconfirmed).
+1. The supervisor confirms `kubectl top` answers on every plane
+   (metrics-server is known live on mgmt and dp1; the rest are
+   unconfirmed). No NodePool cap change: the load-aware spread (#53)
+   keeps every plane under the standing `MEMBER_DYNAMIC_MAX_NODES=8`
+   (the temporary dp1 cap bump to 12 that #43's density run needed is
+   retired — the even plane spread is now gated).
 2. The operator is deployed with the default range (`ENDPOINT_PORT_RANGE`
    unset: 2379-2428, 50 listeners per NLB) and 8 workers.
 3. `sample.sh "$PERF_OUT/run" &`
@@ -31,7 +33,7 @@ shape at 8 quorums on kind: it proves the mechanics for free before AWS.
    K=25), label `w8`.
 6. A/B: redeploy the operator step with `MAX_CONCURRENT_RECONCILES=1`, then
    `throughput.sh --waves 25 --label w1`, then `throughput.sh --ab w8 w1`.
-7. `density.sh --drain`; restore the dp1 cap to 8; stop the sampler.
+7. `density.sh --drain`; stop the sampler.
 
 Everything lands under `PERF_OUT` (default `state/aws-deploy/perf`):
 `density.md`, `throughput.md`, `throughput-results.tsv`, one
@@ -43,11 +45,17 @@ Every GATED line is an `assert` that can fail; a failing gate fails the run.
 
 - **density**: the pool shape after every batch (eqo-vip-1 appears with quorum
   #51 and eqo-vip-2 with #101; 50/50/10 at the end); all 110 EndpointReady and
-  QuorumHealthy with distinct in-range `(NLB, port)` endpoints; the 10 reused
+  QuorumHealthy with distinct in-range `(NLB, port)` endpoints; the load-aware
+  spread (#53): every Ready Dataplane's `status.members` within
+  `floor(110/N_DP)-1 .. ceil(110/N_DP)+1` (26..29 over 4 planes), per-zone
+  counts non-null and summing to `status.members` on Ready STS planes, and
+  each AZ's fleet-wide total within `floor(110/N_AZ)-2 .. ceil(110/N_AZ)+2`
+  (34..39 over 3 AZs); the 10 reused
   quorums take exactly the freed `eqo-vip-0` ports and no other endpoint moves;
   zero `AWSNLBError` events and zero throttled ELB outcomes over the 10-minute
   hold; after `--drain`, zero pool NLBs and zero available EBS volumes.
-  *Recorded*: the steady ELB calls/s (expect about quorums/30 = 3.7) and the
+  *Recorded*: the steady ELB calls/s (expect about quorums/30 = 3.7), the
+  per-plane and per-AZ spread, and the
   reconcile / queue-duration percentiles.
 - **throughput**: no quorum stuck past 15 minutes; every roll in place
   (placement member names unchanged, no `Updating=True/Replacing`, sampled

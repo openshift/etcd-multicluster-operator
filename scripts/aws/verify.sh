@@ -770,7 +770,10 @@ done < <(jq -r '.items[] | [.metadata.namespace, .metadata.name] | @tsv' "$TMP/e
 # Zones are observed, not declared: the dp-admin role may resolve each
 # plane's subnets to zones, every sts Dataplane carries the three hydrated
 # zones its VPC registers, and every plane's member capacity is one dynamic
-# unpinned pool that launches nodes on demand (ADR-0036).
+# unpinned pool that launches nodes on demand (ADR-0036). The load-aware
+# selector's inputs are gated too (#53, ADR-0048): a Ready Dataplane
+# reports its plane-wide status.members, and a zoned (STS-backed) one
+# reports per-zone counts that sum to it.
 
 # The inline policy sts.sh attaches to the dp-admin role (its DP_ADMIN_POLICY).
 DP_ADMIN_POLICY_NAME="etcd-dataplane-admin"
@@ -812,6 +815,25 @@ dataplane_zones_ok() {
     && [ "${bare:-1}" -eq 0 ]
 }
 
+# dataplane_members_ok <dp> — the load-aware selector's load inputs landed
+# (#53, ADR-0048): a Ready Dataplane reports status.members (plane-wide
+# Member count, every hub), and a zoned (STS-backed) one reports a
+# non-null per-zone count for every zone that sums to status.members. A
+# non-Ready plane is not judged (its counts are nil by contract).
+dataplane_members_ok() {
+  local dp="$1" doc
+  doc="$(kc "$MGMT" get dataplane "$dp" -o json 2>/dev/null || true)"
+  [ -n "$doc" ] || return 1
+  printf '%s' "$doc" | jq -e '
+    if any(.status.conditions[]?; .type == "Ready" and .status == "True")
+    then (.status.members != null)
+         and (if ((.status.zones // []) | length) > 0
+              then ([.status.zones[].members] | all(. != null))
+                   and (([.status.zones[].members] | add) == .status.members)
+              else true end)
+    else true end' >/dev/null
+}
+
 # member_pools_ok <dp> — the plane runs exactly ONE member NodePool, the
 # dynamic one: no spec.replicas, no zone requirement. No static pool of any
 # earlier shape (the zone-pinned static eqo-member, eqo-member-anchor*)
@@ -840,6 +862,8 @@ check "mgmt: $DP_ADMIN_ROLE policy allows ec2:DescribeSubnets and eks:DescribeCl
 for c in "${DPS[@]}"; do
   check "$c: Dataplane status.zones hydrated (the VPC's zone ids, with names and subnets)" \
     dataplane_zones_ok "$c"
+  check "$c: Ready Dataplane reports status.members (zoned planes: per-zone counts sum to it)" \
+    dataplane_members_ok "$c"
   check "$c: one member NodePool ($MEMBER_DYNAMIC_POOL), dynamic, no zone requirement; no static or anchor pool, no anchor-labelled node" \
     member_pools_ok "$c"
 done

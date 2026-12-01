@@ -299,3 +299,66 @@ every_dataplane_counted() { [ -z "$(dataplanes_without_count)" ]; }
 dataplane_member_total() {
   kc mgmt get dataplanes -o json | jq '[.items[].status.members // 0] | add // 0'
 }
+
+dataplane_total_reached() { [ "$(dataplane_member_total)" -ge "$1" ]; }
+
+# --- load-aware spread gates (#53, ADR-0048) ---------------------------------
+# The density run's placement gates: the founding spread must be even
+# across planes, per-zone counts must be intact on zoned (STS) planes,
+# and the fleet-wide AZ totals must be even. Every helper is read-only
+# over `kc mgmt get dataplanes`; each returns the OFFENDING names
+# ("" when the gate holds), so density.sh can both gate and name the
+# violation.
+
+# ready_dataplanes_json — the Ready Dataplanes' documents, as one array
+ready_dataplanes_json() {
+  kc mgmt get dataplanes -o json | jq '[.items[]
+    | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))]'
+}
+
+# spread_bounds <total> <buckets> [min-slack] — "lo hi": threshold band
+# around an ideal <total>/<buckets> split (#53, ADR-0048). Slack is ~10% of
+# the ideal bucket load (floored at min-slack, default 2) so the gate catches
+# stacking or plane/AZ starvation well below node caps without flaking on a
+# 1-2 member poll-boundary or shared-fleet offset (e.g. 24..31 per plane and
+# 32..41 per AZ at 110 over 4 planes x 3 AZs).
+spread_bounds() {
+  local total="$1" buckets="$2" min_slack="${3:-2}" ideal slack lo hi
+  ideal=$(( total / buckets ))
+  slack=$(( (ideal + 9) / 10 ))
+  [ "$slack" -ge "$min_slack" ] || slack="$min_slack"
+  lo=$(( ideal - slack ))
+  [ "$lo" -ge 0 ] || lo=0
+  hi=$(( (total + buckets - 1) / buckets + slack ))
+  echo "$lo $hi"
+}
+
+# planes_out_of_bounds <ready-json> <lo> <hi> — Ready Dataplane names
+# whose status.members lies outside [lo, hi]
+planes_out_of_bounds() {
+  printf '%s' "$1" | jq -r --argjson lo "$2" --argjson hi "$3" \
+    '.[] | select((.status.members // -1) < $lo or (.status.members // -1) > $hi)
+     | .metadata.name' | paste -sd' ' -
+}
+
+# zones_broken <ready-json> — Ready STS Dataplane names (zones reported)
+# with a null per-zone count anywhere or per-zone counts that do not sum
+# to status.members
+zones_broken() {
+  printf '%s' "$1" | jq -r '
+    .[] | select(((.status.zones // []) | length) > 0)
+        | select(([.status.zones[].members | select(. == null)] | length > 0)
+                  or (([.status.zones[].members] | add) != .status.members))
+        | .metadata.name' | paste -sd' ' -
+}
+
+# az_out_of_bounds <ready-json> <lo> <hi> — "zone=count" pairs for AZs
+# whose fleet-wide member total (every Ready STS Dataplane's per-zone
+# counts summed by zone name) lies outside [lo, hi]
+az_out_of_bounds() {
+  printf '%s' "$1" | jq -r --argjson lo "$2" --argjson hi "$3" '
+    [ .[] | .status.zones[]? | select(.members != null) ]
+    | group_by(.name)
+    | map({key: .[0].name, value: ([.[].members] | add)})
+    | .[] | select(.value < $lo or .value > $hi) | "\(.key)=\(.value)"' | paste -sd' ' -
+}

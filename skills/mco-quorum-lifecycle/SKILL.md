@@ -266,6 +266,11 @@ Command:
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" \
       create namespace "$cns" --dry-run=client -o yaml \
       | kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" apply -f -
+    for _ in $(seq 1 30); do
+      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" -n "$cns" \
+        get serviceaccount default >/dev/null 2>&1 && break
+      sleep 1
+    done
     for k in ca.crt tls.crt tls.key; do
       kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" get secret "$qname-client-tls" \
         -o jsonpath="{.data.${k//./\\.}}" | base64 -d > "$tmp/$k"

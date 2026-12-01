@@ -3,17 +3,40 @@
 # created is gone: member pods and Member objects on every plane, the
 # per-cluster namespaces, the Secrets on mgmt, and the member data (#7).
 # Usage: stop.sh one|three
+#
+# Placement is load-aware (#53, ADR-0048): the quorum's members sit on
+# whatever planes were least loaded at launch, so the planes and member
+# names are SNAPSHOTTED from status.placement.current before the delete
+# (once the EtcdCluster is gone, the status that names them is gone with
+# it); without a standing cluster the snapshot falls back to every data
+# plane. The leftover checks themselves — namespaces, member pods,
+# claims and volumes — run across EVERY data plane, placed or not.
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"
 profile "${1:-}"
 
+# STOP_ROWS — "<plane> <member>" per settled member, snapshotted before
+# the delete. Member names carry the -a/-b suffix (ND11) and are not
+# derivable from the plane; the plane set is not the profile's names.
+STOP_ROWS=()
 if cluster_exists; then
-  for dp in "${PLANES[@]}"; do
-    assert "$dp: member pod $(member_pod "$dp") exists before the stop" \
-      kc "$dp" -n "$NAME" get pod "$(member_pod "$dp")"
+  mapfile -t STOP_ROWS < <(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" \
+    -o jsonpath='{range .status.placement.current[*]}{.name}{" "}{.member}{"\n"}{end}' 2>/dev/null || true)
+fi
+if [ "${#STOP_ROWS[@]}" -eq 0 ]; then
+  for dp in "${DATA_PLANES[@]}"; do STOP_ROWS+=("$dp "); done
+fi
+
+if cluster_exists; then
+  for row in "${STOP_ROWS[@]}"; do
+    read -r dp member <<< "$row"
+    [ -n "$member" ] || continue
+    assert "$dp: member pod $member exists before the stop" \
+      kc "$dp" -n "$NAME" get pod "$member"
   done
-  log "deleting EtcdCluster $NAME"
+  STOP_PLANES="$(printf '%s\n' "${STOP_ROWS[@]}" | cut -d' ' -f1 | paste -sd' ' -)"
+  log "deleting EtcdCluster $NAME (placed on: $STOP_PLANES)"
   START="$(date +%s)"
   teardown_cluster
   log "stopped $(( $(date +%s) - START ))s after delete"
@@ -23,9 +46,13 @@ fi
 
 gone() { ! "$@"; }
 assert "EtcdCluster $NAME is gone" gone cluster_exists
-for dp in "${PLANES[@]}"; do
-  assert "$dp: member pod terminated" gone kc "$dp" -n "$NAME" get pod "$(member_pod "$dp")"
-  assert "$dp: Member object gone" gone kc "$dp" -n "$NAME" get member "$(member_pod "$dp")"
+for row in "${STOP_ROWS[@]}"; do
+  read -r dp member <<< "$row"
+  [ -n "$member" ] || continue
+  assert "$dp: member pod $member terminated" gone kc "$dp" -n "$NAME" get pod "$member"
+  assert "$dp: Member object $member gone" gone kc "$dp" -n "$NAME" get member "$member"
+done
+for dp in "${DATA_PLANES[@]}"; do
   assert "$dp: namespace $NAME gone" gone kc "$dp" get namespace "$NAME"
   assert "$dp: no member pod left in any namespace" bash -c "
     [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pods -A \
@@ -38,14 +65,20 @@ assert "mgmt: no Secret/Certificate/Issuer of $NAME left (got $leftover)" test "
 # The member operator wipes the member's hostPath data before it releases
 # the Member (a finalizer plus a cleaner pod), so by now the namespace is
 # gone the data must be too. If it is not, fail — and clear it anyway so
-# the next run starts clean.
-for dp in "${PLANES[@]}"; do
+# the next run starts clean. The data dir only ever exists on a plane that
+# hosted a member, so the loop is the snapshot's planes.
+for row in "${STOP_ROWS[@]}"; do
+  read -r dp _member <<< "$row"
   state="$(data_dir_state "$dp")"
   log "$dp: member data dir after stop: $state"
   assert "$dp: member data dir removed by the stop" test "$state" = absent
   if [ "$state" = present ]; then wipe_data_dir "$dp"; fi
-  # A PVC-backed member's data is a claim (#13): the claim and its bound
-  # volume must be gone with the member (reclaim Delete on the class).
+done
+# A PVC-backed member's data is a claim (#13): the claim and its bound
+# volume must be gone with the member (reclaim Delete on the class) —
+# on EVERY data plane, placed or not, so a move or an earlier shape's
+# placement cannot hide a leftover.
+for dp in "${DATA_PLANES[@]}"; do
   assert "$dp: no data claim of $NAME left" bash -c "
     [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pvc -A -o name 2>/dev/null | grep \"/$NAME-\")\" ]"
   assert "$dp: no PersistentVolume of $NAME left" bash -c "
