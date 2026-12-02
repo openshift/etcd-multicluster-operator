@@ -306,4 +306,69 @@ w2_delete
 clean_member_data "$W2_NS"
 trap - EXIT
 
+# --- W60 (#60, ADR-0049): a quorum AT the member-name budget is healthy ----
+# The control CRD bounds quorum names at 44 characters (a member is named
+# <quorum>-<plane>-a|b and must fit the 63-character DNS-label budget with 16
+# characters reserved for plane names). The denial half of the witness lives
+# in admission.sh (45-character EtcdCluster and 17-character Dataplane are
+# refused); this is the other edge: a quorum named EXACTLY 44 characters is
+# admitted, reaches QuorumHealthy=True, and every placed member carries the
+# full <quorum>-<plane>-a name. The kind planes are dp1..dp4 (3 characters), so
+# the member names are 50 characters here; the 63 ceiling is reached only with
+# a 16-character plane name.
+W60_QUORUM_MAX=44
+W60="e2e-budget-"
+while [ "${#W60}" -lt "$W60_QUORUM_MAX" ]; do W60="${W60}x"; done
+[ "${#W60}" -eq "$W60_QUORUM_MAX" ] || fail "W60: fixture name is ${#W60} characters, want $W60_QUORUM_MAX"
+W60_NS=""
+w60_get() { kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$W60" -o "jsonpath=$1"; }
+w60_healthy() { [ "$(w60_get '{.status.conditions[?(@.type=="QuorumHealthy")].status}')" = True ]; }
+w60_gone() { ! kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$W60" >/dev/null 2>&1; }
+w60_ns_gone() { # every plane has retired the W60 fleet namespace
+  local dp
+  for dp in "${DATA_PLANES[@]}"; do
+    ! kubectl --context "$(kctx "$dp")" get namespace "$W60_NS" >/dev/null 2>&1 || return 1
+  done
+}
+w60_delete() { # delete the W60 quorum and wait out its plane namespaces
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$W60" --ignore-not-found >/dev/null
+  wait_for "W60: $W60 removed" 180 w60_gone
+  [ -z "$W60_NS" ] || wait_for "W60: namespace $W60_NS gone on every plane" "$CLEANUP_BUDGET_S" w60_ns_gone
+}
+trap 'kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$W60" --ignore-not-found --wait=false >/dev/null 2>&1 || true' EXIT
+
+if ! w60_gone; then
+  W60_NS="$(fleet_ns "$QUORUM_NAMESPACE" "$W60")"
+  log "W60: removing a leftover $W60 from an earlier run"
+  w60_delete
+  [ -z "$W60_NS" ] || clean_member_data "$W60_NS"
+fi
+log "W60: creating $W60 (${#W60} characters, one founder)"
+sed -e "s/^  name: $QUORUM_NAME\$/  name: $W60/" -e "s/^  members: 3\$/  members: 1/" "$RENDERED" \
+  | kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f - >/dev/null
+wait_for "W60: $W60 QuorumHealthy=True" 300 w60_healthy
+W60_NS="$(wait_fleet_ns "$QUORUM_NAMESPACE" "$W60")"
+[ -n "$W60_NS" ] || fail "W60: $W60 published no fleet identity"
+W60_PLACEMENT="$(placement_members "$QUORUM_NAMESPACE" "$W60")"
+
+assert "W60: the quorum name is exactly $W60_QUORUM_MAX characters and was admitted" \
+  test "${#W60}" -eq "$W60_QUORUM_MAX"
+assert "W60: one member is placed (got $(printf '%s\n' "$W60_PLACEMENT" | grep -c .))" \
+  test "$(printf '%s\n' "$W60_PLACEMENT" | grep -c .)" = 1
+while read -r plane member; do
+  [ -n "$member" ] || continue
+  assert "W60: member $member is named <quorum>-$plane-a, in full (${#member} characters)" \
+    test "$member" = "$W60-$plane-a"
+  assert "W60: member name is ${#member} characters, inside the 63-character DNS-label budget" \
+    test "${#member}" -eq $((W60_QUORUM_MAX + 1 + ${#plane} + 2)) -a "${#member}" -le 63
+  assert "W60: Member $member exists on $plane at the budgeted name" \
+    kubectl --context "$(kctx "$plane")" -n "$W60_NS" get member "$member"
+  assert "W60: member pod $member on $plane is Running" \
+    bash -c "[ \"\$(kubectl --context $(kctx "$plane") -n $W60_NS get pod $member -o jsonpath='{.status.phase}')\" = Running ]"
+done <<< "$W60_PLACEMENT"
+
+w60_delete
+clean_member_data "$W60_NS"
+trap - EXIT
+
 finish
