@@ -1,6 +1,6 @@
 # ADR-0016: MVP operand shape — bare hostNetwork pod, thin etcd image
 
-- **Status:** Accepted — superseded in part by [ADR-0025](0025-origin-etcd-operand-and-explicit-etcdversion.md) (#16): the operand is now the OKD origin-etcd image consumed directly (digest-pinned, `/usr/bin` layout), not a thin wrapper on the upstream image; and by [ADR-0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md) (#5): member pods are pod-network and advertise API-server-assigned NodePorts, not `hostNetwork` on fixed ports. Superseded in part by [ADR-0032](0032-dataplane-volume-templates.md) (#13): member data on a hostPath directory is no longer the only backing — a data plane may carry volume claim templates and its members then run on PVCs, while hostPath remains the default when none are set
+- **Status:** Accepted — superseded in part by [ADR-0025](0025-origin-etcd-operand-and-explicit-etcdversion.md) (#16): the operand is now the OKD origin-etcd image consumed directly (digest-pinned, `/usr/bin` layout), not a thin wrapper on the upstream image; and by [ADR-0030](0030-multi-quorum-dynamic-nodeports-and-shared-vip.md) (#5): member pods are pod-network and advertise API-server-assigned NodePorts, not `hostNetwork` on fixed ports. Superseded in part by [ADR-0032](0032-dataplane-volume-templates.md) (#13): member data on a hostPath directory is no longer the only backing — a data plane may carry volume claim templates and its members then run on PVCs, while hostPath remains the default when none are set. Update 2026-11-09 (#7)'s deletion-time root hostPath cleaner pod is superseded by [ADR-0050](0050-member-data-hygiene-and-crash-safe-inplace-intent.md) (#4): no cleaner pod runs; the next member pod's `wipe-stale-data` init container clears stale data at start
 - **Date:** 2026-11-07
 
 ## Context
@@ -58,3 +58,16 @@ namespace — and the Dataplane's finalizer — hostage. A rejoining member
 still wipes stale data itself (ADR-0019). The "hostPath data outlives the
 CRs" consequence above no longer holds.
 
+## Update (2026-12-02, #4)
+
+Superseded in part by
+[ADR-0050](0050-member-data-hygiene-and-crash-safe-inplace-intent.md) H1: the
+deletion-time root hostPath cleaner pod described above is retired, along with
+the member operator's `CleanupNamespace` and its `nodes` read access. Deleting
+a hostPath `Member` without `spec.retainData` stops its pod and releases the
+finalizer at once (`DataCleanupSkipped`); the data stays on the node until the
+next member pod mounting that directory wipes it at start (the universal
+`wipe-stale-data` init container, ADR-0050 H2) or a harness backstop removes
+it. PVC-backed members are unchanged: their claims are deleted. The "hostPath
+data outlives the CRs" consequence holds again — for hostPath, which remains
+dev-harness-only.

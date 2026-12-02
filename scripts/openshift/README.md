@@ -102,7 +102,7 @@ change around the stock fleet harness:
 | 7 | dp-admin trust: appended a second statement allowing the ROSA control role | AWS, additive | identity | The mgmt IRSA pin is preserved verbatim; teardown removes only the appended statement. |
 | 8 | Control-operator Deployment patches: AWS flags (`--aws-region`, `--aws-sts-role-arn`, `--aws-nlb-*`) + projected token volume + web-identity env | ROSA, kustomize overlay | deploy | Same overlay pattern as the fleet's deploy layer; zero operator-code changes. |
 | 9 | VIP render: nodeSelector/tolerations dropped, internal-registry image, `hostnetwork-v2` SCC granted to the namespace default SA | ROSA | deploy | The kind VIP shape on OpenShift. |
-| 10 | Member pod admits under the default `restricted-v2` SCC (no custom SCC, no `anyuid`) | — | **no change** | The PVC-backed member pod carries no securityContext and needs none on OpenShift: PSA on new namespaces is audit/warn only, and the SCC assigns UID/fsGroup. The hostPath cleaner (root + hostPath) never runs on PVC-backed members. |
+| 10 | Member pod admits under the default `restricted-v2` SCC (no custom SCC, no `anyuid`) | — | **no change** | The PVC-backed member pod carries no securityContext and needs none on OpenShift: PSA on new namespaces is audit/warn only, and the SCC assigns UID/fsGroup. No cleaner pod exists: stale data is wiped by the member pod's own `wipe-stale-data` init container, scoped to its claim, with no securityContext (ADR-0050, #4). |
 
 **Operator code changes: none.** Both operators ran the exact `main`
 images the fleet runs, so no rebuild was needed and the EKS fleet's

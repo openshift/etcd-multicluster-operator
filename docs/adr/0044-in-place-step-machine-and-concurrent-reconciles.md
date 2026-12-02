@@ -1,6 +1,10 @@
 # ADR-0044: In-place roll as a stateless step machine — one member acted on per reconcile pass, concurrent reconciles
 
-- **Status:** Accepted 2026-11-19
+- **Status:** Accepted 2026-11-19 — D3's single-pass atomicity requirement and
+  the #56 limitation retired by
+  [ADR-0050](0050-member-data-hygiene-and-crash-safe-inplace-intent.md) H3 (#56):
+  a durable `in-place-intent` record persisted before the delete makes the
+  single pass a fast path, not a correctness requirement
 - **Date:** 2026-11-18
 - **Work items:** #43 (one member per pass), #50 (bootstrap-list recovery,
   folded in), #47 (kind PVC in-place proof, folded in)
@@ -65,6 +69,13 @@ pass's projection would recreate the Member as a plain shell without
 `replaced-from`, and the join-wipe would treat the retained WAL as stale and
 delete it. "One member per pass" means one member acted on per pass, never
 half a replacement per pass.
+
+*Superseded in part (2026-12-02, #56):*
+[ADR-0050](0050-member-data-hygiene-and-crash-safe-inplace-intent.md) H3
+persists the step's intent on the `EtcdCluster` before its first destructive
+write and recovers it before placement resolution, so a pass that ends between
+the delete and the create no longer loses the retained WAL. The step still runs
+delete → await-gone → create in one pass when it can; that is now a fast path.
 
 **D4 — The gate deadline is a pure function of observed objects.** A member
 is past its deadline when it carries `replaced-from`, runs the spec image,
@@ -140,7 +151,9 @@ and fixed in control-operator `cf9c8ce`.
   replace engine still hold a worker (#55). An operator restart
   between an in-place delete and the successor's create recreates a plain shell
   and the join-wipe deletes the retained WAL; this window already existed and
-  D3 does not widen it (#56).
+  D3 does not widen it (#56). *(Retired 2026-12-02 by
+  [ADR-0050](0050-member-data-hygiene-and-crash-safe-inplace-intent.md) H3:
+  the in-place intent is recovered before the projection runs.)*
 - The kind PVC suite gains an in-place act proving claim retention and
   adoption, ahead of the AWS gp3 run (#47).
 

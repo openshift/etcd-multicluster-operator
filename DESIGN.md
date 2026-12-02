@@ -159,6 +159,15 @@ is defense in depth. Rotation is staged member-by-member so quorum never
 drops. `--peer-auto-tls` prohibited. FIPS: RHEL/OpenShift FIPS-enabled nodes;
 TLS layer is the future hybrid-PQC insertion point.
 
+Pod security (ADR-0050): no pod either operator creates sets `runAsUser` or
+mounts a directory shared across quorums. A PVC-backed member pod — the
+production shape — carries no `securityContext`, `hostPath`, `hostNetwork` or
+host port and admits under OpenShift's default `restricted-v2` SCC (Pod
+Security Admission `restricted`) with no custom SCC; stale member data is
+wiped inside the member's own pod, scoped to its own volume, never by a
+cleaner pod. hostPath-backed members need `hostPath` access and are
+dev-harness-only.
+
 ## 8. Network variants
 
 **Cloud profile (reference: AWS, same region).** One VPC per member cluster
@@ -190,7 +199,9 @@ an assumed topology.
   and verification does the operator remove the failed member — never the
   reverse order.
 - **Rolling upgrade:** one member at a time; quorum health gate between
-  steps.
+  steps. An in-place step is recorded on the `EtcdCluster` before its
+  destructive write, so an operator restart mid-step resumes it on the
+  member's retained data instead of losing it (ADR-0044, ADR-0050).
 - **Backup/restore (ADR-0011):** policy from the hub, data never through
   it — each member's backup-restore sidecar snapshots (full + delta,
   quorum-consistency-checked) directly to object store (S3/AzureBlob,
@@ -398,6 +409,7 @@ document. Known gaps that shaped the current implementation:
 | M9 | Flip-back safety, stale-data auto-clean, generation guard | 0019 |
 | M10 | OpenShift API conventions; `make api-lint` at zero findings | 0020 |
 | M11 | One-swap member replacement; dead-retiree ordering; retired-plane janitor | 0021 |
+| #4, #56 | Stale-data wipe in every member pod (founders too), no cleaner pods, OpenShift SCC/PSA posture; crash-safe in-place replacement (durable intent + retained-claim provenance) | 0050 |
 
 Multi-tenancy on a shared data plane — pod-network members, API-server
 allocated NodePorts, density-aware placement and one shared VIP fronting

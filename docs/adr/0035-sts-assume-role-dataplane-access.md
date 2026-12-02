@@ -81,7 +81,11 @@ member-operator repo owns the matching `ClusterRole` and group-bound
 `ClusterRoleBinding` (`config/rbac/control_role*.yaml`); the harness
 applies them to every plane. The rules are the inventory of what the
 control operator does on a data plane — Members, TargetGroupBindings,
-namespaces, nodes, cleaner pods and PKI Secrets — and no more.
+namespaces, nodes, canary pods and coordinated drift-roll pod deletions,
+and PKI Secrets — and no more. (Corrected 2026-12-02 by
+[ADR-0050](0050-member-data-hygiene-and-crash-safe-inplace-intent.md), #4: the
+control operator never created cleaner pods; its `pods` rule covers the #44
+etcd-version canaries and the #48 drift-roll deletions only.)
 
 **D4 — `Dataplane.spec` gains a mutable auth union.** `kubeconfigSecret`
 (kind/dev) XOR `sts {clusterName, roleARN?, region?}`. `clusterName` is
