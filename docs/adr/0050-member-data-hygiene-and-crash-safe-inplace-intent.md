@@ -1,6 +1,6 @@
 # ADR-0050: Member data hygiene and crash-safe in-place replacement — one member-scoped wipe, no cleaner pods, durable in-place intent
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-12-02)
 - **Date:** 2026-12-02
 - **Work items:** #4 (member data hygiene, OpenShift SCC/PSA posture), #56
   (operator restart between an in-place delete and its successor's create)
@@ -258,8 +258,28 @@ across quorums. Operator RBAC after this decision:
 
 ## Verification
 
-The harness witnesses that prove the decision (live tallies are recorded in
-this section when the status moves to Accepted):
+Live verification completed on 2026-12-02 (**1,001 PASS / 0 FAIL** across both
+tiers, plus unit/envtest/lint gates):
+
+- **Unit & envtest:** `member-operator` (`make test lint api-lint` green: 91/91
+  controller specs at 78.8% coverage + 21/21 webhook specs; zero references to
+  `cleanupPod`, `CleanupNamespace`, `RunAsUser`, or `nodes` RBAC);
+  `control-operator` (`make test lint api-lint` green: 324/324 controller specs
+  at 76.3% coverage, incl. 20 mutation-checked intent-recovery specs).
+- **Kind tier (`500 PASS / 0 FAIL` across 6 suites):** clean-slate
+  `clusters-up`, `images`, `deploy`, `fips-check` (`rc=0`); `e2e-create` 63/0
+  (**W2**), `e2e-scale` 24/0, `e2e-replace` 52/0, `e2e-update` 214/0,
+  `e2e-destroy` 16/0, `e2e-pvc` 131/0 (**W1**).
+- **AWS EKS tier on `eqo-usw2` (`us-west-2`, `501 PASS / 0 FAIL`, first shot):**
+  `registry.sh all` and `deploy.sh all` (`rc=0`; live ClusterRole check
+  confirmed 0 `nodes` rules on `dp1` and 0 cleaner pods across `dp1..dp4`);
+  `mco-verify-fleet` (`SOP-DONE`) and `mco-suite-run` (`SOP-DONE`,
+  `chain-20261202T160806Z.log`): `launch-one` 26/0, `operate-one` 12/0,
+  `stop-one` 22/0, `launch-three` 52/0, `operate-three` 14/0, `stop-three`
+  30/0, `move` 28/0, `update` 192/0, `verify` `rc=0`; zero state holds
+  (`dp1..dp4 Ready=True, MEMBERS=0`, 0 pool NLBs, 0 available EBS volumes).
+
+Witness definitions:
 
 - **W1 — `harness/e2e/pvc.sh`, single-voter PVC in-place crash (#56).** A
   one-member PVC-backed quorum takes an acknowledged sentinel write, is patched
