@@ -233,7 +233,7 @@ act_dead_member() {
   dead_member="$(current_member_on "$dead")"
   [ -n "$dead_member" ] || fail "act C: no member placed on $dead"
   oracle_start C-dead-member
-  restarts_before="$(kubectl --context "$(kctx "$dead")" -n "$QUORUM_NAME" get pod "$dead_member" \
+  restarts_before="$(kubectl --context "$(kctx "$dead")" -n "$(quorum_ns)" get pod "$dead_member" \
     -o jsonpath='{.status.containerStatuses[0].restartCount}')"
   log "act C: killing member etcd $dead_member (kubelet will restart the container; the window is the churn)"
   # Surgical: the member runs as /usr/bin/etcd --name=<member> (OpenShift
@@ -251,7 +251,7 @@ act_dead_member() {
   # depends on which member happened to be chosen.
   restarts_after="$restarts_before"
   for _ in $(seq 1 90); do
-    restarts_after="$(kubectl --context "$(kctx "$dead")" -n "$QUORUM_NAME" get pod "$dead_member" \
+    restarts_after="$(kubectl --context "$(kctx "$dead")" -n "$(quorum_ns)" get pod "$dead_member" \
       -o jsonpath='{.status.containerStatuses[0].restartCount}' 2>/dev/null || echo 0)"
     [ "${restarts_after:-0}" -gt "${restarts_before:-1}" ] && break
     sleep 1

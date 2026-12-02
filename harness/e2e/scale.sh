@@ -14,6 +14,9 @@ MGMT="$(kctx mgmt)"
 # Start from a clean slate.
 if kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" >/dev/null 2>&1; then
   log "deleting existing $QUORUM_NAME for a fresh run"
+  # The plane namespace must be read off the CR before it is deleted, or the
+  # teardown below resolves "" and passes vacuously.
+  remember_quorum_ns
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$QUORUM_NAME" >/dev/null
   wait_for "old EtcdCluster removed" "$CLEANUP_BUDGET_S" \
     bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$QUORUM_NAME'"
@@ -24,7 +27,7 @@ fi
 # cleanup releases the finalizer by design), and a stale WAL poisons the
 # fresh single-member quorum so it campaigns for peers that no longer
 # exist. The wipe is a no-op when there is nothing to remove.
-clean_member_data "$QUORUM_NAME"
+clean_member_data "$(quorum_ns)"
 
 log "creating $QUORUM_NAME with a single member (placement is control's, ADR-0039)"
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<EOF
@@ -117,9 +120,9 @@ assert "shrunk to exactly 1 voter (the survivor, $SURVIVOR_MEMBER on $SURVIVOR_P
 for dp in "${GROWN_SET[@]}"; do
   [ "$dp" != "$SURVIVOR_PLANE" ] || continue
   wait_for "removed data plane $dp projection gone" 120 \
-    bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
+    bash -c "! kubectl --context $(kctx "$dp") get namespace '$(quorum_ns)' 2>/dev/null"
   assert "removed data plane $dp projection is gone" \
-    bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
+    bash -c "! kubectl --context $(kctx "$dp") get namespace '$(quorum_ns)' 2>/dev/null"
 done
 
 # --- flip back mid-growth, then rejoin (ADR-0019 hardening) ---------------
@@ -155,9 +158,9 @@ assert "flip-back converged to exactly 1 voter (still $SURVIVOR_MEMBER — the s
 for dp in "${GROWN_SET[@]}"; do
   [ "$dp" != "$SURVIVOR_PLANE" ] || continue
   wait_for "flip-back left no orphaned projection on $dp" 300 \
-    bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
+    bash -c "! kubectl --context $(kctx "$dp") get namespace '$(quorum_ns)' 2>/dev/null"
   assert "flip-back left no orphaned projection on $dp" \
-    bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
+    bash -c "! kubectl --context $(kctx "$dp") get namespace '$(quorum_ns)' 2>/dev/null"
 done
 
 log "growing back to 3 members (the selector re-admits the planes; stale data auto-cleaned)"

@@ -43,14 +43,14 @@ CERTDIR="$(client_cert_dir)"
 assert_placement "before the node restarts"
 
 # --- baseline ---------------------------------------------------------------
-OLD_IP="$(kubectl --context "$VCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o jsonpath='{.spec.advertisement.address}')"
-OLD_NODE_NAME="$(kubectl --context "$VCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o jsonpath='{.spec.advertisement.nodeName}')"
-MEMBER_UID="$(kubectl --context "$VCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o jsonpath='{.metadata.uid}')"
-PEER_PORT="$(kubectl --context "$VCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o jsonpath='{.status.peerNodePort}')"
+OLD_IP="$(kubectl --context "$VCTX" -n "$(quorum_ns)" get member "$MEMBER" -o jsonpath='{.spec.advertisement.address}')"
+OLD_NODE_NAME="$(kubectl --context "$VCTX" -n "$(quorum_ns)" get member "$MEMBER" -o jsonpath='{.spec.advertisement.nodeName}')"
+MEMBER_UID="$(kubectl --context "$VCTX" -n "$(quorum_ns)" get member "$MEMBER" -o jsonpath='{.metadata.uid}')"
+PEER_PORT="$(kubectl --context "$VCTX" -n "$(quorum_ns)" get member "$MEMBER" -o jsonpath='{.status.peerNodePort}')"
 OLD_ETCD_ID="$(member_json | jq -r --arg n "$MEMBER" '.members[] | select(.name == $n) | .ID')"
 PLANES_BEFORE="$(placement_planes "$QUORUM_NAMESPACE" "$QUORUM_NAME" | tr ' ' '\n' | sort | paste -sd, -)"
 [ -n "$OLD_IP" ] && [ -n "$OLD_ETCD_ID" ] || fail "no baseline for $MEMBER (address '$OLD_IP', etcd ID '$OLD_ETCD_ID')"
-assert "baseline: $MEMBER advertises its node IP $OLD_IP" member_address_ok "$VICTIM" "$QUORUM_NAME" "$MEMBER"
+assert "baseline: $MEMBER advertises its node IP $OLD_IP" member_address_ok "$VICTIM" "$(quorum_ns)" "$MEMBER"
 etcd_client "$CERTDIR" "$(eps)" put readvertise-marker "before-$$" >/dev/null
 
 cert_sans() { # <secret-source> — the member serving certificate's IP SANs, one per line
@@ -105,9 +105,9 @@ wait_for "$VICTIM apiserver back (new address)" 300 kubectl --context "$VCTX" ge
 
 # --- the member re-advertises ------------------------------------------------
 wait_for "$MEMBER re-adopted $NEW_IP (spec.advertisement.address)" "$REJOIN_BUDGET_S" bash -c "
-  [ \"\$(kubectl --context $VCTX -n $QUORUM_NAME get member $MEMBER -o jsonpath='{.spec.advertisement.address}')\" = '$NEW_IP' ]"
+  [ \"\$(kubectl --context $VCTX -n $(quorum_ns) get member $MEMBER -o jsonpath='{.spec.advertisement.address}')\" = '$NEW_IP' ]"
 wait_for "$MEMBER pod Running and Ready on the new address" "$REJOIN_BUDGET_S" bash -c "
-  [ \"\$(kubectl --context $VCTX -n $QUORUM_NAME get member $MEMBER \
+  [ \"\$(kubectl --context $VCTX -n $(quorum_ns) get member $MEMBER \
       -o jsonpath='{.status.conditions[?(@.type==\"PodRunning\")].status}')\" = True ]"
 wait_for "QuorumHealthy=True after the re-advertise" "$REJOIN_BUDGET_S" bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
@@ -117,11 +117,11 @@ wait_for "QuorumHealthy=True after the re-advertise" "$REJOIN_BUDGET_S" bash -c 
 # --- assertions ---------------------------------------------------------------
 assert_placement "after the re-advertise"
 assert "$MEMBER advertises the node's new IP $NEW_IP (spec, status and pod agree)" \
-  member_address_ok "$VICTIM" "$QUORUM_NAME" "$MEMBER"
+  member_address_ok "$VICTIM" "$(quorum_ns)" "$MEMBER"
 assert "the node kept its name ($OLD_NODE_NAME): this is a move of the address, not of the member" \
-  bash -c "[ \"\$(kubectl --context $VCTX -n $QUORUM_NAME get member $MEMBER -o jsonpath='{.spec.advertisement.nodeName}')\" = '$OLD_NODE_NAME' ]"
+  bash -c "[ \"\$(kubectl --context $VCTX -n $(quorum_ns) get member $MEMBER -o jsonpath='{.spec.advertisement.nodeName}')\" = '$OLD_NODE_NAME' ]"
 assert "the Member is the same object (not replaced)" \
-  bash -c "[ \"\$(kubectl --context $VCTX -n $QUORUM_NAME get member $MEMBER -o jsonpath='{.metadata.uid}')\" = '$MEMBER_UID' ]"
+  bash -c "[ \"\$(kubectl --context $VCTX -n $(quorum_ns) get member $MEMBER -o jsonpath='{.metadata.uid}')\" = '$MEMBER_UID' ]"
 assert "EtcdCluster placement untouched by the re-advertise ($PLANES_BEFORE)" \
   bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.placement.current[*].name}' | tr ' ' '\n' | sort | paste -sd, -)\" = '$PLANES_BEFORE' ]"
@@ -137,7 +137,7 @@ assert "3 voters, no learners" \
 assert "the serving certificate now covers $NEW_IP (re-issued, hub copy)" \
   bash -c "$(declare -f cert_sans); cert_sans '$MGMT' '$QUORUM_NAMESPACE' '$MEMBER-tls' | grep -qx '$NEW_IP'"
 assert "the plane's projected certificate covers $NEW_IP (what the pod mounts)" \
-  bash -c "$(declare -f cert_sans); cert_sans '$VCTX' '$QUORUM_NAME' '$MEMBER-tls' | grep -qx '$NEW_IP'"
+  bash -c "$(declare -f cert_sans); cert_sans '$VCTX' '$(quorum_ns)' '$MEMBER-tls' | grep -qx '$NEW_IP'"
 assert "a MemberReadvertised record exists for $MEMBER" bash -c "
   kubectl --context $MGMT -n $QUORUM_NAMESPACE get events -o jsonpath='{range .items[?(@.reason==\"MemberReadvertised\")]}{.message}{\"\\n\"}{end}' | grep -q '$MEMBER' ||
   kubectl --context $MGMT -n etcd-multicluster-operator logs deployment/etcd-multicluster-operator-controller-manager 2>/dev/null | grep -q 're-advertised.*$MEMBER\|$MEMBER re-advertised'"
@@ -145,7 +145,7 @@ assert "a MemberReadvertised record exists for $MEMBER" bash -c "
 # --- the member really serves, and no data was lost -------------------------------
 healthy_count="$(etcd_client "$CERTDIR" "$(eps)" endpoint health --cluster 2>/dev/null | grep -c 'is healthy' || true)"
 assert "all 3 endpoints healthy (got $healthy_count)" test "$healthy_count" -eq 3
-NEW_EP="https://$NEW_IP:$(kubectl --context "$VCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o jsonpath='{.status.clientNodePort}')"
+NEW_EP="https://$NEW_IP:$(kubectl --context "$VCTX" -n "$(quorum_ns)" get member "$MEMBER" -o jsonpath='{.status.clientNodePort}')"
 assert "the re-advertised member answers a linearizable read at $NEW_EP" \
   bash -c "$(declare -f etcd_client); etcd_client '$CERTDIR' '$NEW_EP' get readvertise-marker --print-value-only | grep -q 'before-$$'"
 etcd_client "$CERTDIR" "$(eps)" put readvertise-marker "after-$$" >/dev/null
@@ -185,14 +185,17 @@ wait_for "$SOLO QuorumHealthy=True" 300 bash -c "
       -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
 
 SOLO_PLANE="$(placement_planes "$QUORUM_NAMESPACE" "$SOLO")"
+# The solo quorum's plane namespace is its own fleet identity — not the suite
+# quorum's cached one, and not its name (#54).
+SOLO_NS="$(wait_fleet_ns "$QUORUM_NAMESPACE" "$SOLO")"
 SOLO_MEMBER="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$SOLO" \
   -o jsonpath="{.status.placement.current[?(@.name==\"$SOLO_PLANE\")].member}")"
 SCTX="$(kctx "$SOLO_PLANE")"
 SNODE="${SOLO_PLANE}${KIND_NODE_SUFFIX}"
 SOLO_CERT="$(QUORUM_NAME="$SOLO" client_cert_dir)"
 solo_eps() { kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$SOLO" -o jsonpath='{.status.endpoints[*]}'; }
-SOLO_OLD_IP="$(kubectl --context "$SCTX" -n "$SOLO" get member "$SOLO_MEMBER" -o jsonpath='{.spec.advertisement.address}')"
-SOLO_PEER_PORT="$(kubectl --context "$SCTX" -n "$SOLO" get member "$SOLO_MEMBER" -o jsonpath='{.status.peerNodePort}')"
+SOLO_OLD_IP="$(kubectl --context "$SCTX" -n "$SOLO_NS" get member "$SOLO_MEMBER" -o jsonpath='{.spec.advertisement.address}')"
+SOLO_PEER_PORT="$(kubectl --context "$SCTX" -n "$SOLO_NS" get member "$SOLO_MEMBER" -o jsonpath='{.status.peerNodePort}')"
 SOLO_OLD_ID="$(etcd_client "$SOLO_CERT" "$(solo_eps)" member list -w json | jq -r --arg n "$SOLO_MEMBER" '.members[] | select(.name == $n) | .ID')"
 etcd_client "$SOLO_CERT" "$(solo_eps)" put solo-marker "solo-before-$$" >/dev/null
 
@@ -216,10 +219,10 @@ wait_for "$SOLO_PLANE apiserver back" 300 kubectl --context "$SCTX" get --raw /r
 "$(dirname "$0")/../../scripts/kind/deploy.sh" rbac >/dev/null 2>&1
 
 solo_adopted() {
-  [ "$(kubectl --context "$SCTX" -n "$SOLO" get member "$SOLO_MEMBER" -o jsonpath='{.spec.advertisement.address}' 2>/dev/null)" = "$SOLO_NEW_IP" ]
+  [ "$(kubectl --context "$SCTX" -n "$SOLO_NS" get member "$SOLO_MEMBER" -o jsonpath='{.spec.advertisement.address}' 2>/dev/null)" = "$SOLO_NEW_IP" ]
 }
 solo_pod_ready() {
-  [ "$(kubectl --context "$SCTX" -n "$SOLO" get member "$SOLO_MEMBER" -o jsonpath='{.status.conditions[?(@.type=="PodRunning")].status}' 2>/dev/null)" = True ]
+  [ "$(kubectl --context "$SCTX" -n "$SOLO_NS" get member "$SOLO_MEMBER" -o jsonpath='{.status.conditions[?(@.type=="PodRunning")].status}' 2>/dev/null)" = True ]
 }
 solo_healthy() {
   [ "$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$SOLO" -o jsonpath='{.status.conditions[?(@.type=="QuorumHealthy")].status}' 2>/dev/null)" = True ] &&
@@ -234,7 +237,7 @@ solo_same_id() {
   [ "$(printf '%s\n' "$SOLO_AFTER" | jq -r --arg n "$SOLO_MEMBER" '.members[] | select(.name == $n) | .ID')" = "$SOLO_OLD_ID" ]
 }
 solo_cert_ok() {
-  cert_sans "$SCTX" "$SOLO" "$SOLO_MEMBER-tls" | grep -qx "$SOLO_NEW_IP"
+  cert_sans "$SCTX" "$SOLO_NS" "$SOLO_MEMBER-tls" | grep -qx "$SOLO_NEW_IP"
 }
 solo_data_ok() {
   etcd_client "$SOLO_CERT" "$(solo_eps)" get solo-marker --print-value-only | grep -q "solo-before-$$"
@@ -247,7 +250,7 @@ wait_for "[solo] lagging raft peer URL repaired to https://$SOLO_NEW_IP:$SOLO_PE
 
 SOLO_AFTER="$(etcd_client "$SOLO_CERT" "$(solo_eps)" member list -w json)"
 assert "[solo] $SOLO_MEMBER advertises $SOLO_NEW_IP (spec, status and pod agree)" \
-  member_address_ok "$SOLO_PLANE" "$SOLO" "$SOLO_MEMBER"
+  member_address_ok "$SOLO_PLANE" "$SOLO_NS" "$SOLO_MEMBER"
 assert "[solo] same etcd member ID ($SOLO_OLD_ID)" solo_same_id
 assert "[solo] serving certificate covers $SOLO_NEW_IP" solo_cert_ok
 assert "[solo] data preserved across offline re-adoption" solo_data_ok

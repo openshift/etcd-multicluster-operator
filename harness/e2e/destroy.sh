@@ -28,14 +28,16 @@ CHECK_PLANES=($(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster
 log "checking cleanup on the quorum's planes (placement + history): ${CHECK_PLANES[*]}"
 
 log "deleting EtcdCluster $QUORUM_NAME"
+# The plane namespace is about to become unreadable off the CR; hold it first.
+remember_quorum_ns
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$QUORUM_NAME" >/dev/null
 wait_for "EtcdCluster removed (finalizer cleared)" 180 \
   bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$QUORUM_NAME'"
 
 # Data-plane cleanup: namespaces (projected CRs, pods, copied Secrets).
 for dp in "${CHECK_PLANES[@]}"; do
-  wait_for "namespace $QUORUM_NAME gone on $dp" 180 \
-    bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME'"
+  wait_for "namespace $QUORUM_NS gone on $dp" 180 \
+    bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NS'"
 done
 
 # Local PKI garbage-collected via ownerRefs.
@@ -44,8 +46,8 @@ wait_for "certificates garbage-collected on mgmt" 120 \
 
 # --- assertions -----------------------------------------------------------
 for dp in "${CHECK_PLANES[@]}"; do
-  assert "namespace $QUORUM_NAME gone on $dp" \
-    bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
+  assert "namespace $QUORUM_NS gone on $dp" \
+    bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NS' 2>/dev/null"
   assert "no Members left on $dp" \
     bash -c "! kubectl --context $(kctx "$dp") get members -A 2>/dev/null | grep -q '$QUORUM_NAME'"
   # The etcd-version canary (#44, ADR-0042) carries no owner reference —
@@ -70,6 +72,6 @@ assert "former member endpoint unreachable" \
              get counter >/dev/null 2>&1"
 
 # The member operator wipes data on Member deletion (#7); this is the backstop.
-clean_member_data "$QUORUM_NAME"
+clean_member_data "$(quorum_ns)"
 
 finish

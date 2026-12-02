@@ -13,11 +13,16 @@ RENDERED="$ROOT/state/cluster1.yaml"
 # Start from a clean slate (also exercises the destroy path).
 if kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" >/dev/null 2>&1; then
   log "deleting existing $QUORUM_NAME for a fresh run"
+  # Capture the fleet identity while the CR still reports it (#54): the record
+  # goes with the object, and this is the namespace the finalizer retires.
+  QUORUM_NS="$(fleet_ns "$QUORUM_NAMESPACE" "$QUORUM_NAME")"
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$QUORUM_NAME" >/dev/null
   wait_for "old EtcdCluster removed" 180 \
     bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$QUORUM_NAME'"
-  wait_namespaces_gone
-  clean_member_data "$QUORUM_NAME"
+  if [ -n "$QUORUM_NS" ]; then
+    wait_namespaces_gone
+    clean_member_data "$QUORUM_NS"
+  fi
 fi
 
 log "applying EtcdCluster $QUORUM_NAME"
@@ -58,29 +63,29 @@ assert "placement selected 3 members on distinct planes (got: $(placement_planes
 while read -r plane member; do
   [ -n "$member" ] || continue
   assert "Member $member exists on $plane" \
-    kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get member "$member"
+    kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" get member "$member"
   # The pod was scheduled before any address existed, so its first
   # incarnation carries no node selector: the node it landed on was
   # adopted (spec.advertisement.nodeName/address == the pod's node and
   # IP). A hostPath member's pods created after adoption are
   # required-pinned to it.
   assert "$plane member pod $member is pod-network, Running and bound to the node its address was adopted from" \
-    bash -c "[ \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get pod $member -o jsonpath='{.status.phase}')\" = Running ] &&
-             [ \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get pod $member -o jsonpath='{.spec.hostNetwork}')\" != true ] &&
-             [ \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get pod $member -o jsonpath='{.spec.nodeName}')\" \
-               = \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get member $member -o jsonpath='{.spec.advertisement.nodeName}')\" ]"
+    bash -c "[ \"\$(kubectl --context $(kctx $plane) -n $(quorum_ns) get pod $member -o jsonpath='{.status.phase}')\" = Running ] &&
+             [ \"\$(kubectl --context $(kctx $plane) -n $(quorum_ns) get pod $member -o jsonpath='{.spec.hostNetwork}')\" != true ] &&
+             [ \"\$(kubectl --context $(kctx $plane) -n $(quorum_ns) get pod $member -o jsonpath='{.spec.nodeName}')\" \
+               = \"\$(kubectl --context $(kctx $plane) -n $(quorum_ns) get member $member -o jsonpath='{.spec.advertisement.nodeName}')\" ]"
   # The member's reachable port is the NodePort the plane's API server
   # assigned to its Service, published in Member status and
   # EtcdCluster status.endpoints — not a fixed literal.
-  MEMBER_CLIENT_NODEPORT="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get member "$member" \
+  MEMBER_CLIENT_NODEPORT="$(kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" get member "$member" \
     -o jsonpath='{.status.clientNodePort}')"
-  MEMBER_PEER_NODEPORT="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get member "$member" \
+  MEMBER_PEER_NODEPORT="$(kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" get member "$member" \
     -o jsonpath='{.status.peerNodePort}')"
   assert "$plane Service $member assigned NodePorts ($MEMBER_CLIENT_NODEPORT/$MEMBER_PEER_NODEPORT)" bash -c "
     [ -n '$MEMBER_CLIENT_NODEPORT' ] && [ -n '$MEMBER_PEER_NODEPORT' ] &&
-    [ \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get service $member \
+    [ \"\$(kubectl --context $(kctx $plane) -n $(quorum_ns) get service $member \
         -o jsonpath='{.spec.ports[?(@.name==\"client\")].nodePort}')\" = '$MEMBER_CLIENT_NODEPORT' ] &&
-    [ \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get service $member \
+    [ \"\$(kubectl --context $(kctx $plane) -n $(quorum_ns) get service $member \
         -o jsonpath='{.spec.ports[?(@.name==\"peer\")].nodePort}')\" = '$MEMBER_PEER_NODEPORT' ]"
   assert "status.endpoints carries $member's assigned client NodePort ($MEMBER_CLIENT_NODEPORT)" \
     bash -c "printf '%s\n' $ENDPOINTS | grep -q ':${MEMBER_CLIENT_NODEPORT}\$'"
@@ -89,13 +94,13 @@ while read -r plane member; do
   # creates at the ladder's bottom rung V0 (#42, ADR-0038); the update
   # suite rolls up from here.
   assert "member pod $member on $plane runs the digest-pinned origin-etcd image" \
-    bash -c "[ \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get pod $member \
+    bash -c "[ \"\$(kubectl --context $(kctx $plane) -n $(quorum_ns) get pod $member \
         -o jsonpath='{.spec.containers[?(@.name==\"etcd\")].image}')\" = '$ETCD_IMAGE_V0' ]"
   # The pod-start stamp (#44, ADR-0042 M2): the etcd-version init
   # container terminated with the binary's own version, and control's
   # observation carries it as serverVersion.
   assert "member $member on $plane is stamped etcd $ETCD_VERSION_V0 at pod start" \
-    bash -c "[ \"\$(kubectl --context $(kctx $plane) -n $QUORUM_NAME get member $member \
+    bash -c "[ \"\$(kubectl --context $(kctx $plane) -n $(quorum_ns) get member $member \
         -o jsonpath='{.status.etcdVersion}')\" = '$ETCD_VERSION_V0' ]"
   assert "member $member's serverVersion matches its stamp" \
     bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
