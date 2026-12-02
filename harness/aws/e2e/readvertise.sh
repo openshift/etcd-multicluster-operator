@@ -61,7 +61,7 @@ done
 # braces for this suite's own name.
 clear_harness_quorums
 for dp in "${DATA_PLANES[@]}"; do
-  kc "$dp" delete namespace "$NAME" --ignore-not-found --wait=true >/dev/null 2>&1 || true
+  kc "$dp" delete namespace "$(fleet_ns_of)" --ignore-not-found --wait=true >/dev/null 2>&1 || true
   wipe_data_dir "$dp"
 done
 
@@ -161,9 +161,9 @@ OLD_NODE="$(member_pod_node "$VICTIM")"
 OLD_IP="$(member_spec "$VICTIM" advertisement.address)"
 OLD_ZONE="$(node_zone_of "$VICTIM" "$OLD_NODE")"
 POLICY_ZONE="$(member_spec "$VICTIM" zone)"
-MEMBER_UID="$(kc "$VICTIM" -n "$NAME" get member "$MEMBER" -o jsonpath='{.metadata.uid}')"
-PV="$(kc "$VICTIM" -n "$NAME" get pvc "$MEMBER-data" -o jsonpath='{.spec.volumeName}')"
-PEER_PORT="$(kc "$VICTIM" -n "$NAME" get member "$MEMBER" -o jsonpath='{.status.peerNodePort}')"
+MEMBER_UID="$(kc "$VICTIM" -n "$(fleet_ns_of)" get member "$MEMBER" -o jsonpath='{.metadata.uid}')"
+PV="$(kc "$VICTIM" -n "$(fleet_ns_of)" get pvc "$MEMBER-data" -o jsonpath='{.spec.volumeName}')"
+PEER_PORT="$(kc "$VICTIM" -n "$(fleet_ns_of)" get member "$MEMBER" -o jsonpath='{.status.peerNodePort}')"
 OLD_ETCD_ID="$(members_json | jq -r --arg n "$MEMBER" '.members[] | select(.name == $n) | .ID')"
 [ -n "$PV" ] && [ -n "$OLD_ETCD_ID" ] && [ -n "$OLD_IP" ] || fail "no baseline for $MEMBER (pv '$PV', etcd ID '$OLD_ETCD_ID', ip '$OLD_IP')"
 if [ "$FAILURE_DOMAIN" = clusterZone ]; then
@@ -199,9 +199,9 @@ assert "Member.spec.zone is unchanged ($POLICY_ZONE)" test "$(member_spec "$VICT
 # node zone for every member, plus address == node IP and Local everywhere.
 assert_placement "after the re-advertise"
 assert "same data volume ($PV): the claim followed the pod, nothing was recreated" \
-  test "$(kc "$VICTIM" -n "$NAME" get pvc "$MEMBER-data" -o jsonpath='{.spec.volumeName}')" = "$PV"
+  test "$(kc "$VICTIM" -n "$(fleet_ns_of)" get pvc "$MEMBER-data" -o jsonpath='{.spec.volumeName}')" = "$PV"
 assert "same Member object (re-advertised, not replaced)" \
-  test "$(kc "$VICTIM" -n "$NAME" get member "$MEMBER" -o jsonpath='{.metadata.uid}')" = "$MEMBER_UID"
+  test "$(kc "$VICTIM" -n "$(fleet_ns_of)" get member "$MEMBER" -o jsonpath='{.metadata.uid}')" = "$MEMBER_UID"
 
 AFTER="$(members_json)"
 assert "same etcd member ID ($OLD_ETCD_ID): not removed and re-added" \
@@ -211,7 +211,7 @@ assert "etcd's own member list has the new peer URL https://$NEW_IP:$PEER_PORT (
 assert "3 voters, no learners" \
   bash -c "echo '$AFTER' | jq -e '(.members | length) == 3 and ([.members[] | select(.isLearner)] | length) == 0' >/dev/null"
 cert_covers_new_ip() {
-  kc "$VICTIM" -n "$NAME" get secret "$MEMBER-tls" -o jsonpath='{.data.tls\.crt}' | base64 -d \
+  kc "$VICTIM" -n "$(fleet_ns_of)" get secret "$MEMBER-tls" -o jsonpath='{.data.tls\.crt}' | base64 -d \
     | openssl x509 -noout -ext subjectAltName | grep -q "IP Address:$NEW_IP"
 }
 assert "the serving certificate the pod mounts covers $NEW_IP (re-issued)" cert_covers_new_ip
@@ -221,7 +221,7 @@ assert "EndpointReady=True" test "$(condition_status EndpointReady)" = True
 assert "the marker written before the node loss is readable" \
   test "$(etcdc "$VIP" get readvertise-marker --print-value-only)" = "before-$$"
 etcdc "$VIP" put readvertise-marker "after-$$" >/dev/null
-VICTIM_EP="https://$NEW_IP:$(kc "$VICTIM" -n "$NAME" get member "$MEMBER" -o jsonpath='{.status.clientNodePort}')"
+VICTIM_EP="https://$NEW_IP:$(kc "$VICTIM" -n "$(fleet_ns_of)" get member "$MEMBER" -o jsonpath='{.status.clientNodePort}')"
 assert "a write after the move reads back from the re-advertised member itself" \
   test "$(etcdc "$VICTIM_EP" get readvertise-marker --print-value-only)" = "after-$$"
 
@@ -243,7 +243,7 @@ wait_for "EtcdCluster $NAME removed" 300 bash -c \
   "! kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME"
 for dp in "${DATA_PLANES[@]}"; do
   wait_for "namespace $NAME gone on $dp" 420 bash -c \
-    "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace $NAME 2>/dev/null"
+    "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace '$(fleet_ns_of)' 2>/dev/null"
   wipe_data_dir "$dp"
 done
 

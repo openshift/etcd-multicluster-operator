@@ -33,7 +33,7 @@ if cluster_exists; then
     read -r dp member <<< "$row"
     [ -n "$member" ] || continue
     assert "$dp: member pod $member exists before the stop" \
-      kc "$dp" -n "$NAME" get pod "$member"
+      kc "$dp" -n "$(fleet_ns_of)" get pod "$member"
   done
   STOP_PLANES="$(printf '%s\n' "${STOP_ROWS[@]}" | cut -d' ' -f1 | paste -sd' ' -)"
   log "deleting EtcdCluster $NAME (placed on: $STOP_PLANES)"
@@ -49,12 +49,12 @@ assert "EtcdCluster $NAME is gone" gone cluster_exists
 for row in "${STOP_ROWS[@]}"; do
   read -r dp member <<< "$row"
   [ -n "$member" ] || continue
-  assert "$dp: member pod $member terminated" gone kc "$dp" -n "$NAME" get pod "$member"
-  assert "$dp: Member object $member gone" gone kc "$dp" -n "$NAME" get member "$member"
+  assert "$dp: member pod $member terminated" gone kc "$dp" -n "$(fleet_ns_of)" get pod "$member"
+  assert "$dp: Member object $member gone" gone kc "$dp" -n "$(fleet_ns_of)" get member "$member"
 done
 for dp in "${DATA_PLANES[@]}"; do
-  assert "$dp: namespace $NAME gone" gone kc "$dp" get namespace "$NAME"
-  assert "$dp: no member pod left in any namespace" bash -c "
+  assert "$dp: namespace $NAME gone" gone kc "$dp" get namespace "$(fleet_ns_of)"
+  assert "$dp: no member pod left in any namespace" settle 120 bash -c "
     [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pods -A \
         -l etcd-multicluster.managed.openshift.io/cluster=$NAME -o name | wc -l)\" = 0 ]"
 done
@@ -79,9 +79,9 @@ done
 # on EVERY data plane, placed or not, so a move or an earlier shape's
 # placement cannot hide a leftover.
 for dp in "${DATA_PLANES[@]}"; do
-  assert "$dp: no data claim of $NAME left" bash -c "
+  assert "$dp: no data claim of $NAME left" settle 120 bash -c "
     [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pvc -A -o name 2>/dev/null | grep \"/$NAME-\")\" ]"
-  assert "$dp: no PersistentVolume of $NAME left" bash -c "
+  assert "$dp: no PersistentVolume of $NAME left" settle 120 bash -c "
     [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pv \
         -o jsonpath='{range .items[*]}{.spec.claimRef.namespace}/{.spec.claimRef.name}{\"\n\"}{end}' 2>/dev/null | grep \"^$NAME/\")\" ]"
 done

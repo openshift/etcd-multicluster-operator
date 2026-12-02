@@ -83,7 +83,7 @@ finish_ok=$E2E_FAILURES
 # braces for this suite's own name.
 clear_harness_quorums
 for dp in "${DATA_PLANES[@]}"; do
-  kc "$dp" delete namespace "$NAME" --ignore-not-found --wait=true >/dev/null 2>&1 || true
+  kc "$dp" delete namespace "$(fleet_ns_of)" --ignore-not-found --wait=true >/dev/null 2>&1 || true
   wipe_data_dir "$dp"
 done
 
@@ -319,12 +319,12 @@ assert "last acknowledged value is readable after both acts (got '$GOT', expecte
 assert "exactly three members after the round trip (got $(voter_count))" test "$(voter_count)" -eq 3
 
 # --- residue --------------------------------------------------------------
-dp1_pods() { kc dp1 -n "$NAME" get pod -o name 2>/dev/null | grep -c . || true; }
-dp_pods()  { kc "$1" -n "$NAME" get pod -o name 2>/dev/null | grep -c . || true; }
+dp1_pods() { kc dp1 -n "$(fleet_ns_of)" get pod -o name 2>/dev/null | grep -c . || true; }
+dp_pods()  { kc "$1" -n "$(fleet_ns_of)" get pod -o name 2>/dev/null | grep -c . || true; }
 if [ "${ACT_B_RAN:-0}" = 1 ]; then
   assert "dp1 hosts the returned member pod (found $(dp1_pods))" test "$(dp1_pods)" -ge 1
   assert "dp4 hosts no member pod (found $(dp_pods "$SPARE"))" test "$(dp_pods "$SPARE")" -eq 0
-  assert "dp4 member namespace is gone" bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$SPARE get namespace $NAME"
+  assert "dp4 member namespace is gone" bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$SPARE get namespace '$(fleet_ns_of)'"
   assert "dp4 member data dir is absent" test "$(data_dir_state "$SPARE")" = absent
   # A PVC-backed member's data is a claim, deleted with the member (#13).
   assert "dp4 holds no member data claim" bash -c \
@@ -333,7 +333,7 @@ else
   # Act B skipped on the shared fleet: the member stays where act A moved it.
   assert "dp4 hosts the moved member pod (found $(dp_pods "$SPARE"))" test "$(dp_pods "$SPARE")" -ge 1
   assert "dp1 hosts no member pod (found $(dp1_pods))" test "$(dp1_pods)" -eq 0
-  assert "dp1 member namespace is gone" bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-dp1 get namespace $NAME"
+  assert "dp1 member namespace is gone" bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-dp1 get namespace '$(fleet_ns_of)'"
 fi
 
 # --- teardown -------------------------------------------------------------
@@ -342,7 +342,7 @@ kc mgmt -n "$QUORUM_NAMESPACE" delete etcdcluster "$NAME" --wait=false >/dev/nul
 wait_for "EtcdCluster $NAME removed" 300 bash -c \
   "! kc mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME"
 for dp in "${DATA_PLANES[@]}"; do
-  wait_for "namespace $NAME gone on $dp" 300 bash -c "! kc $dp get namespace $NAME"
+  wait_for "namespace $NAME gone on $dp" 300 bash -c "! kc $dp get namespace '$(fleet_ns_of)'"
   wipe_data_dir "$dp"
 done
 # The operator's aws-nlb finalizer removed this quorum's listener and

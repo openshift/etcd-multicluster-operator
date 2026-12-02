@@ -122,6 +122,21 @@ assert() { # assert <description> <command...> — print PASS/FAIL, count
     printf 'FAIL  %s\n' "$desc"; E2E_FAILURES=$((E2E_FAILURES + 1))
   fi
 }
+# settle <seconds> <command...> — retry a check until it passes or the
+# budget runs out, then return its verdict. For residue assertions whose
+# check is a list call served from the API server's watch cache, which
+# can trail etcd by seconds right after a namespace deletion (#54 run 2:
+# namespace NotFound on dp1 while its pod and PVC still listed). A
+# genuine leftover outlives the budget and still fails; a cache trail
+# never does. Use only for reads, never for state changes.
+settle() {
+  local budget="$1"; shift
+  local deadline=$(( $(date +%s) + budget ))
+  until "$@" >/dev/null 2>&1; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then return 1; fi
+    sleep 2
+  done
+}
 # note <description> — record a witnessed quantity that gates nothing
 # (#52: a kind-only witness's AWS samples are recorded, not asserted; the
 # kind act carries the gate). Printed like an assert but never counted.
@@ -233,13 +248,18 @@ nlb_targets() {
 # EndpointSlices: the addresses the plane's LBC registers (ADR-0031 D3).
 # A Service is named after its member, and a member's name is not its
 # plane (ND11: <quorum>-<plane>-a/-b), so the quorum's Services on the
-# plane are enumerated, not composed.
+# plane are enumerated, not composed. The Services live in the quorum's
+# fleet-identity namespace (#54, ADR-0049), read via status.fleet.id —
+# never re-derived — while the service names still carry the quorum
+# prefix.
 member_pod_ips() {
-  local svc ips
-  for svc in $(kc "$2" -n "$1" get services -o name 2>/dev/null \
+  local ns svc ips
+  ns="$(fleet_ns_of "$1")"
+  [ -n "$ns" ] || return 0
+  for svc in $(kc "$2" -n "$ns" get services -o name 2>/dev/null \
       | sed -n "s|^service/$1-||p" || true); do
     [ -n "$svc" ] || continue
-    ips="$(kc "$2" -n "$1" get endpointslice -l "kubernetes.io/service-name=$1-$svc" \
+    ips="$(kc "$2" -n "$ns" get endpointslice -l "kubernetes.io/service-name=$1-$svc" \
       -o jsonpath='{.items[*].endpoints[*].addresses[*]}' 2>/dev/null || true)"
     printf '%s\n' $ips
   done
@@ -296,7 +316,7 @@ policy_arg() {
 
 # member_pod_node <dp> [quorum] — the node the member's pod runs on
 member_pod_node() {
-  kc "$1" -n "${2:-$NAME}" get pod "$(member_pod "$1" "${2:-$NAME}")" -o jsonpath='{.spec.nodeName}'
+  kc "$1" -n "$(fleet_ns_of "${2:-$NAME}")" get pod "$(member_pod "$1" "${2:-$NAME}")" -o jsonpath='{.spec.nodeName}'
 }
 
 # node_zone_of <dp> <node> — the node's topology.kubernetes.io/zone label
@@ -308,7 +328,7 @@ node_zone_of() {
 # projected on that plane (zone, advertisement.nodeName, advertisement.address;
 # the field is a jsonpath below .spec)
 member_spec() {
-  kc "$1" -n "${3:-$NAME}" get member "$(member_pod "$1" "${3:-$NAME}")" -o jsonpath="{.spec.$2}"
+  kc "$1" -n "$(fleet_ns_of "${3:-$NAME}")" get member "$(member_pod "$1" "${3:-$NAME}")" -o jsonpath="{.spec.$2}"
 }
 
 # member_planes <quorum> — the member planes in status, one per line
@@ -348,13 +368,16 @@ placement_settled() {
 # status.hostIP are one address, and Member.spec.advertisement.nodeName is the
 # pod's node.
 member_address_ok() {
-  local dp="$1" q="${2:-$NAME}" addr node stip podip podnode m
+  local dp="$1" q="${2:-$NAME}" ns addr node stip podip podnode m
   m="$(member_pod "$dp" "$q")"
   [ -n "$m" ] || return 1
+  # The member lives in the quorum's fleet namespace (#54, ADR-0049), not one
+  # named after the quorum.
+  ns="$(fleet_ns_of "$q")"
   addr="$(member_spec "$dp" advertisement.address "$q")"
   node="$(member_spec "$dp" advertisement.nodeName "$q")"
-  stip="$(kc "$dp" -n "$q" get member "$m" -o jsonpath='{.status.nodeIP}')"
-  podip="$(kc "$dp" -n "$q" get pod "$m" -o jsonpath='{.status.hostIP}')"
+  stip="$(kc "$dp" -n "$ns" get member "$m" -o jsonpath='{.status.nodeIP}')"
+  podip="$(kc "$dp" -n "$ns" get pod "$m" -o jsonpath='{.status.hostIP}')"
   podnode="$(member_pod_node "$dp" "$q")"
   [ -n "$addr" ] && [ "$addr" = "$podip" ] && [ "$addr" = "$stip" ] && [ -n "$node" ] && [ "$node" = "$podnode" ]
 }
@@ -364,11 +387,12 @@ member_address_ok() {
 # peer SAN-verification skip flag. A cloud quorum that only forms with the
 # skip is a defect, never a configuration.
 member_posture_ok() {
-  local dp="$1" q="${2:-$NAME}" m
+  local dp="$1" q="${2:-$NAME}" ns m
   m="$(member_pod "$dp" "$q")"
   [ -n "$m" ] || return 1
-  [ "$(kc "$dp" -n "$q" get service "$m" -o jsonpath='{.spec.externalTrafficPolicy}')" = Local ] &&
-    kc "$dp" -n "$q" get pod "$m" -o json | jq -e \
+  ns="$(fleet_ns_of "$q")"
+  [ "$(kc "$dp" -n "$ns" get service "$m" -o jsonpath='{.spec.externalTrafficPolicy}')" = Local ] &&
+    kc "$dp" -n "$ns" get pod "$m" -o json | jq -e \
       '[.spec.containers[]? | ((.args // []) + (.command // []))[] | select(contains("skip-client-san"))] | length == 0' >/dev/null
 }
 
@@ -461,7 +485,7 @@ etcdctl_in() {
   local dp="$1" ep; shift
   ep="$(member_client_endpoint "$dp")"
   [ -n "$ep" ] || fail "no client endpoint for $NAME on $dp"
-  kc "$dp" -n "$NAME" exec "$(member_pod "$dp")" -c etcd -- /usr/bin/etcdctl \
+  kc "$dp" -n "$(fleet_ns_of)" exec "$(member_pod "$dp")" -c etcd -- /usr/bin/etcdctl \
     --endpoints="$ep" \
     --cacert=/etc/etcd/tls/ca/ca.crt --cert=/etc/etcd/tls/server/tls.crt \
     --key=/etc/etcd/tls/server/tls.key "$@"
@@ -507,7 +531,25 @@ YAML
 # data_dir_state <dp> — "present" or "absent" for this cluster's data root
 data_dir_state() {
   host_pod "$1" "eqo-datadir-$NAME" \
-    "if [ -d /host-kubelet/${DATA_ROOT#/var/lib/kubelet/}/$NAME ]; then echo present; else echo absent; fi"
+    "if [ -d /host-kubelet/${DATA_ROOT#/var/lib/kubelet/}/$(fleet_ns_of) ]; then echo present; else echo absent; fi"
+}
+
+# fleet_ns_of [quorum] — the quorum's plane namespace, which is its fleet
+# identity (#54, ADR-0049): status.fleet.id, derived by the control operator
+# from (management cluster, management namespace, name). Read, never
+# re-derived, and cached: the identity is deterministic, so a suite may keep
+# asking after the EtcdCluster is deleted (the cache holds what the finalizer
+# is retiring).
+declare -gA FLEET_NS_BY_QUORUM=()
+fleet_ns_of() {
+  local q="${1:-$NAME}" ns
+  ns="${FLEET_NS_BY_QUORUM[$q]:-}"
+  if [ -z "$ns" ]; then
+    ns="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" \
+      -o jsonpath='{.status.fleet.id}' 2>/dev/null || true)"
+    [ -n "$ns" ] && FLEET_NS_BY_QUORUM[$q]="$ns"
+  fi
+  printf '%s' "$ns"
 }
 
 # teardown_cluster — delete the EtcdCluster and wait for everything it
@@ -524,8 +566,8 @@ teardown_cluster() {
   wait_for "EtcdCluster $NAME removed" 300 bash -c "
     ! kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME"
   for dp in "${DATA_PLANES[@]}"; do
-    wait_for "namespace $NAME gone on $dp" 300 bash -c "
-      ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace $NAME"
+    wait_for "namespace $(fleet_ns_of) gone on $dp" 300 bash -c "
+      ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace '$(fleet_ns_of)'"
   done
   # No listener/target-group cleanup here: the control operator's aws-nlb
   # finalizer deletes this quorum's listener and target group, and deletes
@@ -548,7 +590,7 @@ clear_harness_quorums() {
   # background brew upgrade unlinked aws for ~2s during teardown).
   for _ in 1 2 3 4 5 6; do
     if standing="$(kc mgmt get etcdclusters -A -l "$HARNESS_QUORUM_LABEL" \
-      -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}')"; then
+      -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.status.fleet.id}{"\n"}{end}')"; then
       listed=1
       break
     fi
@@ -564,15 +606,19 @@ clear_harness_quorums() {
     return 0
   fi
   log "deleting harness EtcdClusters: $(echo "$standing" | awk '{print $1 "/" $2}' | tr '\n' ' ')"
-  while read -r ns q; do
+  # The fleet namespace is read from status.fleet.id while the CR still
+  # carries it (#54): the record goes with the object, and that name is what
+  # the finalizer retires on each plane.
+  while read -r ns q _fid; do
     kc mgmt -n "$ns" delete etcdcluster "$q" --wait=false >/dev/null
   done <<< "$standing"
   wait_for "harness EtcdClusters removed" 900 bash -c "
     [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt get etcdclusters -A -l harness-quorum=true -o name 2>/dev/null)\" ]"
-  while read -r _ q; do
+  while read -r _ q fid; do
+    [ -n "$fid" ] || continue
     for dp in "${DATA_PLANES[@]}"; do
-      wait_for "namespace $q gone on $dp" 600 bash -c "
-        ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace '$q' 2>/dev/null"
+      wait_for "namespace $fid gone on $dp" 600 bash -c "
+        ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace '$fid' 2>/dev/null"
     done
   done <<< "$standing"
 }
@@ -582,7 +628,7 @@ clear_harness_quorums() {
 # member operator normally wipes it itself when the Member is deleted.
 wipe_data_dir() {
   host_pod "$1" "eqo-wipe-$NAME" \
-    "rm -rf /host-kubelet/${DATA_ROOT#/var/lib/kubelet/}/${NAME:?} && echo wiped" >/dev/null
+    "rm -rf /host-kubelet/${DATA_ROOT#/var/lib/kubelet/}/$(fleet_ns_of) && echo wiped" >/dev/null
 }
 
 # --- the fleet's zero state (#39) -------------------------------------------
@@ -636,6 +682,12 @@ assert_fleet_zero() {
   assert "no harness EtcdCluster remains on the fleet" no_harness_quorums
   assert "no etcd-version canary pod remains on any plane" no_canary_pods
   for dp in "${DATA_PLANES[@]}"; do
+    # A claim disappears with its namespace, but the list is served from
+    # the API server's watch cache and the CSI delete lands asynchronously
+    # — budget both drains before asserting (the PVC check was one-shot
+    # until the #54 samename run tripped on a just-deleted claim).
+    wait_for "no PVCs remain on $dp" 120 bash -c \
+      "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pvc -A --no-headers 2>/dev/null | grep -q ."
     assert "no PVCs remain on $dp" bash -c "
       ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get pvc -A --no-headers 2>/dev/null | grep -q ."
     # A member claim's PV is deleted asynchronously once the claim goes

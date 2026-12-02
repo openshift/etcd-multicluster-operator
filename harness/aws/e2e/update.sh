@@ -330,8 +330,8 @@ member_snapshot() {
   local plane member uid claims
   while read -r plane member; do
     [ -n "$member" ] || continue
-    uid="$(kc "$plane" -n "$NAME" get member "$member" -o jsonpath='{.metadata.uid}')"
-    claims="$(kc "$plane" -n "$NAME" get pvc -o name 2>/dev/null | grep -F "/$member-" | sort | paste -sd, - || true)"
+    uid="$(kc "$plane" -n "$(fleet_ns_of)" get member "$member" -o jsonpath='{.metadata.uid}')"
+    claims="$(kc "$plane" -n "$(fleet_ns_of)" get pvc -o name 2>/dev/null | grep -F "/$member-" | sort | paste -sd, - || true)"
     printf '%s %s %s\n' "$member" "$uid" "${claims:--}"
   done < <(placement_members_q "$NAME") | sort
 }
@@ -399,7 +399,7 @@ assert_no_snapshot_apply() {
   local plane member hits
   while read -r plane member; do
     [ -n "$member" ] || continue
-    hits="$(kc "$plane" -n "$NAME" logs "$member" -c etcd --since-time="$2" 2>/dev/null \
+    hits="$(kc "$plane" -n "$(fleet_ns_of)" logs "$member" -c etcd --since-time="$2" 2>/dev/null \
       | grep -ciE 'fetching snapshot|recovering from snapshot|snapshot received' || true)"
     assert "[$1] member $member replayed its own WAL (no snapshot apply in its log)" test "$hits" = 0
   done < <(placement_members_q "$NAME")
@@ -607,9 +607,9 @@ quorum_identity() {
   local plane member uid poduid restarts
   while read -r plane member; do
     [ -n "$member" ] || continue
-    uid="$(kc "$plane" -n "$NAME" get member "$member" -o jsonpath='{.metadata.uid}')"
-    poduid="$(kc "$plane" -n "$NAME" get pod "$member" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
-    restarts="$(kc "$plane" -n "$NAME" get pod "$member" \
+    uid="$(kc "$plane" -n "$(fleet_ns_of)" get member "$member" -o jsonpath='{.metadata.uid}')"
+    poduid="$(kc "$plane" -n "$(fleet_ns_of)" get pod "$member" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
+    restarts="$(kc "$plane" -n "$(fleet_ns_of)" get pod "$member" \
       -o jsonpath='{.status.containerStatuses[?(@.name=="etcd")].restartCount}' 2>/dev/null || true)"
     printf '%s %s %s %s\n' "$member" "$uid" "${poduid:-none}" "${restarts:-0}"
   done < <(placement_members_q "$NAME") | sort
@@ -626,10 +626,10 @@ t0_snapshot() {
   local plane member poduid restarts stamp serverver
   while read -r plane member; do
     [ -n "$member" ] || continue
-    poduid="$(kc "$plane" -n "$NAME" get pod "$member" -o jsonpath='{.metadata.uid}')"
-    restarts="$(kc "$plane" -n "$NAME" get pod "$member" \
+    poduid="$(kc "$plane" -n "$(fleet_ns_of)" get pod "$member" -o jsonpath='{.metadata.uid}')"
+    restarts="$(kc "$plane" -n "$(fleet_ns_of)" get pod "$member" \
       -o jsonpath='{.status.containerStatuses[?(@.name=="etcd")].restartCount}')"
-    stamp="$(kc "$plane" -n "$NAME" get member "$member" -o jsonpath='{.status.etcdVersion}')"
+    stamp="$(kc "$plane" -n "$(fleet_ns_of)" get member "$member" -o jsonpath='{.status.etcdVersion}')"
     serverver="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" \
       -o jsonpath="{.status.memberStatuses[?(@.name==\"$member\")].serverVersion}")"
     printf '%s %s %s %s %s\n' "$member" "$poduid" "${restarts:-0}" "${stamp:-none}" "${serverver:-none}"
@@ -643,7 +643,7 @@ t0_snapshot() {
 canary_pods() {
   local dp found=""
   for dp in "${DATA_PLANES[@]}"; do
-    found+="$(kc "$dp" -n "$NAME" get pods \
+    found+="$(kc "$dp" -n "$(fleet_ns_of)" get pods \
       -l etcd-multicluster.managed.openshift.io/canary=etcd-version -o name 2>/dev/null || true)"
   done
   printf '%s' "$found"
@@ -659,10 +659,10 @@ wait_stamped_return() {
   local label="$1" plane="$2" member="$3" olduid="$4" want="${5:-}"
   local deadline=$(( $(date +%s) + 2 * NODE_LAUNCH_S + 600 )) poduid line running version
   while :; do
-    poduid="$(kc "$plane" -n "$NAME" get pod "$member" \
+    poduid="$(kc "$plane" -n "$(fleet_ns_of)" get pod "$member" \
       -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
     if [ -n "$poduid" ] && [ "$poduid" != "$olduid" ]; then
-      line="$(kc "$plane" -n "$NAME" get member "$member" \
+      line="$(kc "$plane" -n "$(fleet_ns_of)" get member "$member" \
         -o jsonpath='{.status.conditions[?(@.type=="PodRunning")].status} {.status.etcdVersion}')"
       running="${line%% *}"; version="${line#* }"
       if [ "$running" = True ]; then
@@ -717,7 +717,7 @@ no_member_stale() {
   local plane member stale
   while read -r plane member; do
     [ -n "$member" ] || continue
-    stale="$(kc "$plane" -n "$NAME" get member "$member" \
+    stale="$(kc "$plane" -n "$(fleet_ns_of)" get member "$member" \
       -o jsonpath='{.status.conditions[?(@.type=="PodTemplateStale")].status}' 2>/dev/null || true)"
     if [ "$stale" = True ]; then return 1; fi
   done < <(placement_members_q "$NAME")
@@ -746,7 +746,7 @@ t1_sampler_start() {
       down=0; stalecount=0; changedcount=0
       for t in "$@"; do
         m="${t%%:*}"; rest="${t#*:}"; p="${rest%%:*}"
-        state="$(kc "$p" -n "$NAME" get pod "$m" \
+        state="$(kc "$p" -n "$(fleet_ns_of)" get pod "$m" \
           -o jsonpath='{.metadata.uid} {.status.phase}' 2>/dev/null || true)"
         if [ -z "$state" ]; then
           pud="-"; d=1
@@ -754,7 +754,7 @@ t1_sampler_start() {
           pud="${state%% *}"; ph="${state#* }"
           if [ "$ph" = Running ]; then d=0; else d=1; fi
         fi
-        st="$(kc "$p" -n "$NAME" get member "$m" \
+        st="$(kc "$p" -n "$(fleet_ns_of)" get member "$m" \
           -o jsonpath='{.status.conditions[?(@.type=="PodTemplateStale")].status}' 2>/dev/null || true)"
         if [ "$st" = True ]; then s=1; else s=0; fi
         printf 'S %d M %s %s %d %d\n' "$n" "$m" "$pud" "$d" "$s" >> "$T1_LOG"
@@ -806,7 +806,7 @@ l0_sampler_start() {
   L0_LOG="$(mktemp /tmp/quorum-update-l0-XXXXXX)"
   : > "$L0_LOG"
   ( while :; do
-      kc "$1" -n "$NAME" get member "$2" \
+      kc "$1" -n "$(fleet_ns_of)" get member "$2" \
         -o jsonpath='{.status.podIP}|{.status.etcdVersion}{"\n"}' >> "$L0_LOG" 2>/dev/null || true
     done ) &
   L0_PID=$!
@@ -992,7 +992,7 @@ assert "[bottom] measuredImage records the 4.20 ECR digest at etcd $ETCD_VERSION
 while read -r _bottom_plane _bottom_member; do
   [ -n "$_bottom_member" ] || continue
   assert "[bottom] $_bottom_member's pod-start stamp is $ETCD_VERSION_V0" \
-    bash -c "[ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$_bottom_plane -n $NAME get member $_bottom_member \
+    bash -c "[ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$_bottom_plane -n $(fleet_ns_of) get member $_bottom_member \
         -o jsonpath='{.status.etcdVersion}')\" = '$ETCD_VERSION_V0' ]"
   assert "[bottom] $_bottom_member's serverVersion matches its stamp" \
     bash -c "[ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
@@ -1019,7 +1019,7 @@ cert_sans() {
 # again at the top: every rung's certificates keep the posture.
 cert_covers_pod_ip() {
   local pod_ip
-  pod_ip="$(kc "$1" -n "$NAME" get member "$2" -o jsonpath='{.status.podIP}')"
+  pod_ip="$(kc "$1" -n "$(fleet_ns_of)" get member "$2" -o jsonpath='{.status.podIP}')"
   [ -n "$pod_ip" ] || return 1
   cert_sans "$2-tls" | grep -qx "$pod_ip"
 }
@@ -1171,12 +1171,12 @@ while read -r plane member; do
 done < <(placement_members_q "$NAME")
 [ -n "$L0_MEMBER" ] || fail "L0: no settled members found"
 log "act L0: deleting $L0_MEMBER's pod on $L0_PLANE (the others keep serving)"
-L0_OLD_UID="$(kc "$L0_PLANE" -n "$NAME" get pod "$L0_MEMBER" -o jsonpath='{.metadata.uid}')"
+L0_OLD_UID="$(kc "$L0_PLANE" -n "$(fleet_ns_of)" get pod "$L0_MEMBER" -o jsonpath='{.metadata.uid}')"
 L0_BEFORE_IDS="$(member_ids)"
 L0_WFAIL_BEFORE="$(writer_failures "$NAME")"
 label_waker_start
 l0_sampler_start "$L0_PLANE" "$L0_MEMBER"
-kc "$L0_PLANE" -n "$NAME" delete pod "$L0_MEMBER" --wait=false >/dev/null
+kc "$L0_PLANE" -n "$(fleet_ns_of)" delete pod "$L0_MEMBER" --wait=false >/dev/null
 # The window may not open observably within the budget (#52): a bounded,
 # TOLERANT watch — an unopened window is recorded and skipped, never a
 # failure. The sampler keeps running either way, so a window that opens
@@ -1225,9 +1225,9 @@ label_waker_stop
 # stamp itself is recorded, not gated (#52).
 L0_RETURN_DEADLINE=$(( $(date +%s) + 2 * NODE_LAUNCH_S + 600 ))
 while :; do
-  L0_PODUID="$(kc "$L0_PLANE" -n "$NAME" get pod "$L0_MEMBER" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
+  L0_PODUID="$(kc "$L0_PLANE" -n "$(fleet_ns_of)" get pod "$L0_MEMBER" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
   if [ -n "$L0_PODUID" ] && [ "$L0_PODUID" != "$L0_OLD_UID" ] \
-     && [ "$(kc "$L0_PLANE" -n "$NAME" get member "$L0_MEMBER" \
+     && [ "$(kc "$L0_PLANE" -n "$(fleet_ns_of)" get member "$L0_MEMBER" \
         -o jsonpath='{.status.conditions[?(@.type=="PodRunning")].status}')" = True ]; then
     break
   fi
@@ -1236,7 +1236,7 @@ while :; do
   fi
   sleep 1
 done
-note "[L0] $L0_MEMBER's stamp on its new pod: '$(kc "$L0_PLANE" -n "$NAME" get member "$L0_MEMBER" -o jsonpath='{.status.etcdVersion}')' (want $ETCD_VERSION_V3, no later than PodRunning=True — kind gates the ordering)"
+note "[L0] $L0_MEMBER's stamp on its new pod: '$(kc "$L0_PLANE" -n "$(fleet_ns_of)" get member "$L0_MEMBER" -o jsonpath='{.status.etcdVersion}')' (want $ETCD_VERSION_V3, no later than PodRunning=True — kind gates the ordering)"
 wait_for "L0: MembersReady=True again" "$((2 * NODE_LAUNCH_S + 300))" bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"MembersReady\")].status}')\" = True ]"
@@ -1390,9 +1390,9 @@ while read -r plane member; do
   [ -n "$member" ] || continue
   if [ -z "$T0_MEMBER" ]; then T0_PLANE="$plane"; T0_MEMBER="$member"; fi
 done < <(placement_members_q "$NAME")
-T0_OLD_UID="$(kc "$T0_PLANE" -n "$NAME" get pod "$T0_MEMBER" -o jsonpath='{.metadata.uid}')"
+T0_OLD_UID="$(kc "$T0_PLANE" -n "$(fleet_ns_of)" get pod "$T0_MEMBER" -o jsonpath='{.metadata.uid}')"
 T0_WFAIL_RETURN="$(writer_failures "$NAME")"
-kc "$T0_PLANE" -n "$NAME" delete pod "$T0_MEMBER" --wait=false >/dev/null
+kc "$T0_PLANE" -n "$(fleet_ns_of)" delete pod "$T0_MEMBER" --wait=false >/dev/null
 wait_stamped_return "T0" "$T0_PLANE" "$T0_MEMBER" "$T0_OLD_UID" "$ETCD_VERSION_V3"
 wait_healthy 900
 assert_writer_bounded "T0-return" "$T0_WFAIL_RETURN" 1
@@ -1429,14 +1429,14 @@ log "act T1: leader is $T1_LEADER (its restart must be the last)"
 T1_TRIPLES=()
 while read -r plane member; do
   [ -n "$member" ] || continue
-  T1_TRIPLES+=("$member:$plane:$(kc "$plane" -n "$NAME" get pod "$member" -o jsonpath='{.metadata.uid}')")
+  T1_TRIPLES+=("$member:$plane:$(kc "$plane" -n "$(fleet_ns_of)" get pod "$member" -o jsonpath='{.metadata.uid}')")
 done < <(placement_members_q "$NAME")
 [ "${#T1_TRIPLES[@]}" -eq "$MEMBER_COUNT" ] || fail "T1: expected $MEMBER_COUNT members, got ${#T1_TRIPLES[@]}"
 T1_WFAIL_BEFORE="$(writer_failures "$NAME")"
 t1_sampler_start "${T1_TRIPLES[@]}"
 for t in "${T1_TRIPLES[@]}"; do
   rest="${t#*:}"
-  kc "${rest%%:*}" -n "$NAME" annotate pod "${t%%:*}" \
+  kc "${rest%%:*}" -n "$(fleet_ns_of)" annotate pod "${t%%:*}" \
     etcd-multicluster.managed.openshift.io/pod-template-hash- >/dev/null
 done
 log "act T1: all three pods tampered — waiting for the report and the coordinated roll"
@@ -1524,10 +1524,10 @@ assert "[T1] every Member kept its identity and its claim (a drift restart is no
 while read -r plane member; do
   [ -n "$member" ] || continue
   assert "[T1] $member's stamp refreshed on its new pod (etcd $ETCD_VERSION_V3)" \
-    bash -c "[ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$plane -n $NAME get member $member \
+    bash -c "[ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$plane -n $(fleet_ns_of) get member $member \
         -o jsonpath='{.status.etcdVersion}')\" = '$ETCD_VERSION_V3' ]"
   assert "[T1] $member's pod carries the pod-template-hash record again (rendered == live, no loop)" \
-    bash -c "[ -n \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$plane -n $NAME get pod $member \
+    bash -c "[ -n \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$plane -n $(fleet_ns_of) get pod $member \
         -o jsonpath='{.metadata.annotations.etcd-multicluster\\.managed\\.openshift\\.io/pod-template-hash}')\" ]"
 done < <(placement_members_q "$NAME")
 assert "[T1] no PodTemplateStale remains" no_member_stale
