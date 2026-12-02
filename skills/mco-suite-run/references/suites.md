@@ -86,10 +86,13 @@ clear-and-assert (debugging only).
 - **Duration budget:** ~5–10 min (the finalizer's cleanup can take
   minutes).
 - **Tally:** ~15 (one) / ~25 (three) asserts.
-- **Judgment boundary:** the member operator wipes the hostPath data
-  before releasing the Member — data still present after the namespace
-  is gone is a FAIL, and the suite wipes it as a backstop (the FAIL
-  stands).
+- **Judgment boundary:** on a PVC-backed plane (the AWS default) the
+  member's data is its claim, deleted with the Member — a hostPath data
+  directory for the quorum on such a plane is hostPath leakage and a
+  FAIL. On a hostPath plane no deletion cleaner runs (retired by
+  ADR-0050, #4): the directory legitimately survives the stop, the
+  suite clears it with the `wipe_data_dir` backstop and asserts the
+  backstop left it absent.
 
 ### failover
 

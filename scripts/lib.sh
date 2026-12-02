@@ -260,11 +260,12 @@ MEMBER_DATA_ROOT="$(sed -n 's/^const DefaultDataRoot = "\(.*\)"$/\1/p' \
   "$ROOT/member-operator/api/v1alpha1/member_types.go" 2>/dev/null || true)"
 
 # clean_member_data <quorum> — remove hostPath member data from every dp
-# node. The member operator wipes a member's data when its Member is
-# deleted (#7); this is the harness backstop for a clean slate (stale data
-# poisons re-creation: etcd refuses to downgrade onto newer-format data)
-# and covers a deletion that left data behind. Run after the quorum is
-# deleted.
+# node. <quorum> is the quorum's fleet identity (its plane namespace, #54),
+# which keys the data root. No operator deletes hostPath data when a Member
+# goes: the deletion cleaner pod was retired (ADR-0050, #4), and the next
+# member pod at that path wipes stale data at start (wipe-stale-data). This
+# is the harness backstop for a clean slate, so a dev node does not keep a
+# deleted quorum's data. Run after the quorum is deleted.
 clean_member_data() {
   local quorum="$1"
   # An empty quorum would wipe the whole member data root on every node.

@@ -528,7 +528,13 @@ YAML
   [ "$phase" = Succeeded ] || fail "host pod $name on $dp ended $phase"
 }
 
-# data_dir_state <dp> — "present" or "absent" for this cluster's data root
+# data_dir_state <dp> — "present" or "absent" for this cluster's hostPath
+# data root on the plane's node (DATA_ROOT/<fleet identity>). A PVC-backed
+# member keeps its data on its claim, so on a PVC-backed plane (the AWS
+# default) the directory must be absent at every point: "present" there is
+# hostPath leakage. On a hostPath plane nothing deletes it when a Member
+# goes — the deletion cleaner pod was retired (ADR-0050, #4) — so it stays
+# until the next member pod at that path wipes it or wipe_data_dir does.
 data_dir_state() {
   host_pod "$1" "eqo-datadir-$NAME" \
     "if [ -d /host-kubelet/${DATA_ROOT#/var/lib/kubelet/}/$(fleet_ns_of) ]; then echo present; else echo absent; fi"
@@ -623,9 +629,18 @@ clear_harness_quorums() {
   done <<< "$standing"
 }
 
-# wipe_data_dir <dp> — remove this cluster's member data from the node.
-# A clean-slate step before launch and a backstop after a failed stop; the
-# member operator normally wipes it itself when the Member is deleted.
+# plane_pvc_backed <dp> — exit 0 iff the plane's Dataplane carries a data
+# claim template, i.e. the members it places are PVC-backed (#13,
+# ADR-0032); otherwise they fall back to the hostPath default.
+plane_pvc_backed() {
+  [ -n "$(kc mgmt get dataplane "$1" -o jsonpath='{.spec.volumeClaimTemplates[*].name}' 2>/dev/null || true)" ]
+}
+
+# wipe_data_dir <dp> — remove this cluster's hostPath member data from the
+# node: the clean-slate step before launch, and the backstop that clears a
+# hostPath plane after a stop or move. No operator deletes hostPath data when
+# its Member goes (the deletion cleaner was retired, ADR-0050, #4); the next
+# member pod at that path would wipe it at start (wipe-stale-data).
 wipe_data_dir() {
   host_pod "$1" "eqo-wipe-$NAME" \
     "rm -rf /host-kubelet/${DATA_ROOT#/var/lib/kubelet/}/$(fleet_ns_of) && echo wiped" >/dev/null
