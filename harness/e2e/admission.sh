@@ -6,6 +6,9 @@
 # endpoint shape with server-side dry runs (#36, ADR-0043): the removed
 # endpoint port field is rejected under strict validation and pruned
 # otherwise, and provider external without a host stays rejected.
+# A last section proves the member-name 63-character budget (#60, ADR-0049):
+# over-budget EtcdCluster and Dataplane names are denied by the CRDs' CEL
+# rules (healthy-at-budget is create.sh's W60).
 #
 # Every DENIED assertion patches the live dp1 member (read from
 # status.placement.current — its name is not its plane, ND11) and is
@@ -141,7 +144,8 @@ scratch_down() { # best-effort, safe in an EXIT trap: remove the temp files
   # and initiate the scratch namespace delete without waiting, so a failed
   # run leaves nothing behind; on a passing run the inline teardown below
   # has already removed the namespace and this is a no-op.
-  rm -f "$LIVE" "$SCRATCH_JSON" "${EP_PORT_JSON:-}" "${EP_NOHOST_JSON:-}"
+  rm -f "$LIVE" "$SCRATCH_JSON" "${EP_PORT_JSON:-}" "${EP_NOHOST_JSON:-}" \
+    "${BUDGET_QUORUM_JSON:-}" "${BUDGET_PLANE_JSON:-}"
   kubectl --context "$DCTX" delete namespace "$SCRATCH_NS" --ignore-not-found --wait=false \
     >/dev/null 2>&1 || true
 }
@@ -284,6 +288,50 @@ rejected "provider external without a host is rejected (CEL rule on EndpointSpec
   kubectl --context "$MGMT" apply --dry-run=server --validate=strict -f "$EP_NOHOST_JSON"
 assert "the dry runs created no EtcdCluster" bash -c "
   ! kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster admission-e2e-endpoint 2>/dev/null"
+
+# --- the member-name 63-character budget (#60, ADR-0049) --------------------
+# A member is named <quorum>-<plane>-a|b and must fit the 63-character
+# DNS-label budget. Root-level CEL rules on both CRDs bound the quorum name at
+# 44 and the Dataplane name at 16 (16 reserved for plane names), so an
+# over-budget name is denied at the API server instead of wedging the quorum in
+# a placement refusal minutes later. Both probes are server-side dry runs
+# (nothing is created, so a missing rule cannot leave a wedged quorum behind),
+# and each asserts a STABLE clause of the denial, not the full message.
+# The healthy-at-budget half (a 44-character quorum reaching QuorumHealthy=True
+# with exact member names) needs the create waits, which this suite does not
+# carry: it lives in create.sh (W60).
+BUDGET_QUORUM_MAX=44
+BUDGET_PLANE_MAX=16
+pad_name() { # pad_name <prefix> <length> — the prefix right-padded with x to exactly <length>
+  local out="$1"
+  while [ "${#out}" -lt "$2" ]; do out="${out}x"; done
+  printf '%s' "$out"
+}
+OVER_QUORUM="$(pad_name admission-e2e-budget- $((BUDGET_QUORUM_MAX + 1)))"
+OVER_PLANE="$(pad_name admission-e2e- $((BUDGET_PLANE_MAX + 1)))"
+[ "${#OVER_QUORUM}" -eq $((BUDGET_QUORUM_MAX + 1)) ] || fail "over-budget quorum fixture is ${#OVER_QUORUM} characters"
+[ "${#OVER_PLANE}" -eq $((BUDGET_PLANE_MAX + 1)) ] || fail "over-budget plane fixture is ${#OVER_PLANE} characters"
+BUDGET_QUORUM_JSON="$(mktemp /tmp/quorum-admission-budget-quorum-XXXXXX.json)"
+BUDGET_PLANE_JSON="$(mktemp /tmp/quorum-admission-budget-plane-XXXXXX.json)"
+# The EtcdCluster fixture is the endpoint probe's shape (external + host, which
+# is valid) with only the name changed and the removed port field dropped; the
+# Dataplane is the kind fleet's kubeconfig-profile shape
+# (kind/manifests/dataplanes.yaml). Dataplane is cluster-scoped: no namespace.
+jq --arg name "$OVER_QUORUM" --arg f "$REMOVED_FIELD" \
+  '.metadata.name = $name | del(.spec.endpoint[$f])' "$EP_PORT_JSON" > "$BUDGET_QUORUM_JSON"
+jq -n --arg name "$OVER_PLANE" '{
+  apiVersion: "etcd-multicluster.managed.openshift.io/v1alpha1", kind: "Dataplane",
+  metadata: {name: $name},
+  spec: {kubeconfigSecret: {name: "dp1-kubeconfig", namespace: "etcd-multicluster"}}}' > "$BUDGET_PLANE_JSON"
+rejected "an EtcdCluster named ${#OVER_QUORUM} characters is denied at admission (quorum name budget is $BUDGET_QUORUM_MAX)" \
+  "must be at most $BUDGET_QUORUM_MAX characters" \
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply --dry-run=server --validate=ignore -f "$BUDGET_QUORUM_JSON"
+rejected "a Dataplane named ${#OVER_PLANE} characters is denied at admission (plane name budget is $BUDGET_PLANE_MAX)" \
+  "must be at most $BUDGET_PLANE_MAX characters" \
+  kubectl --context "$MGMT" apply --dry-run=server --validate=ignore -f "$BUDGET_PLANE_JSON"
+assert "the budget dry runs created neither the over-budget EtcdCluster nor the Dataplane" bash -c "
+  ! kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $OVER_QUORUM 2>/dev/null &&
+  ! kubectl --context $MGMT get dataplane $OVER_PLANE 2>/dev/null"
 
 # The suite must leave the quorum exactly as it found it.
 assert "the quorum is still healthy after the admission probe" bash -c "

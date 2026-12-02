@@ -126,6 +126,14 @@ keys now live in the member API because both operators read them.
 + ADR-0009's projection-isolation claim becomes true as written, and #40's
   fleet-wide DNS names inherit the same identity as their label base rather
   than reintroducing the collision one layer down.
++ The member-name budget (#60) is guarded at admission. A member is named
+  `<quorum>-<plane>-a|b` and must fit the 63-character DNS-label limit, so
+  root-level CEL rules on both CRDs bound quorum names at 44 characters and
+  Dataplane names at 16 (owner decision OD-1(b)), which makes the quorum bound
+  exact. The API server enforces them unconditionally, including on
+  webhook-disabled hubs. `memberNameFor`'s reconcile-time refusal stays as the
+  backstop, and a consistency test keeps the CEL literals equal to the Go
+  constants they derive from.
 − Names in `kubectl` and in the AWS console lose their exact match with the
   EtcdCluster name: `eqo-one` becomes `eqo-one-7f3c9d2e`. The readable prefix
   keeps them recognisable, and the labels and `status.fleet.id` carry the exact
