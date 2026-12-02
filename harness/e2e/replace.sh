@@ -214,9 +214,9 @@ wait_for "Dataplane $RETIREE deleted (finalizer released)" 300 \
 assert "Dataplane $RETIREE is gone after its finalizer released" \
   bash -c "! kubectl --context $MGMT get dataplane '$RETIREE' 2>/dev/null"
 wait_for "evacuated plane $RETIREE projection gone" 300 \
-  bash -c "! kubectl --context $(kctx "$RETIREE") get namespace '$QUORUM_NAME' 2>/dev/null"
+  bash -c "! kubectl --context $(kctx "$RETIREE") get namespace '$(quorum_ns)' 2>/dev/null"
 assert "evacuated plane $RETIREE holds no projection" \
-  bash -c "! kubectl --context $(kctx "$RETIREE") get namespace '$QUORUM_NAME' 2>/dev/null"
+  bash -c "! kubectl --context $(kctx "$RETIREE") get namespace '$(quorum_ns)' 2>/dev/null"
 stop_writer
 writer_asserts "retire" 3
 
@@ -287,10 +287,10 @@ wait_healthy_set 600 "${CURRENT2[@]}"
 assert_placement "act 2 (after the outage healed in place)"
 assert "outage: placement.current never moved across the outage" \
   test "$(current_planes)" = "$BEFORE2_CURRENT"
-NEW_DEAD_IP="$(kubectl --context "$(kctx "$DEAD")" -n "$QUORUM_NAME" get member "$DEAD_MEMBER" \
+NEW_DEAD_IP="$(kubectl --context "$(kctx "$DEAD")" -n "$(quorum_ns)" get member "$DEAD_MEMBER" \
   -o jsonpath='{.spec.advertisement.address}')"
 assert "outage: member $DEAD_MEMBER healed in place and re-advertised ($OLD_DEAD_IP -> $NEW_DEAD_IP)" \
-  member_address_ok "$DEAD" "$QUORUM_NAME" "$DEAD_MEMBER"
+  member_address_ok "$DEAD" "$(quorum_ns)" "$DEAD_MEMBER"
 # A WAIT, not a snapshot (see voter_present): the membership converges
 # after the signals above — same predicate, bounded, failing the suite
 # outright if the heal never completes.
@@ -341,9 +341,9 @@ evacuation_asserts() {
   assert "$label: Dataplane $evacuee is gone after its finalizer released" \
     bash -c "! kubectl --context $MGMT get dataplane '$evacuee' 2>/dev/null"
   wait_for "$label: evacuated plane $evacuee projection gone" 300 \
-    bash -c "! kubectl --context $(kctx "$evacuee") get namespace '$QUORUM_NAME' 2>/dev/null"
+    bash -c "! kubectl --context $(kctx "$evacuee") get namespace '$(quorum_ns)' 2>/dev/null"
   assert "$label: evacuated plane $evacuee holds no projection" \
-    bash -c "! kubectl --context $(kctx "$evacuee") get namespace '$QUORUM_NAME' 2>/dev/null"
+    bash -c "! kubectl --context $(kctx "$evacuee") get namespace '$(quorum_ns)' 2>/dev/null"
 }
 
 AFTER3=()

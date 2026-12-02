@@ -146,12 +146,20 @@ create_quorum() { # q
   # shellcheck disable=SC2034 # read by the sourced lib's helpers
   NAME="$q"
   if kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" >/dev/null 2>&1; then
+    # Hold the identity before the CR goes (#54): the plane namespace is its
+    # report, and wipe_data_dir keys on the same cache — resolving either
+    # after the delete would silently do nothing.
+    local fn=""
+    fn="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$q" -o jsonpath='{.status.fleet.id}' 2>/dev/null || true)"
+    [ -n "$fn" ] && FLEET_NS_BY_QUORUM["$q"]="$fn"
     kc mgmt -n "$QUORUM_NAMESPACE" delete etcdcluster "$q" --wait=false >/dev/null
     wait_for "$q removed for a fresh run" 300 bash -c \
       "! kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $q"
     for dp in "${DATA_PLANES[@]}"; do
-      wait_for "namespace $q gone on $dp" 300 bash -c \
-        "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace $q 2>/dev/null"
+      if [ -n "$fn" ]; then
+        wait_for "namespace $fn gone on $dp" 300 bash -c \
+          "! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get namespace $fn 2>/dev/null"
+      fi
       wipe_data_dir "$dp"
     done
   fi
@@ -330,7 +338,7 @@ nodeports_distinct() {
   local dp="$1" q ports dups
   ports=""
   for q in "${QUORUMS[@]}"; do
-    ports="$ports$(kc "$dp" -n "$q" get members \
+    ports="$ports$(kc "$dp" -n "$(fleet_ns_of "$q")" get members \
       -o jsonpath='{range .items[*]}{.status.clientNodePort}{"\n"}{.status.peerNodePort}{"\n"}{end}' \
       2>/dev/null || true)"$'\n'
   done
@@ -404,11 +412,13 @@ act_isolation() {
   member="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "${QUORUMS[0]}" \
     -o jsonpath='{.status.placement.current[0].member}')"
   [ -n "$member" ] || fail "act 2: no member of ${QUORUMS[0]} in status.placement.current"
+  q_ns="$(fleet_ns_of "${QUORUMS[0]}")"
+  [ -n "$q_ns" ] || fail "act 2: no fleet identity for ${QUORUMS[0]}"
   log "act 2: killing ${QUORUMS[0]}'s member pod $member on $victim while the others serve"
-  old_uid="$(kc "$victim" -n "${QUORUMS[0]}" get pod "$member" -o jsonpath='{.metadata.uid}')"
-  kc "$victim" -n "${QUORUMS[0]}" delete pod "$member" --wait=false >/dev/null
+  old_uid="$(kc "$victim" -n "$q_ns" get pod "$member" -o jsonpath='{.metadata.uid}')"
+  kc "$victim" -n "$q_ns" delete pod "$member" --wait=false >/dev/null
   wait_for "$member restarted with a new identity" 300 bash -c "
-    uid=\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$victim -n ${QUORUMS[0]} get pod $member \
+    uid=\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$victim -n $q_ns get pod $member \
         -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
     [ -n \"\$uid\" ] && [ \"\$uid\" != '$old_uid' ]"
   wait_healthy "${QUORUMS[0]}" 900

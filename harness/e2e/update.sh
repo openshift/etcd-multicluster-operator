@@ -173,8 +173,8 @@ member_snapshot() {
   local plane member uid claims
   while read -r plane member; do
     [ -n "$member" ] || continue
-    uid="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get member "$member" -o jsonpath='{.metadata.uid}')"
-    claims="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get pvc -o name 2>/dev/null | grep -F "/$member-" | sort | paste -sd, - || true)"
+    uid="$(kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" get member "$member" -o jsonpath='{.metadata.uid}')"
+    claims="$(kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" get pvc -o name 2>/dev/null | grep -F "/$member-" | sort | paste -sd, - || true)"
     printf '%s %s %s\n' "$member" "$uid" "${claims:--}"
   done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME") | sort
 }
@@ -243,7 +243,7 @@ assert_no_snapshot_apply() {
   local plane member hits
   while read -r plane member; do
     [ -n "$member" ] || continue
-    hits="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" logs "$member" -c etcd --since-time="$2" 2>/dev/null \
+    hits="$(kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" logs "$member" -c etcd --since-time="$2" 2>/dev/null \
       | grep -ciE 'fetching snapshot|recovering from snapshot|snapshot received' || true)"
     assert "[$1] member $member replayed its own WAL (no snapshot apply in its log)" test "$hits" = 0
   done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
@@ -451,9 +451,9 @@ quorum_identity() {
   local plane member uid poduid restarts
   while read -r plane member; do
     [ -n "$member" ] || continue
-    uid="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get member "$member" -o jsonpath='{.metadata.uid}')"
-    poduid="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get pod "$member" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
-    restarts="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get pod "$member" \
+    uid="$(kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" get member "$member" -o jsonpath='{.metadata.uid}')"
+    poduid="$(kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" get pod "$member" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
+    restarts="$(kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" get pod "$member" \
       -o jsonpath='{.status.containerStatuses[?(@.name=="etcd")].restartCount}' 2>/dev/null || true)"
     printf '%s %s %s %s\n' "$member" "$uid" "${poduid:-none}" "${restarts:-0}"
   done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME") | sort
@@ -470,10 +470,10 @@ t0_snapshot() {
   local plane member poduid restarts stamp serverver
   while read -r plane member; do
     [ -n "$member" ] || continue
-    poduid="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get pod "$member" -o jsonpath='{.metadata.uid}')"
-    restarts="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get pod "$member" \
+    poduid="$(kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" get pod "$member" -o jsonpath='{.metadata.uid}')"
+    restarts="$(kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" get pod "$member" \
       -o jsonpath='{.status.containerStatuses[?(@.name=="etcd")].restartCount}')"
-    stamp="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get member "$member" -o jsonpath='{.status.etcdVersion}')"
+    stamp="$(kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" get member "$member" -o jsonpath='{.status.etcdVersion}')"
     serverver="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
       -o jsonpath="{.status.memberStatuses[?(@.name==\"$member\")].serverVersion}")"
     printf '%s %s %s %s %s\n' "$member" "$poduid" "${restarts:-0}" "${stamp:-none}" "${serverver:-none}"
@@ -485,7 +485,7 @@ t0_snapshot() {
 canary_pods() {
   local dp found=""
   for dp in "${DATA_PLANES[@]}"; do
-    found+="$(kubectl --context "$(kctx "$dp")" -n "$QUORUM_NAME" get pods \
+    found+="$(kubectl --context "$(kctx "$dp")" -n "$(quorum_ns)" get pods \
       -l etcd-multicluster.managed.openshift.io/canary=etcd-version -o name 2>/dev/null || true)"
   done
   printf '%s' "$found"
@@ -501,10 +501,10 @@ wait_stamped_return() {
   local label="$1" plane="$2" member="$3" olduid="$4" want="${5:-}"
   local deadline=$(( $(date +%s) + 600 )) poduid line running version
   while :; do
-    poduid="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get pod "$member" \
+    poduid="$(kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" get pod "$member" \
       -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
     if [ -n "$poduid" ] && [ "$poduid" != "$olduid" ]; then
-      line="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get member "$member" \
+      line="$(kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" get member "$member" \
         -o jsonpath='{.status.conditions[?(@.type=="PodRunning")].status} {.status.etcdVersion}')"
       running="${line%% *}"; version="${line#* }"
       if [ "$running" = True ]; then
@@ -559,7 +559,7 @@ no_member_stale() {
   local plane member stale
   while read -r plane member; do
     [ -n "$member" ] || continue
-    stale="$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get member "$member" \
+    stale="$(kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" get member "$member" \
       -o jsonpath='{.status.conditions[?(@.type=="PodTemplateStale")].status}' 2>/dev/null || true)"
     if [ "$stale" = True ]; then return 1; fi
   done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
@@ -588,7 +588,7 @@ t1_sampler_start() {
       down=0; stalecount=0; changedcount=0
       for t in "$@"; do
         m="${t%%:*}"; rest="${t#*:}"; p="${rest%%:*}"
-        state="$(kubectl --context "$(kctx "$p")" -n "$QUORUM_NAME" get pod "$m" \
+        state="$(kubectl --context "$(kctx "$p")" -n "$(quorum_ns)" get pod "$m" \
           -o jsonpath='{.metadata.uid} {.status.phase}' 2>/dev/null || true)"
         if [ -z "$state" ]; then
           pud="-"; d=1
@@ -596,7 +596,7 @@ t1_sampler_start() {
           pud="${state%% *}"; ph="${state#* }"
           if [ "$ph" = Running ]; then d=0; else d=1; fi
         fi
-        st="$(kubectl --context "$(kctx "$p")" -n "$QUORUM_NAME" get member "$m" \
+        st="$(kubectl --context "$(kctx "$p")" -n "$(quorum_ns)" get member "$m" \
           -o jsonpath='{.status.conditions[?(@.type=="PodTemplateStale")].status}' 2>/dev/null || true)"
         if [ "$st" = True ]; then s=1; else s=0; fi
         printf 'S %d M %s %s %d %d\n' "$n" "$m" "$pud" "$d" "$s" >> "$T1_LOG"
@@ -662,16 +662,21 @@ EOF
 }
 
 delete_scratch_quorum() { # <name>
+  # The scratch quorum's plane namespace is its identity (#54): read it while
+  # the CR can still report it. Empty means it never projected, so there is no
+  # namespace or node data to wait out.
+  local scratch_ns dp
+  scratch_ns="$(fleet_ns "$QUORUM_NAMESPACE" "$1")"
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$1" \
     --ignore-not-found --wait=false >/dev/null 2>&1 || true
   wait_for "$1 EtcdCluster removed" "$CLEANUP_BUDGET_S" bash -c "
     ! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$1' 2>/dev/null"
-  local dp
+  [ -n "$scratch_ns" ] || return 0
   for dp in "${DATA_PLANES[@]}"; do
-    wait_for "namespace $1 gone on $dp" "$CLEANUP_BUDGET_S" bash -c "
-      ! kubectl --context $(kctx "$dp") get namespace '$1' 2>/dev/null"
+    wait_for "namespace $scratch_ns gone on $dp" "$CLEANUP_BUDGET_S" bash -c "
+      ! kubectl --context $(kctx "$dp") get namespace '$scratch_ns' 2>/dev/null"
   done
-  clean_member_data "$1"
+  clean_member_data "$scratch_ns"
 }
 
 # free_plane — the first fleet plane hosting no member of cluster1.
@@ -722,13 +727,23 @@ fi
 standing="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdclusters -o name 2>/dev/null || true)"
 if [ -n "$standing" ]; then
   log "deleting standing EtcdClusters: $(echo "$standing" | tr '\n' ' ')"
+  # Each standing quorum's identity, read while its CR can still report it
+  # (#54): the plane namespaces and the node data dirs are keyed by it, and
+  # both become unreadable off the CR once it is deleted.
+  stale_fns="$(for cr in $standing; do fleet_ns "$QUORUM_NAMESPACE" "${cr##*/}"; done | sort -u)"
   # shellcheck disable=SC2086 # one object name per word
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete $standing --wait=false >/dev/null
   wait_for "standing EtcdClusters removed" "$CLEANUP_BUDGET_S" bash -c "
     [ -z \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdclusters -o name 2>/dev/null)\" ]"
+  for fn in $stale_fns; do
+    [ -n "$fn" ] || continue
+    for dp in "${DATA_PLANES[@]}"; do
+      wait_for "namespace $fn gone on $dp" "$CLEANUP_BUDGET_S" bash -c "
+        ! kubectl --context $(kctx "$dp") get namespace '$fn' 2>/dev/null"
+    done
+    clean_member_data "$fn"
+  done
 fi
-wait_namespaces_gone
-clean_member_data "$QUORUM_NAME"
 
 log "creating $QUORUM_NAME at the ladder's bottom rung (4.20 / etcd $ETCD_VERSION_V0 / delivered $ETCD_DELIVERED_V0)"
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<EOF
@@ -767,7 +782,7 @@ assert "[bottom] measuredImage records the 4.20 digest at etcd $ETCD_VERSION_V0"
 while read -r _bottom_plane _bottom_member; do
   [ -n "$_bottom_member" ] || continue
   assert "[bottom] $_bottom_member's pod-start stamp is $ETCD_VERSION_V0" \
-    bash -c "[ \"\$(kubectl --context $(kctx "$_bottom_plane") -n $QUORUM_NAME get member $_bottom_member \
+    bash -c "[ \"\$(kubectl --context $(kctx "$_bottom_plane") -n $(quorum_ns) get member $_bottom_member \
         -o jsonpath='{.status.etcdVersion}')\" = '$ETCD_VERSION_V0' ]"
   assert "[bottom] $_bottom_member's serverVersion matches its stamp" \
     bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
@@ -788,7 +803,7 @@ cert_sans() {
 # top: every rung's certificates keep the posture.
 cert_covers_pod_ip() {
   local pod_ip
-  pod_ip="$(kubectl --context "$(kctx "$1")" -n "$QUORUM_NAME" get member "$2" -o jsonpath='{.status.podIP}')"
+  pod_ip="$(kubectl --context "$(kctx "$1")" -n "$(quorum_ns)" get member "$2" -o jsonpath='{.status.podIP}')"
   [ -n "$pod_ip" ] || return 1
   cert_sans "$MGMT" "$QUORUM_NAMESPACE" "$2-tls" | grep -qx "$pod_ip"
 }
@@ -880,7 +895,7 @@ wait_for "S1: Dataplane $S1_EVAC gone (finalizer released)" 300 \
 assert "[S1] Dataplane $S1_EVAC is gone after its finalizer released" \
   bash -c "! kubectl --context $MGMT get dataplane '$S1_EVAC' 2>/dev/null"
 wait_for "S1: evacuated plane $S1_EVAC projection gone" 300 \
-  bash -c "! kubectl --context $(kctx "$S1_EVAC") get namespace '$QUORUM_NAME' 2>/dev/null"
+  bash -c "! kubectl --context $(kctx "$S1_EVAC") get namespace '$(quorum_ns)' 2>/dev/null"
 # Join-first: the quorum never loses a voter, so the one window is the
 # VIP's retarget off the evacuee's endpoint.
 assert_writer_bounded "S1" "$S1_WFAIL_BEFORE" 1
@@ -943,7 +958,7 @@ while read -r plane member; do
   if [ -z "$L0_MEMBER" ]; then L0_PLANE="$plane"; L0_MEMBER="$member"; else L0_OTHERS+=("$plane:$member"); fi
 done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
 [ -n "$L0_MEMBER" ] || fail "L0: no settled members found"
-L0_NODE="$(kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" get pod "$L0_MEMBER" -o jsonpath='{.spec.nodeName}')"
+L0_NODE="$(kubectl --context "$(kctx "$L0_PLANE")" -n "$(quorum_ns)" get pod "$L0_MEMBER" -o jsonpath='{.spec.nodeName}')"
 [ -n "$L0_NODE" ] || fail "L0: $L0_MEMBER's pod has no node assigned"
 L0_UNCORDONED=0
 l0_uncordon() {
@@ -953,12 +968,12 @@ l0_uncordon() {
   fi
 }
 log "act L0: deleting $L0_MEMBER's pod on $L0_PLANE (the others keep serving; $L0_NODE cordoned to hold the window)"
-L0_OLD_UID="$(kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" get pod "$L0_MEMBER" -o jsonpath='{.metadata.uid}')"
+L0_OLD_UID="$(kubectl --context "$(kctx "$L0_PLANE")" -n "$(quorum_ns)" get pod "$L0_MEMBER" -o jsonpath='{.metadata.uid}')"
 L0_BEFORE_IDS="$(member_ids)"
 L0_WFAIL_BEFORE="$(writer_failures)"
 label_waker_start
 kubectl --context "$(kctx "$L0_PLANE")" cordon "$L0_NODE"
-kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" delete pod "$L0_MEMBER" --wait=false >/dev/null
+kubectl --context "$(kctx "$L0_PLANE")" -n "$(quorum_ns)" delete pod "$L0_MEMBER" --wait=false >/dev/null
 wait_for "L0: MembersReady=False (the window opened)" 120 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"MembersReady\")].status}')\" = False ]"
@@ -985,7 +1000,7 @@ while :; do
   # a pod-GONE-only condition never fires under the cordon — the pod
   # object is back, Pending, within ~2 s (it ran 0 times in run 5).
   # wait_stamped_return witnesses the stamp's return.
-  L0_ADDR_STAMP="$(kubectl --context "$(kctx "$L0_PLANE")" -n "$QUORUM_NAME" get member "$L0_MEMBER" \
+  L0_ADDR_STAMP="$(kubectl --context "$(kctx "$L0_PLANE")" -n "$(quorum_ns)" get member "$L0_MEMBER" \
       -o jsonpath='{.status.podIP}|{.status.etcdVersion}' 2>/dev/null || true)"
   if [ -n "$L0_ADDR_STAMP" ] && [ -z "${L0_ADDR_STAMP%%|*}" ]; then
     L0_UNMEASURED=$((L0_UNMEASURED + 1))
@@ -1150,9 +1165,9 @@ while read -r plane member; do
   [ -n "$member" ] || continue
   if [ -z "$T0_MEMBER" ]; then T0_PLANE="$plane"; T0_MEMBER="$member"; fi
 done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
-T0_OLD_UID="$(kubectl --context "$(kctx "$T0_PLANE")" -n "$QUORUM_NAME" get pod "$T0_MEMBER" -o jsonpath='{.metadata.uid}')"
+T0_OLD_UID="$(kubectl --context "$(kctx "$T0_PLANE")" -n "$(quorum_ns)" get pod "$T0_MEMBER" -o jsonpath='{.metadata.uid}')"
 T0_WFAIL_RETURN="$(writer_failures)"
-kubectl --context "$(kctx "$T0_PLANE")" -n "$QUORUM_NAME" delete pod "$T0_MEMBER" --wait=false >/dev/null
+kubectl --context "$(kctx "$T0_PLANE")" -n "$(quorum_ns)" delete pod "$T0_MEMBER" --wait=false >/dev/null
 wait_stamped_return "T0" "$T0_PLANE" "$T0_MEMBER" "$T0_OLD_UID" "$ETCD_VERSION_V3"
 wait_healthy 180
 assert_writer_bounded "T0-return" "$T0_WFAIL_RETURN" 1
@@ -1189,14 +1204,14 @@ log "act T1: leader is $T1_LEADER (its restart must be the last)"
 T1_TRIPLES=()
 while read -r plane member; do
   [ -n "$member" ] || continue
-  T1_TRIPLES+=("$member:$plane:$(kubectl --context "$(kctx "$plane")" -n "$QUORUM_NAME" get pod "$member" -o jsonpath='{.metadata.uid}')")
+  T1_TRIPLES+=("$member:$plane:$(kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" get pod "$member" -o jsonpath='{.metadata.uid}')")
 done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
 [ "${#T1_TRIPLES[@]}" -eq "$MEMBER_COUNT" ] || fail "T1: expected $MEMBER_COUNT members, got ${#T1_TRIPLES[@]}"
 T1_WFAIL_BEFORE="$(writer_failures)"
 t1_sampler_start "${T1_TRIPLES[@]}"
 for t in "${T1_TRIPLES[@]}"; do
   rest="${t#*:}"
-  kubectl --context "$(kctx "${rest%%:*}")" -n "$QUORUM_NAME" annotate pod "${t%%:*}" \
+  kubectl --context "$(kctx "${rest%%:*}")" -n "$(quorum_ns)" annotate pod "${t%%:*}" \
     etcd-multicluster.managed.openshift.io/pod-template-hash- >/dev/null
 done
 log "act T1: all three pods tampered — waiting for the report and the coordinated roll"
@@ -1270,10 +1285,10 @@ assert "[T1] every Member kept its identity and its claim (a drift restart is no
 while read -r plane member; do
   [ -n "$member" ] || continue
   assert "[T1] $member's stamp refreshed on its new pod (etcd $ETCD_VERSION_V3)" \
-    bash -c "[ \"\$(kubectl --context $(kctx "$plane") -n $QUORUM_NAME get member $member \
+    bash -c "[ \"\$(kubectl --context $(kctx "$plane") -n $(quorum_ns) get member $member \
         -o jsonpath='{.status.etcdVersion}')\" = '$ETCD_VERSION_V3' ]"
   assert "[T1] $member's pod carries the pod-template-hash record again (rendered == live, no loop)" \
-    bash -c "[ -n \"\$(kubectl --context $(kctx "$plane") -n $QUORUM_NAME get pod $member \
+    bash -c "[ -n \"\$(kubectl --context $(kctx "$plane") -n $(quorum_ns) get pod $member \
         -o jsonpath='{.metadata.annotations.etcd-multicluster\\.managed\\.openshift\\.io/pod-template-hash}')\" ]"
 done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
 assert "[T1] no PodTemplateStale remains" no_member_stale

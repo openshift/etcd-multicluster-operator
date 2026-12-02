@@ -29,6 +29,11 @@
     `status.endpoints` (`nodeIP:NodePort`) are unchanged.
   - The #7 decision that the harness owns the fleet NLB.
 
+- **Amended:** 2026-12-01 (#54, [ADR-0049](0049-fleet-scoped-quorum-identity.md)) — the
+  target group is named `<fleet identity>-tg` (the identity is bounded at 29 characters, so
+  the 32-character ELB cap always holds and the hashed long-name form is gone), and the
+  `etcdcluster` listener tag carries the fleet identity rather than the bare quorum name
+
 ## Context
 
 ADR-0010/0022/0029/0030 built and measured the endpoint tier: one shared

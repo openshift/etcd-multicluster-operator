@@ -68,7 +68,7 @@ trap unpatch_planes EXIT
 # dpk <dp> <kubectl args...> — kubectl against a plane's quorum namespace
 dpk() {
   local dp="$1"; shift
-  kubectl --context "$(kctx "$dp")" -n "$QUORUM_NAME" "$@"
+  kubectl --context "$(kctx "$dp")" -n "$(quorum_ns)" "$@"
 }
 
 member_pvc_bound() { # <dp> <claim> — Bound on the suite's StorageClass
@@ -159,15 +159,27 @@ if [ -n "$standing" ]; then
   wait_for "standing EtcdClusters removed" 180 \
     bash -c "[ -z \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdclusters -o name 2>/dev/null)\" ]"
 fi
-# An interrupted earlier run can outlive its CR: remove a stale projection.
+# An interrupted earlier run can outlive its CR, and without the CR there is no
+# identity to resolve: find the stale projection by the ownership labels the
+# control operator stamps on it (#54, ADR-0049).
+STALE=""
 for dp in "${DATA_PLANES[@]}"; do
-  if kubectl --context "$(kctx "$dp")" get namespace "$QUORUM_NAME" >/dev/null 2>&1; then
-    log "removing stale namespace $QUORUM_NAME on $dp"
-    kubectl --context "$(kctx "$dp")" delete namespace "$QUORUM_NAME" --wait=false >/dev/null
-  fi
+  while read -r ns; do
+    [ -n "$ns" ] || continue
+    log "removing stale namespace $ns on $dp"
+    kubectl --context "$(kctx "$dp")" delete namespace "$ns" --wait=false >/dev/null
+    STALE="$STALE $dp/$ns"
+  done < <(kubectl --context "$(kctx "$dp")" get namespace \
+    -l "etcd-multicluster.managed.openshift.io/quorum-namespace=$QUORUM_NAMESPACE,etcd-multicluster.managed.openshift.io/quorum-name=$QUORUM_NAME" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)
 done
-wait_namespaces_gone
-clean_member_data "$QUORUM_NAME"
+# The names just deleted are the ones to wait out; a fresh run resolves its own
+# identity from its own CR once it exists.
+for entry in $STALE; do
+  dp="${entry%%/*}"; ns="${entry#*/}"
+  wait_for "stale namespace $ns gone on $dp" "$CLEANUP_BUDGET_S" \
+    bash -c "! kubectl --context $(kctx "$dp") get namespace '$ns' 2>/dev/null"
+done
 
 # --- preconditions: the harness default and the provisioner ---------------
 for dp in "${PLANES[@]}"; do
@@ -221,7 +233,7 @@ while read -r dp member; do
   assert "member pod $member has the peer SAN check on (no skip flag)" \
     peer_san_check_on "$dp" "$member"
   assert "member $member advertises its pod's node IP" \
-    member_address_ok "$dp" "$QUORUM_NAME" "$member"
+    member_address_ok "$dp" "$(quorum_ns)" "$member"
   assert "projected Member $member carries the data template with an empty dataDir" \
     member_stamped_with_template "$dp" "$member"
 done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
@@ -445,7 +457,7 @@ assert "replacement Service $NEW_MEMBER uses externalTrafficPolicy Local" \
 assert "replacement pod $NEW_MEMBER has the peer SAN check on (no skip flag)" \
   peer_san_check_on "$REPLACEMENT" "$NEW_MEMBER"
 assert "replacement member $NEW_MEMBER advertises its pod's node IP" \
-  member_address_ok "$REPLACEMENT" "$QUORUM_NAME" "$NEW_MEMBER"
+  member_address_ok "$REPLACEMENT" "$(quorum_ns)" "$NEW_MEMBER"
 assert "projected replacement Member $NEW_MEMBER carries the data template with an empty dataDir" \
   member_stamped_with_template "$REPLACEMENT" "$NEW_MEMBER"
 # The finalizer releases on the drain pass AFTER the last member and
@@ -459,7 +471,7 @@ assert "Dataplane $RETIREE is gone after its finalizer released" \
 # The retiree's projection and claim go with its Member (cleanup finalizer:
 # PVC members delete their claims instead of running a hostPath cleaner).
 wait_for "retired plane $RETIREE projection gone" "$CLEANUP_BUDGET_S" \
-  bash -c "! kubectl --context $(kctx "$RETIREE") get namespace '$QUORUM_NAME' 2>/dev/null"
+  bash -c "! kubectl --context $(kctx "$RETIREE") get namespace '$(quorum_ns)' 2>/dev/null"
 assert "retired member's claim $RETIRED_CLAIM is gone with its member" \
   bash -c "! kubectl --context $(kctx "$RETIREE") -n $QUORUM_NAMESPACE get pvc '$RETIRED_CLAIM' 2>/dev/null"
 
@@ -507,6 +519,8 @@ while read -r dp member; do
 done < <(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")
 
 log "deleting EtcdCluster $QUORUM_NAME"
+# The plane namespace is about to become unreadable off the CR; hold it first.
+remember_quorum_ns
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$QUORUM_NAME" >/dev/null
 wait_for "EtcdCluster removed (finalizer cleared)" 180 \
   bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$QUORUM_NAME'"
@@ -515,19 +529,19 @@ wait_for "EtcdCluster removed (finalizer cleared)" 180 \
 # releasing the Member, so no claim outlives its member.
 for dp in "${PLANES[@]}"; do
   wait_for "member PVCs gone on $dp" "$CLEANUP_BUDGET_S" \
-    bash -c "! kubectl --context $(kctx "$dp") get pvc -A --no-headers 2>/dev/null | grep -q '^$QUORUM_NAME '"
+    bash -c "! kubectl --context $(kctx "$dp") get pvc -A --no-headers 2>/dev/null | grep -q '^$QUORUM_NS '"
   assert "no member PVCs remain on $dp" \
-    bash -c "! kubectl --context $(kctx "$dp") get pvc -A --no-headers 2>/dev/null | grep -q '^$QUORUM_NAME '"
+    bash -c "! kubectl --context $(kctx "$dp") get pvc -A --no-headers 2>/dev/null | grep -q '^$QUORUM_NS '"
 done
 wait_namespaces_gone
 for dp in "${PLANES[@]}"; do
-  assert "namespace $QUORUM_NAME gone on $dp" \
-    bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
+  assert "namespace $QUORUM_NS gone on $dp" \
+    bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NS' 2>/dev/null"
   assert "no Members left on $dp" \
     bash -c "! kubectl --context $(kctx "$dp") get members -A 2>/dev/null | grep -q '$QUORUM_NAME'"
 done
 # HostPath backstop, as destroy.sh runs it (no-op for PVC members).
-clean_member_data "$QUORUM_NAME"
+clean_member_data "$(quorum_ns)"
 
 trap - EXIT
 finish

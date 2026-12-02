@@ -218,7 +218,7 @@ Command:
     done < "$tmp/placement.tsv"
     rm -rf "$tmp"
 Expect: per member a header and five rows (member name, pod phase/ready/node, service NodePorts and policy, PVC phase/class, advertisement address/node, pod hostIP)
-Success: every member pod is `Running/True` on an ordinary worker, its Service publishes the client and peer NodePorts with `externalTrafficPolicy: Local`, its `<member>-data` claim is `Bound` on `$MEMBER_STORAGE_CLASS`, and the member advertises its pod's node IP (`spec.advertisement.address` == the pod's `status.hostIP`, and the node names agree) — the EtcdCluster's name (`$qname`) is its namespace on the data planes, NOT the mgmt-side namespace
+Success: every member pod is `Running/True` on an ordinary worker, its Service publishes the client and peer NodePorts with `externalTrafficPolicy: Local`, its `<member>-data` claim is `Bound` on `$MEMBER_STORAGE_CLASS`, and the member advertises its pod's node IP (`spec.advertisement.address` == the pod's `status.hostIP`, and the node names agree) — the quorum's fleet namespace on each data plane is `status.fleet.id` (`$(fleet_ns <mgmt-ns> <qname>)` in `harness/e2e/lib.sh`; prefix + short hash, NOT the EtcdCluster name and NOT the mgmt-side namespace — ADR-0049)
 On failure: stop — report the member and the row; a PVC stuck Pending means the StorageClass is missing on that plane (`mco-launch-eks` Step 6); an advertisement that disagrees with the pod's hostIP is a product defect
 Idempotent: yes (read-only)
 CI equivalent: `harness/aws/e2e/launch.sh` (its per-plane assert block)

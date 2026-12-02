@@ -146,22 +146,26 @@ wait_quorum_gone() { # namespace name
     ! kubectl --context '$MGMT' -n '$1' get etcdcluster '$2' >/dev/null 2>&1"
 }
 
-wait_q_ns_gone() { # quorum
-  local q="$1" dp
+# wait_q_ns_gone <fleet-namespace> — the quorum's namespace on every plane is
+# gone. The caller passes the identity it captured while the CR still reported
+# it (#54): status.fleet.id dies with the object.
+wait_q_ns_gone() { # fleet-namespace
+  local ns="$1" dp
   for dp in "${DATA_PLANES[@]}"; do
-    wait_for "namespace $q gone on $dp" 420 \
-      bash -c "! kubectl --context $(kctx "$dp") get namespace '$q' 2>/dev/null"
+    wait_for "namespace $ns gone on $dp" 420 \
+      bash -c "! kubectl --context $(kctx "$dp") get namespace '$ns' 2>/dev/null"
   done
 }
 
 # residue_check <namespace> <quorum> — the quorum's namespace, Members,
 # Services and PKI are gone from every plane and from its management
 # namespace; nothing of it is left.
-residue_check() {
-  local ns="$1" q="$2" dp
+residue_check() { # <mgmt-namespace> <quorum> <fleet-namespace>
+  local ns="$1" q="$2" fns="$3" dp
+  [ -n "$fns" ] || fail "residue_check: $q's fleet namespace not given (capture it before the delete)"
   for dp in "${DATA_PLANES[@]}"; do
-    assert "no $q namespace on $dp" \
-      bash -c "! kubectl --context $(kctx "$dp") get namespace '$q' 2>/dev/null"
+    assert "no $q namespace ($fns) on $dp" \
+      bash -c "! kubectl --context $(kctx "$dp") get namespace '$fns' 2>/dev/null"
     assert "no $q Members or Services left on $dp" \
       bash -c "! kubectl --context $(kctx "$dp") get members,services -A 2>/dev/null | grep -q '$q-'"
   done
@@ -232,9 +236,14 @@ assert_no_gaps() {
 }
 
 ensure_clean() {
-  local ns q dp
+  local ns q dp key fn
+  declare -A stale_fns
   for ns in "$QUORUM_NAMESPACE" "$HUB2_NS"; do
     for q in "${ALL_QUORUMS[@]}"; do
+      # The identity dies with the CR, so read it while the CR can still
+      # report it; an empty value means the quorum never projected.
+      fn="$(fleet_ns "$ns" "$q")"
+      [ -n "$fn" ] && stale_fns["$ns/$q"]="$fn"
       delete_quorum "$ns" "$q"
     done
   done
@@ -242,11 +251,14 @@ ensure_clean() {
     wait_for "$q EtcdCluster removed from every namespace" 420 bash -c "
       ! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$q' >/dev/null 2>&1 &&
       ! kubectl --context '$MGMT' -n '$HUB2_NS' get etcdcluster '$q' >/dev/null 2>&1"
+  done
+  for key in "${!stale_fns[@]}"; do
+    fn="${stale_fns[$key]}"
     for dp in "${DATA_PLANES[@]}"; do
-      wait_for "namespace $q gone on $dp" 420 \
-        bash -c "! kubectl --context $(kctx "$dp") get namespace '$q' 2>/dev/null"
+      wait_for "namespace $fn gone on $dp" 420 \
+        bash -c "! kubectl --context $(kctx "$dp") get namespace '$fn' 2>/dev/null"
     done
-    clean_member_data "$q"
+    clean_member_data "$fn"
   done
 }
 
@@ -289,19 +301,31 @@ act_create() {
   assert "three quorums hold three distinct ports from the range (got $(ports_of_quorums | paste -sd, -))" \
     test "$(ports_of_quorums | sort -u | wc -l)" = 3
   # The load-aware spread (#53, ADR-0048): three 3-member quorums over
-  # four planes leave every quorum on three distinct planes and dp4
-  # hosting members of q2 and q3 — the founding sequence pops the
-  # least-loaded (plane, zone) each time, so the sets are deterministic
-  # at equal load and asserted exactly.
-  assert "q1 spread across dp1,dp2,dp3 (the load-aware founding set)" \
-    planes_are "$QUORUM_NAMESPACE" q1 dp1 dp2 dp3
-  assert "q2 spread across dp1,dp2,dp4" planes_are "$QUORUM_NAMESPACE" q2 dp1 dp2 dp4
-  assert "q3 spread across dp1,dp3,dp4 (dp4 hosts members from Act 1 — no idle spare)" \
-    planes_are "$QUORUM_NAMESPACE" q3 dp1 dp3 dp4
-  # The planes' own Member counts (every hub, #36) reflect the same
-  # spread: 3/2/2/2 across dp1..dp4, dp4 included.
+  # four planes leave every quorum on three distinct planes (asserted
+  # per quorum above) and the fleet balanced within a band. The founding
+  # sequence pops the least-loaded (plane, zone) each time, so at EQUAL
+  # load the sets are deterministic — but the load is not always equal:
+  # a rerun founding minutes after a teardown reads the 30s-polled
+  # Dataplane status before it catches up (found live at #54: a valid
+  # 2/3/2/2 with dp2 busiest). The spread is therefore asserted as the
+  # owner asked (#53 review): every quorum on distinct planes, all nine
+  # members placed, and each plane within 2..3 — never one exact
+  # arrangement.
+  spread_total=0
   for dp in "${DATA_PLANES[@]}"; do
-    want=2; [ "$dp" = dp1 ] && want=3
+    n="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdclusters -o json \
+      | jq -r --arg dp "$dp" '[.items[].status.placement.current[]? | select(.name == $dp)] | length')"
+    spread_total=$((spread_total + n))
+    assert "Dataplane $dp hosts 2-3 members of the spread (got $n; balanced, any arrangement)" \
+      bash -c "[ '$n' -ge 2 ] && [ '$n' -le 3 ]"
+  done
+  assert "all nine members placed across the four planes (got $spread_total)" \
+    test "$spread_total" = 9
+  # The planes' own Member counts (every hub, #36) must reflect the SAME
+  # arrangement the placements describe — whichever one the founder
+  # picked: each plane's status.members equals its live member count.
+  for dp in "${DATA_PLANES[@]}"; do
+    want="$(kubectl --context "$(kctx "$dp")" get members -A --no-headers 2>/dev/null | wc -l)"
     wait_for "Dataplane $dp status.members reflects the spread ($want)" 180 bash -c "
       [ \"\$(kubectl --context $MGMT get dataplane $dp -o jsonpath='{.status.members}')\" = '$want' ]"
     assert "Dataplane $dp status.members is $want (every plane hosts members of the spread)" \
@@ -330,11 +354,21 @@ act_create() {
 act_port_picking() {
   local pa pb pc q held pa_plane pb_plane pc_plane
   log "act 1b: allocator pick witness on scratch quorums ${PICK_QUORUMS[*]}"
+  # The busiest plane, read BEFORE any scratch quorum exists: counting after
+  # would include the scratch members themselves and name a plane the
+  # allocator was right to pick (found live: pk-b "on the busiest" that its
+  # own member made busiest). The arrangement is not fixed — whichever plane
+  # Act 1's spread left holding 3 members — so it is derived, never
+  # hardcoded.
+  busiest="$(for dp in "${DATA_PLANES[@]}"; do
+    printf '%s %s\n' "$(kubectl --context "$(kctx "$dp")" get members -A --no-headers 2>/dev/null | wc -l)" "$dp"
+  done | sort -rn | head -1 | awk '{print $2}')"
+  log "act 1b: busiest plane from Act 1's spread: $busiest"
   create_quorum "$QUORUM_NAMESPACE" pk-a 1
-  wait_healthy "$QUORUM_NAMESPACE" pk-a 300
+  wait_healthy "$QUORUM_NAMESPACE" pk-a 600
   pa="$(url_port "$(quorum_endpoint "$QUORUM_NAMESPACE" pk-a)")"
   create_quorum "$QUORUM_NAMESPACE" pk-b 1
-  wait_healthy "$QUORUM_NAMESPACE" pk-b 300
+  wait_healthy "$QUORUM_NAMESPACE" pk-b 600
   pb="$(url_port "$(quorum_endpoint "$QUORUM_NAMESPACE" pk-b)")"
   held="$(ports_of_quorums | paste -sd' ' -)"
   assert "pk-a and pk-b took distinct ports (:$pa, :$pb), neither one of q1-q3's ($held)" bash -c "
@@ -344,31 +378,37 @@ act_port_picking() {
   assert "pk-a's port :$pa is lower than pk-b's :$pb (lowest free first)" test "$pa" -lt "$pb"
   pa_plane="$(placement_planes "$QUORUM_NAMESPACE" pk-a)"
   pb_plane="$(placement_planes "$QUORUM_NAMESPACE" pk-b)"
-  assert "pk-a and pk-b landed on distinct planes off the busiest (got $pa_plane, $pb_plane — the load-aware spread, not name stacking)" \
-    test "$pa_plane" != "$pb_plane" -a "$pa_plane" != dp1 -a "$pb_plane" != dp1
+  assert "pk-a and pk-b landed on distinct planes off the busiest $busiest (got $pa_plane, $pb_plane — the load-aware spread, not name stacking)" \
+    test "$pa_plane" != "$pb_plane" -a "$pa_plane" != "$busiest" -a "$pb_plane" != "$busiest"
 
+  local pk_a_fn
+  pk_a_fn="$(fleet_ns "$QUORUM_NAMESPACE" pk-a)"
   delete_quorum "$QUORUM_NAMESPACE" pk-a
   wait_quorum_gone "$QUORUM_NAMESPACE" pk-a
-  wait_q_ns_gone pk-a
-  clean_member_data pk-a
+  [ -n "$pk_a_fn" ] && wait_q_ns_gone "$pk_a_fn"
+  [ -n "$pk_a_fn" ] && clean_member_data "$pk_a_fn"
 
   create_quorum "$QUORUM_NAMESPACE" pk-c 1
   pc="$(url_port "$(quorum_endpoint "$QUORUM_NAMESPACE" pk-c)")"
   assert "the fresh quorum pk-c took exactly the freed port :$pa (got :$pc)" test "$pc" = "$pa"
   assert "pk-b kept its port :$pb through the churn (got :$(url_port "$(quorum_endpoint "$QUORUM_NAMESPACE" pk-b 30)"))" \
     test "$(url_port "$(quorum_endpoint "$QUORUM_NAMESPACE" pk-b 30)")" = "$pb"
-  wait_healthy "$QUORUM_NAMESPACE" pk-c 300
+  wait_healthy "$QUORUM_NAMESPACE" pk-c 600
   pc_plane="$(placement_planes "$QUORUM_NAMESPACE" pk-c)"
-  assert "pk-c also landed off the busiest plane (got $pc_plane) and off coexisting pk-b's $pb_plane" \
-    test "$pc_plane" != dp1 -a "$pc_plane" != "$pb_plane"
+  assert "pk-c also landed off the busiest plane $busiest (got $pc_plane) and off coexisting pk-b's $pb_plane" \
+    test "$pc_plane" != "$busiest" -a "$pc_plane" != "$pb_plane"
 
+  local qfn
+  declare -A pick_fns
   for q in pk-b pk-c; do
+    pick_fns["$q"]="$(fleet_ns "$QUORUM_NAMESPACE" "$q")"
     delete_quorum "$QUORUM_NAMESPACE" "$q"
   done
   for q in pk-b pk-c; do
     wait_quorum_gone "$QUORUM_NAMESPACE" "$q"
-    wait_q_ns_gone "$q"
-    clean_member_data "$q"
+    qfn="${pick_fns[$q]}"
+    [ -n "$qfn" ] && wait_q_ns_gone "$qfn"
+    [ -n "$qfn" ] && clean_member_data "$qfn"
   done
 }
 
@@ -429,13 +469,15 @@ act_isolation() {
   q1_victim_member="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster q1 \
     -o jsonpath='{.status.placement.current[0].member}')"
   [ -n "$q1_victim_member" ] || fail "act 2: no member of q1 in status.placement.current"
+  q1_fn="$(fleet_ns "$QUORUM_NAMESPACE" q1)"
+  [ -n "$q1_fn" ] || fail "act 2: q1 published no fleet identity"
   log "act 2: killing q1's member pod $q1_victim_member on $q1_victim_plane"
-  old_uid="$(kubectl --context "$(kctx "$q1_victim_plane")" -n q1 get pod "$q1_victim_member" -o jsonpath='{.metadata.uid}')"
-  kubectl --context "$(kctx "$q1_victim_plane")" -n q1 delete pod "$q1_victim_member" --wait=false >/dev/null
+  old_uid="$(kubectl --context "$(kctx "$q1_victim_plane")" -n "$q1_fn" get pod "$q1_victim_member" -o jsonpath='{.metadata.uid}')"
+  kubectl --context "$(kctx "$q1_victim_plane")" -n "$q1_fn" delete pod "$q1_victim_member" --wait=false >/dev/null
   wait_for "$q1_victim_member restarted with a new identity" 180 bash -c "
-    uid=\$(kubectl --context $(kctx "$q1_victim_plane") -n q1 get pod $q1_victim_member -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
+    uid=\$(kubectl --context $(kctx "$q1_victim_plane") -n $q1_fn get pod $q1_victim_member -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
     [ -n \"\$uid\" ] && [ \"\$uid\" != '$old_uid' ] &&
-    [ \"\$(kubectl --context $(kctx "$q1_victim_plane") -n q1 get member $q1_victim_member \
+    [ \"\$(kubectl --context $(kctx "$q1_victim_plane") -n $q1_fn get member $q1_victim_member \
         -o jsonpath='{.status.conditions[?(@.type==\"PodRunning\")].status}')\" = True ]"
   wait_healthy "$QUORUM_NAMESPACE" q1 180
   assert "q1's placement still did not move after the pod kill" \
@@ -444,8 +486,8 @@ act_isolation() {
   log "act 2: deleting q1 while q2/q3 keep serving"
   delete_quorum "$QUORUM_NAMESPACE" q1
   wait_quorum_gone "$QUORUM_NAMESPACE" q1
-  wait_q_ns_gone q1
-  residue_check "$QUORUM_NAMESPACE" q1
+  wait_q_ns_gone "$q1_fn"
+  residue_check "$QUORUM_NAMESPACE" q1 "$q1_fn"
 
   stop_writer q2-isolation
   stop_writer q3-isolation
@@ -631,11 +673,11 @@ act_two_hubs() {
     [ -n "$member" ] || continue
     assert "hq's Member $member on $plane carries spec.owner.namespace=$HUB2_NS (hub 2's projection)" \
       bash -c "
-      [ \"\$(kubectl --context $(kctx "$plane") -n $HUB2_QUORUM get member $member \
+      [ \"\$(kubectl --context $(kctx "$plane") -n $(fleet_ns "$HUB2_NS" "$HUB2_QUORUM") get member $member \
           -o jsonpath='{.spec.owner.namespace}')\" = '$HUB2_NS' ]"
     assert "hq's Member $member on $plane carries spec.owner.clusterID — the mgmt kube-system uid both hubs stamp" \
       bash -c "
-      [ \"\$(kubectl --context $(kctx "$plane") -n $HUB2_QUORUM get member $member \
+      [ \"\$(kubectl --context $(kctx "$plane") -n $(fleet_ns "$HUB2_NS" "$HUB2_QUORUM") get member $member \
           -o jsonpath='{.spec.owner.clusterID}')\" = '$kube_system_uid' ]"
   done < <(placement_members "$HUB2_NS" "$HUB2_QUORUM")
 
@@ -793,7 +835,12 @@ density_probe() {
     q_probe_member="$(kubectl --context "$MGMT" -n "$ns" get etcdcluster "$q" \
       -o jsonpath='{.status.placement.current[0].member}')"
     [ -n "$q_probe_member" ] || fail "density probe: no member of $q (status.placement.current)"
-    avg="$(kubectl --context "$(kctx "$q_probe_plane")" -n "$q" exec "$q_probe_member" -- /usr/bin/sh -c '
+    # The member's pod lives in the quorum's fleet namespace (#54, ADR-0049),
+    # resolved per quorum — $q is a loop variable here, not the suite quorum,
+    # and the member is not in a namespace named after it.
+    q_probe_ns="$(fleet_ns "$ns" "$q")"
+    [ -n "$q_probe_ns" ] || fail "density probe: $q published no fleet identity"
+    avg="$(kubectl --context "$(kctx "$q_probe_plane")" -n "$q_probe_ns" exec "$q_probe_member" -- /usr/bin/sh -c '
       d=/var/lib/etcd-member/.fsync-probe; mkdir -p "$d"
       s=$(date +%s%N)
       dd if=/dev/zero of="$d/wal" bs=2300 count=1000 oflag=dsync 2>/dev/null
@@ -852,18 +899,86 @@ act_two_hubs
 act_vip_death
 density_probe
 
+# --- Act 6: the same quorum name held by both hubs (#54, ADR-0049) --------
+# The kill case the item exists for. Hub 1 creates a quorum with the SAME NAME
+# as hub 2's, so both hubs own a quorum called $HUB2_QUORUM in one fleet. Their
+# fleet identities differ, so every fleet-global object is disjoint: two plane
+# namespaces, two target groups, two listener slots. Deleting hub 2's quorum
+# must leave hub 1's members, pods, claims and listener untouched — the silent
+# cross-hub takeover this ADR removes.
+act_shared_name() {
+  local shared="$HUB2_QUORUM" ns1 ns2 ns2_after dp member survived=0
+  log "act 6: hub 1 creates a quorum ALSO named $shared, while hub 2 holds that name"
+  create_quorum "$QUORUM_NAMESPACE" "$shared"
+  wait_healthy "$QUORUM_NAMESPACE" "$shared" 600
+  wait_endpoint "$QUORUM_NAMESPACE" "$shared" 180
+
+  ns1="$(wait_fleet_ns "$QUORUM_NAMESPACE" "$shared")"
+  ns2="$(wait_fleet_ns "$HUB2_NS" "$shared")"
+  [ -n "$ns1" ] && [ -n "$ns2" ] || fail "act 6: a same-named quorum published no fleet identity"
+  assert "same-named quorums get disjoint fleet namespaces (hub1=$ns1, hub2=$ns2)" \
+    test "$ns1" != "$ns2"
+
+  # Each projection holds its own members under its own namespace.
+  while read -r dp member; do
+    [ -n "$member" ] || continue
+    assert "hub1's $member lives in $ns1 on $dp" \
+      kubectl --context "$(kctx "$dp")" -n "$ns1" get member "$member"
+    assert "hub1's $ns1 holds no object owned by hub2's quorum ($dp)" \
+      bash -c "! kubectl --context $(kctx "$dp") -n '$ns1' get member -o name 2>/dev/null | grep -q . || \
+               [ \"\$(kubectl --context $(kctx "$dp") -n '$ns1' get member -o jsonpath='{.items[*].spec.owner.namespace}' | tr ' ' '\n' | sort -u)\" = '$QUORUM_NAMESPACE' ]"
+  done < <(placement_members "$QUORUM_NAMESPACE" "$shared")
+
+  # Distinct endpoint slots: two listeners, two target groups, two tags.
+  assert "hub1's $shared and hub2's $shared publish different VIP ports" \
+    test "$(url_port "$(quorum_endpoint "$QUORUM_NAMESPACE" "$shared")")" != \
+         "$(url_port "$(quorum_endpoint "$HUB2_NS" "$shared")")"
+
+  # The witness: tear hub 2's quorum down and require hub 1's to be untouched.
+  log "act 6: deleting hub 2's $shared and asserting hub 1's survives"
+  delete_quorum "$HUB2_NS" "$shared"
+  wait_quorum_gone "$HUB2_NS" "$shared"
+  wait_q_ns_gone "$ns2"
+
+  assert "hub1's fleet namespace $ns1 survived hub2's teardown" \
+    kubectl --context "$(kctx "${DATA_PLANES[0]}")" get namespace "$ns1"
+  for dp in "${DATA_PLANES[@]}"; do
+    assert "hub2's namespace $ns2 is gone on $dp" \
+      bash -c "! kubectl --context $(kctx "$dp") get namespace '$ns2' 2>/dev/null"
+  done
+  while read -r dp member; do
+    [ -n "$member" ] || continue
+    survived=$((survived + 1))
+    assert "hub1's $member still runs in $ns1 on $dp after hub2's teardown" \
+      kubectl --context "$(kctx "$dp")" -n "$ns1" get pod "$member"
+  done < <(placement_members "$QUORUM_NAMESPACE" "$shared")
+  assert "hub1's $shared still reports QuorumHealthy=True" \
+    bash -c "[ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$shared' \
+        -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+  findings "- act 6 (#54, ADR-0049): both hubs held the quorum name $shared; identities $ns1 (hub1) and $ns2 (hub2) were disjoint; deleting hub 2's left all $survived of hub 1's members running"
+
+  # Leave the fleet as the teardown expects: hub 1's copy goes now.
+  delete_quorum "$QUORUM_NAMESPACE" "$shared"
+  wait_quorum_gone "$QUORUM_NAMESPACE" "$shared"
+  wait_q_ns_gone "$ns1"
+}
+
 # --- teardown: remove every suite quorum, keep the fleet VIP --------------
 local_qs=("${ALL_QUORUMS[@]}")
+declare -A LOCAL_FNS=()
 for q in "${local_qs[@]}"; do
   ns="$QUORUM_NAMESPACE"; [ "$q" = "$HUB2_QUORUM" ] && ns="$HUB2_NS"
+  # Capture the identity while the CR still reports it (#54, ADR-0049).
+  LOCAL_FNS["$q"]="$(fleet_ns "$ns" "$q")"
   delete_quorum "$ns" "$q"
 done
 for q in "${local_qs[@]}"; do
   ns="$QUORUM_NAMESPACE"; [ "$q" = "$HUB2_QUORUM" ] && ns="$HUB2_NS"
   wait_quorum_gone "$ns" "$q"
-  wait_q_ns_gone "$q"
-  residue_check "$ns" "$q"
-  clean_member_data "$q"
+  [ -n "${LOCAL_FNS[$q]}" ] || continue
+  wait_q_ns_gone "${LOCAL_FNS[$q]}"
+  residue_check "$ns" "$q" "${LOCAL_FNS[$q]}"
+  clean_member_data "${LOCAL_FNS[$q]}"
 done
 hub2_down
 "$ROOT/scripts/kind/vip.sh" apply || true

@@ -143,13 +143,18 @@ members_of() {
 
 # addresses_ok <namespace> <name> — every member of the cluster advertises
 # its pod's node IP and keeps the Local/SAN-check-on posture. A quorum's
-# members live in a namespace named after the quorum on each plane.
+# members live in one namespace per quorum on each plane: the quorum's
+# fleet identity (#54, ADR-0049), not its bare name.
 addresses_ok() {
-  local plane member n=0
+  local plane member n=0 pns
+  # $1 is the MANAGEMENT namespace of the EtcdCluster; the members live in the
+  # quorum's fleet namespace on each plane (#54, ADR-0049).
+  pns="$(fleet_ns "$1" "$2")"
+  [ -n "$pns" ] || return 1
   while read -r plane member; do
     [ -n "$member" ] || continue
-    member_address_ok "$plane" "$2" "$member" || return 1
-    member_posture_ok "$plane" "$2" "$member" || return 1
+    member_address_ok "$plane" "$pns" "$member" || return 1
+    member_posture_ok "$plane" "$pns" "$member" || return 1
     n=$((n + 1))
   done < <(members_of "$1" "$2")
   [ "$n" -gt 0 ]
@@ -173,17 +178,72 @@ assert_placement() {
 # wait_namespaces_gone — after deleting the EtcdCluster, its finalizer
 # removes the per-quorum namespace from every data plane; recreation
 # must wait out that (asynchronous) termination or projection races it.
+# The wait reads quorum_ns(), cached from the first resolution: status.fleet.id
+# dies with the EtcdCluster, so a wait that resolved it after the delete would
+# pass vacuously (#54).
 # A member delete waits on the member operator's data cleaner, whose own
 # budget is cleanupTimeout = 5m (member-operator/internal/controller/
 # cleanup.go). Any wait that gates on that deletion must exceed 5m, or a
 # slow image pull turns into a harness timeout that looks like a hang.
 CLEANUP_BUDGET_S=420
 
+# remember_quorum_ns — cache the suite quorum's plane namespace BEFORE the
+# EtcdCluster is deleted: quorum_ns reads status.fleet.id from the CR, so a
+# first resolution after the delete waits out its timeout and yields "", and
+# every later "-n $(quorum_ns)" either fails or, worse, passes vacuously
+# (scale.sh hit exactly that: "namespace  gone on dp1").
+remember_quorum_ns() {
+  [ -n "${QUORUM_NS:-}" ] || quorum_ns >/dev/null
+}
+
 wait_namespaces_gone() {
+  [ -n "${QUORUM_NS:-}" ] || fail "wait_namespaces_gone: no plane namespace remembered (call remember_quorum_ns before the delete)"
   for dp in "${DATA_PLANES[@]}"; do
-    wait_for "namespace $QUORUM_NAME gone on $dp" "$CLEANUP_BUDGET_S" \
-      bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NAME' 2>/dev/null"
+    wait_for "namespace $QUORUM_NS gone on $dp" "$CLEANUP_BUDGET_S" \
+      bash -c "! kubectl --context $(kctx "$dp") get namespace '$QUORUM_NS' 2>/dev/null"
   done
+}
+
+# fleet_ns <mgmt-namespace> <quorum> — the quorum's fleet identity, which is
+# the namespace its members occupy on every data plane (#54, ADR-0049). The
+# control operator derives it from the management cluster, the management
+# namespace and the quorum name, and publishes it in status.fleet.id; the
+# harness reads that report and never re-derives the hash, so there is one
+# implementation of the rule.
+fleet_ns() {
+  kubectl --context "$(kctx mgmt)" -n "$1" get etcdcluster "$2" \
+    -o jsonpath='{.status.fleet.id}' 2>/dev/null || true
+}
+
+# wait_fleet_ns <mgmt-namespace> <quorum> [timeout] — fleet_ns once the
+# control operator has published it (it is written before the first plane
+# write, so this returns as soon as the quorum reconciles).
+wait_fleet_ns() {
+  wait_for "quorum $2 publishes its fleet identity" "${3:-180}" \
+    bash -c "kubectl --context $(kctx mgmt) -n '$1' get etcdcluster '$2' \
+      -o jsonpath='{.status.fleet.id}' 2>/dev/null | grep -q ."
+  fleet_ns "$1" "$2"
+}
+
+# quorum_ns [mgmt-namespace] [quorum] — the suite quorum's plane namespace,
+# resolved on demand and cached. The identity is deterministic for
+# (management cluster, namespace, name), so a suite may keep calling it after
+# the EtcdCluster is deleted: the cache holds what the finalizer is retiring.
+# Suites call this at each plane-side site rather than threading a variable
+# through every helper.
+quorum_ns() {
+  if [ -z "${QUORUM_NS:-}" ]; then
+    QUORUM_NS="$(wait_fleet_ns "${1:-$QUORUM_NAMESPACE}" "${2:-$QUORUM_NAME}")"
+    [ -n "$QUORUM_NS" ] || fail "quorum ${2:-$QUORUM_NAME} published no fleet identity"
+    QUORUM_NS_KEY="${1:-$QUORUM_NAMESPACE}/${2:-$QUORUM_NAME}"
+  fi
+  # The cache holds the suite quorum only: a call for a different quorum
+  # through this helper would silently return the wrong namespace, so refuse
+  # it — secondary quorums (readvertise's solo) resolve with wait_fleet_ns
+  # into their own variable.
+  [ "${1:-$QUORUM_NAMESPACE}/${2:-$QUORUM_NAME}" = "$QUORUM_NS_KEY" ] \
+    || fail "quorum_ns is cached for $QUORUM_NS_KEY; resolve ${1}/${2} with wait_fleet_ns"
+  printf '%s' "$QUORUM_NS"
 }
 
 # cert material: extract client cert for $QUORUM_NAME from mgmt into a tmpdir
@@ -203,7 +263,13 @@ client_cert_dir() {
 etcd_client() {
   local dir="$1" eps="$2"; shift 2
   local endpoints="${eps// /,}"
-  ETCDCTL_API=3 etcdctl \
+  # --command-timeout bounds EVERY call: etcdctl's default is unbounded, so
+  # one put against a mid-restart member (or a conntrack entry pointing at a
+  # dead one) hangs forever — the pvc in-place writer froze this way (0
+  # writes, 1 failure, no further activity) instead of recording the bounded
+  # failures the availability witness exists to count. A failed call is a
+  # retry; a hang is a wedged suite (#54 CP-A).
+  ETCDCTL_API=3 etcdctl --command-timeout=5s \
     --cacert="$dir/ca.crt" --cert="$dir/tls.crt" --key="$dir/tls.key" \
     --endpoints="$endpoints" "$@"
 }

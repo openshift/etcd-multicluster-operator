@@ -177,7 +177,18 @@ The converged end state, re-queried after the last step:
   from the kind network (Step 0 / Preconditions), the podman socket
   down, the fleet on stale IPs after a host reboot (`dial tcp`/`no
   route to host` on every context: clusters-down/up, then re-publish
-  the images — the recreated registry is empty). Fix the environment
+  the images — the recreated registry is empty), or the host kernel's
+  per-user keyring quota exhausted — container starts fail with
+  `OCI runtime create failed: … unable to create session key: disk
+  quota exceeded` while every cluster answers as healthy (rootless
+  podman takes one session keyring per container and the default
+  `kernel.keys.maxkeys` is 200, so pods fail to create containers
+  under peak load and recover as other containers exit — which reads
+  exactly like a product flake). Check
+  `grep "^$(id -u):" /proc/key-users` (a count at `n/200` is the
+  verdict), and raise the quota before re-running:
+  `sudo sysctl kernel.keys.maxkeys=1000 kernel.keys.maxbytes=200000`,
+  persisted under `/etc/sysctl.d/`. Fix the environment
   and re-run the step; every step is idempotent.
 - **product defect** — an operator crash-looping or a webhook never
   getting its CA on a freshly deployed lab. Escalate with the pod's

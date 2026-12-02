@@ -30,7 +30,7 @@ registry_api() {
 }
 
 QUORUM_NAME="cluster1"
-QUORUM_NAMESPACE="etcd-multicluster"        # operators + kubeconfig secrets on mgmt
+QUORUM_NAMESPACE="${QUORUM_NAMESPACE:-etcd-multicluster}"  # operators + kubeconfig secrets on mgmt; overridable for a second hub (#54 W2)
 
 # Operand image ladder (#16, re-based by #42 / ADR-0038; #44, ADR-0042):
 # members run the OKD build of OpenShift's etcd, quay.io/openshift/
@@ -124,7 +124,11 @@ VIP_WATCH_LOG="$ROOT/state/vip-watch.log"
 export KUBECONFIG="${KUBECONFIG:-$ROOT/state/kubeconfig}"
 mkdir -p "$(dirname "$KUBECONFIG")"
 
-log()  { printf '[%s] %s\n' "$(basename "$0")" "$*"; }
+# log writes to stderr: any function whose stdout is captured (fleet_ns and
+# quorum_ns below, resolve-by-command helpers) must not emit progress text into
+# its value, or "$(quorum_ns)" yields "ready: … ns" instead of the namespace.
+# Assertion output (PASS/FAIL) is printed by assert/rejected and stays on stdout.
+log()  { printf '[%s] %s\n' "$(basename "$0")" "$*" >&2; }
 fail() { printf '[%s] FAIL: %s\n' "$(basename "$0")" "$*" >&2; exit 1; }
 
 # Pre-rename object names (#7). A cluster deployed before the namespace
@@ -263,6 +267,8 @@ MEMBER_DATA_ROOT="$(sed -n 's/^const DefaultDataRoot = "\(.*\)"$/\1/p' \
 # deleted.
 clean_member_data() {
   local quorum="$1"
+  # An empty quorum would wipe the whole member data root on every node.
+  [ -n "$quorum" ] || fail "clean_member_data: no quorum given"
   [ -n "$MEMBER_DATA_ROOT" ] || fail "cannot derive the member data root from member-operator/api (DefaultDataRoot)"
   for c in "${DATA_PLANES[@]}"; do
     podman exec "${c}${KIND_NODE_SUFFIX}" rm -rf "$MEMBER_DATA_ROOT/$quorum" 2>/dev/null || true

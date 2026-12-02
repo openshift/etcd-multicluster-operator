@@ -92,6 +92,9 @@ s_stop_three()     { "$E2E_DIR/stop.sh" three; }
 s_move()           { "$E2E_DIR/move.sh"; }
 s_multi()          { "$E2E_DIR/multi.sh"; }
 s_readvertise()    { "$E2E_DIR/readvertise.sh"; }
+# W2 (#54, ADR-0049): two same-named quorums in two management namespaces —
+# the cross-namespace takeover witness, on the real ELB path.
+s_samename()       { "$E2E_DIR/samename.sh"; }
 # The pool bracket: the operator AND pool.sh both read the narrowed
 # range (pool.sh asserts the operator's flag against its own copy), and
 # the restore must never inherit a caller's ENDPOINT_PORT_RANGE — L4
@@ -127,7 +130,7 @@ add_explicit() {
         one|three) add_step "$suite-$arg" "s_${suite}_${arg}" ;;
         *) printf '%s\n' "suite $suite needs :one or :three (got '$1')" >&2; usage ;;
       esac ;;
-    failover|move|multi|readvertise|update|verify)
+    failover|move|multi|readvertise|samename|update|verify)
       if [ -n "$arg" ]; then
         printf '%s\n' "suite $suite takes no argument (got '$1')" >&2; usage
       fi

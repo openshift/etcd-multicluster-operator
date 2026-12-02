@@ -52,16 +52,23 @@ esac
 LB_BASE="$FLEET-vip"
 KCFG="$AWS_STATE_DIR/kubeconfig"
 
-# tg_name <quorum> — the quorum's target-group name, at most 32 chars
-# (a hash suffix keeps long quorum names valid without collisions). This
-# must match the control operator's naming (ADR-0031 D2).
+# quorum_fleet_id [quorum] — the quorum's fleet identity, read from
+# status.fleet.id (#54, ADR-0049). Every fleet-global name the operator
+# creates derives from it; the harness reads the report instead of
+# re-deriving anything, so there is one implementation of the rule.
+quorum_fleet_id() {
+  kubectl --kubeconfig "$KCFG" --context "$FLEET-mgmt" -n "$QUORUM_NAMESPACE" \
+    get etcdcluster "${1:-$NAME}" -o jsonpath='{.status.fleet.id}' 2>/dev/null || true
+}
+
+# tg_name [quorum] — the quorum's target-group name: its fleet identity plus
+# "-tg", the operator's only rule (the identity is bounded so the name always
+# fits the 32-character ELBv2 cap). The mirrored hash rule is gone (#54).
 tg_name() {
-  local n="$1-tg"
-  if [ ${#n} -le 32 ]; then
-    printf '%s' "$n"
-  else
-    printf '%s-%s' "${n:0:23}" "$(printf '%s' "$1" | sha256sum | cut -c1-8)"
-  fi
+  local id
+  id="$(quorum_fleet_id "${1:-$NAME}")"
+  [ -n "$id" ] || return 1
+  printf '%s-tg' "$id"
 }
 
 # pool_rows — one "<name> <arn> <dns> <state>" line per pool NLB, in name
@@ -113,7 +120,7 @@ slot() {
         --query 'Listeners[].ListenerArn' --output text \
       | tr '\t' '\n' | grep . \
       | xargs -r -n 20 aws --profile "$AWS_PROFILE" --region "$AWS_REGION" elbv2 describe-tags \
-          --query "TagDescriptions[?Tags[?Key=='etcdcluster' && Value=='$NAME']].ResourceArn" \
+          --query "TagDescriptions[?Tags[?Key=='etcdcluster' && Value=='$(quorum_fleet_id)']].ResourceArn" \
           --output text --resource-arns \
       | tr '\t' '\n' | grep . || true)"
     for larn in $tagged; do

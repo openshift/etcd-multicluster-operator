@@ -3,6 +3,11 @@
 - **Status:** Accepted
 - **Date:** 2026-11-05
 - **Amended:** 2026-11-09 (#7) — members run on ordinary workers; see the note at the end
+- **Amended:** 2026-12-01 (#54, [ADR-0049](0049-fleet-scoped-quorum-identity.md)) — the
+  projection-isolation claim below now holds by construction: a quorum's per-quorum
+  namespace, target group and listener tag derive from its fleet identity
+  (management cluster, namespace, name), so two hubs holding same-named EtcdClusters
+  own disjoint projections
 
 ## Context
 

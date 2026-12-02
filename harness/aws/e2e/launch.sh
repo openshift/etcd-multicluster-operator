@@ -123,14 +123,14 @@ for dp in "${PLACED[@]}"; do
   # A plane runs whatever nodes Karpenter launched: the member's own node,
   # not the plane's first one.
   node="$(member_pod_node "$dp")"
-  assert "$dp: Member $pod exists" kc "$dp" -n "$NAME" get member "$pod"
+  assert "$dp: Member $pod exists" kc "$dp" -n "$(fleet_ns_of)" get member "$pod"
   assert "$dp: pod $pod Running and Ready" bash -c "
-    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
+    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $(fleet_ns_of) get pod $pod \
         -o jsonpath='{.status.phase}/{.status.conditions[?(@.type==\"Ready\")].status}')\" = Running/True ]"
   assert "$dp: pod is pod-network on worker $node" bash -c "
-    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
+    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $(fleet_ns_of) get pod $pod \
         -o jsonpath='{.spec.hostNetwork}')\" != true ] &&
-    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
+    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $(fleet_ns_of) get pod $pod \
         -o jsonpath='{.spec.nodeName}')\" = $node ]"
   assert "$dp: node is an ordinary worker (no control-plane label)" bash -c "
     [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get node $node \
@@ -139,7 +139,7 @@ for dp in "${PLACED[@]}"; do
     zone="$(member_spec "$dp" zone)"
     assert "$dp: Member.spec.zone is set ($zone) and the pod's zone nodeSelector matches it" bash -c "
       [ -n '$zone' ] &&
-      [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
+      [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $(fleet_ns_of) get pod $pod \
           -o jsonpath='{.spec.nodeSelector.topology\\.kubernetes\\.io/zone}')\" = '$zone' ]"
     assert "$dp: advertised node $(member_spec "$dp" advertisement.nodeName) is the pod's node, in the member's zone" bash -c "
       [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp get node $(member_spec "$dp" advertisement.nodeName) \
@@ -148,41 +148,41 @@ for dp in "${PLACED[@]}"; do
   assert "$dp: advertisement.address == the pod's node IP ($(member_spec "$dp" advertisement.address))" member_address_ok "$dp"
   assert "$dp: Service $pod is Local and no pod flag skips the peer SAN check" member_posture_ok "$dp"
   assert "$dp: pod has no control-plane toleration" bash -c "
-    ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
+    ! kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $(fleet_ns_of) get pod $pod \
         -o jsonpath='{.spec.tolerations[*].key}' | grep -q control-plane"
   assert "$dp: pod runs the ECR-mirrored operand by digest" bash -c "
-    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
+    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $(fleet_ns_of) get pod $pod \
         -o jsonpath='{.spec.containers[?(@.name==\"etcd\")].image}')\" = '$OPERAND' ]"
   # Storage follows the Dataplane's backing (#13, ADR-0032): a plane with a
   # data claim template places PVC-backed, unpinned members; a plane
   # without one places hostPath members pinned to their node.
   if [ -n "$(kc mgmt get dataplane "$dp" -o jsonpath='{.spec.volumeClaimTemplates[*].name}' 2>/dev/null)" ]; then
     assert "$dp: data claim $pod-data is Bound on $MEMBER_STORAGE_CLASS" bash -c "
-      [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pvc $pod-data \
+      [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $(fleet_ns_of) get pvc $pod-data \
           -o jsonpath='{.status.phase}/{.spec.storageClassName}')\" = 'Bound/$MEMBER_STORAGE_CLASS' ]"
     assert "$dp: pod mounts claim $pod-data as its data volume (no hostPath)" bash -c "
-      [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
+      [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $(fleet_ns_of) get pod $pod \
           -o jsonpath='{.spec.volumes[?(@.name==\"data\")].persistentVolumeClaim.claimName}')\" = '$pod-data' ] &&
-      [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
+      [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $(fleet_ns_of) get pod $pod \
           -o jsonpath='{.spec.volumes[?(@.name==\"data\")].hostPath.path}')\" ]"
     assert "$dp: PVC-backed pod is unpinned (no hostname nodeSelector)" bash -c "
-      [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
+      [ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $(fleet_ns_of) get pod $pod \
           -o jsonpath='{.spec.nodeSelector.kubernetes\.io/hostname}')\" ]"
   else
     assert "$dp: data hostPath is the default under /var/lib/kubelet" bash -c "
-      [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get pod $pod \
+      [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $(fleet_ns_of) get pod $pod \
           -o jsonpath='{.spec.volumes[?(@.name==\"data\")].hostPath.path}')\" = '$DATA_ROOT/$NAME/$pod' ]"
     assert "$dp: member data dir exists on the node" test "$(data_dir_state "$dp")" = present
   fi
   CLIENT_NP="$(url_port "$(member_client_endpoint "$dp")")"
   PEER_NP="$(url_port "$(member_peer_endpoint "$dp")")"
   assert "$dp: Service $pod publishes the advertised NodePorts ($CLIENT_NP/$PEER_NP)" bash -c "
-    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get service $pod \
+    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $(fleet_ns_of) get service $pod \
         -o jsonpath='{.spec.ports[?(@.name==\"client\")].nodePort}')\" = '$CLIENT_NP' ] &&
-    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get service $pod \
+    [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $(fleet_ns_of) get service $pod \
         -o jsonpath='{.spec.ports[?(@.name==\"peer\")].nodePort}')\" = '$PEER_NP' ]"
   assert "$dp: kube-proxy has a ready endpoint for $pod" bash -c "
-    [ -n \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $NAME get endpointslice \
+    [ -n \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $(fleet_ns_of) get endpointslice \
         -l 'kubernetes.io/service-name=$pod' -o jsonpath='{.items[*].endpoints[*].addresses[*]}' 2>/dev/null)\" ]"
 done
 

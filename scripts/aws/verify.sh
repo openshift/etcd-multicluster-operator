@@ -232,12 +232,20 @@ tg_targets() {
 # (#42, ND11: <quorum>-<plane>-a/-b from status.placement.current), so the
 # quorum's Services on each plane are enumerated, not composed.
 member_pod_targets() {
-  local q="$1" c svc ips
+  local mgmt_ns="$1" q="$2" c svc ips
+  # The quorum's Services live in its fleet namespace (#54, ADR-0049), read
+  # off the CR by (management namespace, name) — two same-named quorums in
+  # two management namespaces are the point of the fleet identity, so the
+  # name alone cannot resolve it.
+  local ns
+  ns="$(kc "$MGMT" -n "$mgmt_ns" get etcdcluster "$q" \
+    -o jsonpath='{.status.fleet.id}' 2>/dev/null || true)"
+  [ -n "$ns" ] || return 1
   for c in "${DPS[@]}"; do
-    for svc in $(kc "$c" -n "$q" get services -o name 2>/dev/null \
+    for svc in $(kc "$c" -n "$ns" get services -o name 2>/dev/null \
         | sed -n "s|^service/$q-||p" || true); do
       [ -n "$svc" ] || continue
-      ips="$(kc "$c" -n "$q" get endpointslice -l "kubernetes.io/service-name=$q-$svc" \
+      ips="$(kc "$c" -n "$ns" get endpointslice -l "kubernetes.io/service-name=$q-$svc" \
         -o jsonpath='{.items[*].endpoints[*].addresses[*]}' 2>/dev/null || true)"
       for ip in $ips; do printf '%s:2379\n' "$ip"; done
     done
@@ -247,7 +255,7 @@ member_pod_targets() {
 # tg_tracks_pods <quorum> — AWS target membership equals the member pod IPs
 tg_tracks_pods() {
   local want have
-  want="$(member_pod_targets "$1")"
+  want="$(member_pod_targets "$1" "$2")"
   have="$(tg_targets "$1")"
   [ -n "$have" ] && [ "$have" = "$want" ]
 }
@@ -330,8 +338,10 @@ for c in "${DPS[@]}"; do
   run_pod "$c" client true "$(member_node "$c")" 'exec sleep infinity'
 done
 
-# Member rows: namespace, quorum, plane, client URL, peer URL — straight
-# from the operator's status, never a fixed port. The fleet is shared
+# Member rows: management namespace, quorum, FLEET NAMESPACE, plane, client
+# URL, peer URL — straight from the operator's status, never a fixed port.
+# The plane namespace is status.fleet.id (#54, ADR-0049): the quorum's bare
+# name is not what its members live in. The fleet is shared
 # (#18 steer): only harness-created quorums (label harness-quorum=true)
 # are this harness's to check. Foreign quorums are reported and ignored,
 # never failed on.
@@ -346,35 +356,37 @@ fi
 jq -r '.items[]
        | .metadata.namespace as $ns
        | .metadata.name as $q
+       | .status.fleet.id as $fid
        | .status.memberStatuses[]?
-       | [$ns, $q, .dataPlane, .name, .clientEndpoint, .peerEndpoint] | @tsv' \
+       | [$ns, $q, $fid, .dataPlane, .name, .clientEndpoint, .peerEndpoint] | @tsv' \
   "$TMP/etcdclusters.json" > "$TMP/members.tsv" 2>/dev/null || true
 
 row_count="$(grep -c . "$TMP/members.tsv" || true)"
 if [ "${row_count:-0}" -eq 0 ]; then
   log "no live member endpoints published; member-path checks skipped (run after launch)"
 else
-  while IFS=$'\t' read -r ns quorum dp member client_url peer_url; do
+  while IFS=$'\t' read -r ns quorum fid dp member client_url peer_url; do
     [ -n "$dp" ] || continue
+    [ -n "$fid" ] || { check "$dp/$quorum: quorum publishes its fleet identity (status.fleet.id)" false; continue; }
     cport="$(url_port "$client_url")"; pport="$(url_port "$peer_url")"
-    # The EtcdCluster name is its namespace on the data planes (e2e/lib.sh);
-    # $ns is the mgmt-side namespace of the EtcdCluster and does not exist
-    # on the member clusters.
+    # $fid is the quorum's fleet namespace on every data plane (#54,
+    # ADR-0049); $ns is the management-side namespace of the EtcdCluster and
+    # does not exist on the member clusters.
     # Uniform peer posture (ADR-0036 D12): every member Service is Local,
     # whatever the backing, and the peer SAN check is on.
     policy="Local"
     check "$dp/$quorum: Service $member publishes NodePorts $cport/$pport ($policy)" \
-      member_service_ok "$dp" "$quorum" "$member" "$cport" "$pport" "$policy"
+      member_service_ok "$dp" "$fid" "$member" "$cport" "$pport" "$policy"
     check "$dp/$quorum: member $member advertises its pod's node IP ($(url_host "$client_url"))" \
-      member_address_ok "$dp" "$quorum" "$member"
+      member_address_ok "$dp" "$fid" "$member"
     check "$dp/$quorum: no pod flag skips the peer SAN check on $member" \
-      member_san_check_on "$dp" "$quorum" "$member"
+      member_san_check_on "$dp" "$fid" "$member"
     check "$dp/$quorum: kube-proxy has a ready endpoint for $member" \
-      member_endpoints_ok "$dp" "$quorum" "$member"
+      member_endpoints_ok "$dp" "$fid" "$member"
     check "$dp/$quorum: PVC $member-data Bound on $MEMBER_STORAGE_CLASS (Filesystem)" \
-      member_pvc_ok "$dp" "$quorum" "$member"
+      member_pvc_ok "$dp" "$fid" "$member"
     check "$dp/$quorum: member pod $member mounts PVC $member-data at /var/lib/etcd-member" \
-      member_pvc_mount_ok "$dp" "$quorum" "$member"
+      member_pvc_mount_ok "$dp" "$fid" "$member"
   done < "$TMP/members.tsv"
 
   # Endpoint tier: for each live aws-nlb quorum, the consumer URL in
@@ -393,7 +405,7 @@ else
       check "$ns/$quorum: status.endpoint is the pool slot AWS holds for it, port in $ENDPOINT_PORT_RANGE" \
         endpoint_is_pool_slot "$quorum" "$url"
       check "$ns/$quorum: TG targets equal the member pod IPs on :2379" \
-        tg_tracks_pods "$quorum"
+        tg_tracks_pods "$ns" "$quorum"
     done < "$TMP/awsnlb-quorums.tsv"
     check "no two live aws-nlb quorums publish the same (NLB, port)" endpoints_unique "${urls[@]}"
     check "no pool NLB exceeds the 50-listener quota" pool_within_quota
@@ -757,14 +769,14 @@ for c in "${DPS[@]}"; do
   check "$c: member operator ServiceAccount carries no IRSA annotation" \
     member_sa_unannotated "$c"
 done
-while IFS=$'\t' read -r _ns quorum; do
+while IFS=$'\t' read -r _ns quorum fid; do
   [ -n "$quorum" ] || continue
-  # The EtcdCluster name is its namespace on the data planes (e2e/lib.sh)
+  # The members live in the quorum's fleet namespace (#54, ADR-0049).
   for c in "${DPS[@]}"; do
     check "$c/$quorum: no pod in the quorum namespace carries IAM credentials" \
-      member_pods_iam_free "$c" "$quorum"
+      member_pods_iam_free "$c" "$fid"
   done
-done < <(jq -r '.items[] | [.metadata.namespace, .metadata.name] | @tsv' "$TMP/etcdclusters.json" 2>/dev/null || true)
+done < <(jq -r '.items[] | [.metadata.namespace, .metadata.name, (.status.fleet.id // "")] | @tsv' "$TMP/etcdclusters.json" 2>/dev/null || true)
 
 # --- 5. failure-domain policy plumbing (#8, ADR-0036) ----------------------
 # Zones are observed, not declared: the dp-admin role may resolve each

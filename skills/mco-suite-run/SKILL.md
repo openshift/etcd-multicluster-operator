@@ -110,7 +110,7 @@ Command:
       smoke|merge-batch) ;;
       *) for word in $mode; do
            case "$word" in
-             launch:*|operate:*|stop:*|failover|move|multi|readvertise|pool|update|verify) ;;
+             launch:*|operate:*|stop:*|failover|move|multi|readvertise|samename|pool|update|verify) ;;
              *) echo "MCO_CHAIN_MODE must be smoke, merge-batch, or a suite list (got '$mode')"; exit 1 ;;
            esac
          done ;;

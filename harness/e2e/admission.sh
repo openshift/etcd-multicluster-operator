@@ -69,7 +69,7 @@ rejected() {
 # Preconditions: the quorum's member exists and the webhook the operator
 # serves is actually live on the plane (deploy.sh waited for this).
 wait_for "$MEMBER exists on $DP" 300 \
-  kubectl --context "$DCTX" -n "$QUORUM_NAME" get member "$MEMBER"
+  kubectl --context "$DCTX" -n "$(quorum_ns)" get member "$MEMBER"
 assert "the ValidatingWebhookConfiguration carries the operator's caBundle" bash -c "
   [ -n \"\$(kubectl --context $DCTX get validatingwebhookconfiguration \
       etcd-multicluster-member-operator-validating-webhook-configuration \
@@ -81,25 +81,25 @@ assert "the ValidatingWebhookConfiguration carries the operator's caBundle" bash
 # the ladder rungs in lib.sh give two digests different from the live one.
 rejected "patching spec.image on $MEMBER is denied (message names spec.image)" \
   "spec.image is immutable" \
-  kubectl --context "$DCTX" -n "$QUORUM_NAME" patch member "$MEMBER" --type=merge \
+  kubectl --context "$DCTX" -n "$(quorum_ns)" patch member "$MEMBER" --type=merge \
     -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V2\"}}"
 rejected "patching spec.image to a different digest is denied (the downgrade class)" \
   "spec.image is immutable" \
-  kubectl --context "$DCTX" -n "$QUORUM_NAME" patch member "$MEMBER" --type=merge \
+  kubectl --context "$DCTX" -n "$(quorum_ns)" patch member "$MEMBER" --type=merge \
     -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V3\"}}"
 rejected "patching spec.dataDir on $MEMBER is denied" \
   "spec.dataDir is immutable" \
-  kubectl --context "$DCTX" -n "$QUORUM_NAME" patch member "$MEMBER" --type=merge \
+  kubectl --context "$DCTX" -n "$(quorum_ns)" patch member "$MEMBER" --type=merge \
     -p "{\"spec\":{\"dataDir\":\"/var/lib/kubelet/etcd-multicluster/$QUORUM_NAME/elsewhere\"}}"
 # A JSON merge patch with null removes the field — the omitzero shape means
 # "cleared", which the grammar rejects (an empty {} would die in CRD
 # validation first and prove nothing about the webhook).
 rejected "clearing spec.advertisement on $MEMBER is denied" \
   "spec.advertisement may be replaced" \
-  kubectl --context "$DCTX" -n "$QUORUM_NAME" patch member "$MEMBER" --type=merge \
+  kubectl --context "$DCTX" -n "$(quorum_ns)" patch member "$MEMBER" --type=merge \
     -p '{"spec":{"advertisement":null}}'
 assert "none of the denied writes landed ($MEMBER still runs $ETCD_IMAGE_V0)" bash -c "
-  [ \"\$(kubectl --context $DCTX -n $QUORUM_NAME get member $MEMBER \
+  [ \"\$(kubectl --context $DCTX -n $(quorum_ns) get member $MEMBER \
       -o jsonpath='{.spec.image}')\" = '$ETCD_IMAGE_V0' ]"
 
 # --- spec.owner provenance (#53, ADR-0048) ----------------------------------
@@ -115,15 +115,15 @@ QUORUM_UID="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "
 [ -n "$KUBE_SYSTEM_UID" ] || fail "no kube-system Namespace uid on $MGMT"
 [ -n "$QUORUM_UID" ] || fail "no EtcdCluster uid on $MGMT for $QUORUM_NAMESPACE/$QUORUM_NAME"
 assert "$MEMBER carries spec.owner.clusterID — the mgmt cluster's kube-system Namespace uid" bash -c "
-  [ \"\$(kubectl --context $DCTX -n $QUORUM_NAME get member $MEMBER \
+  [ \"\$(kubectl --context $DCTX -n $(quorum_ns) get member $MEMBER \
       -o jsonpath='{.spec.owner.clusterID}')\" = '$KUBE_SYSTEM_UID' ]"
 assert "$MEMBER carries spec.owner.namespace/name ($QUORUM_NAMESPACE/$QUORUM_NAME)" bash -c "
-  [ \"\$(kubectl --context $DCTX -n $QUORUM_NAME get member $MEMBER \
+  [ \"\$(kubectl --context $DCTX -n $(quorum_ns) get member $MEMBER \
       -o jsonpath='{.spec.owner.namespace}')\" = '$QUORUM_NAMESPACE' ] &&
-  [ \"\$(kubectl --context $DCTX -n $QUORUM_NAME get member $MEMBER \
+  [ \"\$(kubectl --context $DCTX -n $(quorum_ns) get member $MEMBER \
       -o jsonpath='{.spec.owner.name}')\" = '$QUORUM_NAME' ]"
 assert "$MEMBER carries spec.owner.uid — the owning EtcdCluster's uid" bash -c "
-  [ \"\$(kubectl --context $DCTX -n $QUORUM_NAME get member $MEMBER \
+  [ \"\$(kubectl --context $DCTX -n $(quorum_ns) get member $MEMBER \
       -o jsonpath='{.spec.owner.uid}')\" = '$QUORUM_UID' ]"
 # Provenance is immutable like every identity-pinning field: a merge
 # patch touching only clusterID still changes the owner struct, and the
@@ -131,7 +131,7 @@ assert "$MEMBER carries spec.owner.uid — the owning EtcdCluster's uid" bash -c
 # dataDir guards above).
 rejected "tampering spec.owner.clusterID on $MEMBER is denied" \
   "spec.owner is immutable" \
-  kubectl --context "$DCTX" -n "$QUORUM_NAME" patch member "$MEMBER" --type=merge \
+  kubectl --context "$DCTX" -n "$(quorum_ns)" patch member "$MEMBER" --type=merge \
     -p '{"spec":{"owner":{"clusterID":"tampered"}}}'
 
 # --- admitted: control's own re-publish of the live member ------------------
@@ -146,9 +146,9 @@ scratch_down() { # best-effort, safe in an EXIT trap: remove the temp files
     >/dev/null 2>&1 || true
 }
 trap scratch_down EXIT
-kubectl --context "$DCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o json > "$LIVE"
+kubectl --context "$DCTX" -n "$(quorum_ns)" get member "$MEMBER" -o json > "$LIVE"
 assert "re-applying the unmodified live object is admitted (control's re-publish path)" \
-  kubectl --context "$DCTX" -n "$QUORUM_NAME" apply -f "$LIVE"
+  kubectl --context "$DCTX" -n "$(quorum_ns)" apply -f "$LIVE"
 
 # --- admitted mutations run on a scratch Member, not the quorum -------------
 # Idempotent slate: a failed previous run may have left the scratch objects
@@ -169,17 +169,23 @@ wait_for "scratch namespace gone or active" 180 bash -c "
   [ \"\$(kubectl --context $DCTX get namespace $SCRATCH_NS \
       -o jsonpath='{.status.phase}')\" = Active ]"
 kubectl --context "$DCTX" create namespace "$SCRATCH_NS" >/dev/null 2>&1 || true
+# The scratch namespace must claim the scratch quorum the way control stamps a
+# real one (#54, ADR-0049): the Member webhook checks a projection against the
+# namespace's quorum-name label, not its name, so an unlabelled namespace is
+# where the next act proves the guard still bites.
+kubectl --context "$DCTX" label namespace "$SCRATCH_NS" --overwrite \
+  "etcd-multicluster.managed.openshift.io/quorum-name=$SCRATCH_NS" >/dev/null
 
 # Derive the scratch Member from the live one: spec verbatim, identity
 # renamed, status dropped. The dataDir rewrite rewrites the two trailing
 # path segments (quorum, member) the way DefaultDataDir builds them.
 # spec.owner is dropped with the rename: the webhook requires
-# owner.name == spec.quorumName when owner is set (#53), and the scratch
-# quorumName is the scratch namespace — an owner copied verbatim would be
-# rejected at creation. owner is optional, so the scratch Member simply
-# carries no provenance.
-LIVE_DATADIR="$(kubectl --context "$DCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o jsonpath='{.spec.dataDir}')"
-kubectl --context "$DCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o json | jq \
+# owner.name == spec.quorumName when owner is set (#53), and an owner copied
+# verbatim would carry the live quorum's names — rejected at creation. owner is
+# optional, and the provenance the webhook checks here is the namespace's
+# quorum-name label (stamped above), not the owner.
+LIVE_DATADIR="$(kubectl --context "$DCTX" -n "$(quorum_ns)" get member "$MEMBER" -o jsonpath='{.spec.dataDir}')"
+kubectl --context "$DCTX" -n "$(quorum_ns)" get member "$MEMBER" -o json | jq \
   --arg ns "$SCRATCH_NS" --arg name "$SCRATCH" '
   .metadata = {name: $name, namespace: $ns}
   | .spec.memberName = $name
@@ -195,6 +201,24 @@ kubectl --context "$DCTX" -n "$QUORUM_NAME" get member "$MEMBER" -o json | jq \
 kubectl --context "$DCTX" -n "$SCRATCH_NS" apply -f "$SCRATCH_JSON" >/dev/null
 assert "creating the derived scratch Member is admitted" \
   kubectl --context "$DCTX" -n "$SCRATCH_NS" get member "$SCRATCH"
+
+# The same Member dropped into a namespace that claims no quorum is refused:
+# that is a Member nobody projected, sitting in a namespace control never
+# stamped (#54, ADR-0049).
+SCRATCH_DENY_NS="admission-e2e-unlabelled"
+SCRATCH_DENY_JSON="${SCRATCH_JSON%.json}-unlabelled.json"
+kubectl --context "$DCTX" delete namespace "$SCRATCH_DENY_NS" --ignore-not-found --wait=false >/dev/null 2>&1 \
+  && wait_for "stray unlabelled namespace gone" 120 \
+    bash -c "! kubectl --context $DCTX get namespace $SCRATCH_DENY_NS 2>/dev/null"
+kubectl --context "$DCTX" create namespace "$SCRATCH_DENY_NS" >/dev/null
+jq --arg ns "$SCRATCH_DENY_NS" --arg name "$SCRATCH" '
+  .metadata = {name: $name, namespace: $ns}
+  | .spec.memberName = $name
+  | .spec.quorumName = $ns
+  | .spec.dataDir |= sub("/[^/]+/[^/]+$"; "/" + $ns + "/" + $name)' "$SCRATCH_JSON" > "$SCRATCH_DENY_JSON"
+assert "creating a Member in an unlabelled namespace is refused" \
+  bash -c "! kubectl --context $DCTX -n $SCRATCH_DENY_NS apply -f $SCRATCH_DENY_JSON 2>/dev/null"
+kubectl --context "$DCTX" delete namespace "$SCRATCH_DENY_NS" --wait=false >/dev/null 2>&1 || true
 
 assert "replacing spec.advertisement (the re-advertise shape) is admitted" \
   kubectl --context "$DCTX" -n "$SCRATCH_NS" patch member "$SCRATCH" --type=merge \
