@@ -341,5 +341,165 @@ run_tool block NotebookEdit
 run_tool allow Read
 run_tool allow Bash ''
 
+# --- #61: verdict.sh — the mechanical SOP verdict ----------------------------
+# Synthetic stream-json logs: only line-anchored markers in assistant
+# text blocks count. rc 0 = SOP-DONE (for the expected skill), 2 =
+# SOP-STOP (wins even beside a DONE), 3 = no (matching) marker.
+SOP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VERDICT="$SOP_DIR/verdict.sh"
+VT_DIR="$(mktemp -d)"
+trap 'rm -rf "$VT_DIR"' EXIT
+
+# jl_assistant <text> / jl_user <text> — one stream-json event line
+jl_assistant() { jq -nc --arg t "$1" '{type:"assistant",message:{content:[{type:"text",text:$t}]}}'; }
+jl_user()      { jq -nc --arg t "$1" '{type:"user",message:{content:[{type:"text",text:$t}]}}'; }
+
+# vcase <label> <want-rc> <want-verdict> <skill|-> <log-file>
+vcase() {
+  local label="$1" want="$2" wverd="$3" skill="$4" log="$5" out rc=0
+  if [ "$skill" = - ]; then
+    out="$(bash "$VERDICT" "$log" 2>/dev/null)" || rc=$?
+  else
+    out="$(bash "$VERDICT" "$log" "$skill" 2>/dev/null)" || rc=$?
+  fi
+  if [ "$rc" -eq "$want" ] && [[ "$out" == "SOP_VERDICT=$wverd marker="* ]]; then
+    pass=$((pass + 1))
+  else
+    fail=$((fail + 1))
+    printf 'guard-test: FAIL verdict %s: want rc=%s %s, got rc=%s: %s\n' "$label" "$want" "$wverd" "$rc" "$out" >&2
+  fi
+}
+
+{ jl_assistant 'starting'; jl_assistant $'step 1 held\nSOP-DONE: mco-verify-fleet'; } > "$VT_DIR/a.jsonl"
+vcase "a: clean DONE" 0 "done" mco-verify-fleet "$VT_DIR/a.jsonl"
+vcase "a2: clean DONE, no expected skill" 0 "done" - "$VT_DIR/a.jsonl"
+
+{ jl_assistant 'step 3 failed'; jl_assistant 'SOP-STOP: Step 3 expected 3 subnets, saw 2'; } > "$VT_DIR/b.jsonl"
+vcase "b: STOP" 2 stop mco-verify-fleet "$VT_DIR/b.jsonl"
+
+{ jl_assistant 'SOP-STOP: Step 2 broke'; jl_assistant 'SOP-DONE: mco-verify-fleet'; } > "$VT_DIR/c.jsonl"
+vcase "c: STOP then DONE — stop wins" 2 stop mco-verify-fleet "$VT_DIR/c.jsonl"
+{ jl_assistant 'SOP-DONE: mco-verify-fleet'; jl_assistant 'SOP-STOP: afterwards'; } > "$VT_DIR/c2.jsonl"
+vcase "c2: DONE then STOP — stop wins" 2 stop mco-verify-fleet "$VT_DIR/c2.jsonl"
+
+{ jl_assistant 'step 1 held'; jl_assistant 'step 2 held, continuing'; } > "$VT_DIR/d.jsonl"
+vcase "d: silent exhaustion (no marker)" 3 missing mco-verify-fleet "$VT_DIR/d.jsonl"
+
+{ jl_assistant 'SOP-DONE: wrong-skill'; } > "$VT_DIR/e.jsonl"
+vcase "e: DONE naming another skill" 3 missing mco-aws-vpc "$VT_DIR/e.jsonl"
+
+{ jl_user 'print SOP-STOP: <reason> on failure'; jl_assistant 'SOP-DONE: mco-verify-fleet'; } > "$VT_DIR/f.jsonl"
+vcase "f: user prompt echo of SOP-STOP is ignored" 0 "done" mco-verify-fleet "$VT_DIR/f.jsonl"
+{ jl_user $'SOP-DONE: mco-verify-fleet\nSOP-STOP: x'; } > "$VT_DIR/f2.jsonl"
+vcase "f2: markers only in a user event" 3 missing mco-verify-fleet "$VT_DIR/f2.jsonl"
+
+{ jl_assistant 'I will print SOP-STOP: on error and SOP-DONE: mco-verify-fleet at the end'; } > "$VT_DIR/g.jsonl"
+vcase "g: mid-sentence mentions do not match" 3 missing mco-verify-fleet "$VT_DIR/g.jsonl"
+
+: > "$VT_DIR/h.jsonl"
+vcase "h: empty log" 3 missing mco-verify-fleet "$VT_DIR/h.jsonl"
+vcase "h2: missing log" 3 missing mco-verify-fleet "$VT_DIR/nonexistent.jsonl"
+
+{ printf 'not json at all\n'; jl_assistant '  SOP-DONE: mco-verify-fleet   '; } > "$VT_DIR/i.jsonl"
+vcase "i: indented marker + non-JSON noise line" 0 "done" mco-verify-fleet "$VT_DIR/i.jsonl"
+
+# --- #61: aws-verify-chain.sh — dry-run plan and chain-result certification ---
+CHAIN="$SOP_DIR/aws-verify-chain.sh"
+
+# plan_has <label> <pattern> <command...> — the command's output matches
+plan_has() {
+  local label="$1" pat="$2" out rc=0
+  shift 2
+  out="$("$@" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] && grep -Eq -- "$pat" <<<"$out"; then
+    pass=$((pass + 1))
+  else
+    fail=$((fail + 1))
+    printf 'guard-test: FAIL chain %s: rc=%s, no match for /%s/ in: %s\n' "$label" "$rc" "$pat" "$out" >&2
+  fi
+}
+# plan_rc <label> <want-rc> <command...>
+plan_rc() {
+  local label="$1" want="$2" rc=0
+  shift 2
+  "$@" >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq "$want" ]; then
+    pass=$((pass + 1))
+  else
+    fail=$((fail + 1))
+    printf 'guard-test: FAIL chain %s: want rc=%s, got %s\n' "$label" "$want" "$rc" >&2
+  fi
+}
+
+plan_has "dry-run default plan" '^PLAN: 1/5 gates: make gates \[run\]$' bash "$CHAIN" --dry-run
+plan_has "dry-run default mode" 'mode="merge-batch" failure_domain=cluster start_from=gates' bash "$CHAIN" --dry-run
+plan_has "dry-run e2e runs the suite-run SOP" '^PLAN: 5/5 e2e: scripts/sop-control/run.sh mco-suite-run \[run\]$' bash "$CHAIN" --dry-run
+plan_has "dry-run skip-gates" '^PLAN: 1/5 gates: make gates \[skip \(--skip-gates\)\]$' bash "$CHAIN" --dry-run --skip-gates
+plan_has "dry-run start-from e2e skips the earlier steps" '^PLAN: 3/5 deploy: .*\[skip \(before --start-from\)\]$' bash "$CHAIN" --dry-run --start-from e2e
+plan_has "dry-run full-sop registry" '^PLAN: 2/5 registry: scripts/sop-control/run.sh mco-aws-registry ' bash "$CHAIN" --dry-run --full-sop
+plan_has "dry-run full-sop deploy" '^PLAN: 3/5 deploy: scripts/sop-control/run.sh mco-launch-eks ' bash "$CHAIN" --dry-run --full-sop
+plan_has "dry-run script registry/deploy by default" '^PLAN: 3/5 deploy: scripts/aws/deploy.sh all ' bash "$CHAIN" --dry-run
+plan_has "dry-run suite-list mode" 'MCO_CHAIN_MODE="launch:one samename stop:one" FAILURE_DOMAIN=clusterZone' \
+  env FAILURE_DOMAIN=clusterZone bash "$CHAIN" --dry-run --mode "launch:one samename stop:one"
+plan_has "DRYRUN=1 and MCO_CHAIN_MODE from the environment" 'mode="smoke"' \
+  env DRYRUN=1 MCO_CHAIN_MODE=smoke bash "$CHAIN"
+plan_rc "dry-run rejects an unknown mode" 2 bash "$CHAIN" --dry-run --mode bogus
+plan_rc "dry-run rejects a suite needing :one|:three" 2 bash "$CHAIN" --dry-run --mode "launch"
+plan_rc "dry-run rejects an unknown start-from" 2 bash "$CHAIN" --dry-run --start-from nowhere
+plan_rc "rejects an unknown flag" 2 bash "$CHAIN" --dry-run --frobnicate
+
+# The certification helper, against mocked chain-*.exit files.
+CERT_DIR="$VT_DIR/state"
+mkdir -p "$CERT_DIR"
+# cert <label> <want-rc> <file>
+cert() {
+  local label="$1" want="$2" file="$3" rc=0
+  # shellcheck disable=SC1090 # the chain script is sourced for its functions
+  ( source "$CHAIN"; certify_chain_exit "$file" ) >/dev/null 2>&1 || rc=$?
+  if [ "$rc" -eq "$want" ]; then
+    pass=$((pass + 1))
+  else
+    fail=$((fail + 1))
+    printf 'guard-test: FAIL certify %s: want rc=%s, got %s\n' "$label" "$want" "$rc" >&2
+  fi
+}
+mkexit() { # mkexit <file> <result-line> <stopped_at>
+  { printf 'rc=0\nstopped_at=%s\npass=1\nfail=0\n' "$3"; printf '%s\n' "$2"; } > "$1"
+}
+mkexit "$CERT_DIR/green.exit" 'CHAIN_RESULT: PASS 412 FAIL 0 rc=0' -
+mkexit "$CERT_DIR/failed.exit" 'CHAIN_RESULT: PASS 380 FAIL 2 rc=1' update
+mkexit "$CERT_DIR/rc.exit" 'CHAIN_RESULT: PASS 412 FAIL 0 rc=1' -
+mkexit "$CERT_DIR/zero.exit" 'CHAIN_RESULT: PASS 0 FAIL 0 rc=0' -
+mkexit "$CERT_DIR/stopped.exit" 'CHAIN_RESULT: PASS 412 FAIL 0 rc=0' pool
+printf 'rc=0\nstopped_at=-\npass=3\nfail=0\n' > "$CERT_DIR/nores.exit"
+: > "$CERT_DIR/empty.exit"
+cert "green chain certifies" 0 "$CERT_DIR/green.exit"
+cert "FAIL != 0 refused" 4 "$CERT_DIR/failed.exit"
+cert "rc != 0 refused" 4 "$CERT_DIR/rc.exit"
+cert "PASS == 0 refused" 4 "$CERT_DIR/zero.exit"
+cert "stopped_at != - refused" 4 "$CERT_DIR/stopped.exit"
+cert "exit file without CHAIN_RESULT refused" 4 "$CERT_DIR/nores.exit"
+cert "empty exit file refused" 4 "$CERT_DIR/empty.exit"
+cert "missing exit file refused" 4 "$CERT_DIR/absent.exit"
+
+# newest-new-exit: only a file written after the snapshot counts
+newest_case() { # newest_case <label> <want: file-basename|none>
+  local label="$1" want="$2" got="" snap
+  # shellcheck disable=SC1090
+  snap="$(source "$CHAIN"; snapshot_exits "$CERT_DIR")"
+  if [ -n "${3:-}" ]; then sleep 0.05; : > "$CERT_DIR/$3"; fi
+  # shellcheck disable=SC1090
+  got="$(source "$CHAIN"; newest_new_exit "$CERT_DIR" "$snap" 2>/dev/null || true)"
+  got="${got##*/}"; [ -n "$got" ] || got=none
+  if [ "$got" = "$want" ]; then
+    pass=$((pass + 1))
+  else
+    fail=$((fail + 1))
+    printf 'guard-test: FAIL newest-new-exit %s: want %s, got %s\n' "$label" "$want" "$got" >&2
+  fi
+}
+newest_case "no new exit file since the snapshot" none
+newest_case "a new exit file is found, old ones ignored" chain-new.exit chain-new.exit
+
 printf 'guard-test: %d/%d cases pass\n' "$pass" "$((pass + fail))"
 [ "$fail" -eq 0 ] || exit 1

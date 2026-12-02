@@ -1,8 +1,8 @@
-# The AWS e2e suites, per suite (#45 / #49-partial)
+# The AWS e2e suites, per suite (#45 / #49)
 
 One section per suite the chain runner (`harness/aws/e2e/run.sh`) can
 run, then the mode table, the fix-forward classification, the
-suite-selection table (#49) and the witness re-run scoping. The chain
+suite-selection policy (#49: three tiers, then the change-class table) and the witness re-run scoping. The chain
 counts a suite's `PASS`/`FAIL` lines into its whole-log tally and reads
 each suite's own `== <suite>: N passed, M failed` summary line; a
 suite's exit code stops the chain. All budgets assume the fleet's
@@ -14,16 +14,43 @@ that can include one are budgeted in multiples of it).
 | Mode | Steps | Duration budget |
 |---|---|---|
 | `smoke` | launch one → operate one → stop one | ~30–45 min |
-| `merge-batch` | launch one → verify → operate one → stop one → launch three → operate three → failover → stop three → move → multi → readvertise → operators@2379-2381 → pool → operators restored → update → assert-fleet-zero → verify | ~8–11 h (update alone is 3–5 h) |
+| `merge-batch` | launch one → verify → operate one → stop one → launch three → operate three → failover → stop three → move → multi → readvertise → samename → operators@2379-2381 → pool → operators restored → update → assert-fleet-zero → verify (18 steps) | ~2.5–3.5 h (update alone is ~45–55 min) — see the measured baseline below |
 | explicit `<suite[:arg]>...` | the named suites, in order (pool is bracketed by the operator redeploy and its restore, as in merge-batch) | the sum of the suites' budgets |
 
-The runner prints `CHAIN_STEP: <n>/<total> <name>` per step,
-`CHAIN_STOPPED_AT: <name> rc=<rc>` on failure, and
-`CHAIN_RESULT: PASS <n> FAIL <n> rc=<rc>` at the end; its EXIT trap
+The runner prints `CHAIN_STEP: <n>/<total> <name> start=<UTC ISO-8601>`
+before each step, `CHAIN_STEP_DONE: <name> elapsed=<n>s end=<UTC
+ISO-8601>` after it, `CHAIN_STOPPED_AT: <name> rc=<rc>` on failure, and
+`CHAIN_RESULT: PASS <n> FAIL <n> rc=<rc>` at the end (the timestamps and
+elapsed seconds are appended after the original marker text, so
+prefix-matching parsers still work); its EXIT trap
 clears the harness quorums, asserts the zero state, restores the
 operator's flags if the pool bracket changed them, and writes
-`chain-<ts>.exit`. `TEARDOWN=0` in the environment skips the trap's
+`chain-<ts>.exit` — rc, stopped_at, pass, fail, the chain's total
+`elapsed=<n>s` and the `CHAIN_RESULT:` line itself (the file is
+self-certifying: `scripts/sop-control/aws-verify-chain.sh` requires
+`CHAIN_RESULT: PASS <n≥1> FAIL 0 rc=0` and `stopped_at=-` in it). `TEARDOWN=0` in the environment skips the trap's
 clear-and-assert (debugging only).
+
+### The measured baseline (2026-12-02)
+
+The budgets above this line were written before the fleet kept its
+member nodes warm; they are replaced by the first timestamped runs
+(`CHAIN_STEP`/`CHAIN_STEP_DONE` carry the start/end/elapsed that make the
+numbers measurable at all):
+
+- **`update`: ~45–55 min** (was budgeted 3–5 h).
+- **The 9-step core chain** (launch one → … → move): **83 min measured.**
+- **Full `merge-batch`: ~2.5–3.5 h** (was ~8–11 h).
+
+Why it got faster without a suite changing: the member operator and the
+load-balancer controller (LBC) already keep the `eqo-member` nodes warm
+on the data planes — alongside the #43 (throughput/density) and #36 (NLB
+pool) work — so members land on nodes that are already up instead of
+paying a Karpenter node launch (the ~3 min `NODE_LAUNCH_S` the older
+budgets multiplied in per member and per act). Per-suite budgets in the sections below are
+upper bounds from the cold-node era unless they say otherwise; a cold
+fleet (right after `clusters.sh`/`fleet.sh up`) still pays the launches
+on its first suites.
 
 ## The suites
 
@@ -178,6 +205,35 @@ clear-and-assert (debugging only).
   writer's integrity gate is `keys >= acknowledged writes`, never
   `keys == writes`.
 
+### samename
+
+- **Proves:** #54 (ADR-0049): two EtcdClusters with the SAME name in
+  two DIFFERENT management namespaces coexist on the one shared fleet.
+  The fleet identity — (management cluster, management namespace, name)
+  — keys the plane namespace, the target group and the listener tag, so
+  the second quorum can no longer take the first one's target group and
+  listener over. Asserted: both quorums healthy with distinct
+  endpoints, distinct fleet identities and per-identity plane
+  namespaces, distinct target groups and listener slots, and deleting
+  one leaves the other's members, target group, listener and health
+  untouched (the takeover that motivated #54, witnessed absent).
+- **Preconditions:** every Dataplane Ready, the pool not full; builds
+  and removes its own quorums and the second management namespace.
+- **Args:** none (`FAILURE_DOMAIN` env, default `cluster`).
+- **Duration budget:** ~10–20 min (two one-member creates, a 5-node-launch
+  QuorumHealthy budget each, and two removals; estimate until a measured
+  chain records its `elapsed=`).
+- **Tally:** ~18 asserts.
+- **Judgment boundary:** the distinct-target-group and distinct-slot
+  rows are the act — a shared target group or listener means the name,
+  not the identity, keys an AWS object again (a product regression, not
+  a flake); the survivor-untouched rows after the first deletion are the
+  takeover witness, never relaxed to "eventually healthy". The suite
+  runs inside `merge-batch` right after `readvertise` and is a
+  valid explicit-list word (`samename`). Note the label overlap: this suite's header calls
+  itself "the W2 witness for #54", while ADR-0050's W1/W2 (#56/#4) are
+  the two kind witnesses described under *Witness re-run scoping*.
+
 ### pool (bracketed: operators@`ENDPOINT_PORT_RANGE=2379-2381` → pool → operators restored)
 
 - **Proves:** the NLB pool mechanics (#36, ADR-0043) on a three-port
@@ -213,8 +269,10 @@ clear-and-assert (debugging only).
 - **Preconditions:** `registry.sh all` (rungs, respins, operators) and
   `deploy.sh all`, every Dataplane Ready; self-contained.
 - **Args:** none.
-- **Duration budget:** ~3–5 h (six acts at ~40–50-min budgets, the
-  witnesses, and the R1/R3 scratch quorums).
+- **Duration budget:** ~45–55 min measured (2026-12-02 baseline; the old
+  3–5 h figure assumed a cold node launch per act member — see the
+  measured baseline under the mode table). Keep the per-act waits at
+  their cold-fleet budgets so a rebuilt fleet still passes.
 - **Tally:** ~150 asserts plus the L0 notes.
 - **Judgment boundary (#52):** **L0 is a kind-only witness** — on AWS
   it is recorded opportunistically as NOTE lines and gates nothing (the
@@ -283,38 +341,83 @@ per window and attributed per act; a witness must fail on one bad
 sample; a FAIL that becomes PASS after only harness edits is reported
 as a harness fix.
 
-## The suite-selection table (#49 partial)
+## Suite selection (#49): three tiers
 
-Which suites a change class requires. "Item" is the branch's live cue
-point; "merge batch" is the gate before merge. The CI job that
-automates this table and the wall-time reduction stay on #49.
+Verification is owed in three tiers, each with a cadence and one
+command. "Item" is a work-item branch; "merge batch" is the gate before
+merge.
 
-| Change class | kind suites (per item) | AWS suites (per item) | Per merge batch |
+| Tier | Cadence | Command | What it runs |
 |---|---|---|---|
-| operator code — control operator (by package: placement, update/roll, endpoint tier, drift, admission) | `make e2e` (all), plus `e2e-update` when the roll/classifier paths moved | the merge-batch chain; add the suites covering the touched path as an explicit chain first (`launch/operate/stop`, `move`, `multi`, `readvertise`, `pool`, `update`) | one merge-batch, twice back to back (#39 acceptance) |
-| operator code — member operator (projection, pod lifecycle, stamps) | `make e2e` (all); `e2e-admission` for Member-webhook paths | merge-batch (the T0/T1 witnesses live in `update`) | one merge-batch ×2 |
-| harness-only (suites, scripts, gates) | `make lint meta-test image-gate` every commit; the touched kind suite | the touched AWS suite as an explicit chain, plus `verify` | merge-batch ×2 (the harness is what the batch runs) |
-| CRD shape (a spec field added/removed) | kind reset (`clusters-down/up`, `make images deploy`) then `make e2e` — a rebuilt fleet has no stale CRD | `deploy.sh fleet-reset --confirm-fleet-reset`, then the merge-batch | merge-batch ×2 after the reset |
-| storage / claim template | `e2e-pvc`; `e2e-scale`/`e2e-readvertise` for the member lifecycle | `readvertise` (the PVC-backed node-loss act), `launch`+`verify` rows, merge-batch | merge-batch ×2 |
-| AWS provider / LBC / IAM (endpoint tier, STS chain, roles) | kind is unaffected (the external/VIP provider) — `make e2e` as a regression net | `verify` (the #38 IAM smoke rows), `launch:one operate:one stop:one`, `pool`, then merge-batch | merge-batch ×2 |
-| skills-only (this catalog) | `make lint` (skills-gate replays every Command block through the control guard) | the changed skill's control run at its layer, judged per step | merge-batch ×2 unchanged (the skills wrap the same suites) |
+| **1** | every commit / branch | `make gates` | both submodules' `test lint api-lint` (unconditionally — the sibling operator consumes naming schemes as admission invariants, so "the other repo did not change" is tested, never assumed; #61), then the superproject's `lint meta-test image-gate` |
+| **2** | per work-item branch | `scripts/select-suites.sh` (`make verify-plan`), then the `make` targets it prints | the kind suites the diff's change classes owe, producers included, in producer order |
+| **3** | once per merge batch | `scripts/sop-control/aws-verify-chain.sh --mode merge-batch`, plus the full kind `make e2e e2e-multi e2e-pvc` | `gates` → `registry` → `deploy` → `verify-fleet` → `e2e`, the chain result certified from its own `chain-*.exit` |
 
-Read the table as a floor, not a menu: a targeted tier is a dependency
-graph — several AWS suites precondition the quorum an earlier suite
-leaves standing, and the chain's creator suites clear the slate, so an
-explicit chain runs them in the merge-batch order.
+`scripts/select-suites.sh [--base <ref>] [--stdin] [--format
+markdown|env|targets]` reads the files changed in all three repositories
+(against `origin/main` by default; `--stdin` takes repo-qualified paths
+for deterministic tests) and prints what is owed; its table test is
+`harness/select-suites-test.sh`, part of `make lint`. Selection is a
+floor: any path no rule recognizes owes the full kind hostPath + PVC set
+(`e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer
+e2e-replace e2e-update e2e-destroy e2e-pvc`).
 
-## Witness re-run scoping (#49 partial)
+Tier 2 kind suites run in producer order — `e2e-create` →
+`e2e-admission` → `e2e-scale` → `e2e-readvertise` → `e2e-consumer` →
+`e2e-replace` → `e2e-update` → `e2e-destroy` — with the self-contained
+`e2e-multi`, `e2e-pvc` and `perf-smoke` after them. `make warm-ladder`
+pre-pulls the update ladder's rungs onto the kind nodes first so
+`e2e-update` never meets a cold `quay.io` pull (`CanaryTimedOut`).
+
+### The change-class table
+
+| Change class | Tier 2 kind suites | Witnesses | AWS (Tier 3) |
+|---|---|---|---|
+| docs / contributor agent infra (`AGENTS.md`, `docs/**`, `.agents/**`, `.claude/**`, `.gitlab/**` …) | none — covered by Tier-1 lint, skills-gate, portability-gate | — | unchanged |
+| `skills/mco-*`, `scripts/sop-control/*` | none — Tier-1 skills-gate + guard-test validate them | — | the live SOP witness runs when cloud scripts/SOPs change |
+| `harness/e2e/<suite>.sh` | that suite and its kind producers (`admission.sh` → create + admission; `readvertise.sh` → create + scale + readvertise; `replace.sh` → create + scale + replace; `destroy.sh` → create + destroy; `update.sh`, `multi.sh`, `pvc.sh` are self-contained) | per suite | merge-batch |
+| API types or admission webhook (`member:`/`control:` `api/**`, `internal/webhook/**`) | `e2e-create e2e-admission e2e-update e2e-destroy` | — | merge-batch |
+| placement / failure-domain / zone / dataplane selection | `e2e-create e2e-scale e2e-replace e2e-destroy e2e-multi` | perf (density headroom) | merge-batch |
+| update / version classifier / drift / in-place intent | `e2e-update`, `e2e-pvc` | L0, W1 | merge-batch (the T0/T1/R1/R3 witnesses live in `update`) |
+| storage / PVC / data hygiene / member pod template (`member:internal/**`, `member:pkg/**`, `control:internal/controller/*project*`, `*pvc*`, `*claim*`) | `e2e-create e2e-scale e2e-readvertise e2e-replace e2e-update e2e-destroy e2e-pvc` | W1, W2, readvertise-1voter | `readvertise` (PVC-backed node loss), merge-batch |
+| endpoint / VIP / NLB / IAM / AWS or OpenShift scripts (`control:internal/endpoint/**`, `control:config/aws/iam/**`, `aws/**`, `scripts/aws/**`, `scripts/openshift/**`, `harness/aws/**`) | `e2e-create e2e-consumer e2e-destroy e2e-multi`; the selector flags `aws-touching=true` | failover (endpoint tier) | **owes live AWS/ROSA verification:** `verify`, `launch:one operate:one stop:one`, `pool`, then merge-batch |
+| CRD shape (a spec field added/removed) | kind reset (`clusters-down/up`, `make images deploy`) then the full set — a rebuilt fleet has no stale CRD | — | `deploy.sh fleet-reset --confirm-fleet-reset`, then merge-batch |
+| anything unclassified (Go, Dockerfile, Makefile, `kind/`, `kustomize/`) | the full kind hostPath + PVC set | L0, W1, W2 | merge-batch |
+
+Tier 3 is once per merge batch (the #39 acceptance is two merge-batch
+chains back to back on a fleet that is already green, run through
+`aws-verify-chain.sh` so the second run's certification is read from the
+runner's own exit file). Read every row as a floor, not a menu: a
+targeted tier is a dependency graph — several suites precondition the
+quorum an earlier suite leaves standing, and the chain's creator suites
+clear the slate, so an explicit chain runs them in the merge-batch order.
+
+## Witness re-run scoping (#49)
 
 A one-time witness's last recorded evidence holds until the machinery
 it witnessed changes; re-run it when that machinery moves, and record
-the re-run's evidence with the change that triggered it.
+the re-run's evidence with the change that triggered it. The selector
+prints the witnesses a diff triggers.
 
 - **L0 (the empty-version window)** — kind-only witness (#52): the kind
   `e2e-update` act gates it; the AWS suite records NOTE lines
   opportunistically and gates nothing. Re-run the kind act when the
   member operator's stamp/version path changes; the AWS notes refresh
   with every merge-batch at no cost.
+- **W1 — single-voter PVC in-place crash** (#56, ADR-0050; kind
+  `e2e-pvc`) — re-run when the in-place intent, the claim retention or
+  the version classifier changes.
+- **W2 — founder data hygiene, no cleaner pods** (#4, ADR-0050; kind
+  `e2e-create`) — re-run when member projection, the pod template or the
+  data-dir/hostPath handling changes (the W2 quorum is built and removed
+  inside `create.sh`).
+- **#54 cross-management-cluster same-name resolution** — proven by
+  construction plus a unit test, not by a second management cluster: the
+  fleet identity is `(clusterID, namespace, name)` (ADR-0049), the
+  cross-*namespace* case is exercised live by the AWS `samename` suite
+  every merge-batch, and the unit test on the identity tuple covers the
+  cross-`clusterID` case. Re-run the suite and re-run that test when the identity derivation, the
+  plane-namespace naming or the target-group/listener tagging changes.
 - **Readvertise single-voter offline re-adoption** (kind) — re-run when
   the re-advertise/`MemberUpdate` path or the single-voter move
   conditions change; the AWS `readvertise` suite (three members) covers
@@ -331,6 +434,3 @@ the re-run's evidence with the change that triggered it.
 - **R1/R3 conservative-wins** (inside `update`) — re-run when the
   measured-line classifier or the replacement engine changes; they run
   as part of every merge-batch's `update` step regardless.
-
-The CI job that schedules this table and the wall-time reduction stay
-on #49 — this file is the selection logic itself, not the automation.

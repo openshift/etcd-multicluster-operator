@@ -41,7 +41,7 @@ not a prerequisite for it.
 | `mco-rosa-teardown` | label-scoped reversal of the OpenShift layers per record (the created clusters' TGW detach included), leaving the ROSA clusters standing | `scripts/openshift/teardown.sh` |
 | `mco-quorum-lifecycle` | one EtcdCluster's lifecycle with raw kubectl (the pilot) | `launch/operate/stop` suites |
 | `mco-suite-run` | the e2e chain (smoke / merge-batch / explicit suites) | `harness/aws/e2e/run.sh` |
-| `mco-local-gates` | the local gates: test, api-lint, lint, meta-test, image-gate, fips-check | `make` targets |
+| `mco-local-gates` | the local gates: test, lint, api-lint per submodule (both, always), superproject lint, meta-test, image-gate, fips-check | `make` targets |
 | `mco-launch-kind` | the kind fleet in the devcontainer (lab bring-up and reset) | `make` kind targets |
 | `mco-aws-teardown` | parking and tearing the fleet down (scripted and raw) | `scripts/aws/fleet.sh` |
 | `mco-aws-fleet-cycle` | whole-fleet create/teardown cycles: the footprint table, the light sanity check, down + cycle | `scripts/aws/fleet.sh` |

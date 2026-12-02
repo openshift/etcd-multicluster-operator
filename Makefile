@@ -51,7 +51,7 @@ endef
 .PHONY: dev-build dev-up dev-exec dev-down verify-env clusters-up clusters-down \
         clusters-status registry-up images deploy vip-up vip-down vip-status \
         e2e-create e2e-admission e2e-update e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-destroy e2e-multi e2e-pvc \
-        perf-smoke lint meta-test image-gate e2e clean
+        perf-smoke lint meta-test image-gate gates verify-plan warm-ladder e2e clean
 
 dev-build:
 	$(PODMAN) build --build-arg DEV_UID=$(DEV_UID) --build-arg DEV_GID=$(DEV_GID) \
@@ -97,6 +97,12 @@ registry-up: dev-up
 
 images: dev-up
 	@$(call in-dev) scripts/kind/images.sh all
+
+# Pre-pull the update ladder rungs (V2 on dp3, V3 on every data plane) so the
+# update suite never hits a cold quay.io pull and its CanaryTimedOut budget
+# (#49). Needs clusters-up; does not rebuild anything.
+warm-ladder: dev-up
+	@$(call in-dev) scripts/kind/images.sh warm-ladder
 
 deploy: dev-up
 	@$(call in-dev) scripts/kind/deploy.sh all
@@ -186,6 +192,7 @@ lint: dev-up
 	@$(call in-dev) harness/zero-state-gate.sh
 	@$(call in-dev) harness/skills-gate.sh
 	@$(call in-dev) scripts/sop-control/guard-test.sh
+	@$(call in-dev) harness/select-suites-test.sh
 
 meta-test: dev-up
 	@$(call in-dev) harness/meta-test.sh
@@ -201,6 +208,21 @@ image-gate: dev-up
 # deployed and before the suites.
 fips-check: dev-up
 	@$(call in-dev) harness/fips-check.sh
+
+# Tier 1 of the #49 verification cadence (#61): the standing gates, owed on
+# EVERY commit and branch. Both submodules run unconditionally, whichever
+# repository visibly changed: a sibling operator consumes naming schemes as
+# admission invariants without naming them in code, so "the other repo needs
+# no change" is a claim these gates test, not assume.
+gates: dev-up
+	@$(call in-dev) make -C member-operator test lint api-lint
+	@$(call in-dev) make -C control-operator test lint api-lint
+	@$(MAKE) lint meta-test image-gate
+
+# Tier 2 of the cadence: print the kind suites this branch owes (and the
+# witnesses and AWS flag), from the files it changed against origin/main.
+verify-plan: dev-up
+	@$(call in-dev) scripts/select-suites.sh
 
 e2e: lint meta-test image-gate fips-check e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-update e2e-destroy
 	@echo "e2e: all suites green"

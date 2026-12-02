@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# scripts/select-suites.sh [--base <git-ref>] [--stdin] [--format markdown|env|targets]
+#
+# The mechanical half of the #49 suite-selection policy (#61): from the
+# files a branch changed, in all three repositories, print which
+# verification tiers are owed.
+#
+#   Tier 1  make gates — ALWAYS owed, every commit/branch: both
+#           submodules' test/lint/api-lint plus the superproject's
+#           lint/meta-test/image-gate.
+#   Tier 2  the kind suites the change class requires, in producer
+#           order (a suite's kind producers ride along), plus the
+#           one-time witnesses the diff triggers.
+#   Tier 3  once per merge batch: scripts/sop-control/aws-verify-chain.sh
+#           --mode merge-batch (plus the full kind e2e e2e-multi e2e-pvc).
+#
+# Input: changed files from git (superproject prefixed super:, the
+# submodules member: / control:, against --base, default origin/main;
+# committed-since-base plus uncommitted tracked changes), or with
+# --stdin newline-separated repo-qualified paths (super:<p> member:<p>
+# control:<p>; an unprefixed path is a superproject path) — the
+# deterministic form harness/select-suites-test.sh uses.
+#
+# Formats: markdown (default, MR-ready), env (TIER1= TIER2_SUITES=
+# TIER2_NOTE= WITNESSES= AWS_TOUCHING= TIER3=, shell-sourceable) and
+# targets (one `make ...` line: Tier 1 then the Tier 2 suites).
+#
+# shellcheck disable=SC2016 # the markdown backticks are literal
+# Selection is a floor, never a ceiling: a path no rule recognizes owes
+# the full kind hostPath + PVC set. Classification rules live in
+# classify() below, one rule per change class, unioned per path.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+usage() {
+  echo "usage: $0 [--base <git-ref>] [--stdin] [--format markdown|env|targets]" >&2
+  exit 2
+}
+
+BASE=origin/main
+STDIN=0
+FORMAT=markdown
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --base)   [ $# -ge 2 ] || usage; BASE="$2"; shift 2 ;;
+    --stdin)  STDIN=1; shift ;;
+    --format) [ $# -ge 2 ] || usage; FORMAT="$2"; shift 2 ;;
+    *) usage ;;
+  esac
+done
+case "$FORMAT" in markdown|env|targets) ;; *) usage ;; esac
+
+# Kind suites in producer (topological) order: create -> admission ->
+# scale -> readvertise -> consumer -> replace -> update -> destroy, then
+# the standalone suites.
+ORDER=(e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer
+       e2e-replace e2e-update e2e-destroy e2e-multi e2e-pvc perf-smoke)
+FULL_KIND=(e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer
+           e2e-replace e2e-update e2e-destroy e2e-pvc)
+WITNESS_ORDER=(L0 W1 W2 readvertise-1voter failover perf)
+
+NOTE_DOCS="none (docs/agent-infra only; covered by Tier-1 lint/skills-gate/portability-gate)"
+NOTE_SKILLS="none (validated by Tier-1 skills-gate + guard-test; live SOP witness runs at Tier 3 when cloud scripts/SOPs change)"
+NOTE_GATES="none (gate scripts only; covered by Tier-1 lint/meta-test/image-gate)"
+TIER3_RULE="Runs once per merge batch via scripts/sop-control/aws-verify-chain.sh --mode merge-batch (plus full kind make e2e e2e-multi e2e-pvc)"
+
+declare -A SUITE=() WIT=() SEEN=()
+AWS=0
+NFILES=0
+declare -A REPO_COUNT=([super]=0 [member]=0 [control]=0)
+
+suites() { local s; for s in "$@"; do SUITE[$s]=1; done; }
+wit()    { local w; for w in "$@"; do WIT[$w]=1; done; }
+
+# rule_* — one change class each (#49 Needs 1 and 4)
+rule_api()       { suites e2e-create e2e-admission e2e-update e2e-destroy; }
+rule_placement() { suites e2e-create e2e-scale e2e-replace e2e-multi e2e-destroy; wit perf; }
+rule_update()    { suites e2e-update e2e-pvc; wit L0 W1; }
+rule_storage()   { suites e2e-create e2e-scale e2e-readvertise e2e-replace e2e-update \
+                          e2e-destroy e2e-pvc; wit W1 W2 readvertise-1voter; }
+rule_aws()       { suites e2e-create e2e-consumer e2e-multi e2e-destroy; AWS=1; }
+rule_fallback()  { suites "${FULL_KIND[@]}"; wit L0 W1 W2; }
+
+# kind_suite <name> — the harness/e2e/<name>.sh suite and its producers
+kind_suite() {
+  case "$1" in
+    create)      suites e2e-create ;;
+    admission)   suites e2e-create e2e-admission ;;
+    scale)       suites e2e-create e2e-scale ;;
+    readvertise) suites e2e-create e2e-scale e2e-readvertise; wit readvertise-1voter ;;
+    consumer)    suites e2e-create e2e-scale e2e-consumer ;;
+    replace)     suites e2e-create e2e-scale e2e-replace ;;
+    update)      suites e2e-update; wit L0 ;;
+    destroy)     suites e2e-create e2e-destroy ;;
+    multi)       suites e2e-multi ;;
+    pvc)         suites e2e-pvc; wit W1 ;;
+    *)           return 1 ;;
+  esac
+}
+
+# classify <repo> <path> — union every rule the path matches; a path
+# nothing matches owes the fallback. Docs/skills/gate-only paths owe no
+# kind suite and are recorded so the note can say why.
+classify() {
+  local repo="$1" p="$2" m=0 name
+  NFILES=$((NFILES + 1))
+  REPO_COUNT[$repo]=$((REPO_COUNT[$repo] + 1))
+
+  case "$repo:$p" in
+    super:member-operator|super:control-operator) NFILES=$((NFILES - 1)); REPO_COUNT[super]=$((REPO_COUNT[super] - 1)); return 0 ;; # gitlinks: the submodule diffs are read directly
+  esac
+
+  case "$repo" in
+    super)
+      case "$p" in
+        AGENTS.md|CLAUDE.md|CONTRIBUTING.md|TESTING.md|REVIEW.md|DESIGN.md|README.md|docs/*|.agents/*|.claude/*|.gitlab/*)
+          SEEN[docs]=1 ;;
+        skills/*|scripts/sop-control/*)
+          SEEN[skills]=1 ;;
+        scripts/select-suites.sh|harness/select-suites-test.sh)
+          SEEN[gates]=1 ;;
+        harness/e2e/consumer/*)
+          kind_suite consumer ;;
+        harness/e2e/*.sh)
+          name="${p#harness/e2e/}"; name="${name%.sh}"
+          kind_suite "$name" || rule_fallback ;;
+        harness/perf/*)
+          suites perf-smoke; wit perf ;;
+        harness/aws/e2e/failover.sh)
+          rule_aws; wit failover ;;
+        harness/aws/perf/*)
+          rule_aws; wit perf ;;
+        harness/aws/*|scripts/aws/*|scripts/openshift/*|aws/*)
+          rule_aws ;;
+        harness/*/*) rule_fallback ;;
+        harness/*.sh) SEEN[gates]=1 ;;
+        *) rule_fallback ;;
+      esac ;;
+    member|control)
+      case "$p" in
+        *.md|docs/*) m=1; SEEN[docs]=1 ;;
+      esac
+      case "$p" in
+        api/*|internal/webhook/*) m=1; rule_api ;;
+      esac
+      if [ "$repo" = member ]; then
+        case "$p" in
+          internal/*|pkg/*) m=1; rule_storage ;;
+        esac
+      else
+        case "$p" in
+          internal/controller/*placement*|internal/controller/*dataplane*|internal/controller/*zone*)
+            m=1; rule_placement ;;
+        esac
+        case "$p" in
+          internal/controller/*update*|internal/controller/*version*|internal/controller/*drift*|internal/controller/*inplace*)
+            m=1; rule_update ;;
+        esac
+        case "$p" in
+          internal/controller/*project*|internal/controller/*pvc*|internal/controller/*claim*)
+            m=1; rule_storage ;;
+        esac
+        case "$p" in
+          internal/endpoint/*|config/aws/iam/*)
+            m=1; rule_aws; wit failover ;;
+        esac
+      fi
+      if [ "$m" = 0 ]; then rule_fallback; fi ;;
+  esac
+  return 0
+}
+
+# --- collect the changed files -----------------------------------------------
+
+# classify_stream <repo> — classify every line on stdin
+classify_stream() {
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    classify "$1" "$line"
+  done
+}
+
+# git_changed <repo-dir> — files changed since BASE plus uncommitted
+# tracked changes; fails loudly when BASE does not resolve (a silent
+# empty diff would read as "nothing owed")
+git_changed() {
+  local dir="$1"
+  git -C "$dir" rev-parse --verify --quiet "$BASE^{commit}" >/dev/null \
+    || { echo "select-suites: base '$BASE' does not resolve in ${dir#"$ROOT"} (fetch it, or pass --base)" >&2; return 1; }
+  { git -C "$dir" diff --name-only "${BASE}...HEAD"
+    git -C "$dir" diff --name-only HEAD; } | sort -u
+}
+
+if [ "$STDIN" = 1 ]; then
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      super:*)   classify super "${line#super:}" ;;
+      member:*)  classify member "${line#member:}" ;;
+      control:*) classify control "${line#control:}" ;;
+      *)         classify super "$line" ;;
+    esac
+  done
+else
+  classify_stream super < <(git_changed "$ROOT")
+  if [ -e "$ROOT/member-operator/.git" ]; then
+    classify_stream member < <(git_changed "$ROOT/member-operator")
+  fi
+  if [ -e "$ROOT/control-operator/.git" ]; then
+    classify_stream control < <(git_changed "$ROOT/control-operator")
+  fi
+fi
+
+# --- assemble the answer -----------------------------------------------------
+
+TIER2=()
+for s in "${ORDER[@]}"; do
+  if [ -n "${SUITE[$s]:-}" ]; then TIER2+=("$s"); fi
+done
+WITNESSES=()
+for w in "${WITNESS_ORDER[@]}"; do
+  if [ -n "${WIT[$w]:-}" ]; then WITNESSES+=("$w"); fi
+done
+
+NOTE=""
+if [ "${#TIER2[@]}" -eq 0 ]; then
+  if [ "$NFILES" -eq 0 ]; then
+    NOTE="none (no changed files vs $BASE)"
+  elif [ -n "${SEEN[skills]:-}" ]; then
+    NOTE="$NOTE_SKILLS"
+  elif [ -n "${SEEN[gates]:-}" ]; then
+    NOTE="$NOTE_GATES"
+  else
+    NOTE="$NOTE_DOCS"
+  fi
+fi
+
+TIER1="make gates"
+TIER1_DETAIL="standing: member-operator + control-operator test/lint/api-lint + superproject lint/meta-test/image-gate"
+TIER3="$TIER3_RULE"
+
+case "$FORMAT" in
+  env)
+    printf 'TIER1="%s"\n' "$TIER1"
+    printf 'TIER2_SUITES="%s"\n' "${TIER2[*]:-}"
+    printf 'TIER2_NOTE="%s"\n' "$NOTE"
+    printf 'WITNESSES="%s"\n' "${WITNESSES[*]:-}"
+    printf 'AWS_TOUCHING=%d\n' "$AWS"
+    printf 'TIER3="%s"\n' "$TIER3"
+    ;;
+  targets)
+    printf 'make gates%s\n' "${TIER2[*]:+ ${TIER2[*]}}"
+    ;;
+  markdown)
+    printf '## Verification owed (scripts/select-suites.sh)\n\n'
+    printf 'Changed files: %d (super %d, member %d, control %d)\n\n' \
+      "$NFILES" "${REPO_COUNT[super]}" "${REPO_COUNT[member]}" "${REPO_COUNT[control]}"
+    printf '**Tier 1 — every commit:** `%s` (%s)\n\n' "$TIER1" "$TIER1_DETAIL"
+    if [ "${#TIER2[@]}" -gt 0 ]; then
+      printf '**Tier 2 — kind suites (this branch):** `make %s`\n\n' "${TIER2[*]}"
+    else
+      printf '**Tier 2 — kind suites (this branch):** %s\n\n' "$NOTE"
+    fi
+    if [ "${#WITNESSES[@]}" -gt 0 ]; then
+      printf '**One-time witnesses triggered:** %s\n\n' "${WITNESSES[*]}"
+    else
+      printf '**One-time witnesses triggered:** none\n\n'
+    fi
+    if [ "$AWS" = 1 ]; then
+      printf '**aws-touching=true** — owes live AWS/ROSA verification at Tier 3.\n\n'
+    fi
+    printf '**Tier 3 — merge batch:** %s.\n' "$TIER3"
+    ;;
+esac
