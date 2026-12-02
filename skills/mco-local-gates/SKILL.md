@@ -7,7 +7,13 @@ description: "Run the repository's local gates: make test and make api-lint per 
 
 Every gate a change must pass before any cluster sees it, in
 cheapest-first order, each step reading the gate's own summary line —
-never a bare exit code. The gates are the floor for every change class
+never a bare exit code. Both submodules' gates (Steps 1–4) always run,
+whatever the branch touched: the sibling operator consumes naming
+schemes as admission invariants (`spec.<x> == metadata.namespace`)
+without naming them in code, so "the other repo needs no change" is a
+plan claim these gates TEST — a branch that renames a key the sibling
+validates goes green in its own repo and then refuses every create on
+the cluster. The gates are the floor for every change class
 (the #49 selection table in `mco-suite-run`'s references builds on
 them): a commit that cannot run a gate ends by RECOMMENDING it, and
 that gate is still open until someone runs it.

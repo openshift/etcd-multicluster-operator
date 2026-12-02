@@ -377,7 +377,7 @@ Command:
     fi
     rm -rf "$tmp"
 Expect: either the single skipped line, or six PASS (or FAIL) rows per live member
-Success: with no live quorum, exactly the skipped line (nothing is guessed); with quorums, every member's Service publishes exactly the status NodePorts with `externalTrafficPolicy: Local` (every member, whatever its backing — ADR-0036 D12), the member advertises its pod's node IP (spec address == status nodeIP == pod hostIP, and the node names agree), no container carries the peer SAN-verification skip, kube-proxy has a ready EndpointSlice, and the data claim is Bound on `$MEMBER_STORAGE_CLASS` (Filesystem) and mounted at `/var/lib/etcd-member` — the EtcdCluster's name is its namespace on the data planes, NOT the mgmt-side namespace
+Success: with no live quorum, exactly the skipped line (nothing is guessed); with quorums, every member's Service publishes exactly the status NodePorts with `externalTrafficPolicy: Local` (every member, whatever its backing — ADR-0036 D12), the member advertises its pod's node IP (spec address == status nodeIP == pod hostIP, and the node names agree), no container carries the peer SAN-verification skip, kube-proxy has a ready EndpointSlice, and the data claim is Bound on `$MEMBER_STORAGE_CLASS` (Filesystem) and mounted at `/var/lib/etcd-member` — the quorum's fleet namespace on the data planes is `status.fleet.id`, NOT the EtcdCluster name and NOT the mgmt-side namespace (ADR-0049)
 On failure: stop — a FAIL row names the member and the check; classify it before touching anything (a member created before the storage rollout keeps hostPath until replaced and fails the PVC rows by design)
 Idempotent: yes (read-only)
 CI equivalent: `scripts/aws/verify.sh` group 2 (its six per-member checks)
