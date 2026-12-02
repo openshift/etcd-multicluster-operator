@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # AWS fleet e2e: stop — delete the EtcdCluster and assert everything it
 # created is gone: member pods and Member objects on every plane, the
-# per-cluster namespaces, the Secrets on mgmt, and the member data (#7).
+# per-cluster namespaces, the Secrets on mgmt, and the member data (#7):
+# claims and volumes on PVC-backed planes, and no hostPath leakage (ADR-0050).
 # Usage: stop.sh one|three
 #
 # Placement is load-aware (#53, ADR-0048): the quorum's members sit on
@@ -62,17 +63,30 @@ done
 leftover="$(kc mgmt -n "$QUORUM_NAMESPACE" get secret,certificate,issuer -o name | grep -c "/$NAME-" || true)"
 assert "mgmt: no Secret/Certificate/Issuer of $NAME left (got $leftover)" test "$leftover" -eq 0
 
-# The member operator wipes the member's hostPath data before it releases
-# the Member (a finalizer plus a cleaner pod), so by now the namespace is
-# gone the data must be too. If it is not, fail — and clear it anyway so
-# the next run starts clean. The data dir only ever exists on a plane that
-# hosted a member, so the loop is the snapshot's planes.
+# Member data on the node after the stop. A PVC-backed plane (the AWS
+# default) keeps member data on the claim, which the finalizer deletes (the
+# claim checks below): a hostPath data dir for the quorum there is hostPath
+# leakage, a FAIL — cleared anyway so the next run starts clean. A hostPath
+# plane (dev-only) keeps its dir by design: the deletion cleaner pod was
+# retired (ADR-0050, #4), so nothing removes it when the Member goes; the
+# next member pod at that path would wipe it at start, and wipe_data_dir is
+# the backstop that clears it here — asserted absent afterwards. The data
+# dir only ever exists on a plane that hosted a member, so the loop is the
+# snapshot's planes.
 for row in "${STOP_ROWS[@]}"; do
   read -r dp _member <<< "$row"
   state="$(data_dir_state "$dp")"
-  log "$dp: member data dir after stop: $state"
-  assert "$dp: member data dir removed by the stop" test "$state" = absent
-  if [ "$state" = present ]; then wipe_data_dir "$dp"; fi
+  if plane_pvc_backed "$dp"; then
+    log "$dp: PVC-backed plane, hostPath member data dir after stop: $state"
+    assert "$dp: PVC-backed plane holds no hostPath member data (no hostPath leakage)" \
+      test "$state" = absent
+    if [ "$state" = present ]; then wipe_data_dir "$dp"; fi
+  else
+    log "$dp: hostPath plane, member data dir after stop: $state (no deletion cleaner since ADR-0050; clearing with the backstop)"
+    if [ "$state" = present ]; then wipe_data_dir "$dp"; fi
+    assert "$dp: hostPath member data dir cleared by the wipe_data_dir backstop" \
+      test "$(data_dir_state "$dp")" = absent
+  fi
 done
 # A PVC-backed member's data is a claim (#13): the claim and its bound
 # volume must be gone with the member (reclaim Delete on the class) —

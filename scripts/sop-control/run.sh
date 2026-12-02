@@ -128,7 +128,10 @@ if [ -n "$TASK" ]; then
 Additional instruction from the operator (it never overrides the skill's steps or their On failure actions): $TASK"
 fi
 
-log "control run: skill=$SKILL mode=$MODE profile=$AWS_PROFILE region=$AWS_REGION fleet=$FLEET"
+# Control model: defaults to Muse Spark; override with MCO_CONTROL_MODEL
+# to run validation skills under another EnMaaS model (e.g. Inkling2).
+CONTROL_MODEL="${MCO_CONTROL_MODEL:-rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4}"
+log "control run: skill=$SKILL mode=$MODE model=$CONTROL_MODEL profile=$AWS_PROFILE region=$AWS_REGION fleet=$FLEET"
 log "log: ${LOG#"$ROOT"/}"
 
 cd "$ROOT"
@@ -144,7 +147,7 @@ set -o pipefail
 CLAUDE_ENV_FILE="$ENV_FILE" \
 BASH_DEFAULT_TIMEOUT_MS=1800000 BASH_MAX_TIMEOUT_MS=3600000 \
   claude -p "$PROMPT" \
-    --model "rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4" \
+    --model "$CONTROL_MODEL" \
     --output-format stream-json --verbose \
     --dangerously-skip-permissions \
     --settings "$SETTINGS" 2>>"$LOG.stderr" | tee "$LOG" || rc=$?

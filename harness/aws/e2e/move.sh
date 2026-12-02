@@ -325,7 +325,16 @@ if [ "${ACT_B_RAN:-0}" = 1 ]; then
   assert "dp1 hosts the returned member pod (found $(dp1_pods))" test "$(dp1_pods)" -ge 1
   assert "dp4 hosts no member pod (found $(dp_pods "$SPARE"))" test "$(dp_pods "$SPARE")" -eq 0
   assert "dp4 member namespace is gone" bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$SPARE get namespace '$(fleet_ns_of)'"
-  assert "dp4 member data dir is absent" test "$(data_dir_state "$SPARE")" = absent
+  # A PVC-backed spare holds the member's data on its claim (deleted with the
+  # member, below), so a hostPath data dir there is leakage. A hostPath
+  # spare keeps the departed member's dir: no deletion cleaner runs since
+  # ADR-0050 (#4) — the teardown's wipe_data_dir backstop clears it.
+  if plane_pvc_backed "$SPARE"; then
+    assert "dp4 (PVC-backed) holds no hostPath member data dir (no hostPath leakage)" \
+      test "$(data_dir_state "$SPARE")" = absent
+  else
+    log "dp4 is hostPath-backed: the departed member's data dir is $(data_dir_state "$SPARE") (cleared by the teardown backstop, ADR-0050)"
+  fi
   # A PVC-backed member's data is a claim, deleted with the member (#13).
   assert "dp4 holds no member data claim" bash -c \
     "[ -z \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$SPARE get pvc -A -o name 2>/dev/null | grep \"/$NAME-\")\" ]"

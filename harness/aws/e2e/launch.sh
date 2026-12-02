@@ -171,7 +171,7 @@ for dp in "${PLACED[@]}"; do
   else
     assert "$dp: data hostPath is the default under /var/lib/kubelet" bash -c "
       [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$dp -n $(fleet_ns_of) get pod $pod \
-          -o jsonpath='{.spec.volumes[?(@.name==\"data\")].hostPath.path}')\" = '$DATA_ROOT/$NAME/$pod' ]"
+          -o jsonpath='{.spec.volumes[?(@.name==\"data\")].hostPath.path}')\" = '$DATA_ROOT/$(fleet_ns_of)/$pod' ]"
     assert "$dp: member data dir exists on the node" test "$(data_dir_state "$dp")" = present
   fi
   CLIENT_NP="$(url_port "$(member_client_endpoint "$dp")")"

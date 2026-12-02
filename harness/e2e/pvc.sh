@@ -11,7 +11,10 @@
 # adopted by its successor Member, no snapshot apply) and one replace act
 # to prove create-time stamping on a member that did not exist when the
 # quorum formed, and asserts the claims are deleted with their members.
-# Self-contained: creates and removes its own quorum.
+# Witness W1 (#56, ADR-0050 H3) then runs a one-member PVC-backed quorum
+# through an in-place step with the control operator force-killed mid-step,
+# and proves the lone voter replays its own retained WAL.
+# Self-contained: creates and removes its own quorums.
 set -euo pipefail
 # The helper path is resolved at runtime, as in every suite here.
 # shellcheck source=lib.sh disable=SC1091
@@ -33,6 +36,9 @@ PVC_SIZE="1Gi"
 DATA_PATH="/var/lib/etcd-member"
 # cluster1's planes plus dp4, the spare the replace act lands on.
 PLANES=(dp1 dp2 dp3 dp4)
+# W1's one-member quorum (#56): its own name, so its own fleet identity and
+# plane namespace — never cluster1's cached quorum_ns (#54).
+SINGLE="${QUORUM_NAME}-single"
 
 # volume_templates_patch — the merge patch the suite stamps on a Dataplane:
 # the same shape as aws/manifests/dataplane-volume-templates.yaml,
@@ -164,14 +170,16 @@ fi
 # control operator stamps on it (#54, ADR-0049).
 STALE=""
 for dp in "${DATA_PLANES[@]}"; do
-  while read -r ns; do
-    [ -n "$ns" ] || continue
-    log "removing stale namespace $ns on $dp"
-    kubectl --context "$(kctx "$dp")" delete namespace "$ns" --wait=false >/dev/null
-    STALE="$STALE $dp/$ns"
-  done < <(kubectl --context "$(kctx "$dp")" get namespace \
-    -l "etcd-multicluster.managed.openshift.io/quorum-namespace=$QUORUM_NAMESPACE,etcd-multicluster.managed.openshift.io/quorum-name=$QUORUM_NAME" \
-    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)
+  for q in "$QUORUM_NAME" "$SINGLE"; do
+    while read -r ns; do
+      [ -n "$ns" ] || continue
+      log "removing stale namespace $ns on $dp"
+      kubectl --context "$(kctx "$dp")" delete namespace "$ns" --wait=false >/dev/null
+      STALE="$STALE $dp/$ns"
+    done < <(kubectl --context "$(kctx "$dp")" get namespace \
+      -l "etcd-multicluster.managed.openshift.io/quorum-namespace=$QUORUM_NAMESPACE,etcd-multicluster.managed.openshift.io/quorum-name=$q" \
+      -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)
+  done
 done
 # The names just deleted are the ones to wait out; a fresh run resolves its own
 # identity from its own CR once it exists.
@@ -469,7 +477,7 @@ assert "Dataplane $RETIREE is gone after its finalizer released" \
   bash -c "! kubectl --context $MGMT get dataplane '$RETIREE' 2>/dev/null"
 
 # The retiree's projection and claim go with its Member (cleanup finalizer:
-# PVC members delete their claims instead of running a hostPath cleaner).
+# a PVC member's claims are deleted with it; no cleaner pod runs, ADR-0050).
 wait_for "retired plane $RETIREE projection gone" "$CLEANUP_BUDGET_S" \
   bash -c "! kubectl --context $(kctx "$RETIREE") get namespace '$(quorum_ns)' 2>/dev/null"
 assert "retired member's claim $RETIRED_CLAIM is gone with its member" \
@@ -503,6 +511,232 @@ assert "write failures bounded during the replace act (${FAILURES:-unknown})" \
 FINAL="$(etcd_client "$CERTDIR" "$LIVE_EP" get counter --print-value-only)"
 assert "data durable across the replace act (got '$FINAL', >= '${LAST:-?}')" \
   test "$FINAL" -ge "${LAST:-0}"
+
+# --- W1 (#56, ADR-0050 H3): control operator killed mid in-place step -----
+# A one-member PVC-backed quorum takes an acknowledged write, is patched to
+# the respin reference (a patch-class, in-place move), and the control
+# operator pod is force-deleted the moment the step is seen in flight: the
+# in-place intent on the EtcdCluster, the predecessor's retainData latch, or
+# its deletion. Before ADR-0050 a restart between the delete and the
+# successor's create let the projection recreate a plain shell without
+# replaced-from, and the member's data wipe deleted the retained WAL. With a
+# lone voter there is no peer to recover from, so the sentinel surviving is
+# the proof that the successor replayed its own retained WAL. Runs while
+# the Dataplanes still carry the data template (before the teardown's
+# unpatch) and in its own fleet namespace, so cluster1 is not touched.
+CONTROL_NS="etcd-multicluster-operator"            # scripts/kind/deploy.sh
+CONTROL_DEPLOY="etcd-multicluster-operator-controller-manager"
+CONTROL_SELECTOR="control-plane=controller-manager"
+INTENT_ANN="etcd-multicluster.managed.openshift.io/in-place-intent"
+REPLACED_FROM_ANN="etcd-multicluster.managed.openshift.io/replaced-from"
+SENTINEL_KEY="e2e-56-sentinel"
+SENTINEL="wal-survived-$$"
+
+cleanup_single() {
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$SINGLE" \
+    --ignore-not-found --wait=false >/dev/null 2>&1 || true
+}
+trap 'cleanup_single; unpatch_planes' EXIT
+
+# The replace act restored the retired plane template-free; stamp every
+# plane again so the single member is PVC-backed wherever it lands
+# (templates are create-time only: cluster1's live members are unaffected).
+patch_planes
+for dp in "${PLANES[@]}"; do
+  assert "W1: Dataplane $dp carries the $STORAGE_CLASS data claim template" dataplane_stamped "$dp"
+done
+
+log "W1: creating one-member PVC-backed quorum $SINGLE"
+sed -e "s/^  name: $QUORUM_NAME\$/  name: $SINGLE/" -e "s/^  members: 3\$/  members: 1/" \
+    -e "s|^  image: .*|  image: $ETCD_IMAGE_V0|" \
+    -e "s|^  deliveredVersion: .*|  deliveredVersion: \"$ETCD_DELIVERED_V0\"|" "$RENDERED" \
+  | kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f - >/dev/null
+wait_for "W1: $SINGLE QuorumHealthy=True" 420 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $SINGLE \
+      -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
+
+SINGLE_NS="$(wait_fleet_ns "$QUORUM_NAMESPACE" "$SINGLE")"
+[ -n "$SINGLE_NS" ] || fail "W1: $SINGLE published no fleet identity"
+read -r SINGLE_DP SINGLE_MEMBER <<< "$(placement_members "$QUORUM_NAMESPACE" "$SINGLE")"
+[ -n "${SINGLE_MEMBER:-}" ] || fail "W1: $SINGLE has no settled member in status.placement.current"
+SINGLE_CLAIM="$SINGLE_MEMBER-data"
+SINGLE_CERT="$(QUORUM_NAME="$SINGLE" client_cert_dir)"
+log "W1: $SINGLE runs $SINGLE_MEMBER on $SINGLE_DP in $SINGLE_NS"
+
+# sk <kubectl args...> — kubectl against the single member's plane namespace
+sk() { kubectl --context "$(kctx "$SINGLE_DP")" -n "$SINGLE_NS" "$@"; }
+single_spec() {
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$SINGLE" -o "jsonpath=$1"
+}
+single_eps() { single_spec '{.status.endpoints[*]}'; }
+single_healthy() { [ "$(single_spec '{.status.conditions[?(@.type=="QuorumHealthy")].status}')" = True ]; }
+# single_member_id — the lone voter's etcd member ID, in etcdctl's own hex
+# form (no JSON number round-trip to lose precision)
+single_member_id() { etcd_client "$SINGLE_CERT" "$(single_eps)" member list | cut -d, -f1; }
+single_voters() { etcd_client "$SINGLE_CERT" "$(single_eps)" member list -w json | jq '.members | length'; }
+sentinel_ok() {
+  [ "$(etcd_client "$SINGLE_CERT" "$(single_eps)" get "$SENTINEL_KEY" --print-value-only)" = "$SENTINEL" ]
+}
+single_claim_pvc_backed() {
+  [ "$(sk get pvc "$SINGLE_CLAIM" -o jsonpath='{.status.phase}/{.spec.storageClassName}' 2>/dev/null || true)" = "Bound/$STORAGE_CLASS" ]
+}
+intent_present() {
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$SINGLE" -o json \
+    | jq -e --arg a "$INTENT_ANN" '(.metadata.annotations // {}) | has($a)' >/dev/null
+}
+intent_absent() {
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$SINGLE" -o json \
+    | jq -e --arg a "$INTENT_ANN" '(.metadata.annotations // {}) | has($a) | not' >/dev/null
+}
+single_member_ann() { # <annotation> — its value on the single Member, or ""
+  sk get member "$SINGLE_MEMBER" -o json | jq -r --arg a "$1" '.metadata.annotations[$a] // ""'
+}
+single_claim_owner() { # the UID of the claim's controlling Member, or ""
+  sk get pvc "$SINGLE_CLAIM" -o json \
+    | jq -r '[.metadata.ownerReferences[]? | select(.kind == "Member" and .controller == true) | .uid] | first // ""'
+}
+single_claim_unmarked() { # none of the three retention annotations remain
+  sk get pvc "$SINGLE_CLAIM" -o json | jq -e '(.metadata.annotations // {}) as $a
+    | ["etcd-multicluster.managed.openshift.io/retained-for",
+       "etcd-multicluster.managed.openshift.io/retained-at",
+       "etcd-multicluster.managed.openshift.io/retained-from-uid"]
+    | all(. as $k | $a | has($k) | not)' >/dev/null
+}
+# single_pod_restricted_shape — no hostPath volume, and runAsUser set nowhere
+# (pod, containers, init containers): the restricted-v2 shape (ADR-0050 H4)
+single_pod_restricted_shape() {
+  sk get pod "$SINGLE_MEMBER" -o json | jq -e '
+    ([.spec.volumes[]? | select(.hostPath != null)] | length == 0)
+    and ([.spec.securityContext.runAsUser?,
+          ((.spec.containers[]?, .spec.initContainers[]?) | .securityContext.runAsUser?)]
+         | map(select(. != null)) | length == 0)' >/dev/null
+}
+# control_replaced <old pod names> — a control operator pod other than the
+# killed one(s) is Ready (rollout status alone can still read the old count
+# in the instant after a force delete)
+control_replaced() {
+  kubectl --context "$MGMT" -n "$CONTROL_NS" get pod -l "$CONTROL_SELECTOR" -o json \
+    | jq -e --arg old " $1 " '[.items[]
+        | select(.metadata.deletionTimestamp == null)
+        | select(.metadata.name as $n | $old | contains(" " + $n + " ") | not)
+        | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))] | length >= 1' >/dev/null
+}
+
+assert "W1: $SINGLE has exactly one voter" test "$(single_voters)" = 1
+assert "W1: $SINGLE_MEMBER runs on Bound PVC $SINGLE_CLAIM ($STORAGE_CLASS)" single_claim_pvc_backed
+etcd_client "$SINGLE_CERT" "$(single_eps)" put "$SENTINEL_KEY" "$SENTINEL" >/dev/null
+assert "W1: sentinel $SENTINEL_KEY acknowledged and read back before the move" sentinel_ok
+
+PRE_MEMBER_UID="$(sk get member "$SINGLE_MEMBER" -o jsonpath='{.metadata.uid}')"
+PRE_CLAIM_UID="$(sk get pvc "$SINGLE_CLAIM" -o jsonpath='{.metadata.uid}')"
+PRE_ETCD_ID="$(single_member_id)"
+[ -n "$PRE_MEMBER_UID" ] && [ -n "$PRE_CLAIM_UID" ] && [ -n "$PRE_ETCD_ID" ] \
+  || fail "W1: could not capture the before-state (member '$PRE_MEMBER_UID' claim '$PRE_CLAIM_UID' etcd '$PRE_ETCD_ID')"
+OLD_CONTROL_PODS="$(kubectl --context "$MGMT" -n "$CONTROL_NS" get pod -l "$CONTROL_SELECTOR" \
+  -o jsonpath='{.items[*].metadata.name}')"
+[ -n "$OLD_CONTROL_PODS" ] || fail "W1: no control operator pod found in $CONTROL_NS"
+log "W1: before — member UID $PRE_MEMBER_UID, claim UID $PRE_CLAIM_UID, etcd ID $PRE_ETCD_ID"
+
+log "W1: declaring ${IP_IMAGE##*@} (respin) / delivered $IP_DELIVERED on $SINGLE"
+kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$SINGLE" --type merge \
+  -p "{\"spec\":{\"image\":\"$IP_IMAGE\",\"deliveredVersion\":\"$IP_DELIVERED\"}}" >/dev/null
+
+# Tight poll (0.5 s, bounded) for the step in flight. The Member read decides
+# first: a deleting or latched predecessor, or no Member at all (the #56
+# window itself); a Member with a new UID means the successor already exists
+# and the window was missed — reported as a FAIL below, never hidden.
+W1_TRIGGER=""
+W1_DEADLINE=$(( $(date +%s) + 120 ))
+while [ -z "$W1_TRIGGER" ]; do
+  [ "$(date +%s)" -lt "$W1_DEADLINE" ] || fail "W1: the in-place step on $SINGLE_MEMBER was not observed within 120s"
+  if ! W1_STATE="$(sk get member "$SINGLE_MEMBER" --ignore-not-found \
+      -o jsonpath='{.metadata.uid}|{.spec.retainData}|{.metadata.deletionTimestamp}' 2>/dev/null)"; then
+    sleep 0.5; continue # a transient API error is not an observation
+  fi
+  IFS='|' read -r W1_UID W1_RETAIN W1_DELETING <<< "$W1_STATE"
+  if [ -z "$W1_STATE" ]; then W1_TRIGGER="predecessor-gone"
+  elif [ "$W1_UID" != "$PRE_MEMBER_UID" ]; then W1_TRIGGER="successor-exists"
+  elif [ -n "$W1_DELETING" ]; then W1_TRIGGER="predecessor-deleting"
+  elif [ "$W1_RETAIN" = true ]; then W1_TRIGGER="retain-latched"
+  elif intent_present 2>/dev/null; then W1_TRIGGER="intent-persisted"
+  else sleep 0.5
+  fi
+done
+kubectl --context "$MGMT" -n "$CONTROL_NS" delete pod -l "$CONTROL_SELECTOR" \
+  --grace-period=0 --force >/dev/null 2>&1
+log "W1: step observed ($W1_TRIGGER); control operator pod(s) $OLD_CONTROL_PODS force-deleted"
+assert "W1: control operator killed while the in-place step was in flight (observed: $W1_TRIGGER)" \
+  test "$W1_TRIGGER" != successor-exists
+
+# Record whether the predecessor disappeared while no control operator ran:
+# that is the exact #56 window, which only recovery can close.
+W1_GAP=no
+W1_DEADLINE=$(( $(date +%s) + 240 ))
+until control_replaced "$OLD_CONTROL_PODS" 2>/dev/null; do
+  [ "$(date +%s)" -lt "$W1_DEADLINE" ] || fail "W1: no replacement control operator pod Ready within 240s"
+  if W1_STATE="$(sk get member "$SINGLE_MEMBER" --ignore-not-found -o jsonpath='{.metadata.uid}' 2>/dev/null)" \
+      && [ -z "$W1_STATE" ]; then
+    W1_GAP=yes
+  fi
+  sleep 0.5
+done
+kubectl --context "$MGMT" -n "$CONTROL_NS" rollout status "deployment/$CONTROL_DEPLOY" --timeout=180s >/dev/null
+log "W1: control operator back; Member $SINGLE_MEMBER absent during the restart (the #56 window): $W1_GAP"
+
+wait_for "W1: $SINGLE appliedImage advanced to the respin / $IP_DELIVERED" 900 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $SINGLE \
+      -o jsonpath='{.status.appliedImage}')\" = '$IP_IMAGE' ] &&
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $SINGLE \
+      -o jsonpath='{.status.appliedVersion}')\" = '$IP_DELIVERED' ]"
+wait_for "W1: $SINGLE QuorumHealthy=True after the interrupted move" 300 single_healthy
+wait_for "W1: in-place intent cleared from $SINGLE" 120 intent_absent
+wait_for "W1: retention annotations cleared from $SINGLE_CLAIM" 120 single_claim_unmarked
+# How the successor came to exist is reported, not gated: a force delete
+# still lets the old process run for a moment, so it may have finished the
+# step itself (the intent then reads spent) — the end state is the gate.
+W1_RECOVERED="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get events \
+  --field-selector "involvedObject.name=$SINGLE,reason=MemberReplacedInPlace" \
+  -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' 2>/dev/null | grep -c '^Recovered' || true)"
+log "W1: MemberReplacedInPlace events recording a restart recovery: ${W1_RECOVERED:-0}"
+
+POST_MEMBER_UID="$(sk get member "$SINGLE_MEMBER" -o jsonpath='{.metadata.uid}')"
+assert "W1: the Member is a successor (new UID, was $PRE_MEMBER_UID, now $POST_MEMBER_UID)" \
+  test -n "$POST_MEMBER_UID" -a "$POST_MEMBER_UID" != "$PRE_MEMBER_UID"
+assert "W1: the successor Member carries replaced-from = the predecessor UID" \
+  test "$(single_member_ann "$REPLACED_FROM_ANN")" = "$PRE_MEMBER_UID"
+assert "W1: the successor pod carries replaced-from = the predecessor UID" \
+  test "$(sk get pod "$SINGLE_MEMBER" -o json | jq -r --arg a "$REPLACED_FROM_ANN" '.metadata.annotations[$a] // ""')" = "$PRE_MEMBER_UID"
+assert "W1: no in-place intent remains on $SINGLE" intent_absent
+assert "W1: data claim kept its UID (the retained claim, never recreated)" \
+  test "$(sk get pvc "$SINGLE_CLAIM" -o jsonpath='{.metadata.uid}')" = "$PRE_CLAIM_UID"
+assert "W1: data claim is controlled by the successor Member" \
+  test "$(single_claim_owner)" = "$POST_MEMBER_UID"
+assert "W1: data claim carries none of retained-for / retained-at / retained-from-uid" single_claim_unmarked
+assert "W1: etcd member ID unchanged ($PRE_ETCD_ID) — a restart on retained data, not a new member" \
+  test "$(single_member_id)" = "$PRE_ETCD_ID"
+assert "W1: still exactly one voter" test "$(single_voters)" = 1
+assert "W1: sentinel $SENTINEL_KEY survived — the lone voter replayed its own retained WAL" sentinel_ok
+assert "W1: successor pod runs the respin image" \
+  test "$(sk get pod "$SINGLE_MEMBER" -o jsonpath='{.spec.containers[?(@.name=="etcd")].image}')" = "$IP_IMAGE"
+assert "W1: successor pod runs etcd-version then wipe-stale-data as init containers" \
+  test "$(sk get pod "$SINGLE_MEMBER" -o jsonpath='{.spec.initContainers[*].name}')" = "etcd-version wipe-stale-data"
+assert "W1: successor pod has no hostPath volume and sets runAsUser nowhere (restricted-v2 shape)" \
+  single_pod_restricted_shape
+
+log "W1: deleting $SINGLE"
+kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$SINGLE" >/dev/null
+wait_for "W1: $SINGLE removed (finalizer cleared)" 180 \
+  bash -c "! kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster '$SINGLE' 2>/dev/null"
+for dp in "${DATA_PLANES[@]}"; do
+  wait_for "W1: $SINGLE claims gone on $dp" "$CLEANUP_BUDGET_S" \
+    bash -c "! kubectl --context $(kctx "$dp") get pvc -A --no-headers 2>/dev/null | grep -q '^$SINGLE_NS '"
+  wait_for "W1: namespace $SINGLE_NS gone on $dp" "$CLEANUP_BUDGET_S" \
+    bash -c "! kubectl --context $(kctx "$dp") get namespace '$SINGLE_NS' 2>/dev/null"
+done
+assert "W1: no claim of $SINGLE remains on $SINGLE_DP" \
+  bash -c "! kubectl --context $(kctx "$SINGLE_DP") get pvc -A --no-headers 2>/dev/null | grep -q '^$SINGLE_NS '"
+rm -rf "$SINGLE_CERT"
+trap unpatch_planes EXIT
 
 # --- teardown: template removal is create-time-only, then delete ----------
 unpatch_planes

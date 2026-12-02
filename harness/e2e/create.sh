@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # E2E suite: create — apply an EtcdCluster from scratch and assert a
 # healthy 3-member mTLS quorum forms across the data planes (M4 gate).
+# Witness W2 (#4, ADR-0050) then proves founder data hygiene: every member
+# pod runs the member-scoped wipe-stale-data init container, no cleaner pod
+# exists, and a founder recreated on stale hostPath data wipes it.
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
@@ -148,5 +151,159 @@ assert "client without cert is rejected" \
              --cacert='$CERTDIR/ca.crt' get e2e-create >/dev/null 2>&1"
 assert "plain HTTP is rejected" \
   bash -c "! curl -sf -m 5 http://${EP1#https://}/health"
+
+# --- W2 (#4, ADR-0050 H1/H2): founder data hygiene, no cleaner pods -------
+# Every member pod — founders included — runs the member-scoped
+# wipe-stale-data init container (no securityContext, its own volume only),
+# which writes the Member's UID to .member-uid; and no cleaner pod exists
+# anywhere: a deleted hostPath member's data stays on its node until the next
+# member pod at that path wipes it. The stale-founder act proves that wipe on
+# a FOUNDER (initialClusterState new), the case the join-only wipe left open.
+MEMBER_OPERATOR_NS="etcd-multicluster-member-operator"
+W2="${QUORUM_NAME}-w2"
+W2_NS=""
+STALE_UID="stale-foreign-uid"
+STALE_FILE="stale-poison"
+
+# node_of <plane> — the plane's kind node container (hostPath data lives there)
+node_of() { printf '%s%s' "$1" "$KIND_NODE_SUFFIX"; }
+# pod_data_hostpath <plane> <ns> <pod> — the host path of the pod's data volume
+pod_data_hostpath() {
+  kubectl --context "$(kctx "$1")" -n "$2" get pod "$3" \
+    -o jsonpath='{.spec.volumes[?(@.name=="data")].hostPath.path}'
+}
+# node_marker <plane> <dir> — the .member-uid marker in a node directory
+node_marker() { podman exec "$(node_of "$1")" cat "$2/.member-uid" 2>/dev/null; }
+# init_shape_ok <plane> <ns> <pod> — etcd-version then wipe-stale-data, and
+# runAsUser set nowhere (pod, containers, init containers)
+init_shape_ok() {
+  kubectl --context "$(kctx "$1")" -n "$2" get pod "$3" -o json | jq -e '
+    ([.spec.initContainers[]?.name] == ["etcd-version", "wipe-stale-data"])
+    and ([.spec.securityContext.runAsUser?,
+          ((.spec.containers[]?, .spec.initContainers[]?) | .securityContext.runAsUser?)]
+         | map(select(. != null)) | length == 0)' >/dev/null
+}
+# no_cleaner_pods <plane> — no retired deletion cleaner (wipe-* pods, or the
+# data-cleanup label it carried) in the member operator's namespace
+no_cleaner_pods() {
+  kubectl --context "$(kctx "$1")" -n "$MEMBER_OPERATOR_NS" get pods -o json | jq -e '
+    [.items[] | select((.metadata.name | startswith("wipe-"))
+      or ((.metadata.labels // {}) | has("etcd-multicluster.managed.openshift.io/data-cleanup")))]
+    | length == 0' >/dev/null
+}
+w2_get() { kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$W2" -o "jsonpath=$1"; }
+w2_healthy() { [ "$(w2_get '{.status.conditions[?(@.type=="QuorumHealthy")].status}')" = True ]; }
+w2_gone() { ! kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$W2" >/dev/null 2>&1; }
+w2_ns_gone() { # every plane has retired the W2 fleet namespace
+  local dp
+  for dp in "${DATA_PLANES[@]}"; do
+    ! kubectl --context "$(kctx "$dp")" get namespace "$W2_NS" >/dev/null 2>&1 || return 1
+  done
+}
+w2_apply() {
+  sed -e "s/^  name: $QUORUM_NAME\$/  name: $W2/" -e "s/^  members: 3\$/  members: 1/" "$RENDERED" \
+    | kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f - >/dev/null
+}
+w2_delete() { # delete the W2 quorum and wait out its plane namespaces
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$W2" --ignore-not-found >/dev/null
+  wait_for "W2: $W2 removed" 180 w2_gone
+  [ -z "$W2_NS" ] || wait_for "W2: namespace $W2_NS gone on every plane" "$CLEANUP_BUDGET_S" w2_ns_gone
+}
+trap 'kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$W2" --ignore-not-found --wait=false >/dev/null 2>&1 || true' EXIT
+
+# Founders of cluster1: the universal init container, its marker, no root.
+while read -r plane member; do
+  [ -n "$member" ] || continue
+  assert "W2: founder pod $member on $plane runs etcd-version then wipe-stale-data, runAsUser nowhere" \
+    init_shape_ok "$plane" "$(quorum_ns)" "$member"
+  FOUNDER_DIR="$(pod_data_hostpath "$plane" "$(quorum_ns)" "$member")"
+  FOUNDER_UID="$(kubectl --context "$(kctx "$plane")" -n "$(quorum_ns)" get member "$member" -o jsonpath='{.metadata.uid}')"
+  assert "W2: founder $member's hostPath dir ${FOUNDER_DIR:-<none>} names its own Member UID in .member-uid" \
+    test -n "$FOUNDER_DIR" -a -n "$FOUNDER_UID" -a "$(node_marker "$plane" "$FOUNDER_DIR")" = "$FOUNDER_UID"
+done <<< "$PLACEMENT"
+for dp in "${DATA_PLANES[@]}"; do
+  assert "W2: no cleaner pod (wipe-*, data-cleanup label) in $MEMBER_OPERATOR_NS on $dp" no_cleaner_pods "$dp"
+done
+
+# Stale-founder act. The data root is keyed by the quorum's fleet identity
+# (#54), which only the control operator derives — so a first incarnation of
+# $W2 publishes it, takes a write, and is deleted: its hostPath data must
+# SURVIVE (no deletion cleaner ran). Foreign stale data is then seeded at
+# every plane's founder path for that identity, and the recreated $W2 (same
+# name, so the same identity) must boot on a wiped directory.
+if ! w2_gone; then
+  W2_NS="$(fleet_ns "$QUORUM_NAMESPACE" "$W2")"
+  log "W2: removing a leftover $W2 from an earlier run"
+  w2_delete
+fi
+log "W2: creating $W2 (first incarnation, one founder)"
+w2_apply
+wait_for "W2: $W2 QuorumHealthy=True (first incarnation)" 300 w2_healthy
+W2_NS="$(wait_fleet_ns "$QUORUM_NAMESPACE" "$W2")"
+[ -n "$W2_NS" ] || fail "W2: $W2 published no fleet identity"
+read -r W2_PLANE1 W2_MEMBER1 <<< "$(placement_members "$QUORUM_NAMESPACE" "$W2")"
+[ -n "${W2_MEMBER1:-}" ] || fail "W2: $W2 has no settled member"
+W2_UID1="$(kubectl --context "$(kctx "$W2_PLANE1")" -n "$W2_NS" get member "$W2_MEMBER1" -o jsonpath='{.metadata.uid}')"
+W2_DIR1="$(pod_data_hostpath "$W2_PLANE1" "$W2_NS" "$W2_MEMBER1")"
+[ -n "$W2_DIR1" ] || fail "W2: $W2_MEMBER1 is not hostPath-backed (the kind registry must be template-free)"
+W2_CERT="$(QUORUM_NAME="$W2" client_cert_dir)"
+etcd_client "$W2_CERT" "$(w2_get '{.status.endpoints[*]}')" put e2e-w2-incarnation1 "stale-$$" >/dev/null
+rm -rf "$W2_CERT"
+log "W2: first incarnation $W2_MEMBER1 on $W2_PLANE1 (UID $W2_UID1, data $W2_DIR1)"
+
+w2_delete
+assert "W2: the deleted hostPath member's data stayed on $W2_PLANE1 (no deletion cleaner ran; .member-uid = $W2_UID1)" \
+  test "$(node_marker "$W2_PLANE1" "$W2_DIR1")" = "$W2_UID1"
+for dp in "${DATA_PLANES[@]}"; do
+  assert "W2: no cleaner pod in $MEMBER_OPERATOR_NS on $dp after a hostPath member's deletion" no_cleaner_pods "$dp"
+done
+
+# Seed foreign stale data at the founder path a recreated $W2 member would
+# take on each plane (<quorum>-<plane>-a, ND11). On $W2_PLANE1 it lands on
+# top of the first incarnation's real etcd data, re-marked as foreign.
+[ -n "$MEMBER_DATA_ROOT" ] || fail "W2: cannot derive the member data root from member-operator/api (DefaultDataRoot)"
+for dp in "${DATA_PLANES[@]}"; do
+  podman exec "$(node_of "$dp")" sh -c "d='$MEMBER_DATA_ROOT/$W2_NS/$W2-$dp-a' &&
+    mkdir -p \"\$d\" && printf '%s' '$STALE_UID' > \"\$d/.member-uid\" &&
+    echo poison > \"\$d/$STALE_FILE\""
+done
+log "W2: seeded $STALE_FILE + .member-uid=$STALE_UID at $MEMBER_DATA_ROOT/$W2_NS/$W2-<plane>-a on ${DATA_PLANES[*]}"
+
+log "W2: recreating $W2 (second incarnation: a founder on stale data)"
+w2_apply
+wait_for "W2: $W2 QuorumHealthy=True (second incarnation)" 300 w2_healthy
+read -r W2_PLANE2 W2_MEMBER2 <<< "$(placement_members "$QUORUM_NAMESPACE" "$W2")"
+[ -n "${W2_MEMBER2:-}" ] || fail "W2: recreated $W2 has no settled member"
+W2_UID2="$(kubectl --context "$(kctx "$W2_PLANE2")" -n "$W2_NS" get member "$W2_MEMBER2" -o jsonpath='{.metadata.uid}')"
+W2_DIR2="$(pod_data_hostpath "$W2_PLANE2" "$W2_NS" "$W2_MEMBER2")"
+W2_CERT="$(QUORUM_NAME="$W2" client_cert_dir)"
+w2_eps() { w2_get '{.status.endpoints[*]}'; }
+log "W2: second incarnation $W2_MEMBER2 on $W2_PLANE2 (UID $W2_UID2; same plane as the first: $([ "$W2_PLANE2" = "$W2_PLANE1" ] && echo yes || echo no))"
+
+assert "W2: the recreated quorum keeps its fleet identity ($W2_NS)" \
+  test "$(fleet_ns "$QUORUM_NAMESPACE" "$W2")" = "$W2_NS"
+assert "W2: the recreated founder mounts the path seeded on $W2_PLANE2 (got ${W2_DIR2:-<none>})" \
+  test "$W2_DIR2" = "$MEMBER_DATA_ROOT/$W2_NS/$W2-$W2_PLANE2-a"
+assert "W2: the recreated founder is a NEW Member (UID $W2_UID2, not $W2_UID1)" \
+  test -n "$W2_UID2" -a "$W2_UID2" != "$W2_UID1"
+assert "W2: the recreated founder pod runs etcd-version then wipe-stale-data, runAsUser nowhere" \
+  init_shape_ok "$W2_PLANE2" "$W2_NS" "$W2_MEMBER2"
+assert "W2: the founder's wipe-stale-data reported a wipe" \
+  bash -c "kubectl --context $(kctx "$W2_PLANE2") -n $W2_NS logs $W2_MEMBER2 -c wipe-stale-data | grep -q 'wiped stale member data'"
+assert "W2: the seeded $STALE_FILE is gone from the founder's directory" \
+  bash -c "! podman exec $(node_of "$W2_PLANE2") test -e '$W2_DIR2/$STALE_FILE'"
+assert "W2: .member-uid now names the new founder ($W2_UID2), not $STALE_UID" \
+  test "$(node_marker "$W2_PLANE2" "$W2_DIR2")" = "$W2_UID2"
+assert "W2: the founder did not resume the first incarnation (its key is absent)" \
+  test -z "$(etcd_client "$W2_CERT" "$(w2_eps)" get e2e-w2-incarnation1 --print-value-only 2>/dev/null || echo unreadable)"
+etcd_client "$W2_CERT" "$(w2_eps)" put e2e-w2 "fresh-$$" >/dev/null
+assert "W2: the recreated founder serves put/get" \
+  test "$(etcd_client "$W2_CERT" "$(w2_eps)" get e2e-w2 --print-value-only)" = "fresh-$$"
+rm -rf "$W2_CERT"
+
+w2_delete
+# Harness backstop: the seeded and left-behind hostPath data goes with the act.
+clean_member_data "$W2_NS"
+trap - EXIT
 
 finish

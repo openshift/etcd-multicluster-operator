@@ -181,10 +181,13 @@ assert_placement() {
 # The wait reads quorum_ns(), cached from the first resolution: status.fleet.id
 # dies with the EtcdCluster, so a wait that resolved it after the delete would
 # pass vacuously (#54).
-# A member delete waits on the member operator's data cleaner, whose own
-# budget is cleanupTimeout = 5m (member-operator/internal/controller/
-# cleanup.go). Any wait that gates on that deletion must exceed 5m, or a
-# slow image pull turns into a harness timeout that looks like a hang.
+# A member delete waits on the member operator's finalizer: the member pod
+# stops, then a PVC-backed member's claims are deleted (or retained). No
+# cleaner pod runs any more — hostPath data stays on the node for the next
+# member pod's wipe-stale-data init container or clean_member_data
+# (ADR-0050, #4) — but namespace termination behind a slow pod stop or a
+# volume detach still takes minutes, so these waits keep a 7-minute budget
+# rather than reading a slow teardown as a hang.
 CLEANUP_BUDGET_S=420
 
 # remember_quorum_ns — cache the suite quorum's plane namespace BEFORE the
