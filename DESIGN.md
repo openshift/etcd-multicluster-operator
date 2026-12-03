@@ -2,6 +2,7 @@
 
 **Status:** Draft v0.1 · **Date:** 2026-11-05 · **Owner:** S. Cuppett
 **System:** `etcd-multicluster-operator` / API group `etcd-multicluster.managed.openshift.io` (ADR-0024)
+**Contributors and agents:** start at `AGENTS.md` (terse, injected every turn), then `CONTRIBUTING.md`, `TESTING.md` (verification tiers) and `REVIEW.md`; the repository's agent-first structure and tiering are ADR-0051.
 
 ---
 
@@ -410,6 +411,7 @@ document. Known gaps that shaped the current implementation:
 | M10 | OpenShift API conventions; `make api-lint` at zero findings | 0020 |
 | M11 | One-swap member replacement; dead-retiree ordering; retired-plane janitor | 0021 |
 | #4, #56 | Stale-data wipe in every member pod (founders too), no cleaner pods, OpenShift SCC/PSA posture; crash-safe in-place replacement (durable intent + retained-claim provenance) | 0050 |
+| #65, #49, #61 | Agent-first repository architecture: context-budgeted `AGENTS.md`, two-tier skills, repo guards, three-tier verification with a mechanical selector and certified Tier-3 chain (hosted CI: #64) | 0051 |
 
 Multi-tenancy on a shared data plane — pod-network members, API-server
 allocated NodePorts, density-aware placement and one shared VIP fronting

@@ -39,7 +39,9 @@ member nodes warm; they are replaced by the first timestamped runs
 numbers measurable at all):
 
 - **`update`: ~45–55 min** (was budgeted 3–5 h).
-- **The 9-step core chain** (launch one → … → move): **83 min measured.**
+- **The 9-step verification chain** (`launch:one -> operate:one -> stop:one
+  -> launch:three -> operate:three -> stop:three -> move -> update -> verify`,
+  including `update`): **83 min (`1h 23m 18s`) measured.**
 - **Full `merge-batch`: ~2.5–3.5 h** (was ~8–11 h).
 
 Why it got faster without a suite changing: the member operator and the

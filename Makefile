@@ -192,6 +192,7 @@ lint: dev-up
 	@$(call in-dev) harness/zero-state-gate.sh
 	@$(call in-dev) harness/skills-gate.sh
 	@$(call in-dev) scripts/sop-control/guard-test.sh
+	@$(call in-dev) .agents/agents/code-chunk/guard-test.sh
 	@$(call in-dev) harness/select-suites-test.sh
 
 meta-test: dev-up

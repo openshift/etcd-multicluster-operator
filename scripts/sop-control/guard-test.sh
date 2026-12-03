@@ -501,5 +501,89 @@ newest_case() { # newest_case <label> <want: file-basename|none>
 newest_case "no new exit file since the snapshot" none
 newest_case "a new exit file is found, old ones ignored" chain-new.exit chain-new.exit
 
+# --- scripts/claude-repo-guard.sh — the superproject's interactive hook ------
+# The repo-level PreToolUse guard (.claude/settings.json): generated files
+# in the submodules, vendor/, site bindings and .env files are not hand-
+# edited; no publishing; no shell reads of a binding. sop-control runs
+# (MCO_CONTROL_MODE set) are owned by guard.sh above, so this guard must
+# stand down for them. Written and proven BEFORE the hook is wired.
+REPO_GUARD="$(cd "$SOP_DIR/.." && pwd)/claude-repo-guard.sh"
+REPO_ROOT="$(cd "$SOP_DIR/../.." && pwd)"
+
+# rcase <allow|block> <label> <hook-json> [env-assignment...]
+rcase() {
+  local verdict="$1" label="$2" payload="$3" rc
+  shift 3
+  env -u MCO_CONTROL_MODE "$@" bash "$REPO_GUARD" <<<"$payload" >/dev/null 2>&1
+  rc=$?
+  judge "$verdict" "$rc" "repo-guard: $label"
+}
+rbash() { rcase "$1" "Bash: $2" "$(jq -nc --arg c "$2" '{tool_name:"Bash",tool_input:{command:$c}}')"; }
+rfile() { rcase "$1" "$2 $3" "$(jq -nc --arg t "$2" --arg p "$3" '{tool_name:$t,tool_input:{file_path:$p}}')"; }
+
+# allowed: ordinary work, templates, hand-written sources
+rbash allow 'make gates'
+rbash allow 'bash harness/skills-gate.sh'
+rbash allow 'git status --short && git diff --stat'
+rbash allow 'git add -A && git -c commit.gpgsign=false commit -m "docs: git push is the human step"'
+rbash allow 'grep -rn FLEET scripts/aws/lib.sh'
+rbash allow 'cat scripts/aws/site.env.example'
+rbash allow 'source scripts/aws/site.env.example'
+rbash allow 'git fetch origin'
+rfile allow Edit 'AGENTS.md'
+rfile allow Edit 'scripts/aws/site.env.example'
+rfile allow Write '.env.example'
+rfile allow Edit 'member-operator/api/v1alpha1/member_types.go'
+rfile allow Edit 'control-operator/internal/controller/etcdcluster_controller.go'
+rfile allow Write "$REPO_ROOT/docs/adr/0051-example.md"
+rfile allow Edit 'member-operator/config/rbac/member_viewer_role.yaml'
+
+# blocked: site bindings and .env files (tool edits)
+rfile block Edit 'scripts/aws/site.env'
+rfile block Write "$REPO_ROOT/scripts/openshift/site.env"
+rfile block MultiEdit 'scripts/aws/site.env'
+rfile block Edit '.env'
+rfile block Write '.env.local'
+rfile block Edit 'member-operator/.env'
+
+# blocked: generated files in each submodule
+rfile block Edit 'member-operator/api/v1alpha1/zz_generated.deepcopy.go'
+rfile block Edit 'member-operator/config/crd/bases/example_members.yaml'
+rfile block Edit 'member-operator/config/rbac/role.yaml'
+rfile block Edit 'member-operator/PROJECT'
+rfile block Write "$REPO_ROOT/control-operator/api/v1alpha1/zz_generated.deepcopy.go"
+rfile block Edit 'control-operator/config/crd/bases/example_etcdclusters.yaml'
+rfile block Edit 'control-operator/config/rbac/role.yaml'
+rfile block Edit 'control-operator/PROJECT'
+rfile block Edit 'control-operator/vendor/modules.txt'
+rfile block NotebookEdit 'member-operator/../control-operator/vendor/example/x.go'
+
+# blocked in Bash: publishing and shell reads of a binding
+rbash block 'git push'
+rbash block 'git push origin HEAD'
+rbash block 'git -C control-operator push'
+rbash block 'git status && git push --force'
+rbash block 'bash -c "git push origin HEAD"'
+rbash block 'git commit -m "x" && git push'
+rbash block 'cat scripts/aws/site.env'
+rbash block 'head -n 3 scripts/openshift/site.env'
+rbash block 'tail scripts/aws/site.env'
+rbash block 'less scripts/aws/site.env'
+rbash block 'source scripts/aws/site.env'
+rbash block '. scripts/aws/site.env'
+rbash block 'cat scripts/aws/site.env.example scripts/aws/site.env'
+rbash block 'cat < scripts/aws/site.env'
+
+# fail closed on malformed input
+rcase block 'malformed input' 'not json'
+rcase block 'non-object input' '[1]'
+
+# stands down for a sop-control run (guard.sh owns it): even a blocked
+# shape exits 0 when MCO_CONTROL_MODE is set
+rcase allow 'stands down under MCO_CONTROL_MODE=build' \
+  '{"tool_name":"Edit","tool_input":{"file_path":"scripts/aws/site.env"}}' MCO_CONTROL_MODE=build
+rcase allow 'stands down under MCO_CONTROL_MODE=teardown' \
+  '{"tool_name":"Bash","tool_input":{"command":"git push"}}' MCO_CONTROL_MODE=teardown
+
 printf 'guard-test: %d/%d cases pass\n' "$pass" "$((pass + fail))"
 [ "$fail" -eq 0 ] || exit 1

@@ -16,7 +16,14 @@
 #     re-derive earlier values by read-only query;
 #   - .claude/skills/<name> is a relative symlink to
 #     ../../skills/<name> for every skills/mco-*, and nothing in
-#     .claude/skills dangles or points elsewhere.
+#     .claude/skills dangles or points elsewhere;
+#   - the internal contributor skills (#65, ADR-0051) under
+#     .agents/skills/<name>/ keep a lighter contract (check_internal_skill:
+#     SKILL.md, frontmatter keys within {name, description, metadata},
+#     name == directory, description 1..1024 chars, metadata.internal:
+#     true) and are wired as .claude/skills/<name> ->
+#     ../../.agents/skills/<name>. Every .claude/skills symlink resolves
+#     to exactly one of the two roots.
 # Then runs portability-gate.sh, whose scan covers skills/ (no site
 # identifiers in the catalog — acceptance 4).
 #
@@ -25,6 +32,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKILLS="$ROOT/skills"
+AGENT_SKILLS="$ROOT/.agents/skills"
 DOTCLAUDE="$ROOT/.claude/skills"
 
 failures=0
@@ -151,6 +159,52 @@ check_skill() {
   ' "$skill")
 }
 
+# check_internal_skill <dir> — one .agents/skills/<name>/SKILL.md against the
+# internal contributor-skill contract (#65): these are workflow guides for
+# human and agent contributors, not fleet SOPs, so the six-section / Step
+# block contract of skills/mco-* does not apply.
+check_internal_skill() {
+  local dir="$1" name skill key fm_name fm_desc
+  name="$(basename "$dir")"
+  skill="$dir/SKILL.md"
+  [ -f "$skill" ] || { bad ".agents/skills/$name: no SKILL.md"; return 0; }
+
+  if ! awk 'NR == 1 { exit ($0 == "---" ? 0 : 1) }' "$skill"; then
+    bad ".agents/skills/$name: malformed frontmatter (must open with a --- block)"
+    return 0
+  fi
+  # Top-level frontmatter keys only (indented lines belong to metadata:).
+  while IFS= read -r key; do
+    case "$key" in
+      name|description|metadata) ;;
+      *) bad ".agents/skills/$name: frontmatter key '$key' not in {name, description, metadata}" ;;
+    esac
+  done < <(awk '
+    NR == 1 { next }
+    $0 == "---" { exit 0 }
+    /^[A-Za-z][A-Za-z0-9_-]*:/ { print substr($0, 1, index($0, ":") - 1) }
+  ' "$skill")
+
+  fm_name="$(awk '/^---$/{n++; next} n==1 && /^name:/{sub(/^name:[[:space:]]*/,""); print; exit}' "$skill")"
+  fm_desc="$(awk '/^---$/{n++; next} n==1 && /^description:/{sub(/^description:[[:space:]]*/,""); print; exit}' "$skill")"
+  fm_desc="${fm_desc#\"}"; fm_desc="${fm_desc%\"}"
+  [ "$fm_name" = "$name" ] \
+    || bad ".agents/skills/$name: frontmatter name is '${fm_name:-<missing>}' (must equal the directory name)"
+  [ -n "$fm_desc" ] || bad ".agents/skills/$name: frontmatter description is missing"
+  if [ "${#fm_desc}" -gt 1024 ]; then
+    bad ".agents/skills/$name: description is ${#fm_desc} chars (> 1024)"
+  fi
+  # metadata: with an indented `internal: true` beneath it
+  awk '
+    NR == 1 { next }
+    $0 == "---" { exit }
+    /^metadata:/ { inmeta = 1; next }
+    /^[^[:space:]]/ { inmeta = 0 }
+    inmeta && /^[[:space:]]+internal:[[:space:]]*true[[:space:]]*$/ { found = 1 }
+    END { exit (found ? 0 : 1) }
+  ' "$skill" || bad ".agents/skills/$name: frontmatter must carry 'metadata:' with 'internal: true'"
+}
+
 # --- CLI shapes the tools reject (found live) -------------------------------
 # eksctl refuses --region together with -f/--config-file (the config's
 # metadata.region is the region); #45 L2 stopped on it at the dry run.
@@ -173,9 +227,18 @@ for dir in "$SKILLS"/*/; do
   esac
 done
 
+# --- every .agents/skills/<dir> is an internal skill under contract ----------
+if [ -d "$AGENT_SKILLS" ]; then
+  for dir in "$AGENT_SKILLS"/*/; do
+    [ -d "$dir" ] || continue
+    check_internal_skill "${dir%/}"
+  done
+fi
+
 # --- discovery wiring: .claude/skills symlinks ------------------------------
-# One relative symlink per skills/mco-*; every entry in .claude/skills
-# must be one of them (nothing dangles, nothing extra).
+# One relative symlink per skills/mco-* (-> ../../skills/<name>) and per
+# .agents/skills/* (-> ../../.agents/skills/<name>); every entry in
+# .claude/skills must be one of them (nothing dangles, nothing extra).
 for dir in "$SKILLS"/mco-*/; do
   [ -d "$dir" ] || continue
   name="$(basename "$dir")"
@@ -188,6 +251,20 @@ for dir in "$SKILLS"/mco-*/; do
     bad "$name: .claude/skills/$name dangles"
   fi
 done
+if [ -d "$AGENT_SKILLS" ]; then
+  for dir in "$AGENT_SKILLS"/*/; do
+    [ -d "$dir" ] || continue
+    name="$(basename "$dir")"
+    link="$DOTCLAUDE/$name"
+    if [ ! -L "$link" ]; then
+      bad "$name: no .claude/skills/$name symlink (Claude Code cannot discover the internal skill)"
+    elif [ "$(readlink "$link")" != "../../.agents/skills/$name" ]; then
+      bad "$name: .claude/skills/$name -> $(readlink "$link") (must be ../../.agents/skills/$name)"
+    elif [ ! -e "$link" ]; then
+      bad "$name: .claude/skills/$name dangles"
+    fi
+  done
+fi
 if [ -d "$DOTCLAUDE" ]; then
   for link in "$DOTCLAUDE"/*; do
     # Only wired entries are governed: symlinks and subdirectories. A
@@ -195,8 +272,21 @@ if [ -d "$DOTCLAUDE" ]; then
     # skill wiring and is left to Claude Code to ignore.
     [ -L "$link" ] || [ -d "$link" ] || continue
     name="$(basename "$link")"
-    if [ ! -d "$SKILLS/$name" ]; then
-      bad "$name: .claude/skills/$name has no skills/$name directory"
+    if [ -L "$link" ]; then
+      case "$(readlink "$link")" in
+        "../../skills/$name")
+          case "$name" in
+            mco-*) [ -d "$SKILLS/$name" ] \
+                     || bad "$name: .claude/skills/$name has no skills/$name directory" ;;
+            *) bad "$name: .claude/skills/$name points into skills/ but is not an mco-* skill" ;;
+          esac ;;
+        "../../.agents/skills/$name")
+          [ -d "$AGENT_SKILLS/$name" ] \
+            || bad "$name: .claude/skills/$name has no .agents/skills/$name directory" ;;
+        *) bad "$name: .claude/skills/$name -> $(readlink "$link") (must be ../../skills/$name or ../../.agents/skills/$name)" ;;
+      esac
+    else
+      bad "$name: .claude/skills/$name is a directory, not a symlink"
     fi
   done
 fi
