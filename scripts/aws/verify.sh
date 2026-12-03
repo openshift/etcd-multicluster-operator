@@ -221,9 +221,9 @@ member_endpoints_ok() {
 # --- endpoint tier (ADR-0031): the operator-owned fleet NLB --------------
 NLB="$AWS_DIR/nlb.sh"
 
-# tg_targets <quorum> — the target table nlb.sh reads, "ip:port" sorted
+# tg_targets <mgmt-ns> <quorum> — the target table nlb.sh reads, "ip:port" sorted
 tg_targets() {
-  { "$NLB" status "$1" 2>/dev/null || true; } | awk 'NF >= 2 {print $1 ":" $2}' | sort -u
+  { QUORUM_NAMESPACE="$1" "$NLB" status "$2" 2>/dev/null || true; } | awk 'NF >= 2 {print $1 ":" $2}' | sort -u
 }
 
 # member_pod_targets <quorum> — every member EndpointSlice address on the
@@ -252,25 +252,25 @@ member_pod_targets() {
   done | sort -u
 }
 
-# tg_tracks_pods <quorum> — AWS target membership equals the member pod IPs
+# tg_tracks_pods <mgmt-ns> <quorum> — AWS target membership equals the member pod IPs
 tg_tracks_pods() {
   local want have
   want="$(member_pod_targets "$1" "$2")"
-  have="$(tg_targets "$1")"
+  have="$(tg_targets "$1" "$2")"
   [ -n "$have" ] && [ "$have" = "$want" ]
 }
 
-# endpoint_is_pool_slot <quorum> <url> — status.endpoint is exactly the
+# endpoint_is_pool_slot <mgmt-ns> <quorum> <url> — status.endpoint is exactly the
 # pool NLB DNS name and port of the listener AWS holds tagged with the
 # quorum (nlb.sh slot): the published URL agrees with the store, and the
 # port lies inside the operator's --endpoint-port-range.
 ENDPOINT_PORT_RANGE="${ENDPOINT_PORT_RANGE:-2379-2428}"
 endpoint_is_pool_slot() {
   local slot dns port
-  slot="$("$NLB" slot "$1" 2>/dev/null || true)"
+  slot="$(QUORUM_NAMESPACE="$1" "$NLB" slot "$2" 2>/dev/null || true)"
   [ "$(printf '%s\n' "$slot" | grep -c .)" = 1 ] || return 1
   read -r _ dns port <<< "$slot"
-  [ "$2" = "https://$dns:$port" ] \
+  [ "$3" = "https://$dns:$port" ] \
     && [ "$port" -ge "${ENDPOINT_PORT_RANGE%-*}" ] && [ "$port" -le "${ENDPOINT_PORT_RANGE#*-}" ]
 }
 
@@ -403,7 +403,7 @@ else
       [ -n "$quorum" ] || continue
       urls+=("$url")
       check "$ns/$quorum: status.endpoint is the pool slot AWS holds for it, port in $ENDPOINT_PORT_RANGE" \
-        endpoint_is_pool_slot "$quorum" "$url"
+        endpoint_is_pool_slot "$ns" "$quorum" "$url"
       check "$ns/$quorum: TG targets equal the member pod IPs on :2379" \
         tg_tracks_pods "$ns" "$quorum"
     done < "$TMP/awsnlb-quorums.tsv"
@@ -413,10 +413,10 @@ else
 
   # Node <-> node over the two NodePorts of ONE member: the raft peer path
   # across VPCs over the TGW, admitted by the NodePort-range SG rule.
-  # members.tsv rows are ns, quorum, plane, member, client URL, peer URL —
-  # six columns; the member name must be read off or every later field
-  # shifts one left (dst_ip empty, the client port probed as the peer).
-  IFS=$'\t' read -r ns quorum dstdp _member client_url peer_url < "$TMP/members.tsv"
+  # members.tsv rows are ns, quorum, fid, plane, member, client URL, peer URL —
+  # seven columns (#54 added status.fleet.id); both fid and member must be read
+  # off or every later field shifts.
+  IFS=$'\t' read -r ns quorum _fid dstdp _member client_url peer_url < "$TMP/members.tsv"
   dst_ip="$(url_host "$client_url")"
   cport="$(url_port "$client_url")"; pport="$(url_port "$peer_url")"
   for src in "${DPS[@]}"; do
