@@ -53,8 +53,8 @@ CI equivalent: `scripts/aws/lib.sh` sourcing the binding before params.env
 ### Step 1: prove the AWS identity
 Command:
     aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query '[Account,Arn]' --output text
-Expect: one line: `<account-id> arn:aws:sts::<account-id>:assumed-role/...` or `...:user/...`
-Success: the line has two fields and the second starts with `arn:aws:sts::`
+Expect: one line: `<account-id> arn:aws:sts::<account-id>:assumed-role/...` or `<account-id> arn:aws:iam::<account-id>:user/...`
+Success: the line has two fields and the second starts with `arn:aws:sts::` or `arn:aws:iam::`
 On failure: stop — no valid credentials for profile `$AWS_PROFILE` (run the account's login and re-run this step)
 Idempotent: yes (read-only)
 CI equivalent: `scripts/aws/preflight.sh` identity check
@@ -141,13 +141,17 @@ On failure: escalate: `SOP-ESCALATE: quota EIPs used+need>quota — owner approv
 Idempotent: yes (read-only)
 CI equivalent: `scripts/aws/preflight.sh` quota check
 
-### Step 10: quota increase (ESCALATE-ONLY — do not run on your own authority)
+### Step 10: quota increase (ESCALATE-ONLY — skipped unless the owner set MCO_QUOTA_CODE)
 Command:
-    aws service-quotas request-service-quota-increase --profile "$AWS_PROFILE" --region "$AWS_REGION" --service-code <vpc-or-ec2> --quota-code <L-F678F1CE-or-L-A4707A72-or-L-0263D0A3> --desired-value <needed-value>
-Expect: a JSON object with `RequestId` and `Status`: `PENDING`
-Success: a `RequestId` is printed and the status is `PENDING`
+    if [ -z "${MCO_QUOTA_CODE:-}" ]; then
+      echo "quota increase: not requested (Steps 7–9 within quota; MCO_QUOTA_CODE unset) — skipped"
+      exit 0
+    fi
+    aws service-quotas request-service-quota-increase --profile "$AWS_PROFILE" --region "$AWS_REGION" --service-code "$MCO_QUOTA_SERVICE" --quota-code "$MCO_QUOTA_CODE" --desired-value "$MCO_QUOTA_VALUE"
+Expect: either the single `not requested ... skipped` line (normal build when Steps 7–9 held) or a JSON object with `RequestId` and `Status`: `PENDING`
+Success: the `not requested ... skipped` line printed (Steps 7–9 were within quota), or a `RequestId` is printed with status `PENDING`
 On failure: escalate: `SOP-ESCALATE: quota increase request failed`
-Idempotent: no (each call files a new request)
+Idempotent: yes when skipped; no when invoked (each call files a new request)
 CI equivalent: none — the owner files increases at kickoff; run this step ONLY when a Step 7–9 arithmetic check failed AND the owner approved the increase in writing, and treat the layer as blocked until the request reads `APPROVED` (`aws service-quotas get-service-quota ... --quota-code <code> --query 'Quota.Value'`)
 
 ### Step 11: prove the fleet name is not taken

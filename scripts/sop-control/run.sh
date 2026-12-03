@@ -151,7 +151,8 @@ fi
 # for the run (chain mode, failure domain, teardown flag, quorum
 # profile, role) travels through CLAUDE_ENV_FILE and every command sees
 # it deterministically. Unset or empty parameters are not forwarded.
-for v in MCO_CHAIN_MODE FAILURE_DOMAIN TEARDOWN MCO_QUORUM_PROFILE ROLE; do
+for v in MCO_CHAIN_MODE FAILURE_DOMAIN TEARDOWN MCO_QUORUM_PROFILE ROLE \
+         MCO_RUNNER CONTROL_PLANE_CTX MCO_QUOTA_SERVICE MCO_QUOTA_CODE MCO_QUOTA_VALUE; do
   if [ -n "${!v:-}" ]; then
     printf 'export %s=%q\n' "$v" "${!v}" >> "$ENV_FILE"
   fi
