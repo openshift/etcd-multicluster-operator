@@ -175,7 +175,9 @@ Command:
     ctl="none"
     if [ -n "${CONTROL_PLANE_CTX:-}" ] || [ -n "$control" ]; then ctl="resolved"; fi
     if [ "$ctl" = none ] && [ -f "$AWS_STATE_DIR/rosa/cluster-mgmt.env" ]; then ctl="record"; fi
-    if [ "$ctl" = none ]; then
+    if [ "$role" = mgmt ]; then
+      echo "part A skipped: the active record is a mgmt role - a control plane registers as no member plane"
+    elif [ "$ctl" = none ]; then
       echo "part A skipped: no control member in this shape (no EKS control member, no CONTROL_PLANE_CTX, no control record)"
     elif [ "$ctl" = record ] \
          && [ "$(sed -n 's/^ROSA_CLUSTER_ID=//p' "$AWS_STATE_DIR/rosa/cluster.env")" = "$(sed -n 's/^ROSA_CLUSTER_ID=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")" ]; then
