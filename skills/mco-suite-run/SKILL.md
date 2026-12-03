@@ -18,9 +18,9 @@ final log line and exit code).
 
 What each suite proves, its duration budget and its judgment boundaries
 live in [`references/suites.md`](references/suites.md) — read it before
-classifying any failure. The #49 suite-selection table (which suites a
-change class requires) and the witness re-run scoping are there too;
-the CI job and the wall-time reduction stay on #49.
+classifying any failure. The #49 suite-selection table (which suites a change class requires),
+measured wall-time baselines and witness re-run scoping are there too
+(ADR-0051); hosted CI migration is tracked in #64.
 
 CI equivalent: the chain runner itself (the skill's Step 2 launches
 it); the suites it runs are the `harness/aws/e2e/*.sh` scripts. On a CI
