@@ -186,15 +186,18 @@ image_digest() {
 }
 
 digests() {
-  local reg c out
+  local reg c d out
   reg="$(ecr_registry)"
   out="$(mktemp)"
   {
     echo "# Written by scripts/aws/registry.sh digests — do not edit."
     echo "ECR_REGISTRY=$reg"
     for c in "${ECR_COMPONENTS[@]}"; do
+      d="$(image_digest "$(repo_name "$c")" "$IMAGE_TAG")"
+      [[ "$d" =~ ^sha256:[0-9a-f]+$ ]] \
+        || { rm -f "$out"; fail "missing or invalid digest for $(repo_name "$c"):$IMAGE_TAG ('${d:-empty}')"; }
       printf 'IMAGE_%s=%s/%s@%s\n' "$(echo "$c" | tr 'a-z-' 'A-Z_')" \
-        "$reg" "$(repo_name "$c")" "$(image_digest "$(repo_name "$c")" "$IMAGE_TAG")"
+        "$reg" "$(repo_name "$c")" "$d"
     done
     printf 'ECR_ETCD_IMAGE_V0=%s/%s@%s\n' "$reg" "$ECR_OPERAND_REPO" "$ETCD_IMAGE_V0_DIGEST"
     printf 'ECR_ETCD_IMAGE_V1=%s/%s@%s\n' "$reg" "$ECR_OPERAND_REPO" "$ETCD_IMAGE_V1_DIGEST"

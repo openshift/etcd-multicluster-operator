@@ -284,22 +284,24 @@ CI equivalent: `scripts/aws/registry.sh respin`
 ### Step 12: write the digests env and read it back
 Command:
     mkdir -p "$AWS_STATE_DIR"
-    reg="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
+    acct="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
+    [ -n "$acct" ] && [ "$acct" != None ] || { echo "AUTH-FAILED: empty AWS Account"; exit 1; }
+    reg="$acct.dkr.ecr.$AWS_REGION.amazonaws.com"
+    lines=("# Written by the mco-aws-registry skill (registry.sh digests) — do not edit." "ECR_REGISTRY=$reg")
+    for c in "${ECR_COMPONENTS[@]}"; do
+      digest="$(aws ecr describe-images --repository-name "$ECR_PREFIX-$c" --image-ids "imageTag=$IMAGE_TAG" \
+        --query 'imageDetails[0].imageDigest' --output text --profile "$AWS_PROFILE" --region "$AWS_REGION")"
+      [[ "$digest" =~ ^sha256:[0-9a-f]+$ ]] || { echo "DIGEST-MISSING $c: got '${digest:-empty}'"; exit 1; }
+      lines+=("$(printf 'IMAGE_%s=%s/%s@%s' "$(echo "$c" | tr 'a-z-' 'A-Z_')" "$reg" "$ECR_PREFIX-$c" "$digest")")
+    done
+    for n in V0 V1 V2 V3; do
+      v="$(sed -n "s/^ETCD_IMAGE_${n}_DIGEST=\"\\(sha256:[0-9a-f]*\\)\".*$/\\1/p" scripts/lib.sh)"
+      [[ "$v" =~ ^sha256:[0-9a-f]+$ ]] || { echo "PIN-MISSING $n"; exit 1; }
+      lines+=("ECR_ETCD_IMAGE_${n}=$reg/$ECR_OPERAND_REPO@$v")
+    done
+    lines+=("ECR_ETCD_RESPIN_REPO=$reg/$ECR_RESPIN_REPO")
     out="$AWS_STATE_DIR/images.env"
-    {
-      echo "# Written by the mco-aws-registry skill (registry.sh digests) — do not edit."
-      echo "ECR_REGISTRY=$reg"
-      for c in "${ECR_COMPONENTS[@]}"; do
-        digest="$(aws ecr describe-images --repository-name "$ECR_PREFIX-$c" --image-ids "imageTag=$IMAGE_TAG" \
-          --query 'imageDetails[0].imageDigest' --output text --profile "$AWS_PROFILE" --region "$AWS_REGION")"
-        printf 'IMAGE_%s=%s/%s@%s\n' "$(echo "$c" | tr 'a-z-' 'A-Z_')" "$reg" "$ECR_PREFIX-$c" "$digest"
-      done
-      for n in V0 V1 V2 V3; do
-        v="$(sed -n "s/^ETCD_IMAGE_${n}_DIGEST=\"\\(sha256:[0-9a-f]*\\)\".*$/\\1/p" scripts/lib.sh)"
-        printf 'ECR_ETCD_IMAGE_%s=%s/%s@%s\n' "$n" "$reg" "$ECR_OPERAND_REPO" "$v"
-      done
-      printf 'ECR_ETCD_RESPIN_REPO=%s/%s\n' "$reg" "$ECR_RESPIN_REPO"
-    } > "$out"
+    printf '%s\n' "${lines[@]}" > "$out"
     cat "$out"
 Expect: a header comment, `ECR_REGISTRY=<registry>`, one `IMAGE_<COMPONENT>=<registry>/<repo>@sha256:<digest>` line per component, four `ECR_ETCD_IMAGE_V<n>=...@sha256:<digest>` lines, and `ECR_ETCD_RESPIN_REPO=<registry>/<repo>`
 Success: every image line is a digest reference (`@sha256:`) and every component of `ECR_COMPONENTS` appears — this file is what `mco-launch-eks` reads (by line, never sourced blindly); a missing or tag-only reference fails the deploy layer loudly
