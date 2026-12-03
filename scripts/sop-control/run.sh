@@ -196,6 +196,7 @@ BASH_DEFAULT_TIMEOUT_MS=1800000 BASH_MAX_TIMEOUT_MS=3600000 \
   claude -p "$PROMPT" \
     --model "$CONTROL_MODEL" \
     --output-format stream-json --verbose \
+    --strict-mcp-config \
     --dangerously-skip-permissions \
     --settings "$SETTINGS" 2>>"$LOG.stderr" | tee "$LOG" || rc=$?
 

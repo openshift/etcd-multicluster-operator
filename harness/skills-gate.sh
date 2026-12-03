@@ -218,6 +218,20 @@ while IFS= read -r hit; do
   bad "${hit#"$ROOT"/}: --subnet-ids takes space-separated ids; split a comma-joined output with \${var//,/ } (unquoted)"
 done < <(grep -rnE -- '--subnet-ids "\$[A-Za-z_]+"' "$SKILLS" 2>/dev/null || true)
 
+# sed extractions against scripts/lib.sh must yield a concrete value, never
+# empty or an unexpanded ${VAR:-default} expression (#65 live finding: #54
+# made QUORUM_NAMESPACE overridable and broke 41 literal sed extractions).
+while IFS= read -r hit; do
+  [ -n "$hit" ] || continue
+  loc="${hit%%:*}"; rest="${hit#*:}"
+  lineno="${rest%%:*}"; expr="${rest#*:}"
+  probe="${expr//\$\{n\}/V0}"
+  val="$(cd "$ROOT" && eval "$probe" 2>/dev/null || true)"
+  if [ -z "$val" ] || [[ "$val" == *'$'* ]] || [[ "$val" == *'{'* ]] || [[ "$val" == *'}'* ]]; then
+    bad "${loc#"$ROOT"/}:$lineno: scripts/lib.sh sed extraction yields '${val:-empty}' (unexpanded or empty): $expr"
+  fi
+done < <(grep -rnEo "sed -n ('[^']*'|\"(\\\\\"|[^\"])*\") scripts/lib\\.sh" "$SKILLS" || true)
+
 # --- every skills/<dir> is a skill under contract --------------------------
 for dir in "$SKILLS"/*/; do
   [ -d "$dir" ] || continue

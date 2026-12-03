@@ -238,7 +238,7 @@ Command:
     else
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qns" \
       rollout status "deployment/$FLEET-rosa-vip" --timeout=60s
     vip_ip="$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" get node \
@@ -322,7 +322,7 @@ Command:
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     vip_ip="$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" get node \
       "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qns" get pod -l app="$FLEET-rosa-vip" \
         -o jsonpath='{.items[0].spec.nodeName}')" \
@@ -370,7 +370,7 @@ Command:
     else
       cctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; ckcfg="$HOME/.kube/config"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" \
       wait --for=condition=QuorumHealthy etcdcluster/rosa-one --timeout=900s
 Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-one condition met` (the member pod schedules, its PVC binds and the quorum forms; minutes on a cold node)
@@ -406,7 +406,7 @@ Command:
     else
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     cm="$FLEET-rosa-vip-cfg"
     sections=""
     while IFS=$'\t' read -r name_ port endpoints; do
@@ -462,7 +462,7 @@ Command:
     else
       cctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; ckcfg="$HOME/.kube/config"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" \
       wait --for=condition=EndpointReady etcdcluster/rosa-one --timeout=300s
     kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" \
@@ -482,7 +482,7 @@ Command:
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then crosa="$ROSA_CONTEXT"; else crosa="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     img="$(sed -n 's/^ECR_ETCD_IMAGE_V3=//p' "$AWS_STATE_DIR/images.env")"
     dv="$(sed -n 's/^ETCD_DELIVERED_V3="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
     oc --kubeconfig "$HOME/.kube/config" --context "$crosa" apply -f - <<EOF
@@ -513,7 +513,7 @@ Command:
       exit 0
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then crosa="$ROSA_CONTEXT"; else crosa="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" \
       wait --for=condition=QuorumHealthy etcdcluster/rosa-b-three --timeout=1800s
     oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" \
@@ -555,7 +555,7 @@ Command:
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     qa_member="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-one \
       -o jsonpath='{.status.placement.current[0].member}')"
     echo "member placed for rosa-one: $qa_member"
@@ -586,7 +586,7 @@ Command:
       exit 0
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then crosa="$ROSA_CONTEXT"; else crosa="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     pass=0; failn=0
     if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n etcd-multicluster-operator \
         get deployment etcd-multicluster-operator-controller-manager -o jsonpath='{.status.readyReplicas}')" = 1 ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: control-operator Running on the control side"; fi
@@ -629,7 +629,7 @@ Command:
     else
       cctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; ckcfg="$HOME/.kube/config"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
     ep="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-one -o jsonpath='{.status.endpoint}')"
     secret="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-one -o jsonpath='{.status.clientSecretName}')"
@@ -686,7 +686,7 @@ Command:
     else
       cctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; ckcfg="$HOME/.kube/config"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     phase=""
     for i in $(seq 1 200); do
       phase="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get pod etcdctl-check \
@@ -715,7 +715,7 @@ Command:
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then crosa="$ROSA_CONTEXT"; else crosa="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     token="$(cat "$AWS_STATE_DIR/rosa/puller-token")"
     if ! oc --kubeconfig "$HOME/.kube/config" --context "$crosa" whoami --token="$token" >/dev/null 2>&1; then
       token="$(oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n eqo-openshift create token eqo-puller --duration=2160h)"
@@ -765,7 +765,7 @@ Command:
       exit 0
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then crosa="$ROSA_CONTEXT"; else crosa="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     phase=""
     for i in $(seq 1 200); do
       phase="$(oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" get pod etcdctl-check \
@@ -856,7 +856,7 @@ Command:
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     vip_ip="$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" get node \
       "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qns" get pod -l app="$FLEET-rosa-vip" \
         -o jsonpath='{.items[0].spec.nodeName}')" \
@@ -910,7 +910,7 @@ Command:
       sg="$(sed -n 's/^ROSA_NODE_SG=//p' "$AWS_STATE_DIR/rosa/cluster-dp.env" 2>/dev/null || sed -n 's/^ROSA_NODE_SG=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
     if [ -n "${VPC_CIDR[mgmt]:-}" ]; then cidr="${VPC_CIDR[mgmt]}"; else cidr="$(sed -n 's/^ROSA_MGMT_CIDR=//p' scripts/openshift/params.env)"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" \
       wait --for=condition=QuorumHealthy etcdcluster/rosa-cross-three --timeout=1800s
     ep="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" \
@@ -960,7 +960,7 @@ Command:
     else
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     cm="$FLEET-rosa-vip-cfg"
     sections=""
     while IFS=$'\t' read -r name_ port endpoints; do
@@ -1027,7 +1027,7 @@ Command:
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     pass=0; failn=0
     if kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" wait --for=condition=QuorumHealthy etcdcluster/rosa-cross-three --timeout=10s >/dev/null 2>&1; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: rosa-cross-three QuorumHealthy"; fi
     if kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" wait --for=condition=EndpointReady etcdcluster/rosa-cross-three --timeout=10s >/dev/null 2>&1; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: rosa-cross-three EndpointReady"; fi
@@ -1071,7 +1071,7 @@ Command:
     else
       cctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; ckcfg="$HOME/.kube/config"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
     ep="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-cross-three -o jsonpath='{.status.endpoint}')"
     secret="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-cross-three -o jsonpath='{.status.clientSecretName}')"
@@ -1124,7 +1124,7 @@ Command:
     else
       cctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; ckcfg="$HOME/.kube/config"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     phase=""
     for i in $(seq 1 200); do
       phase="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get pod etcdctl-check \

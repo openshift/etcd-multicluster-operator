@@ -134,7 +134,7 @@ Command:
     pb=1
     if [ -z "${ROSA_CLUSTER_ID:-}" ] && [ ! -f "$AWS_STATE_DIR/rosa/cluster-mgmt.env" ]; then pb=0; fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then crosa="$ROSA_CONTEXT"; else crosa="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env" 2>/dev/null || true)"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     if [ "$pb" = 1 ]; then
       oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" delete etcdcluster rosa-b-three --ignore-not-found --wait=false
     fi
@@ -241,7 +241,7 @@ Command:
     else
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qns" \
       delete deployment "$FLEET-rosa-vip" configmap "$FLEET-rosa-vip-cfg" --ignore-not-found
 Expect: two delete lines (or `not found`)
@@ -264,7 +264,7 @@ Command:
     fi
     pb=1
     if [ -z "${ROSA_CLUSTER_ID:-}" ] && [ ! -f "$AWS_STATE_DIR/rosa/cluster-mgmt.env" ]; then pb=0; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
     if [ "$pa" = 1 ]; then
       if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
@@ -302,7 +302,7 @@ Command:
     else
       cctx=""; ckcfg=""
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     if [ -n "$cctx" ]; then
       kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" delete pod etcdctl-check --ignore-not-found
     fi

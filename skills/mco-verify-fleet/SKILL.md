@@ -579,7 +579,7 @@ Command:
     fi
     account="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
     arn="arn:aws:iam::$account:role/$DP_ADMIN_ROLE"
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     for c in "${DATA_PLANES[@]}"; do
       ae="$(aws eks describe-access-entry --cluster-name "$FLEET-$c" --principal-arn "$arn" \
         --query '[accessEntry.type,accessEntry.username,accessEntry.kubernetesGroups]' --output text \
