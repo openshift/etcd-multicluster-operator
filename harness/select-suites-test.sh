@@ -162,6 +162,9 @@ if [ "$rc" -eq 2 ]; then ok; else bad "an unknown format must exit 2, got $rc"; 
 rc=0
 printf '' | bash "$SELECT" --stdin --frob >/dev/null 2>&1 || rc=$?
 if [ "$rc" -eq 2 ]; then ok; else bad "an unknown flag must exit 2, got $rc"; fi
+rc=0
+bash "$SELECT" --base refs/heads/does-not-exist-anywhere >/dev/null 2>&1 || rc=$?
+if [ "$rc" -eq 1 ]; then ok; else bad "an unresolvable --base must fail closed with exit 1, got $rc"; fi
 
 printf 'select-suites-test: %d/%d cases pass\n' "$pass" "$((pass + failed))"
 [ "$failed" -eq 0 ] || exit 1

@@ -204,13 +204,17 @@ if [ "$STDIN" = 1 ]; then
     esac
   done
 else
-  classify_stream super < <(git_changed "$ROOT")
+  _super_diff="$(git_changed "$ROOT")"
+  classify_stream super <<<"$_super_diff"
   if [ -e "$ROOT/member-operator/.git" ]; then
-    classify_stream member < <(git_changed "$ROOT/member-operator")
+    _member_diff="$(git_changed "$ROOT/member-operator")"
+    classify_stream member <<<"$_member_diff"
   fi
   if [ -e "$ROOT/control-operator/.git" ]; then
-    classify_stream control < <(git_changed "$ROOT/control-operator")
+    _control_diff="$(git_changed "$ROOT/control-operator")"
+    classify_stream control <<<"$_control_diff"
   fi
+  unset _super_diff _member_diff _control_diff
 fi
 
 # --- assemble the answer -----------------------------------------------------
