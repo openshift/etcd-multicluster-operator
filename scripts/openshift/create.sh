@@ -86,20 +86,28 @@ ROSA_OIDC_ENV="$ROSA_STATE/oidc.env"          # operator-roles' oidc config id +
 # unbound-variable of the day (found live 2026-11-27).
 ACCOUNT_ID="$(awsx sts get-caller-identity --query Account --output text)"
 [ -n "$ACCOUNT_ID" ] || fail "cannot resolve the AWS account id"
-# The account installer role's ARN — RESOLVED BY LOOKUP, never composed by
-# string: the supervisor's second hotfix composed it with a '/' where the
-# resource ':' belongs (arn:aws:iam::ACCT/role/...) and rosa rejected it with
-# 'invalid ARN: arn: not enough sections' (found live 2026-11-27). Looking the
-# ARN up also carries any role path rosa set at account-role creation.
-INSTALLER_ROLE_ARN="$(awsx iam get-role --role-name "$FLEET-HCP-ROSA-Installer-Role" --query 'Role.Arn' --output text)"
-case "$INSTALLER_ROLE_ARN" in arn:aws:iam::*:role/*) ;; *) fail "cannot resolve the installer role ARN (got: $INSTALLER_ROLE_ARN)" ;; esac
-# Support and Worker, same lookup discipline; HCP has NO ControlPlane role
-# (Red Hat-managed control plane) so --controlplane-iam-role-arn is never
-# passed to rosa create cluster — it is a classic-instances-only flag.
-SUPPORT_ROLE_ARN="$(awsx iam get-role --role-name "$FLEET-HCP-ROSA-Support-Role" --query 'Role.Arn' --output text)"
-case "$SUPPORT_ROLE_ARN" in arn:aws:iam::*:role/*) ;; *) fail "cannot resolve the support role ARN (got: $SUPPORT_ROLE_ARN)" ;; esac
-WORKER_ROLE_ARN="$(awsx iam get-role --role-name "$FLEET-HCP-ROSA-Worker-Role" --query 'Role.Arn' --output text)"
-case "$WORKER_ROLE_ARN" in arn:aws:iam::*:role/*) ;; *) fail "cannot resolve the worker role ARN (got: $WORKER_ROLE_ARN)" ;; esac
+# The account installer/support/worker role ARNs — RESOLVED BY LOOKUP,
+# never composed by string: an earlier hotfix composed it with a '/' where
+# the resource ':' belongs (arn:aws:iam::ACCT/role/...) and rosa rejected
+# it with 'invalid ARN: arn: not enough sections' (found live 2026-11-27).
+# Looking the ARN up also carries any role path rosa set at account-role
+# creation. Resolved lazily (only operator-roles and create need them —
+# preflight, account-roles, delete and status run when the roles do not
+# exist yet).
+INSTALLER_ROLE_ARN=""
+SUPPORT_ROLE_ARN=""
+WORKER_ROLE_ARN=""
+resolve_account_role_arns() {
+  INSTALLER_ROLE_ARN="$(awsx iam get-role --role-name "$FLEET-HCP-ROSA-Installer-Role" --query 'Role.Arn' --output text)"
+  case "$INSTALLER_ROLE_ARN" in arn:aws:iam::*:role/*) ;; *) fail "cannot resolve the installer role ARN (got: $INSTALLER_ROLE_ARN) — run $0 account-roles first" ;; esac
+  # Support and Worker, same lookup discipline; HCP has NO ControlPlane role
+  # (Red Hat-managed control plane) so --controlplane-iam-role-arn is never
+  # passed to rosa create cluster — it is a classic-instances-only flag.
+  SUPPORT_ROLE_ARN="$(awsx iam get-role --role-name "$FLEET-HCP-ROSA-Support-Role" --query 'Role.Arn' --output text)"
+  case "$SUPPORT_ROLE_ARN" in arn:aws:iam::*:role/*) ;; *) fail "cannot resolve the support role ARN (got: $SUPPORT_ROLE_ARN)" ;; esac
+  WORKER_ROLE_ARN="$(awsx iam get-role --role-name "$FLEET-HCP-ROSA-Worker-Role" --query 'Role.Arn' --output text)"
+  case "$WORKER_ROLE_ARN" in arn:aws:iam::*:role/*) ;; *) fail "cannot resolve the worker role ARN (got: $WORKER_ROLE_ARN)" ;; esac
+}
 
 # role helpers — the role names the cluster's PART (ADR-0047): mgmt is
 # the fleet's ROSA control plane (the mgmt-optional shape's external
@@ -231,6 +239,7 @@ account_roles() {
 # set per role prefix. Idempotent on both.
 operator_roles() {
   local oidc_id issuer role
+  resolve_account_role_arns
   if [ -f "$ROSA_OIDC_ENV" ]; then
     # shellcheck source=/dev/null
     source "$ROSA_OIDC_ENV"
@@ -269,6 +278,7 @@ operator_roles() {
 create_cluster() {
   local role="$1"
   role_ok "$role" || fail "unknown role '$role' (mgmt|dp)"
+  resolve_account_role_arns
   local name cidr vs bs vpc_id pub_all priv rtbs subnets version acct
   local id api infra state node_sg="" eip issuer ctx user pass _sgn
   name="$(role_name "$role")"; cidr="$(role_cidr "$role")"
