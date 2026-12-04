@@ -245,7 +245,9 @@ Command:
     fi
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qns" \
-      delete deployment "$FLEET-rosa-vip" configmap "$FLEET-rosa-vip-cfg" --ignore-not-found
+      delete deployment "$FLEET-rosa-vip" --ignore-not-found
+    oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qns" \
+      delete configmap "$FLEET-rosa-vip-cfg" --ignore-not-found
 Expect: two delete lines (or `not found`)
 Success: the VIP Deployment and its ConfigMap are gone from the MEMBER-side cluster — the exact two names, never a label sweep of the shared namespace (the operators' objects live there too)
 On failure: stop
@@ -331,8 +333,8 @@ Command:
       oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" delete namespace \
         etcd-multicluster-operator etcd-multicluster-member-operator etcd-multicluster eqo-openshift \
         --ignore-not-found --timeout=300s
-      oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" delete clusterrole quorum-control \
-        clusterrolebinding quorum-control --ignore-not-found
+      oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" delete clusterrole quorum-control --ignore-not-found
+      oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" delete clusterrolebinding quorum-control --ignore-not-found
       oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" delete crd \
         etcdclusters.etcd-multicluster.managed.openshift.io \
         dataplanes.etcd-multicluster.managed.openshift.io \
@@ -349,8 +351,8 @@ Command:
         oc --kubeconfig "$HOME/.kube/config" --context "$mctx" delete namespace \
           etcd-multicluster-member-operator etcd-multicluster eqo-openshift \
           --ignore-not-found --timeout=300s
-        oc --kubeconfig "$HOME/.kube/config" --context "$mctx" delete clusterrole quorum-control \
-          clusterrolebinding quorum-control --ignore-not-found
+        oc --kubeconfig "$HOME/.kube/config" --context "$mctx" delete clusterrole quorum-control --ignore-not-found
+        oc --kubeconfig "$HOME/.kube/config" --context "$mctx" delete clusterrolebinding quorum-control --ignore-not-found
         oc --kubeconfig "$HOME/.kube/config" --context "$mctx" delete crd \
           etcdclusters.etcd-multicluster.managed.openshift.io \
           dataplanes.etcd-multicluster.managed.openshift.io \
@@ -477,6 +479,10 @@ Command:
       oc --kubeconfig "$HOME/.kube/config" --context "$ctx" \
         patch configs.imageregistry.operator.openshift.io cluster \
         --type merge -p '{"spec":{"defaultRoute":false}}' >/dev/null 2>&1 || true
+      for i in $(seq 1 30); do
+        oc --kubeconfig "$HOME/.kube/config" --context "$ctx" -n openshift-image-registry get route default-route >/dev/null 2>&1 || break
+        sleep 2
+      done
       oc --kubeconfig "$HOME/.kube/config" --context "$ctx" -n openshift-image-registry get route default-route 2>&1 | tail -1
     done
 Expect: one `NotFound` / `Error from server (NotFound)` line per cluster (the route drains away as the operator reverts)

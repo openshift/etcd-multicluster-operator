@@ -133,7 +133,8 @@ teardown() {
     # pass, byte-identical.
     rc delete namespace etcd-multicluster-operator etcd-multicluster-member-operator \
       etcd-multicluster "$OPENSHIFT_IMAGE_NS" --ignore-not-found --timeout=300s >/dev/null 2>&1 || true
-    rc delete clusterrole quorum-control clusterrolebinding quorum-control --ignore-not-found >/dev/null 2>&1 || true
+    rc delete clusterrole quorum-control --ignore-not-found >/dev/null 2>&1 || true
+    rc delete clusterrolebinding quorum-control --ignore-not-found >/dev/null 2>&1 || true
     rc delete crd etcdclusters.etcd-multicluster.managed.openshift.io \
       dataplanes.etcd-multicluster.managed.openshift.io \
       members.etcd-multicluster.managed.openshift.io --ignore-not-found >/dev/null 2>&1 || true
@@ -147,7 +148,8 @@ teardown() {
     if [ "$MEMBER_FROM_RECORD" = 1 ] || [ -z "$CRC_CTX" ]; then
       rmc delete namespace etcd-multicluster-member-operator etcd-multicluster \
         "$OPENSHIFT_IMAGE_NS" --ignore-not-found --timeout=300s >/dev/null 2>&1 || true
-      rmc delete clusterrole quorum-control clusterrolebinding quorum-control --ignore-not-found >/dev/null 2>&1 || true
+      rmc delete clusterrole quorum-control --ignore-not-found >/dev/null 2>&1 || true
+      rmc delete clusterrolebinding quorum-control --ignore-not-found >/dev/null 2>&1 || true
       rmc delete crd etcdclusters.etcd-multicluster.managed.openshift.io \
         dataplanes.etcd-multicluster.managed.openshift.io \
         members.etcd-multicluster.managed.openshift.io --ignore-not-found >/dev/null 2>&1 || true
