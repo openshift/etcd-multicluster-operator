@@ -331,7 +331,7 @@ Command:
         provider: external
         host: $vip_ip
     EOF
-Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-one created` (or `configured`)
+Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-one created` (or `configured` or `unchanged`)
 Success: the EtcdCluster stands on the CONTROL-PLANE TARGET with ONE member, the internal-registry operand and `provider: external` whose host is the VIP's node IP — the operator picks the quorum's PORT (published in `status.endpoint`; the VIP's first quorum takes the range's first port, 2379, which is exactly the port the network layer opened). Founding placement is load-aware with a name tie-break (#53, ADR-0048) and `$plane` (`dp0-rosa`) sorts before the fleet's dp1..dpN, so it wins the tie at load 0 and the member lands on the ROSA plane — load-bearing: the internal-registry image ref resolves nowhere else (found live 2026-11-26 when placement took dp1 and the member sat in ImagePullBackOff)
 On failure: stop — report the apply error
 Idempotent: yes (apply converges)
@@ -489,7 +489,7 @@ Command:
       endpoint:
         provider: aws-nlb
     EOF
-Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-b-three created` (or `configured`)
+Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-b-three created` (or `configured` or `unchanged`)
 Success: the EtcdCluster stands on the CONTROL side with THREE members, the ECR operand ref and `failureDomain: clusterZone` — the load-bearing re-scope for the mixed fleet (#9 C3d): under one control plane carrying the whole plane set, a default-policy founding would take the ROSA plane (it wins the load-aware tie-break, #53) plus two EKS planes, and the ROSA-plane member could neither pull the ECR operand (ROSA nodes have no ECR credentials) nor be fronted by the operator's NLB (aws-nlb targets member POD IPs, not routable from the NLB's VPC on ROSA's OVN pod network). clusterZone excludes it by product rule: the founding selector admits only planes with reconciled zones and a kubeconfigSecret-profile Dataplane cannot report zones, so placement deterministically skips the ROSA plane and takes the fleet's zoned EKS planes (all three on the mixed fleet), each member in a distinct zone. `provider: aws-nlb` with no host and no port: the operator assigns the slot in its OWN pool `$FLEET-rosa-vip`
 On failure: stop — report the apply error
 Idempotent: yes (apply converges; the failureDomain field is immutable after creation — a shape change is a delete-and-recreate, teardown mode)
@@ -871,7 +871,7 @@ Command:
         provider: external
         host: $vip_ip
     EOF
-Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-cross-three created` (or `configured`)
+Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-cross-three created` (or `configured` or `unchanged`)
 Success: the EtcdCluster stands on the CONTROL-PLANE TARGET with THREE members under the DEFAULT cluster policy — the founding is the ROSA plane (`dp0-rosa`, which wins the load-aware tie-break at equal load, #53) plus the two least-loaded EKS planes, read back from `status.placement.current`: one quorum with members on BOTH plane types. The single `spec.image` is the ladder's PUBLIC source ref, digest-pinned — `quay.io/openshift/origin-etcd@<the V3 rung digest>` — the same manifest the ECR mirror and the internal-registry copies carry, the one ref that resolves on BOTH plane types (ROSA nodes have no ECR credentials; EKS nodes cannot resolve the ROSA internal registry), and the `@sha256` form satisfies the EtcdCluster CRD's digest-pin CEL (#44 OD-2). The endpoint is the member cluster's external VIP (never the operator's NLB — aws-nlb targets member POD IPs, not routable from the NLB's VPC on ROSA's OVN pod network)
 On failure: stop — report the apply error; a CEL rejection of the image means the ref is not digest-pinned (re-read the ladder digest from scripts/lib.sh, never hand-type it)
 Idempotent: yes (apply converges)
