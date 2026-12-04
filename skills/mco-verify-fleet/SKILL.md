@@ -157,7 +157,7 @@ Command:
       exit 0
     fi
     ns="eqo-verify"
-    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:6209448df9ea6fced89736b4498aada2fad5561bcd91bed2a466db09f3a18537}"
+    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:3cd40ceb6e0fada9ffafa7a254de5b09f2f8a284e012abea390fdf3d2171c016}"
     kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" wait --for=delete "namespace/$ns" --timeout=180s >/dev/null 2>&1 || true
     kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" create namespace "$ns" --dry-run=client -o yaml \
       | kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" apply -f -
@@ -221,7 +221,7 @@ CI equivalent: `scripts/aws/verify.sh` group 1 (its `run_pod` + curl rows)
 ### Step 4: group 2 setup — hostNetwork probe pods on every data plane
 Command:
     ns="eqo-verify"
-    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:6209448df9ea6fced89736b4498aada2fad5561bcd91bed2a466db09f3a18537}"
+    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:3cd40ceb6e0fada9ffafa7a254de5b09f2f8a284e012abea390fdf3d2171c016}"
     for c in "${DATA_PLANES[@]}"; do
       node="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" get pods -A \
         -l app.kubernetes.io/name=etcd-member -o jsonpath='{.items[0].spec.nodeName}' 2>/dev/null || true)"
@@ -1057,7 +1057,7 @@ CI equivalent: `scripts/aws/verify.sh` `cleanup` (its EXIT trap)
 Command:
     c="${DATA_PLANES[0]}"
     ns="eqo-probe"
-    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:6209448df9ea6fced89736b4498aada2fad5561bcd91bed2a466db09f3a18537}"
+    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:3cd40ceb6e0fada9ffafa7a254de5b09f2f8a284e012abea390fdf3d2171c016}"
     data_root="${MEMBER_DATA_ROOT:-/var/lib/etcd-quorum}"
     node="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" get pods -A \
       -l app.kubernetes.io/name=etcd-member -o jsonpath='{.items[0].spec.nodeName}' 2>/dev/null || true)"
@@ -1139,7 +1139,7 @@ CI equivalent: `scripts/aws/node-probe.sh <c> storage`
 Command:
     c="${DATA_PLANES[0]}"
     ns="eqo-probe"
-    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:6209448df9ea6fced89736b4498aada2fad5561bcd91bed2a466db09f3a18537}"
+    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:3cd40ceb6e0fada9ffafa7a254de5b09f2f8a284e012abea390fdf3d2171c016}"
     ca=/etc/etcd/tls/ca/ca.crt; cert=/etc/etcd/tls/server/tls.crt; keyf=/etc/etcd/tls/server/tls.key
     tmp="$(mktemp -d)"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" get members -A -o json 2>/dev/null \
