@@ -402,19 +402,27 @@ Command:
           cur="${cur/$ROSA_BASTION_EIP\/32,/}"
           aws eks update-cluster-config --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$dp" \
             --resources-vpc-config "publicAccessCidrs=[$cur]" >/dev/null
+          for i in $(seq 1 30); do
+            now="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$dp" \
+              --query 'cluster.resourcesVpcConfig.publicAccessCidrs' --output text | tr '\t' ',')"
+            [[ ",$now," != *",$ROSA_BASTION_EIP/32,"* ]] && break
+            sleep 10
+          done
           echo "$dp: removed $ROSA_BASTION_EIP/32"
         fi
       done
     else
+      c=""
+      for m in "${AWS_CLUSTERS[@]}"; do case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac; done
       for r in mgmt dp; do
         rec="$AWS_STATE_DIR/rosa/cluster-$r.env"
         [ -f "$rec" ] || continue
         rsg="$(sed -n 's/^ROSA_NODE_SG=//p' "$rec")"
         reip="$(sed -n 's/^ROSA_BASTION_EIP=//p' "$rec")"
-        if [ -f "$AWS_STATE_DIR/rosa/cluster-mgmt.env" ]; then
-          cidr="$(sed -n 's/^ROSA_MGMT_CIDR=//p' scripts/openshift/params.env)"
+        if [ -n "$c" ]; then
+          cidr="${VPC_CIDR[$c]}"
         else
-          cidr="${VPC_CIDR[mgmt]}"
+          cidr="$(sed -n 's/^ROSA_MGMT_CIDR=//p' scripts/openshift/params.env)"
         fi
         for spec in 2379 "$NODEPORT_RANGE_START-$NODEPORT_RANGE_END"; do
           aws ec2 revoke-security-group-ingress --profile "$AWS_PROFILE" --region "$AWS_REGION" \
@@ -428,6 +436,12 @@ Command:
             cur="${cur/$reip\/32,/}"
             aws eks update-cluster-config --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$dp" \
               --resources-vpc-config "publicAccessCidrs=[$cur]" >/dev/null
+            for i in $(seq 1 30); do
+              now="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$dp" \
+                --query 'cluster.resourcesVpcConfig.publicAccessCidrs' --output text | tr '\t' ',')"
+              [[ ",$now," != *",$reip/32,"* ]] && break
+              sleep 10
+            done
             echo "$dp: removed $reip/32"
           fi
         done
@@ -454,7 +468,7 @@ Command:
     else
       ctxs=""
       for r in mgmt dp; do
-        rec="$AWS_STATE_DIR/rosa/$r.env"
+        rec="$AWS_STATE_DIR/rosa/cluster-$r.env"
         [ -f "$rec" ] && ctxs="$ctxs $(sed -n 's/^ROSA_CONTEXT=//p' "$rec")"
       done
       [ -n "$ctxs" ] || ctxs="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"

@@ -228,6 +228,12 @@ Command:
         cur="${cur/$ROSA_BASTION_EIP\/32,/}"
         aws eks update-cluster-config --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$dp" \
           --resources-vpc-config "publicAccessCidrs=[$cur]" >/dev/null
+        for i in $(seq 1 30); do
+          now="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$dp" \
+            --query 'cluster.resourcesVpcConfig.publicAccessCidrs' --output text | tr '\t' ',')"
+          [[ ",$now," != *",$ROSA_BASTION_EIP/32,"* ]] && break
+          sleep 10
+        done
         echo "$dp: removed $ROSA_BASTION_EIP/32"
       else
         echo "$dp: $ROSA_BASTION_EIP/32 not present"
