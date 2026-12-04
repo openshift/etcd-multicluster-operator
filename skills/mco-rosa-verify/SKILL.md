@@ -178,7 +178,7 @@ Command:
     kubectl --kubeconfig "$ckcfg" --context "$cctx" get dataplane "$( [ -n "${ROSA_CLUSTER_ID:-}" ] && sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env || sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env )" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
     printf '\n'
 Expect: `<member-ready> <control-ready>`, then a Dataplane count on the control side, then `True`
-Success: both operators report `1` ready replica (the member operator on the MEMBER-side cluster, the control operator on the CONTROL side), the control side holds every fleet data plane's Dataplane (on the mixed fleet the member plane's kubeconfigSecret Dataplane stands there too — the count is the data planes' plus one), and the member plane's Dataplane is Ready on the control-plane target — the pilots have something to place members with
+Success: both operators report `1` ready replica (the member operator on the MEMBER-side cluster, the control operator on the CONTROL side), the control side holds every fleet data plane's Dataplane (`${#DATA_PLANES[@]}` when the shape has an EKS control member or `CONTROL_PLANE_CTX` where `dp0-rosa` lives, or `${#DATA_PLANES[@]} + 1` on a mgmt-less shape where the control-side ROSA cluster is also the control-plane target carrying `dp0-rosa`), and the member plane's Dataplane is Ready on the control-plane target — the pilots have something to place members with
 On failure: stop — run `mco-rosa-launch` first; report which read was short and on which cluster
 Idempotent: yes (read-only)
 CI equivalent: `scripts/openshift/verify.sh` (its opening reads, through lib.sh's rmc/crc/kcc seams)
