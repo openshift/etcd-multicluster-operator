@@ -122,6 +122,8 @@ Command:
       --dry-run=client -o yaml | oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" apply -f - >/dev/null
     oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" adm policy add-role-to-user system:image-puller \
       -z eqo-puller -n eqo-openshift >/dev/null
+    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" adm policy add-role-to-group system:image-puller \
+      system:serviceaccounts -n eqo-openshift >/dev/null
     oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" -n eqo-openshift create token eqo-puller \
       --duration=2160h > "$AWS_STATE_DIR/rosa/puller-token"
     chmod 600 "$AWS_STATE_DIR/rosa/puller-token"

@@ -185,10 +185,10 @@ Command:
     pb=1
     if [ -z "${ROSA_CLUSTER_ID:-}" ] && [ ! -f "$AWS_STATE_DIR/rosa/cluster-mgmt.env" ]; then pb=0; fi
     if [ "$pb" = 1 ]; then
-      for dp in "${DATA_PLANES[@]:0:3}"; do
+      for dp in "${DATA_PLANES[@]}"; do
         gone=""
         for i in $(seq 1 60); do
-          if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" get ns rosa-b-three >/dev/null 2>&1; then sleep 10; else gone=yes; break; fi
+          if [ -n "$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" get ns -l etcd-multicluster.managed.openshift.io/quorum-name=rosa-b-three -o name 2>/dev/null)" ]; then sleep 10; else gone=yes; break; fi
         done
         echo "$dp: rosa-b-three namespace ${gone:-STILL PRESENT}"
       done
@@ -201,18 +201,20 @@ Command:
       else
         mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
       fi
-      for dp in "${DATA_PLANES[@]:0:2}"; do
+      for dp in "${DATA_PLANES[@]}"; do
         gone=""
         for i in $(seq 1 60); do
-          if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" get ns rosa-cross-three >/dev/null 2>&1; then sleep 10; else gone=yes; break; fi
+          if [ -n "$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" get ns -l etcd-multicluster.managed.openshift.io/quorum-name=rosa-cross-three -o name 2>/dev/null)" ]; then sleep 10; else gone=yes; break; fi
         done
         echo "$dp: rosa-cross-three namespace ${gone:-STILL PRESENT}"
       done
-      gone=""
-      for i in $(seq 1 60); do
-        if oc --kubeconfig "$HOME/.kube/config" --context "$mctx" get ns rosa-cross-three >/dev/null 2>&1; then sleep 10; else gone=yes; break; fi
+      for q in rosa-one rosa-cross-three; do
+        gone=""
+        for i in $(seq 1 60); do
+          if [ -n "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" get ns -l "etcd-multicluster.managed.openshift.io/quorum-name=$q" -o name 2>/dev/null)" ]; then sleep 10; else gone=yes; break; fi
+        done
+        echo "member plane: $q namespace ${gone:-STILL PRESENT}"
       done
-      echo "member plane: rosa-cross-three namespace ${gone:-STILL PRESENT}"
       oc --kubeconfig "$HOME/.kube/config" --context "$mctx" delete namespace rosa-one --ignore-not-found --wait=false
     fi
 Expect: one line per plane and the member plane (`namespace` gone or `STILL PRESENT`), then the rosa-one namespace delete line — all gated by the shape's parts
@@ -304,7 +306,7 @@ Command:
     fi
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     if [ -n "$cctx" ]; then
-      kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" delete pod etcdctl-check --ignore-not-found
+      kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" delete pod etcdctl-check etcdctl-check-a etcdctl-check-c --ignore-not-found
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then
       crosa="$ROSA_CONTEXT"
@@ -314,7 +316,7 @@ Command:
       crosa=""
     fi
     if [ -n "$crosa" ] && [ "$crosa" != "$cctx" ]; then
-      oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" delete pod etcdctl-check --ignore-not-found
+      oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" delete pod etcdctl-check etcdctl-check-b --ignore-not-found
     fi
 Expect: one or two delete lines (or `not found`) — one per DISTINCT cluster that ran a consumer probe
 Success: the completed `etcdctl-check` probe pods (inert — restartPolicy Never — but this layer's litter) are gone from the control-plane target and the control side, by exact name; the guard reserves pod deletes for teardown mode, which is why the verify skill could only leave them. The two targets are the same cluster on the mixed fleet (the control record) — the second delete is skipped, not duplicated
