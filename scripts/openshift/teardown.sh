@@ -82,23 +82,24 @@ teardown() {
     wait_for "control-plane target $QUORUM_A gone" 600 bash -c "! kcc -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_A >/dev/null 2>&1"
     wait_for "control-plane target $QUORUM_C gone" 600 bash -c "! kcc -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_C >/dev/null 2>&1"
   fi
-  # The operators' own projections — the per-plane member namespaces
-  # and PVCs — retire through the quorums' finalizers; wait for them.
+  # The operators' own projections — the per-plane fleet-identity member
+  # namespaces (#54, ADR-0049, labelled quorum-name=<quorum>) and PVCs —
+  # retire through the quorums' finalizers; wait for them across all planes.
   if part_b_applies; then
-    for dp in "${DATA_PLANES[@]:0:3}"; do
-      wait_for "$dp: $QUORUM_B namespace gone" 600 \
-        bash -c "! kc $dp get ns $QUORUM_B >/dev/null 2>&1"
+    for dp in "${DATA_PLANES[@]}"; do
+      wait_for "$dp: $QUORUM_B projected namespace gone" 600 \
+        bash -c "[ -z \"\$(kc $dp get ns -l etcd-multicluster.managed.openshift.io/quorum-name=$QUORUM_B -o name 2>/dev/null)\" ]"
     done
   fi
   if part_a_applies; then
-    for dp in "${DATA_PLANES[@]:0:2}"; do
-      wait_for "$dp: $QUORUM_C namespace gone" 600 \
-        bash -c "! kc $dp get ns $QUORUM_C >/dev/null 2>&1"
+    for dp in "${DATA_PLANES[@]}"; do
+      wait_for "$dp: $QUORUM_C projected namespace gone" 600 \
+        bash -c "[ -z \"\$(kc $dp get ns -l etcd-multicluster.managed.openshift.io/quorum-name=$QUORUM_C -o name 2>/dev/null)\" ]"
     done
-    wait_for "member plane: $QUORUM_C namespace gone" 600 \
-      bash -c "! rmc get ns $QUORUM_C >/dev/null 2>&1"
-    # rosa-one's namespace is the harness's own pre-creation (the pull
-    # secret had to exist before the first member pod started).
+    for q in "$QUORUM_A" "$QUORUM_C"; do
+      wait_for "member plane: $q projected namespace gone" 600 \
+        bash -c "[ -z \"\$(rmc get ns -l etcd-multicluster.managed.openshift.io/quorum-name=$q -o name 2>/dev/null)\" ]"
+    done
     rmc delete namespace "$QUORUM_A" --ignore-not-found >/dev/null 2>&1 || true
   fi
 
@@ -121,9 +122,9 @@ teardown() {
   fi
 
   log "teardown: probe pods"
-  kcc -n "$QUORUM_NAMESPACE" delete pod etcdctl-check --ignore-not-found >/dev/null 2>&1 || true
+  kcc -n "$QUORUM_NAMESPACE" delete pod etcdctl-check etcdctl-check-a etcdctl-check-c --ignore-not-found >/dev/null 2>&1 || true
   if part_b_applies && [ "$CRC_CTX" != "$CONTROL_CTX" ]; then
-    crc -n "$QUORUM_NAMESPACE" delete pod etcdctl-check --ignore-not-found >/dev/null 2>&1 || true
+    crc -n "$QUORUM_NAMESPACE" delete pod etcdctl-check etcdctl-check-b --ignore-not-found >/dev/null 2>&1 || true
   fi
 
   log "teardown: operators and cluster-scoped objects"
@@ -132,7 +133,8 @@ teardown() {
     # pass, byte-identical.
     rc delete namespace etcd-multicluster-operator etcd-multicluster-member-operator \
       etcd-multicluster "$OPENSHIFT_IMAGE_NS" --ignore-not-found --timeout=300s >/dev/null 2>&1 || true
-    rc delete clusterrole quorum-control clusterrolebinding quorum-control --ignore-not-found >/dev/null 2>&1 || true
+    rc delete clusterrole quorum-control --ignore-not-found >/dev/null 2>&1 || true
+    rc delete clusterrolebinding quorum-control --ignore-not-found >/dev/null 2>&1 || true
     rc delete crd etcdclusters.etcd-multicluster.managed.openshift.io \
       dataplanes.etcd-multicluster.managed.openshift.io \
       members.etcd-multicluster.managed.openshift.io --ignore-not-found >/dev/null 2>&1 || true
@@ -146,7 +148,8 @@ teardown() {
     if [ "$MEMBER_FROM_RECORD" = 1 ] || [ -z "$CRC_CTX" ]; then
       rmc delete namespace etcd-multicluster-member-operator etcd-multicluster \
         "$OPENSHIFT_IMAGE_NS" --ignore-not-found --timeout=300s >/dev/null 2>&1 || true
-      rmc delete clusterrole quorum-control clusterrolebinding quorum-control --ignore-not-found >/dev/null 2>&1 || true
+      rmc delete clusterrole quorum-control --ignore-not-found >/dev/null 2>&1 || true
+      rmc delete clusterrolebinding quorum-control --ignore-not-found >/dev/null 2>&1 || true
       rmc delete crd etcdclusters.etcd-multicluster.managed.openshift.io \
         dataplanes.etcd-multicluster.managed.openshift.io \
         members.etcd-multicluster.managed.openshift.io --ignore-not-found >/dev/null 2>&1 || true

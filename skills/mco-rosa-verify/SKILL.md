@@ -178,7 +178,7 @@ Command:
     kubectl --kubeconfig "$ckcfg" --context "$cctx" get dataplane "$( [ -n "${ROSA_CLUSTER_ID:-}" ] && sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env || sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env )" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
     printf '\n'
 Expect: `<member-ready> <control-ready>`, then a Dataplane count on the control side, then `True`
-Success: both operators report `1` ready replica (the member operator on the MEMBER-side cluster, the control operator on the CONTROL side), the control side holds every fleet data plane's Dataplane (on the mixed fleet the member plane's kubeconfigSecret Dataplane stands there too — the count is the data planes' plus one), and the member plane's Dataplane is Ready on the control-plane target — the pilots have something to place members with
+Success: both operators report `1` ready replica (the member operator on the MEMBER-side cluster, the control operator on the CONTROL side), the control side holds every fleet data plane's Dataplane (`${#DATA_PLANES[@]}` when the shape has an EKS control member or `CONTROL_PLANE_CTX` where `dp0-rosa` lives, or `${#DATA_PLANES[@]} + 1` on a mgmt-less shape where the control-side ROSA cluster is also the control-plane target carrying `dp0-rosa`), and the member plane's Dataplane is Ready on the control-plane target — the pilots have something to place members with
 On failure: stop — run `mco-rosa-launch` first; report which read was short and on which cluster
 Idempotent: yes (read-only)
 CI equivalent: `scripts/openshift/verify.sh` (its opening reads, through lib.sh's rmc/crc/kcc seams)
@@ -238,7 +238,7 @@ Command:
     else
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qns" \
       rollout status "deployment/$FLEET-rosa-vip" --timeout=60s
     vip_ip="$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" get node \
@@ -272,27 +272,14 @@ Command:
     else
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
-    if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
-    ns=rosa-one
-    oc --kubeconfig "$HOME/.kube/config" --context "$mctx" create namespace "$ns" 2>/dev/null || true
-    oc --kubeconfig "$HOME/.kube/config" --context "$mctx" label namespace "$ns" --overwrite eqo.io/openshift="$plane"
-    token="$(cat "$AWS_STATE_DIR/rosa/puller-token")"
-    if ! oc --kubeconfig "$HOME/.kube/config" --context "$mctx" whoami --token="$token" >/dev/null 2>&1; then
-      token="$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n eqo-openshift create token eqo-puller --duration=2160h)"
-    fi
-    if ! oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$ns" get secret rosa-registry-pull >/dev/null 2>&1; then
-      oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$ns" create secret docker-registry rosa-registry-pull \
-        --docker-server="image-registry.openshift-image-registry.svc.cluster.local:5000" \
-        --docker-username="eqo-puller" --docker-password="$token" >/dev/null
-    fi
-    oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$ns" patch serviceaccount default \
-      -p '{"imagePullSecrets":[{"name":"rosa-registry-pull"}]}' >/dev/null
-    echo "$ns: namespace + pull secret"
-Expect: one `namespace + pull secret` line
-Success: the member pod's namespace (the EtcdCluster's name) is pre-created with the pull secret on its default SA on the MEMBER-side cluster — the member pod must pull the operand from the internal registry BEFORE the control operator has projected anything into the namespace; the token verify-and-mint is the mixed fleet's rule (one token file per binding, two clusters — the cached token is checked against THIS cluster and re-minted from the puller SA `mco-rosa-images` created there)
-On failure: stop — report the oc error; a failed mint means `mco-rosa-images` did not run for the MEMBER cluster
-Idempotent: yes (create-then-link converges)
-CI equivalent: `scripts/openshift/verify.sh pilot-a` (its `ensure_ns` + `link_pull_secret`, both rmc-scoped)
+    oc --kubeconfig "$HOME/.kube/config" --context "$mctx" adm policy add-role-to-group system:image-puller \
+      system:serviceaccounts -n eqo-openshift >/dev/null
+    echo "eqo-openshift: system:image-puller granted to system:serviceaccounts"
+Expect: `eqo-openshift: system:image-puller granted to system:serviceaccounts`
+Success: every projected quorum namespace (`status.fleet.id`, ADR-0049) on the MEMBER-side cluster can pull the internal-registry operand via OpenShift's built-in default ServiceAccount dockercfg secret at first pod creation — without pre-creating an unlabelled namespace that ADR-0049's ownership check refuses to adopt
+On failure: stop — report the oc error; a missing `eqo-openshift` namespace means `mco-rosa-images` did not run for the MEMBER cluster
+Idempotent: yes (role binding converges)
+CI equivalent: `scripts/openshift/verify.sh pilot-a` (its `system:serviceaccounts` image-puller grant on `rmc`)
 
 ### Step 5: pilot A — apply EtcdCluster rosa-one (external VIP) on the control-plane target
 Command:
@@ -322,7 +309,7 @@ Command:
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     vip_ip="$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" get node \
       "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qns" get pod -l app="$FLEET-rosa-vip" \
         -o jsonpath='{.items[0].spec.nodeName}')" \
@@ -344,7 +331,7 @@ Command:
         provider: external
         host: $vip_ip
     EOF
-Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-one created` (or `configured`)
+Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-one created` (or `configured` or `unchanged`)
 Success: the EtcdCluster stands on the CONTROL-PLANE TARGET with ONE member, the internal-registry operand and `provider: external` whose host is the VIP's node IP — the operator picks the quorum's PORT (published in `status.endpoint`; the VIP's first quorum takes the range's first port, 2379, which is exactly the port the network layer opened). Founding placement is load-aware with a name tie-break (#53, ADR-0048) and `$plane` (`dp0-rosa`) sorts before the fleet's dp1..dpN, so it wins the tie at load 0 and the member lands on the ROSA plane — load-bearing: the internal-registry image ref resolves nowhere else (found live 2026-11-26 when placement took dp1 and the member sat in ImagePullBackOff)
 On failure: stop — report the apply error
 Idempotent: yes (apply converges)
@@ -370,7 +357,7 @@ Command:
     else
       cctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; ckcfg="$HOME/.kube/config"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" \
       wait --for=condition=QuorumHealthy etcdcluster/rosa-one --timeout=900s
 Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-one condition met` (the member pod schedules, its PVC binds and the quorum forms; minutes on a cold node)
@@ -406,7 +393,7 @@ Command:
     else
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     cm="$FLEET-rosa-vip-cfg"
     sections=""
     while IFS=$'\t' read -r name_ port endpoints; do
@@ -462,7 +449,7 @@ Command:
     else
       cctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; ckcfg="$HOME/.kube/config"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" \
       wait --for=condition=EndpointReady etcdcluster/rosa-one --timeout=300s
     kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" \
@@ -482,9 +469,11 @@ Command:
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then crosa="$ROSA_CONTEXT"; else crosa="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     img="$(sed -n 's/^ECR_ETCD_IMAGE_V3=//p' "$AWS_STATE_DIR/images.env")"
     dv="$(sed -n 's/^ETCD_DELIVERED_V3="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    oc --kubeconfig "$HOME/.kube/config" --context "$crosa" create namespace "$qns" >/dev/null 2>&1 || true
+    oc --kubeconfig "$HOME/.kube/config" --context "$crosa" label namespace "$qns" --overwrite eqo.io/openshift="$plane" >/dev/null
     oc --kubeconfig "$HOME/.kube/config" --context "$crosa" apply -f - <<EOF
     apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
     kind: EtcdCluster
@@ -500,7 +489,7 @@ Command:
       endpoint:
         provider: aws-nlb
     EOF
-Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-b-three created` (or `configured`)
+Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-b-three created` (or `configured` or `unchanged`)
 Success: the EtcdCluster stands on the CONTROL side with THREE members, the ECR operand ref and `failureDomain: clusterZone` — the load-bearing re-scope for the mixed fleet (#9 C3d): under one control plane carrying the whole plane set, a default-policy founding would take the ROSA plane (it wins the load-aware tie-break, #53) plus two EKS planes, and the ROSA-plane member could neither pull the ECR operand (ROSA nodes have no ECR credentials) nor be fronted by the operator's NLB (aws-nlb targets member POD IPs, not routable from the NLB's VPC on ROSA's OVN pod network). clusterZone excludes it by product rule: the founding selector admits only planes with reconciled zones and a kubeconfigSecret-profile Dataplane cannot report zones, so placement deterministically skips the ROSA plane and takes the fleet's zoned EKS planes (all three on the mixed fleet), each member in a distinct zone. `provider: aws-nlb` with no host and no port: the operator assigns the slot in its OWN pool `$FLEET-rosa-vip`
 On failure: stop — report the apply error
 Idempotent: yes (apply converges; the failureDomain field is immutable after creation — a shape change is a delete-and-recreate, teardown mode)
@@ -513,7 +502,7 @@ Command:
       exit 0
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then crosa="$ROSA_CONTEXT"; else crosa="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" \
       wait --for=condition=QuorumHealthy etcdcluster/rosa-b-three --timeout=1800s
     oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" \
@@ -555,22 +544,24 @@ Command:
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     qa_member="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-one \
       -o jsonpath='{.status.placement.current[0].member}')"
-    echo "member placed for rosa-one: $qa_member"
+    qa_fid="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-one \
+      -o jsonpath='{.status.fleet.id}')"
+    echo "member placed for rosa-one: $qa_member (fleet.id=$qa_fid)"
     pass=0; failn=0
     if kubectl --kubeconfig "$ckcfg" --context "$cctx" wait --for=condition=Ready "dataplane/$plane" --timeout=10s >/dev/null 2>&1; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: Dataplane $plane Ready on the control-plane target"; fi
     if kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" wait --for=condition=QuorumHealthy etcdcluster/rosa-one --timeout=10s >/dev/null 2>&1; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: rosa-one QuorumHealthy"; fi
     if kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" wait --for=condition=EndpointReady etcdcluster/rosa-one --timeout=10s >/dev/null 2>&1; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: rosa-one EndpointReady"; fi
-    if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n rosa-one get pod "$qa_member" -o jsonpath='{.status.phase}')" = Running ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: member pod Running on the member plane"; fi
-    ann="$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n rosa-one get pod "$qa_member" -o jsonpath='{.metadata.annotations.openshift\.io/scc}')"
+    if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qa_fid" get pod "$qa_member" -o jsonpath='{.status.phase}')" = Running ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: member pod Running on the member plane"; fi
+    ann="$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qa_fid" get pod "$qa_member" -o jsonpath='{.metadata.annotations.openshift\.io/scc}')"
     case "$ann" in privileged|anyuid|hostnetwork|hostnetwork-v2) failn=$((failn+1)); echo "FAIL: member pod admitted under $ann (want restricted-v2)" ;; *) pass=$((pass+1)) ;; esac
-    if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n rosa-one get pvc "$qa_member-data" -o jsonpath='{.status.phase}')" = Bound ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: member data PVC Bound"; fi
-    if oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n rosa-one get pod "$qa_member" -o json \
+    if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qa_fid" get pvc "$qa_member-data" -o jsonpath='{.status.phase}')" = Bound ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: member data PVC Bound"; fi
+    if oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qa_fid" get pod "$qa_member" -o json \
         | jq -e '.spec.volumes[]? | select(.name=="data") | has("hostPath") | not' >/dev/null 2>&1; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: member pod has no hostPath data volume"; fi
-    if [ -n "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n rosa-one get member "$qa_member" -o jsonpath='{.spec.advertisement.address}')" ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: member advertisement adopted"; fi
-    if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n rosa-one get svc "$qa_member" -o jsonpath='{.spec.externalTrafficPolicy}')" = Local ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: member Service externalTrafficPolicy Local"; fi
+    if [ -n "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qa_fid" get member "$qa_member" -o jsonpath='{.spec.advertisement.address}')" ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: member advertisement adopted"; fi
+    if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qa_fid" get svc "$qa_member" -o jsonpath='{.spec.externalTrafficPolicy}')" = Local ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: member Service externalTrafficPolicy Local"; fi
     if [ -n "$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-one -o jsonpath='{.status.endpoint}')" ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: consumer URL published"; fi
     echo "part A: $pass passed, $failn failed"
 Expect: the placed member's name, then `part A: 10 passed, 0 failed`
@@ -586,16 +577,18 @@ Command:
       exit 0
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then crosa="$ROSA_CONTEXT"; else crosa="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
+    qb_fid="$(oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" get etcdcluster rosa-b-three -o jsonpath='{.status.fleet.id}')"
     pass=0; failn=0
     if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n etcd-multicluster-operator \
         get deployment etcd-multicluster-operator-controller-manager -o jsonpath='{.status.readyReplicas}')" = 1 ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: control-operator Running on the control side"; fi
-    for dp in "${DATA_PLANES[@]:0:3}"; do
+    for dp in $(oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" get etcdcluster rosa-b-three \
+        -o jsonpath='{range .status.placement.current[*]}{.name}{"\n"}{end}'); do
       m="$(oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" get etcdcluster rosa-b-three \
         -o jsonpath="{.status.placement.current[?(@.name==\"$dp\")].member}")"
       if oc --kubeconfig "$HOME/.kube/config" --context "$crosa" wait --for=condition=Ready "dataplane/$dp" --timeout=10s >/dev/null 2>&1; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: Dataplane $dp Ready on the control side"; fi
-      if [ "$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n rosa-b-three get pod "$m" -o jsonpath='{.status.phase}')" = Running ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: $dp member pod Running"; fi
-      if [ "$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n rosa-b-three get pvc "$m-data" -o jsonpath='{.status.phase}')" = Bound ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: $dp member data PVC Bound"; fi
+      if [ "$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$qb_fid" get pod "$m" -o jsonpath='{.status.phase}')" = Running ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: $dp member pod Running"; fi
+      if [ "$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$qb_fid" get pvc "$m-data" -o jsonpath='{.status.phase}')" = Bound ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: $dp member data PVC Bound"; fi
     done
     if oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" wait --for=condition=QuorumHealthy etcdcluster/rosa-b-three --timeout=10s >/dev/null 2>&1; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: rosa-b-three QuorumHealthy"; fi
     if oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" wait --for=condition=EndpointReady etcdcluster/rosa-b-three --timeout=10s >/dev/null 2>&1; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: rosa-b-three EndpointReady"; fi
@@ -629,7 +622,7 @@ Command:
     else
       cctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; ckcfg="$HOME/.kube/config"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
     ep="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-one -o jsonpath='{.status.endpoint}')"
     secret="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-one -o jsonpath='{.status.clientSecretName}')"
@@ -642,7 +635,7 @@ Command:
     apiVersion: v1
     kind: Pod
     metadata:
-      name: etcdctl-check
+      name: etcdctl-check-a
       namespace: $qns
       labels: {"eqo.io/openshift": "$plane"}
     spec:
@@ -660,7 +653,7 @@ Command:
       - name: client
         secret: {secretName: $secret}
     EOF
-Expect: `pod/etcdctl-check created` — NOT `pod/etcdctl-check unchanged`: an unchanged pod is a PREVIOUS run's completed probe whose logs would be stale (the CI verb deletes the probe pod before and after; the control guard reserves pod deletes for teardown mode, so this skill uses the apply's own `created` line as the staleness tripwire and `mco-rosa-teardown` reaps the completed pod)
+Expect: `pod/etcdctl-check-a created` — NOT `pod/etcdctl-check-a unchanged`: an unchanged pod is a PREVIOUS run's completed probe whose logs would be stale (the CI verb deletes the probe pod before and after; the control guard reserves pod deletes for teardown mode, so this skill uses the apply's own `created` line as the staleness tripwire and `mco-rosa-teardown` reaps the completed pod)
 Success: the apply prints `created`, so the pod is THIS run's probe, mounting the quorum's client secret on the control-plane target; its image resolves there by target type — the ECR operand on the fleet's EKS control member, the ladder's public digest-pinned ref on an external or ROSA control target
 On failure: stop — a collision with a previous run's completed `etcdctl-check` pod means the teardown's reap step did not run; run `mco-rosa-teardown`'s probe-reap step (teardown mode) or delete the pod by hand, then re-run this step
 Idempotent: no (each run needs a fresh pod; the completed pod is inert — restartPolicy Never holds no node — until reaped)
@@ -686,21 +679,21 @@ Command:
     else
       cctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; ckcfg="$HOME/.kube/config"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     phase=""
     for i in $(seq 1 200); do
-      phase="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get pod etcdctl-check \
+      phase="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get pod etcdctl-check-a \
         -o jsonpath='{.status.phase}' 2>/dev/null || true)"
       case "$phase" in
         Succeeded|Failed) break ;;
         Running)
-          if [ "$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get pod etcdctl-check \
+          if [ "$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get pod etcdctl-check-a \
             -o jsonpath='{.status.containerStatuses[0].ready}' 2>/dev/null)" = true ]; then sleep 3; break; fi ;;
       esac
       sleep 3
     done
     echo "phase=$phase"
-    kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" logs pod/etcdctl-check
+    kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" logs pod/etcdctl-check-a
 Expect: `phase=Succeeded` (or `Running` with the container ready), then one `... is healthy` line per endpoint (bounded: 200 tries x 3s — a first-time image pull can take minutes on a cold node)
 Success: the probe settled by PHASE (never the Ready condition: a short-lived etcdctl run completes before `--for=condition=Ready` could observe it) and its log ends with the endpoint healthy through the VIP — the control plane → member-plane consumer path, mTLS and all
 On failure: stop — a `Failed` phase or an unhealthy verdict: print the pod's logs (the command already does) and report; a probe that never settled within the budget reports `phase=` empty
@@ -715,7 +708,7 @@ Command:
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then crosa="$ROSA_CONTEXT"; else crosa="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     token="$(cat "$AWS_STATE_DIR/rosa/puller-token")"
     if ! oc --kubeconfig "$HOME/.kube/config" --context "$crosa" whoami --token="$token" >/dev/null 2>&1; then
       token="$(oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n eqo-openshift create token eqo-puller --duration=2160h)"
@@ -734,7 +727,7 @@ Command:
     apiVersion: v1
     kind: Pod
     metadata:
-      name: etcdctl-check
+      name: etcdctl-check-b
       namespace: $qns
       labels: {"eqo.io/openshift": "$plane"}
     spec:
@@ -752,7 +745,7 @@ Command:
       - name: client
         secret: {secretName: $secret}
     EOF
-Expect: `pod/etcdctl-check created` — the same staleness rule as Step 13 (the control-side probe is a different pod from the control-plane target's, same fixed name on its own cluster)
+Expect: `pod/etcdctl-check-b created` — the same staleness rule as Step 13 (the control-side probe is a different pod from the control-plane target's, same fixed name on its own cluster)
 Success: the apply prints `created` — the probe runs on the CONTROL-side ROSA cluster (internal-registry operand, pull secret re-linked idempotently first with the token verify-and-mint against THAT cluster, exactly as the CI verb does) and mounts the rosa-b-three client secret
 On failure: stop — same collision rule as Step 13, on the control-side cluster this time
 Idempotent: no (each run needs a fresh pod)
@@ -765,21 +758,21 @@ Command:
       exit 0
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then crosa="$ROSA_CONTEXT"; else crosa="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     phase=""
     for i in $(seq 1 200); do
-      phase="$(oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" get pod etcdctl-check \
+      phase="$(oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" get pod etcdctl-check-b \
         -o jsonpath='{.status.phase}' 2>/dev/null || true)"
       case "$phase" in
         Succeeded|Failed) break ;;
         Running)
-          if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" get pod etcdctl-check \
+          if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" get pod etcdctl-check-b \
             -o jsonpath='{.status.containerStatuses[0].ready}' 2>/dev/null)" = true ]; then sleep 3; break; fi ;;
       esac
       sleep 3
     done
     echo "phase=$phase"
-    oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" logs pod/etcdctl-check
+    oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" logs pod/etcdctl-check-b
 Expect: `phase=Succeeded` (or `Running` with the container ready), then one `... is healthy` line per endpoint (bounded: 200 tries x 3s)
 Success: the probe settled by phase and its log ends with every endpoint healthy through the operator's NLB — the control side → EKS planes consumer path over real STS
 On failure: stop — same evidence rule as Step 14
@@ -856,7 +849,7 @@ Command:
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     vip_ip="$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" get node \
       "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qns" get pod -l app="$FLEET-rosa-vip" \
         -o jsonpath='{.items[0].spec.nodeName}')" \
@@ -878,7 +871,7 @@ Command:
         provider: external
         host: $vip_ip
     EOF
-Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-cross-three created` (or `configured`)
+Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-cross-three created` (or `configured` or `unchanged`)
 Success: the EtcdCluster stands on the CONTROL-PLANE TARGET with THREE members under the DEFAULT cluster policy — the founding is the ROSA plane (`dp0-rosa`, which wins the load-aware tie-break at equal load, #53) plus the two least-loaded EKS planes, read back from `status.placement.current`: one quorum with members on BOTH plane types. The single `spec.image` is the ladder's PUBLIC source ref, digest-pinned — `quay.io/openshift/origin-etcd@<the V3 rung digest>` — the same manifest the ECR mirror and the internal-registry copies carry, the one ref that resolves on BOTH plane types (ROSA nodes have no ECR credentials; EKS nodes cannot resolve the ROSA internal registry), and the `@sha256` form satisfies the EtcdCluster CRD's digest-pin CEL (#44 OD-2). The endpoint is the member cluster's external VIP (never the operator's NLB — aws-nlb targets member POD IPs, not routable from the NLB's VPC on ROSA's OVN pod network)
 On failure: stop — report the apply error; a CEL rejection of the image means the ref is not digest-pinned (re-read the ladder digest from scripts/lib.sh, never hand-type it)
 Idempotent: yes (apply converges)
@@ -909,8 +902,8 @@ Command:
     else
       sg="$(sed -n 's/^ROSA_NODE_SG=//p' "$AWS_STATE_DIR/rosa/cluster-dp.env" 2>/dev/null || sed -n 's/^ROSA_NODE_SG=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
-    if [ -n "${VPC_CIDR[mgmt]:-}" ]; then cidr="${VPC_CIDR[mgmt]}"; else cidr="$(sed -n 's/^ROSA_MGMT_CIDR=//p' scripts/openshift/params.env)"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    if [ -n "$c" ]; then cidr="${VPC_CIDR[$c]}"; else cidr="$(sed -n 's/^ROSA_MGMT_CIDR=//p' scripts/openshift/params.env)"; fi
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" \
       wait --for=condition=QuorumHealthy etcdcluster/rosa-cross-three --timeout=1800s
     ep="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" \
@@ -960,7 +953,7 @@ Command:
     else
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     cm="$FLEET-rosa-vip-cfg"
     sections=""
     while IFS=$'\t' read -r name_ port endpoints; do
@@ -1027,22 +1020,24 @@ Command:
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     pass=0; failn=0
     if kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" wait --for=condition=QuorumHealthy etcdcluster/rosa-cross-three --timeout=10s >/dev/null 2>&1; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: rosa-cross-three QuorumHealthy"; fi
     if kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" wait --for=condition=EndpointReady etcdcluster/rosa-cross-three --timeout=10s >/dev/null 2>&1; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: rosa-cross-three EndpointReady"; fi
     qc_member="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-cross-three \
       -o jsonpath="{.status.placement.current[?(@.name==\"$plane\")].member}")"
+    qc_fid="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-cross-three \
+      -o jsonpath='{.status.fleet.id}')"
     if [ -n "$qc_member" ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: member placed on the ROSA plane ($plane)"; fi
-    if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n rosa-cross-three get pod "$qc_member" -o jsonpath='{.status.phase}')" = Running ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: ROSA-plane member pod Running"; fi
-    if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n rosa-cross-three get pvc "$qc_member-data" -o jsonpath='{.status.phase}')" = Bound ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: ROSA-plane member data PVC Bound"; fi
+    if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qc_fid" get pod "$qc_member" -o jsonpath='{.status.phase}')" = Running ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: ROSA-plane member pod Running"; fi
+    if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qc_fid" get pvc "$qc_member-data" -o jsonpath='{.status.phase}')" = Bound ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: ROSA-plane member data PVC Bound"; fi
     for dp in $(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-cross-three \
         -o jsonpath='{range .status.placement.current[*]}{.name}{"\n"}{end}' | grep -vx "$plane"); do
       m="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-cross-three \
         -o jsonpath="{.status.placement.current[?(@.name==\"$dp\")].member}")"
       if [ -n "$m" ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: $dp member placed (the load-aware founding set)"; fi
-      if [ "$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n rosa-cross-three get pod "$m" -o jsonpath='{.status.phase}')" = Running ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: $dp member pod Running"; fi
-      if [ "$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n rosa-cross-three get pvc "$m-data" -o jsonpath='{.status.phase}')" = Bound ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: $dp member data PVC Bound"; fi
+      if [ "$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$qc_fid" get pod "$m" -o jsonpath='{.status.phase}')" = Running ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: $dp member pod Running"; fi
+      if [ "$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$qc_fid" get pvc "$m-data" -o jsonpath='{.status.phase}')" = Bound ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: $dp member data PVC Bound"; fi
     done
     echo "cross-plane: $pass passed, $failn failed"
 Expect: `cross-plane: 11 passed, 0 failed`
@@ -1071,7 +1066,7 @@ Command:
     else
       cctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; ckcfg="$HOME/.kube/config"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
     ep="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-cross-three -o jsonpath='{.status.endpoint}')"
     secret="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-cross-three -o jsonpath='{.status.clientSecretName}')"
@@ -1080,7 +1075,7 @@ Command:
     apiVersion: v1
     kind: Pod
     metadata:
-      name: etcdctl-check
+      name: etcdctl-check-c
       namespace: $qns
       labels: {"eqo.io/openshift": "$plane"}
     spec:
@@ -1098,7 +1093,7 @@ Command:
       - name: client
         secret: {secretName: $secret}
     EOF
-Expect: `pod/etcdctl-check created` — the same staleness rule as Step 13 (this probe shares the control-plane target's cluster with consumer A's, but consumer A's pod is Completed and reaped or inert; a collision means a previous run's pod stands — see Step 13's On failure)
+Expect: `pod/etcdctl-check-c created` — the same staleness rule as Step 13 (this probe shares the control-plane target's cluster with consumer A's, but consumer A's pod is Completed and reaped or inert; a collision means a previous run's pod stands — see Step 13's On failure)
 Success: the apply prints `created` — the probe runs on the control-plane target with the SAME public digest-pinned ref as the quorum's members (it resolves on every cluster with egress) and mounts the rosa-cross-three client secret, dialing the VIP endpoint through the Step 19 port ingress
 On failure: stop — same collision rule as Step 13
 Idempotent: no (each run needs a fresh pod)
@@ -1124,21 +1119,21 @@ Command:
     else
       cctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; ckcfg="$HOME/.kube/config"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     phase=""
     for i in $(seq 1 200); do
-      phase="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get pod etcdctl-check \
+      phase="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get pod etcdctl-check-c \
         -o jsonpath='{.status.phase}' 2>/dev/null || true)"
       case "$phase" in
         Succeeded|Failed) break ;;
         Running)
-          if [ "$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get pod etcdctl-check \
+          if [ "$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get pod etcdctl-check-c \
             -o jsonpath='{.status.containerStatuses[0].ready}' 2>/dev/null)" = true ]; then sleep 3; break; fi ;;
       esac
       sleep 3
     done
     echo "phase=$phase"
-    kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" logs pod/etcdctl-check
+    kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" logs pod/etcdctl-check-c
 Expect: `phase=Succeeded` (or `Running` with the container ready), then one `... is healthy` line per endpoint (bounded: 200 tries x 3s)
 Success: the probe settled by phase and its log ends with every endpoint healthy through the VIP — a consumer on the control plane served by one quorum whose members run on BOTH plane types, the mixed fleet's headline proof
 On failure: stop — same evidence rule as Step 14

@@ -134,7 +134,7 @@ Command:
     pb=1
     if [ -z "${ROSA_CLUSTER_ID:-}" ] && [ ! -f "$AWS_STATE_DIR/rosa/cluster-mgmt.env" ]; then pb=0; fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then crosa="$ROSA_CONTEXT"; else crosa="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env" 2>/dev/null || true)"; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     if [ "$pb" = 1 ]; then
       oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" delete etcdcluster rosa-b-three --ignore-not-found --wait=false
     fi
@@ -185,10 +185,10 @@ Command:
     pb=1
     if [ -z "${ROSA_CLUSTER_ID:-}" ] && [ ! -f "$AWS_STATE_DIR/rosa/cluster-mgmt.env" ]; then pb=0; fi
     if [ "$pb" = 1 ]; then
-      for dp in "${DATA_PLANES[@]:0:3}"; do
+      for dp in "${DATA_PLANES[@]}"; do
         gone=""
         for i in $(seq 1 60); do
-          if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" get ns rosa-b-three >/dev/null 2>&1; then sleep 10; else gone=yes; break; fi
+          if [ -n "$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" get ns -l etcd-multicluster.managed.openshift.io/quorum-name=rosa-b-three -o name 2>/dev/null)" ]; then sleep 10; else gone=yes; break; fi
         done
         echo "$dp: rosa-b-three namespace ${gone:-STILL PRESENT}"
       done
@@ -201,18 +201,20 @@ Command:
       else
         mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
       fi
-      for dp in "${DATA_PLANES[@]:0:2}"; do
+      for dp in "${DATA_PLANES[@]}"; do
         gone=""
         for i in $(seq 1 60); do
-          if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" get ns rosa-cross-three >/dev/null 2>&1; then sleep 10; else gone=yes; break; fi
+          if [ -n "$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" get ns -l etcd-multicluster.managed.openshift.io/quorum-name=rosa-cross-three -o name 2>/dev/null)" ]; then sleep 10; else gone=yes; break; fi
         done
         echo "$dp: rosa-cross-three namespace ${gone:-STILL PRESENT}"
       done
-      gone=""
-      for i in $(seq 1 60); do
-        if oc --kubeconfig "$HOME/.kube/config" --context "$mctx" get ns rosa-cross-three >/dev/null 2>&1; then sleep 10; else gone=yes; break; fi
+      for q in rosa-one rosa-cross-three; do
+        gone=""
+        for i in $(seq 1 60); do
+          if [ -n "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" get ns -l "etcd-multicluster.managed.openshift.io/quorum-name=$q" -o name 2>/dev/null)" ]; then sleep 10; else gone=yes; break; fi
+        done
+        echo "member plane: $q namespace ${gone:-STILL PRESENT}"
       done
-      echo "member plane: rosa-cross-three namespace ${gone:-STILL PRESENT}"
       oc --kubeconfig "$HOME/.kube/config" --context "$mctx" delete namespace rosa-one --ignore-not-found --wait=false
     fi
 Expect: one line per plane and the member plane (`namespace` gone or `STILL PRESENT`), then the rosa-one namespace delete line — all gated by the shape's parts
@@ -241,9 +243,11 @@ Command:
     else
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qns" \
-      delete deployment "$FLEET-rosa-vip" configmap "$FLEET-rosa-vip-cfg" --ignore-not-found
+      delete deployment "$FLEET-rosa-vip" --ignore-not-found
+    oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qns" \
+      delete configmap "$FLEET-rosa-vip-cfg" --ignore-not-found
 Expect: two delete lines (or `not found`)
 Success: the VIP Deployment and its ConfigMap are gone from the MEMBER-side cluster — the exact two names, never a label sweep of the shared namespace (the operators' objects live there too)
 On failure: stop
@@ -264,7 +268,7 @@ Command:
     fi
     pb=1
     if [ -z "${ROSA_CLUSTER_ID:-}" ] && [ ! -f "$AWS_STATE_DIR/rosa/cluster-mgmt.env" ]; then pb=0; fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
     if [ "$pa" = 1 ]; then
       if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
@@ -302,9 +306,9 @@ Command:
     else
       cctx=""; ckcfg=""
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     if [ -n "$cctx" ]; then
-      kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" delete pod etcdctl-check --ignore-not-found
+      kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" delete pod etcdctl-check etcdctl-check-a etcdctl-check-c --ignore-not-found
     fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then
       crosa="$ROSA_CONTEXT"
@@ -314,7 +318,7 @@ Command:
       crosa=""
     fi
     if [ -n "$crosa" ] && [ "$crosa" != "$cctx" ]; then
-      oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" delete pod etcdctl-check --ignore-not-found
+      oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" delete pod etcdctl-check etcdctl-check-b --ignore-not-found
     fi
 Expect: one or two delete lines (or `not found`) — one per DISTINCT cluster that ran a consumer probe
 Success: the completed `etcdctl-check` probe pods (inert — restartPolicy Never — but this layer's litter) are gone from the control-plane target and the control side, by exact name; the guard reserves pod deletes for teardown mode, which is why the verify skill could only leave them. The two targets are the same cluster on the mixed fleet (the control record) — the second delete is skipped, not duplicated
@@ -329,8 +333,8 @@ Command:
       oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" delete namespace \
         etcd-multicluster-operator etcd-multicluster-member-operator etcd-multicluster eqo-openshift \
         --ignore-not-found --timeout=300s
-      oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" delete clusterrole quorum-control \
-        clusterrolebinding quorum-control --ignore-not-found
+      oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" delete clusterrole quorum-control --ignore-not-found
+      oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" delete clusterrolebinding quorum-control --ignore-not-found
       oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" delete crd \
         etcdclusters.etcd-multicluster.managed.openshift.io \
         dataplanes.etcd-multicluster.managed.openshift.io \
@@ -347,8 +351,8 @@ Command:
         oc --kubeconfig "$HOME/.kube/config" --context "$mctx" delete namespace \
           etcd-multicluster-member-operator etcd-multicluster eqo-openshift \
           --ignore-not-found --timeout=300s
-        oc --kubeconfig "$HOME/.kube/config" --context "$mctx" delete clusterrole quorum-control \
-          clusterrolebinding quorum-control --ignore-not-found
+        oc --kubeconfig "$HOME/.kube/config" --context "$mctx" delete clusterrole quorum-control --ignore-not-found
+        oc --kubeconfig "$HOME/.kube/config" --context "$mctx" delete clusterrolebinding quorum-control --ignore-not-found
         oc --kubeconfig "$HOME/.kube/config" --context "$mctx" delete crd \
           etcdclusters.etcd-multicluster.managed.openshift.io \
           dataplanes.etcd-multicluster.managed.openshift.io \
@@ -400,19 +404,27 @@ Command:
           cur="${cur/$ROSA_BASTION_EIP\/32,/}"
           aws eks update-cluster-config --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$dp" \
             --resources-vpc-config "publicAccessCidrs=[$cur]" >/dev/null
+          for i in $(seq 1 30); do
+            now="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$dp" \
+              --query 'cluster.resourcesVpcConfig.publicAccessCidrs' --output text | tr '\t' ',')"
+            [[ ",$now," != *",$ROSA_BASTION_EIP/32,"* ]] && break
+            sleep 10
+          done
           echo "$dp: removed $ROSA_BASTION_EIP/32"
         fi
       done
     else
+      c=""
+      for m in "${AWS_CLUSTERS[@]}"; do case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac; done
       for r in mgmt dp; do
         rec="$AWS_STATE_DIR/rosa/cluster-$r.env"
         [ -f "$rec" ] || continue
         rsg="$(sed -n 's/^ROSA_NODE_SG=//p' "$rec")"
         reip="$(sed -n 's/^ROSA_BASTION_EIP=//p' "$rec")"
-        if [ -f "$AWS_STATE_DIR/rosa/cluster-mgmt.env" ]; then
-          cidr="$(sed -n 's/^ROSA_MGMT_CIDR=//p' scripts/openshift/params.env)"
+        if [ -n "$c" ]; then
+          cidr="${VPC_CIDR[$c]}"
         else
-          cidr="${VPC_CIDR[mgmt]}"
+          cidr="$(sed -n 's/^ROSA_MGMT_CIDR=//p' scripts/openshift/params.env)"
         fi
         for spec in 2379 "$NODEPORT_RANGE_START-$NODEPORT_RANGE_END"; do
           aws ec2 revoke-security-group-ingress --profile "$AWS_PROFILE" --region "$AWS_REGION" \
@@ -426,6 +438,12 @@ Command:
             cur="${cur/$reip\/32,/}"
             aws eks update-cluster-config --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$dp" \
               --resources-vpc-config "publicAccessCidrs=[$cur]" >/dev/null
+            for i in $(seq 1 30); do
+              now="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$dp" \
+                --query 'cluster.resourcesVpcConfig.publicAccessCidrs' --output text | tr '\t' ',')"
+              [[ ",$now," != *",$reip/32,"* ]] && break
+              sleep 10
+            done
             echo "$dp: removed $reip/32"
           fi
         done
@@ -452,7 +470,7 @@ Command:
     else
       ctxs=""
       for r in mgmt dp; do
-        rec="$AWS_STATE_DIR/rosa/$r.env"
+        rec="$AWS_STATE_DIR/rosa/cluster-$r.env"
         [ -f "$rec" ] && ctxs="$ctxs $(sed -n 's/^ROSA_CONTEXT=//p' "$rec")"
       done
       [ -n "$ctxs" ] || ctxs="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
@@ -461,6 +479,10 @@ Command:
       oc --kubeconfig "$HOME/.kube/config" --context "$ctx" \
         patch configs.imageregistry.operator.openshift.io cluster \
         --type merge -p '{"spec":{"defaultRoute":false}}' >/dev/null 2>&1 || true
+      for i in $(seq 1 30); do
+        oc --kubeconfig "$HOME/.kube/config" --context "$ctx" -n openshift-image-registry get route default-route >/dev/null 2>&1 || break
+        sleep 2
+      done
       oc --kubeconfig "$HOME/.kube/config" --context "$ctx" -n openshift-image-registry get route default-route 2>&1 | tail -1
     done
 Expect: one `NotFound` / `Error from server (NotFound)` line per cluster (the route drains away as the operator reverts)

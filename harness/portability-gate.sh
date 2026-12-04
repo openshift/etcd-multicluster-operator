@@ -7,7 +7,11 @@
 # hardcoded this fleet's name fails even though no literal does.
 #
 # Scope: the portable surface — harness suites and gates, the
-# environment IAM templates (aws/roles), and skills/. scripts/ is the
+# environment IAM templates (aws/roles), skills/, the contributor layer
+# (.agents/, .claude/*.md|*.json, .gitlab/) and the root agent/contributor
+# docs (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, TESTING.md, REVIEW.md;
+# #65). The tests under .agents use synthetic names (gate-region-1), so
+# even they are scanned. scripts/ is the
 # machinery that is ALLOWED to compose fleet names (from the binding);
 # it is covered by the member-ServiceAccount rule below instead.
 #
@@ -115,7 +119,14 @@ while IFS= read -r f; do
 done < <(find "$ROOT/harness" \( -name '*.sh' -o -name 'params.env' -o -name '*.tpl' \) \
            -type f ! -name portability-gate.sh ! -name iam-neutrality.sh \
          && find "$ROOT/aws/roles" -type f ! -path '*/testdata/*' \
-         && { [ -d "$SKILLS_DIR" ] && find "$SKILLS_DIR" -type f || true; })
+         && { [ -d "$SKILLS_DIR" ] && find "$SKILLS_DIR" -type f || true; } \
+         && { [ -d "$ROOT/.agents" ] && find "$ROOT/.agents" -type f || true; } \
+         && { [ -d "$ROOT/.claude" ] \
+              && find "$ROOT/.claude" \( -name '*.md' -o -name '*.json' \) -type f || true; } \
+         && { [ -d "$ROOT/.gitlab" ] && find "$ROOT/.gitlab" -type f || true; } \
+         && for _doc in AGENTS.md CLAUDE.md CONTRIBUTING.md TESTING.md REVIEW.md; do \
+              [ -f "$ROOT/$_doc" ] && printf '%s\n' "$ROOT/$_doc"; \
+            done || true)
 
 for f in "${FILES[@]}"; do
   scan_file "$f"

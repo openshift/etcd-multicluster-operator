@@ -51,10 +51,11 @@ superseding a decision happens through a new ADR that references it.
 | [0044](0044-in-place-step-machine-and-concurrent-reconciles.md) | In-place roll as a stateless step machine — one member acted on per reconcile pass, concurrent reconciles | Accepted 2026-11-19 (#43; D3's single-pass atomicity and the #56 restart limitation retired by [0050](0050-member-data-hygiene-and-crash-safe-inplace-intent.md), #56: durable in-place intent) |
 | [0045](0045-five-member-quorums-out-of-scope.md) | Quorum size stays 1 or 3 — five-member quorums out of scope | Accepted 2026-11-20 (#23, closed won't-do) |
 | [0046](0046-harness-lifecycle-as-portable-sop-skills-and-site-bindings.md) | Harness lifecycle as portable SOP skills and site bindings | Accepted 2026-11-22 (#45; closes #39, #57, #38, #52; #49 partial) |
-| [0047](0047-openshift-launch-path-rosa-hcp-site-binding-mixed-control-fleet.md) | OpenShift launch path — rosa CLI HCP, the OpenShift site binding, and the mixed-control (mgmt-optional) fleet | Accepted 2026-11-27 (#9; phase-2 rows pending their live witness) |
+| [0047](0047-openshift-launch-path-rosa-hcp-site-binding-mixed-control-fleet.md) | OpenShift launch path — rosa CLI HCP, the OpenShift site binding, and the mixed-control (mgmt-optional) fleet | Accepted 2026-11-27 (#9; phase-2 2-cluster create/hydrate/cross-plane verify/teardown witnessed live 2026-12-04 in #65) |
 | [0048](0048-load-aware-dataplane-and-zone-selection.md) | Load-aware Dataplane and zone selection, and Member owner provenance — per-zone counts, one reverse-sort `(plane, zone)` queue, `Member.spec.owner` | Accepted 2026-12-01 (#53) |
 | [0049](0049-fleet-scoped-quorum-identity.md) | Fleet-scoped quorum identity — one derived name for every fleet-global object | Accepted 2026-12-02 (#54) |
 | [0050](0050-member-data-hygiene-and-crash-safe-inplace-intent.md) | Member data hygiene and crash-safe in-place replacement — one member-scoped wipe, no cleaner pods, durable in-place intent; OpenShift SCC/PSA posture | Accepted 2026-12-02 (#4, #56) |
+| [0051](0051-agent-first-repository-architecture-and-tiered-verification.md) | Agent-first repository architecture and tiered verification — context-budgeted guides, two-tier skills, repo guards, three verification tiers | Accepted 2026-12-04 (#65; closes #49, #61 with it; hosted CI tracked in #64) |
 
 Use [`0000-template.md`](0000-template.md) for new records.
 

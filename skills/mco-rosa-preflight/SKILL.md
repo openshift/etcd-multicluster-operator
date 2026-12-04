@@ -61,8 +61,8 @@ CI equivalent: `scripts/openshift/lib.sh` failing closed on the seven `ROSA_*` s
 ### Step 1: prove the AWS identity
 Command:
     aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Arn --output text
-Expect: one line: `arn:aws:sts::<account-id>:assumed-role/...` or `...:user/...`
-Success: the line starts with `arn:aws:sts::` — the profile's credentials are live (the OpenShift layers make AWS writes under this identity)
+Expect: one line: `arn:aws:sts::<account-id>:assumed-role/...` or `arn:aws:iam::<account-id>:user/...`
+Success: the line starts with `arn:aws:sts::` or `arn:aws:iam::` — the profile's credentials are live (the OpenShift layers make AWS writes under this identity)
 On failure: stop — no valid credentials for profile `$AWS_PROFILE` (run the account's login and re-run this step)
 Idempotent: yes (read-only)
 CI equivalent: `scripts/openshift/preflight.sh` identity check

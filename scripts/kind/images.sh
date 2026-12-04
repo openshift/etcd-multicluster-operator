@@ -8,7 +8,7 @@
 set -euo pipefail
 source "$(dirname "$0")/../lib.sh"
 
-usage() { echo "usage: $0 all|operators|vip|oracle|respin" >&2; exit 2; }
+usage() { echo "usage: $0 all|operators|vip|oracle|respin|warm-ladder" >&2; exit 2; }
 [ $# -eq 1 ] || usage
 
 push_image() { # push_image <local-tag> — tag for both registry names and push
@@ -65,11 +65,35 @@ build_oracle() {
 # and the skopeo copy with the digest-preservation check).
 respin() { "$(dirname "$0")/registry.sh" respin; }
 
+# warm_pull <cluster> <image-by-digest> — crictl-pull one image into the
+# cluster's node (the kind node is the cluster's podman container)
+warm_pull() {
+  local node="$1$KIND_NODE_SUFFIX"
+  podman container inspect "$node" >/dev/null 2>&1 \
+    || fail "kind node $node is not running (make clusters-up first)"
+  log "pulling ${2##*@} onto $node"
+  podman exec "$node" crictl pull "$2" >/dev/null
+}
+
+# warm-ladder (#49): pre-pull the update ladder rungs the update suite
+# lands on its planes — V2 on dp3, V3 on dp1..dp4 — so a cold quay.io pull
+# never eats the suite's canary budget (CanaryTimedOut). Sequential: the
+# nodes share one uplink, and a parallel burst is what times out. The pins
+# are lib.sh's digests; a re-pinned rung needs no edit here.
+warm_ladder() {
+  local c
+  warm_pull dp3 "$ETCD_IMAGE_V2"
+  for c in "${DATA_PLANES[@]}"; do
+    warm_pull "$c" "$ETCD_IMAGE_V3"
+  done
+}
+
 case "$1" in
   all)       build_operators; build_vip; build_oracle; respin ;;
   operators) build_operators ;;
   vip)      build_vip ;;
   oracle)   build_oracle ;;
   respin)   respin ;;
+  warm-ladder) warm_ladder ;;
   *) usage ;;
 esac

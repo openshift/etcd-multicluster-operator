@@ -67,6 +67,8 @@ images_up() {
     --dry-run=client -o yaml | rc apply -f - >/dev/null
   rc adm policy add-role-to-user system:image-puller -z "$OPENSHIFT_PULLER_SA" \
     -n "$OPENSHIFT_IMAGE_NS" >/dev/null
+  rc adm policy add-role-to-group system:image-puller system:serviceaccounts \
+    -n "$OPENSHIFT_IMAGE_NS" >/dev/null
   oc --context "$ROSA_CONTEXT" -n "$OPENSHIFT_IMAGE_NS" create token "$OPENSHIFT_PULLER_SA" \
     --duration=2160h > "$ROSA_STATE/puller-token"
   chmod 600 "$ROSA_STATE/puller-token"

@@ -91,7 +91,7 @@ Command:
       three) qname=eqo-three ;;
       *) echo "MCO_QUORUM_PROFILE must be one or three (got '$profile')"; exit 1 ;;
     esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
       -n "$qns" get etcdcluster "$qname" -o name 2>&1 | tail -1
 Expect: `Error from server (NotFound)` naming `etcdclusters.etcd-multicluster.managed.openshift.io "<qname>"` (or the object name if one stands)
@@ -108,7 +108,7 @@ Command:
       three) qname=eqo-three; qmembers=3 ;;
       *) echo "MCO_QUORUM_PROFILE must be one or three (got '$profile')"; exit 1 ;;
     esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     image="$(sed -n 's/^ECR_ETCD_IMAGE_V3=//p' "$AWS_STATE_DIR/images.env")"
     delivered="$(sed -n 's/^ETCD_DELIVERED_V3="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
     [ -n "$image" ] || { echo "no ECR_ETCD_IMAGE_V3 in \$AWS_STATE_DIR/images.env — run mco-aws-registry"; exit 1; }
@@ -141,7 +141,7 @@ CI equivalent: `harness/aws/e2e/launch.sh` (its apply block)
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
       -n "$qns" wait --for=condition=QuorumHealthy "etcdcluster/$qname" \
       --timeout="$((5 * ${NODE_LAUNCH_S:-180}))s"
@@ -155,7 +155,7 @@ CI equivalent: `harness/aws/e2e/launch.sh` (its QuorumHealthy wait)
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
       -n "$qns" wait --for=condition=EndpointReady "etcdcluster/$qname" --timeout=600s
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
@@ -170,7 +170,7 @@ CI equivalent: `harness/aws/e2e/launch.sh` (its EndpointReady wait + `quorum_end
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
       -n "$qns" get etcdcluster "$qname" -o jsonpath='{.spec.members}{"\n"}'
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
@@ -191,7 +191,7 @@ CI equivalent: `harness/aws/e2e/launch.sh` (its `placement_settled` assert)
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     tmp="$(mktemp -d)"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
       -n "$qns" get etcdcluster "$qname" -o json \
@@ -227,7 +227,7 @@ CI equivalent: `harness/aws/e2e/launch.sh` (its per-plane assert block)
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one; qmembers=1 ;; three) qname=eqo-three; qmembers=3 ;; *) exit 1 ;; esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     tmp="$(mktemp -d)"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
       -n "$qns" get etcdcluster "$qname" -o json \
@@ -259,7 +259,7 @@ CI equivalent: `harness/aws/e2e/launch.sh` (its member list / health / status as
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     image="$(sed -n 's/^ECR_ETCD_IMAGE_V3=//p' "$AWS_STATE_DIR/images.env")"
     cns=eqo-e2e-client
     tmp="$(mktemp -d)"
@@ -311,7 +311,7 @@ CI equivalent: `harness/aws/e2e/operate.sh` (its client setup)
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one; qmembers=1 ;; three) qname=eqo-three; qmembers=3 ;; *) exit 1 ;; esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     cns=eqo-e2e-client
     VIP="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
       -n "$qns" get etcdcluster "$qname" -o jsonpath='{.status.endpoint}')"
@@ -376,7 +376,7 @@ CI equivalent: `harness/aws/e2e/operate.sh` (its whole assert block)
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one; qmembers=1 ;; three) qname=eqo-three; qmembers=3 ;; *) exit 1 ;; esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
       -n "$qns" get etcdcluster "$qname" \
       -o jsonpath='{.metadata.name} healthy={.status.conditions[?(@.type=="QuorumHealthy")].status} endpoint={.status.conditions[?(@.type=="EndpointReady")].status} members={.status.memberStatuses[*].name}{"\n"}'
@@ -403,7 +403,7 @@ pool). An operator who only wants the stop skips straight to Step 14.
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     others="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp1" \
       get members -A -o json 2>/dev/null | jq -r --arg q "$qname" \
       '.items[] | select(.metadata.namespace != $q) | .metadata.namespace' | sort -u)"
@@ -466,7 +466,7 @@ CI equivalent: `harness/aws/e2e/move.sh` (`restore_plane`)
 
 ### Step 14 (OPTIONAL act — multi): prove a second quorum coexists through the same pool
 Command:
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     image="$(sed -n 's/^ECR_ETCD_IMAGE_V3=//p' "$AWS_STATE_DIR/images.env")"
     delivered="$(sed -n 's/^ETCD_DELIVERED_V3="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" apply -f - <<EOF
@@ -503,7 +503,7 @@ CI equivalent: `harness/aws/e2e/multi.sh` (its create act)
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
       -n "$qns" delete etcdcluster eqo-second --ignore-not-found --wait=false
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
@@ -555,7 +555,7 @@ CI equivalent: `harness/aws/e2e/stop.sh` (its per-plane asserts)
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
       -n "$qns" get secret,certificate,issuer -o name 2>/dev/null | grep -F "/$qname-" \
       || echo "mgmt: no Secret/Certificate/Issuer of $qname left"

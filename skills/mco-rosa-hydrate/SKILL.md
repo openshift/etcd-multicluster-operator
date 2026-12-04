@@ -118,7 +118,7 @@ CI equivalent: `scripts/openshift/create.sh status`
 ### Step 3: attach the created cluster's VPC to the fleet TGW
 Command:
     bash scripts/openshift/network.sh attach
-Expect: the fleet tgw layer's log lines: `<vpc>: attachment tgw-attach-... (subnet-... ...); waiting` (or `<vpc>: attachment ... exists`), then one route line per route table of the VPC (`<vpc>: <rtb> <summary-cidr> -> tgw-...`); the wait itself is silent
+Expect: the fleet tgw layer's log lines: `<vpc>: attachment tgw-attach-... (subnet-... ...); waiting` (or `<vpc>: attachment ... exists`), plus `<vpc>: <rtb> <summary-cidr> -> tgw-...` for any route table that did not already carry the summary route (silent for route tables already pointed at the TGW, and the wait itself is silent)
 Success: the raw read-back answers — `aws ec2 describe-transit-gateway-vpc-attachments --profile "$AWS_PROFILE" --region "$AWS_REGION" --filters "Name=vpc-id,Values=$(sed -n 's/^ROSA_VPC=//p' "$AWS_STATE_DIR/rosa/cluster.env")" "Name=state,Values=pendingAcceptance,pending,available,modifying" --query 'TransitGatewayVpcAttachments[0].[TransitGatewayAttachmentId,State]' --output text` prints an attachment id and `available` — the VPC from RUN STATE attaches exactly the way the standing cluster's did (the same procedure as `mco-rosa-network` Steps 1–3; this step is its CI verb)
 On failure: retry once (attachment creation is occasionally throttled), then stop — an `OCCUPIED`/`REFUSING` summary route is a stop-and-report (another network owns it)
 Idempotent: yes (an existing live attachment is reused)
@@ -127,7 +127,7 @@ CI equivalent: `scripts/openshift/network.sh attach`
 ### Step 4: open the node-SG ingress and the API allowlist
 Command:
     bash scripts/openshift/network.sh up
-Expect: per the script's logs: the node-SG `already allows`/`allowed` lines and per data plane the `publicAccessCidrs` append lines. The node-SG opening's scope is $MGMT_CIDR — the EKS control member's CIDR when the shape has one, else the CONTROL record's ROSA_MGMT_CIDR (found live 2026-11-28: on the mgmt-less shape the retained VPC_CIDR[mgmt] row short-circuited the fallback and opened 2379 to a CIDR with no VPC, so pilot A's probe from the ROSA mgmt timed out — verify with the SG rule showing the control record's 10.10.0.0/16 on 2379)
+Expect: per the script's logs: the node-SG `already allows`/`allowed` lines, per data plane the `publicAccessCidrs` `appending`/`already in` lines, and per data plane the `ready: <dp> publicAccessCidrs includes ...` convergence lines. The node-SG opening's scope is $MGMT_CIDR — the EKS control member's CIDR when the shape has one, else the CONTROL record's ROSA_MGMT_CIDR (found live 2026-11-28: on the mgmt-less shape the retained VPC_CIDR[mgmt] row short-circuited the fallback and opened 2379 to a CIDR with no VPC, so pilot A's probe from the ROSA mgmt timed out — verify with the SG rule showing the control record's 10.10.0.0/16 on 2379)
 Success: the node SG recorded in state admits tcp/2379 and the NodePort range from the mgmt VPC CIDR, and every data plane's `publicAccessCidrs` contains the recorded bastion EIP plus every pre-existing entry — re-query one plane with `aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-${DATA_PLANES[0]}" --query 'cluster.resourcesVpcConfig.publicAccessCidrs' --output text` and confirm both the `/32` from Step 1's `ROSA_BASTION_EIP` and the entries that preceded it (the same procedure as `mco-rosa-network` Steps 4–5)
 On failure: retry once (a status read-back can lag the update), then stop — never re-issue an update with a hand-typed list
 Idempotent: yes (equal rules and entries are skipped)
@@ -175,7 +175,9 @@ Command:
     ctl="none"
     if [ -n "${CONTROL_PLANE_CTX:-}" ] || [ -n "$control" ]; then ctl="resolved"; fi
     if [ "$ctl" = none ] && [ -f "$AWS_STATE_DIR/rosa/cluster-mgmt.env" ]; then ctl="record"; fi
-    if [ "$ctl" = none ]; then
+    if [ "$role" = mgmt ]; then
+      echo "part A skipped: the active record is a mgmt role - a control plane registers as no member plane"
+    elif [ "$ctl" = none ]; then
       echo "part A skipped: no control member in this shape (no EKS control member, no CONTROL_PLANE_CTX, no control record)"
     elif [ "$ctl" = record ] \
          && [ "$(sed -n 's/^ROSA_CLUSTER_ID=//p' "$AWS_STATE_DIR/rosa/cluster.env")" = "$(sed -n 's/^ROSA_CLUSTER_ID=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")" ]; then
@@ -184,7 +186,7 @@ Command:
       bash scripts/openshift/deploy.sh member
       bash scripts/openshift/deploy.sh vip up
     fi
-Expect: with a control member: the member-operator rollout line, the `rosa-kubeconfig secret on the control plane ...` line, the `VIP up` line, and either the `Dataplane <plane> Ready on ... (kubeconfigSecret profile)` line or, when part B has not run on the control record, the CRD pre-apply line (`CRDs applied on the external control target ... (no control operator there yet - part B carries the rest)` — found live 2026-11-28: on a fresh external control target the Dataplane APPLY itself died with `no matches for kind Dataplane` because nothing had installed the CRDs, so part A applies the repo's own CRD manifests first, idempotent and byte-identical to part B's kustomize) followed by the applied-with-defer line (`no control operator deployed there yet`); otherwise the single skip line
+Expect: with a control member: the member-operator rollout line, the `rosa-kubeconfig secret on the control plane ...` line, either the `Dataplane <plane> Ready on ... (kubeconfigSecret profile)` line or (when part B has not run on the control record) the CRD pre-apply line (`CRDs applied on the external control target ... (no control operator there yet — part B carries the rest)`) followed by the applied-with-defer line (`no control operator deployed there yet`), and then `vip up`'s `VIP up on ROSA node ...` line; otherwise the single skip line
 Success: with a control member: the member operator's deployment is available on the created cluster and the Dataplane `<plane>` (`dp0-rosa`) stands ON THE CONTROL-PLANE TARGET — Ready (`... get dataplane dp0-rosa -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'` prints `True`, through the EKS control member's kubectl or the control record's oc context) when the control operator runs there, or applied-and-waiting when it does not yet (the reconciler is part B's — the control record's hydration Step 9, or `mco-rosa-launch`'s part B ordering, converges it and `mco-rosa-verify` proves it). The skip lines ARE the success in their shapes: no control member at all, or the hydrated cluster being the control itself (nothing registers under it from this layer — its launch is Step 9's part B)
 On failure: stop — report the failing half (the same procedures as `mco-rosa-launch` part A; the kubeconfigSecret profile is the recorded OpenShift deviation, OpenShift has no EKS access entries)
 Idempotent: yes (the layer verbs are idempotent)

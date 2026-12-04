@@ -245,7 +245,7 @@ Command:
     else
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
     oc --kubeconfig "$HOME/.kube/config" --context "$mctx" create namespace "$qns" 2>/dev/null || true
     oc --kubeconfig "$HOME/.kube/config" --context "$mctx" label namespace "$qns" --overwrite eqo.io/openshift="$plane"
@@ -294,7 +294,7 @@ Command:
       cctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; ckcfg="$HOME/.kube/config"
     fi
     [ -n "$cctx" ] || { echo "SHAPE-DEFECT: no control-plane target"; exit 1; }
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
     # an EXTERNAL control target (user kubeconfig) carries this layer's own
     # quorum namespace - no fleet launch ran there; the EKS control member's
@@ -361,7 +361,7 @@ Command:
       cctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; ckcfg="$HOME/.kube/config"
     fi
     [ -n "$cctx" ] || { echo "SHAPE-DEFECT: no control-plane target"; exit 1; }
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
     kubectl --kubeconfig "$ckcfg" --context "$cctx" apply -f - <<EOF
     apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
@@ -384,7 +384,7 @@ Command:
     EOF
     kubectl --kubeconfig "$ckcfg" --context "$cctx" get dataplane "$plane" -o jsonpath='{.spec.kubeconfigSecret.name}'
     printf '\n'
-Expect: `dataplane.etcd-multicluster.managed.openshift.io/<plane> created` (or `configured`), then `rosa-kubeconfig` — or the part-A skip line
+Expect: `dataplane.etcd-multicluster.managed.openshift.io/<plane> created` (or `configured` or `unchanged`), then `rosa-kubeconfig` — or the part-A skip line
 Success: the Dataplane `<plane>` stands on the CONTROL-PLANE TARGET through the kubeconfigSecret profile — the recorded deviation (OpenShift has no EKS access entries, so the sts profile cannot apply), with `gp3-csi` volumeClaimTemplates so members land on ROSA's default StorageClass, never hostPath. The plane NAME is load-bearing: founding placement is control-selected over Ready Dataplanes by LOAD with a NAME TIE-BREAK (#53, ADR-0048 — the successor of #42 ND3' pure name order), `<plane>` is `dp0-rosa` and sorts before the fleet's dp1..dpN, so it wins the tie at equal load (0 on an empty fleet, and again at load 1 once the EKS planes host pilot-B members: the unzoned plane's zone loads read 0, keeping it least-loaded) — the pilot's single member must land on the ROSA plane, whose internal-registry image resolves nowhere else. Its READY wait is Step 13's, deliberately: the reconciler is the CONTROL PLANE's operator — part B's on the mixed shape (Steps 6-9 deploy it), the fleet launch's on the standing shape (`mco-launch-eks`, a precondition — which is why the wait holds there at any point)
 On failure: stop — report the apply error; a Secret problem is Step 4's, an API-path problem the network layer's
 Idempotent: yes (apply converges)
@@ -562,7 +562,7 @@ Command:
       oc --kubeconfig "$HOME/.kube/config" --context "$crosa" wait --for=condition=Ready \
         "dataplane/$dp" --timeout=600s && echo "$dp: Ready"
     done
-Expect: one `dataplane ... created` (or `configured`) line per data plane, then one `<dp>: Ready` line each (the first can take minutes — the operator assumes dp-admin and talks to every plane's public endpoint through the control cluster's bastion EIP the network layer allowlisted) — or the part-B skip line
+Expect: one `dataplane ... created` (or `configured` or `unchanged`) line per data plane, then one `<dp>: Ready` line each (the first can take minutes — the operator assumes dp-admin and talks to every plane's public endpoint through the control cluster's bastion EIP the network layer allowlisted) — or the part-B skip line
 Success: every data plane's Dataplane is Ready on the CONTROL-side cluster through the REAL sts profile, and each carries the fleet's standing shape — `sts` + `volumeClaimTemplates` on `$MEMBER_STORAGE_CLASS` — mirrored from the mgmt-side Dataplanes (`scripts/aws/deploy.sh`): a second control registering the EKS planes WITHOUT the volumeClaimTemplates would land members hostPath-backed (the PoC's hard-won rule; see the taxonomy)
 On failure: stop — read `oc ... describe dataplane <dp>` and the control operator's logs; a 403 on an API endpoint is the access-entry/dp-admin chain (identity layer), a timeout is the publicAccessCidrs append (network layer, run for the CONTROL record)
 Idempotent: yes (apply converges; the wait re-reads the condition)
@@ -588,7 +588,7 @@ Command:
     else
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     oc --kubeconfig "$HOME/.kube/config" --context "$mctx" adm policy add-scc-to-user hostnetwork-v2 -z default -n "$qns" >/dev/null 2>&1 \
       || oc --kubeconfig "$HOME/.kube/config" --context "$mctx" adm policy add-scc-to-user hostnetwork -z default -n "$qns" >/dev/null
     token="$(cat "$AWS_STATE_DIR/rosa/puller-token")"
@@ -629,7 +629,7 @@ Command:
     else
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     cm="$FLEET-rosa-vip-cfg"
     mkdir -p "$AWS_STATE_DIR/rosa"
     sed "s/__SECTIONS__//" kind/vip/haproxy.cfg.tpl > "$AWS_STATE_DIR/rosa/haproxy.cfg"
@@ -664,7 +664,7 @@ Command:
     else
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     name="$FLEET-rosa-vip"
     cm="$FLEET-rosa-vip-cfg"
     img="$(sed -n 's/^ROSA_IMAGE_VIP=//p' "$AWS_STATE_DIR/rosa/images.env")"
@@ -675,7 +675,7 @@ Command:
         kind/vip/deployment.yaml > "$AWS_STATE_DIR/rosa/vip-deployment.yaml"
     oc --kubeconfig "$HOME/.kube/config" --context "$mctx" apply -f "$AWS_STATE_DIR/rosa/vip-deployment.yaml"
     oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qns" rollout status "deployment/$name" --timeout=180s
-Expect: `deployment/$FLEET-rosa-vip created` (or `configured`), then `deployment ... successfully rolled out` — or the part-A skip line
+Expect: `deployment/$FLEET-rosa-vip created` (or `configured` or `unchanged`), then `deployment ... successfully rolled out` — or the part-A skip line
 Success: the VIP Deployment runs on the MEMBER-side cluster from the internal-registry image with the kind template's nodeSelector/tolerations dropped (they name kind's control-plane node) — the pod is `Recreate` (hostNetwork: two pods would fight over the ports) and its node's InternalIP becomes the external quorums' endpoint host (the verify pilot reads it)
 On failure: stop — a pending pod is the SCC grant (Step 10); an ImagePullBackOff is the pull secret; report the pod's events
 Idempotent: yes (apply + rollout converge)

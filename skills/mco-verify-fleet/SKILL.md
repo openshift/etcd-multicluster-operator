@@ -157,7 +157,7 @@ Command:
       exit 0
     fi
     ns="eqo-verify"
-    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:6209448df9ea6fced89736b4498aada2fad5561bcd91bed2a466db09f3a18537}"
+    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:3cd40ceb6e0fada9ffafa7a254de5b09f2f8a284e012abea390fdf3d2171c016}"
     kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" wait --for=delete "namespace/$ns" --timeout=180s >/dev/null 2>&1 || true
     kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" create namespace "$ns" --dry-run=client -o yaml \
       | kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" apply -f -
@@ -221,7 +221,7 @@ CI equivalent: `scripts/aws/verify.sh` group 1 (its `run_pod` + curl rows)
 ### Step 4: group 2 setup — hostNetwork probe pods on every data plane
 Command:
     ns="eqo-verify"
-    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:6209448df9ea6fced89736b4498aada2fad5561bcd91bed2a466db09f3a18537}"
+    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:3cd40ceb6e0fada9ffafa7a254de5b09f2f8a284e012abea390fdf3d2171c016}"
     for c in "${DATA_PLANES[@]}"; do
       node="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" get pods -A \
         -l app.kubernetes.io/name=etcd-member -o jsonpath='{.items[0].spec.nodeName}' 2>/dev/null || true)"
@@ -281,13 +281,14 @@ Command:
     jq -r '.items[]
            | .metadata.namespace as $ns
            | .metadata.name as $q
+           | (.status.fleet.id // "") as $fid
            | .status.memberStatuses[]?
-           | [$ns, $q, .dataPlane, .name, .clientEndpoint, .peerEndpoint] | @tsv' "$tmp/ours.json" > "$tmp/members.tsv" 2>/dev/null || true
+           | [$ns, $q, $fid, .dataPlane, .name, .clientEndpoint, .peerEndpoint] | @tsv' "$tmp/ours.json" > "$tmp/members.tsv" 2>/dev/null || true
     echo "harness quorums: $(jq '.items | length' "$tmp/ours.json")"
     cat "$tmp/members.tsv"
     rm -rf "$tmp"
-Expect: an optional foreign-quorum note, a `harness quorums: <n>` count, then one TSV row per live member: `<ns> <quorum> <plane> <member> <client-url> <peer-url>`
-Success: the count matches the live harness quorums and every row has six columns — checks are scoped to harness-owned quorums (the fleet is shared); foreign quorums are reported and ignored
+Expect: an optional foreign-quorum note, a `harness quorums: <n>` count, then one TSV row per live member: `<ns> <quorum> <fleet-id> <plane> <member> <client-url> <peer-url>`
+Success: the count matches the live harness quorums and every row has seven columns (`status.fleet.id` non-empty) — checks are scoped to harness-owned quorums (the fleet is shared); foreign quorums are reported and ignored
 On failure: stop — a jq or kubectl error here poisons every later member row
 Idempotent: yes (read-only)
 CI equivalent: `scripts/aws/verify.sh` group 2 (its members.tsv build)
@@ -314,56 +315,57 @@ Command:
     jq -r '.items[]
            | .metadata.namespace as $ns
            | .metadata.name as $q
+           | (.status.fleet.id // "") as $fid
            | .status.memberStatuses[]?
-           | [$ns, $q, .dataPlane, .name, .clientEndpoint, .peerEndpoint] | @tsv' "$tmp/ours.json" > "$tmp/members.tsv" 2>/dev/null || true
+           | [$ns, $q, $fid, .dataPlane, .name, .clientEndpoint, .peerEndpoint] | @tsv' "$tmp/ours.json" > "$tmp/members.tsv" 2>/dev/null || true
     if ! grep -q . "$tmp/members.tsv"; then
       echo "no live member endpoints published; member-path checks skipped (run after launch)"
     else
-      while IFS=$'\t' read -r ns quorum dp member client_url peer_url; do
+      while IFS=$'\t' read -r ns quorum fid dp member client_url peer_url; do
         [ -n "$dp" ] || continue
         cport="${client_url##*:}"; pport="${peer_url##*:}"
-        got_c="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$quorum" get service "$member" \
+        got_c="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$fid" get service "$member" \
           -o jsonpath='{.spec.ports[?(@.name=="client")].nodePort}' 2>/dev/null || true)"
-        got_p="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$quorum" get service "$member" \
+        got_p="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$fid" get service "$member" \
           -o jsonpath='{.spec.ports[?(@.name=="peer")].nodePort}' 2>/dev/null || true)"
-        policy="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$quorum" get service "$member" \
+        policy="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$fid" get service "$member" \
           -o jsonpath='{.spec.externalTrafficPolicy}' 2>/dev/null || true)"
         [ "$got_c" = "$cport" ] && [ "$got_p" = "$pport" ] && [ "$policy" = Local ] \
           && echo "PASS $dp/$quorum: Service $member publishes NodePorts $cport/$pport (Local)" \
           || echo "FAIL $dp/$quorum: Service $member NodePorts/policy ($got_c/$got_p/$policy)"
-        addr="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$quorum" get member "$member" \
+        addr="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$fid" get member "$member" \
           -o jsonpath='{.spec.advertisement.address}' 2>/dev/null || true)"
-        anode="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$quorum" get member "$member" \
+        anode="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$fid" get member "$member" \
           -o jsonpath='{.spec.advertisement.nodeName}' 2>/dev/null || true)"
-        stip="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$quorum" get member "$member" \
+        stip="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$fid" get member "$member" \
           -o jsonpath='{.status.nodeIP}' 2>/dev/null || true)"
-        podip="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$quorum" get pod "$member" \
+        podip="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$fid" get pod "$member" \
           -o jsonpath='{.status.hostIP}' 2>/dev/null || true)"
-        podnode="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$quorum" get pod "$member" \
+        podnode="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$fid" get pod "$member" \
           -o jsonpath='{.spec.nodeName}' 2>/dev/null || true)"
         [ -n "$addr" ] && [ "$addr" = "$podip" ] && [ "$addr" = "$stip" ] && [ -n "$anode" ] && [ "$anode" = "$podnode" ] \
           && echo "PASS $dp/$quorum: member $member advertises its pod's node IP ($addr)" \
           || echo "FAIL $dp/$quorum: member $member advertisement ($addr/$stip/$podip $anode/$podnode)"
-        skip="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$quorum" get pod "$member" -o json 2>/dev/null \
+        skip="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$fid" get pod "$member" -o json 2>/dev/null \
           | jq -r '[.spec.containers[]? | ((.args // []) + (.command // []))[] | select(contains("skip-client-san"))] | length' 2>/dev/null || true)"
         [ "$skip" = 0 ] \
           && echo "PASS $dp/$quorum: no pod flag skips the peer SAN check on $member" \
           || echo "FAIL $dp/$quorum: a container of $member skips the peer SAN check"
-        ips="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$quorum" get endpointslice \
+        ips="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$fid" get endpointslice \
           -l "kubernetes.io/service-name=$member" -o jsonpath='{.items[*].endpoints[*].addresses[*]}' 2>/dev/null || true)"
         [ -n "$ips" ] \
           && echo "PASS $dp/$quorum: kube-proxy has a ready endpoint for $member" \
           || echo "FAIL $dp/$quorum: no ready endpoint for $member"
-        phase="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$quorum" get pvc "$member-data" \
+        phase="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$fid" get pvc "$member-data" \
           -o jsonpath='{.status.phase}' 2>/dev/null || true)"
-        class="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$quorum" get pvc "$member-data" \
+        class="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$fid" get pvc "$member-data" \
           -o jsonpath='{.spec.storageClassName}' 2>/dev/null || true)"
-        mode="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$quorum" get pvc "$member-data" \
+        mode="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$fid" get pvc "$member-data" \
           -o jsonpath='{.spec.volumeMode}' 2>/dev/null || true)"
         [ "$phase" = Bound ] && [ "$class" = "$MEMBER_STORAGE_CLASS" ] && { [ -z "$mode" ] || [ "$mode" = Filesystem ]; } \
           && echo "PASS $dp/$quorum: PVC $member-data Bound on $MEMBER_STORAGE_CLASS (Filesystem)" \
           || echo "FAIL $dp/$quorum: PVC $member-data ($phase/$class/$mode)"
-        mnt="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$quorum" get pod "$member" -o json 2>/dev/null \
+        mnt="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" -n "$fid" get pod "$member" -o json 2>/dev/null \
           | jq -r --arg path /var/lib/etcd-member --arg claim "$member-data" '
             .spec as $s
             | [ $s.containers[]? | select(.name == "etcd") | .volumeMounts[]?
@@ -403,14 +405,14 @@ Command:
       | jq '{items: [.items[] | select(.metadata.labels["harness-quorum"] == "true")]}' > "$tmp/ours.json"
     jq -r '.items[]
            | select((.spec.endpoint.provider // "external") == "aws-nlb")
-           | [.metadata.namespace, .metadata.name, (.status.endpoint // "")] | @tsv' "$tmp/ours.json" > "$tmp/nlb.tsv" 2>/dev/null || true
+           | [.metadata.namespace, .metadata.name, (.status.fleet.id // ""), (.status.endpoint // "")] | @tsv' "$tmp/ours.json" > "$tmp/nlb.tsv" 2>/dev/null || true
     if ! grep -q . "$tmp/nlb.tsv"; then
       echo "no live aws-nlb quorums; endpoint-tier checks skipped (run after launch)"
     else
       urls=""
       range="${ENDPOINT_PORT_RANGE:-2379-2428}"
-      while IFS=$'\t' read -r ns quorum url; do
-        [ -n "$quorum" ] || continue
+      while IFS=$'\t' read -r ns quorum fid url; do
+        [ -n "$quorum" ] && [ -n "$fid" ] || continue
         urls+="$url"$'\n'
         slot=""
         while read -r name arn dns state; do
@@ -419,7 +421,7 @@ Command:
               --query 'Listeners[].ListenerArn' --output text --profile "$AWS_PROFILE" --region "$AWS_REGION" 2>/dev/null \
             | tr '\t' '\n' | grep . \
             | xargs -r -n 20 aws --profile "$AWS_PROFILE" --region "$AWS_REGION" elbv2 describe-tags \
-                --query "TagDescriptions[?Tags[?Key=='etcdcluster' && Value=='$quorum']].ResourceArn" \
+                --query "TagDescriptions[?Tags[?Key=='etcdcluster' && Value=='$fid']].ResourceArn" \
                 --output text --resource-arns 2>/dev/null \
             | tr '\t' '\n' | grep . || true)"
           for larn in $tagged; do
@@ -438,10 +440,7 @@ Command:
         else
           echo "FAIL $ns/$quorum: status.endpoint ($url) vs the pool slot ($slot)"
         fi
-        tgname="$quorum-tg"
-        if [ ${#tgname} -gt 32 ]; then
-          tgname="${tgname:0:23}-$(printf '%s' "$quorum" | sha256sum | cut -c1-8)"
-        fi
+        tgname="$fid-tg"
         tg="$(aws elbv2 describe-target-groups --names "$tgname" \
           --query 'TargetGroups[0].TargetGroupArn' --output text --profile "$AWS_PROFILE" --region "$AWS_REGION" 2>/dev/null || true)"
         have="$(aws elbv2 describe-target-health --target-group-arn "$tg" \
@@ -449,10 +448,10 @@ Command:
           | awk 'NF >= 2 {print $1 ":" $2}' | sort -u || true)"
         want=""
         for c in "${DATA_PLANES[@]}"; do
-          for svc in $(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n "$quorum" get services -o name 2>/dev/null \
+          for svc in $(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n "$fid" get services -o name 2>/dev/null \
               | sed -n "s|^service/$quorum-||p" || true); do
             [ -n "$svc" ] || continue
-            for ip in $(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n "$quorum" get endpointslice \
+            for ip in $(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n "$fid" get endpointslice \
                 -l "kubernetes.io/service-name=$quorum-$svc" \
                 -o jsonpath='{.items[*].endpoints[*].addresses[*]}' 2>/dev/null || true); do
               want+="$ip:2379"$'\n'
@@ -579,7 +578,7 @@ Command:
     fi
     account="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
     arn="arn:aws:iam::$account:role/$DP_ADMIN_ROLE"
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     for c in "${DATA_PLANES[@]}"; do
       ae="$(aws eks describe-access-entry --cluster-name "$FLEET-$c" --principal-arn "$arn" \
         --query '[accessEntry.type,accessEntry.username,accessEntry.kubernetesGroups]' --output text \
@@ -842,10 +841,10 @@ Command:
     tmp="$(mktemp -d)"
     kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get etcdclusters -A -o json 2>/dev/null \
       | jq '{items: [.items[] | select(.metadata.labels["harness-quorum"] == "true")]}' > "$tmp/ours.json"
-    jq -r '.items[] | [.metadata.name] | @tsv' "$tmp/ours.json" 2>/dev/null | while IFS=$'\t' read -r quorum; do
-      [ -n "$quorum" ] || continue
+    jq -r '.items[] | [.metadata.name, (.status.fleet.id // "")] | @tsv' "$tmp/ours.json" 2>/dev/null | while IFS=$'\t' read -r quorum fid; do
+      [ -n "$quorum" ] && [ -n "$fid" ] || continue
       for c in "${DATA_PLANES[@]}"; do
-        bad="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n "$quorum" get pods -o json 2>/dev/null \
+        bad="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n "$fid" get pods -o json 2>/dev/null \
           | jq -r '
             [.items[] | select(
               ([.spec.containers[]?.env[]? | select(.name == "AWS_ROLE_ARN" or .name == "AWS_WEB_IDENTITY_TOKEN_FILE")] | length > 0)
@@ -1058,7 +1057,7 @@ CI equivalent: `scripts/aws/verify.sh` `cleanup` (its EXIT trap)
 Command:
     c="${DATA_PLANES[0]}"
     ns="eqo-probe"
-    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:6209448df9ea6fced89736b4498aada2fad5561bcd91bed2a466db09f3a18537}"
+    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:3cd40ceb6e0fada9ffafa7a254de5b09f2f8a284e012abea390fdf3d2171c016}"
     data_root="${MEMBER_DATA_ROOT:-/var/lib/etcd-quorum}"
     node="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" get pods -A \
       -l app.kubernetes.io/name=etcd-member -o jsonpath='{.items[0].spec.nodeName}' 2>/dev/null || true)"
@@ -1140,7 +1139,7 @@ CI equivalent: `scripts/aws/node-probe.sh <c> storage`
 Command:
     c="${DATA_PLANES[0]}"
     ns="eqo-probe"
-    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:6209448df9ea6fced89736b4498aada2fad5561bcd91bed2a466db09f3a18537}"
+    image="${PROBE_IMAGE:-quay.io/openshift/origin-etcd@sha256:3cd40ceb6e0fada9ffafa7a254de5b09f2f8a284e012abea390fdf3d2171c016}"
     ca=/etc/etcd/tls/ca/ca.crt; cert=/etc/etcd/tls/server/tls.crt; keyf=/etc/etcd/tls/server/tls.key
     tmp="$(mktemp -d)"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" get members -A -o json 2>/dev/null \

@@ -22,6 +22,11 @@ persistent volumes (83 assertions).
 
 - [`DESIGN.md`](DESIGN.md) — high-level design (architecture, components,
   CRD model, security model, deployment profiles, risks, build sequence).
+- [`AGENTS.md`](AGENTS.md), [`CONTRIBUTING.md`](CONTRIBUTING.md),
+  [`TESTING.md`](TESTING.md), [`REVIEW.md`](REVIEW.md) — the agent-first
+  SDLC: the agent guide, the contributor loop, the three verification
+  tiers and the review passes (ADR-0051). Contributor skills and agent
+  roles live in [`.agents/`](.agents/).
 - [`docs/adr/`](docs/adr/) — architecture decision records. Index:
   [`docs/adr/README.md`](docs/adr/README.md).
 - [`scripts/`](scripts/) — the harness lifecycle scripts: `kind/`

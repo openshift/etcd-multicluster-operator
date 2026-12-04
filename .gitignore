@@ -16,3 +16,6 @@ e2e-artifacts/
 state/
 harness/e2e/consumer/oracle/oracle
 *.kubeconfig
+
+# Local plan scratch (work-item plans live in the issue tracker, #65)
+/plans/

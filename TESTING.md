@@ -1,0 +1,178 @@
+# Testing and verification
+
+How this repository proves a change, and where a new test belongs. Decision
+record: [ADR-0051](docs/adr/0051-agent-first-repository-architecture-and-tiered-verification.md)
+(tiers: #49, #61). Agent summary: [`AGENTS.md`](AGENTS.md). Suite-by-suite
+detail (what each proves, budgets, judgment boundaries):
+[`skills/mco-suite-run/references/suites.md`](skills/mco-suite-run/references/suites.md).
+
+## The three verification tiers
+
+Verification is tiered by cost. Tier 1 is owed always, Tier 2 is selected
+mechanically from the diff, Tier 3 runs once per merge batch.
+
+| Tier | Cadence | Command | What it covers |
+|---|---|---|---|
+| 1 | every commit and chunk | `make gates` | `test lint api-lint` in **both** submodules, then superproject `lint meta-test image-gate` |
+| 2 | each work-item branch | `scripts/select-suites.sh` (`make verify-plan`), then the suites it names | targeted `kind` suites, in producer order, plus the one-time witnesses the diff triggers |
+| 3 | each merge batch | full `kind` set + `scripts/sop-control/aws-verify-chain.sh --mode merge-batch` | the real-infrastructure chain under `sop-control` |
+
+Rules that make the tiers trustworthy:
+
+- **Both submodules, always.** `make gates` runs both operators' gates whichever
+  repository visibly changed: a sibling consumes naming schemes and API shapes
+  as admission invariants without naming them in code, so "the other repo
+  needs no change" is a claim the gates test, not assume (#61).
+- **Selection is a floor.** `select-suites.sh` reads the diff in all three
+  repositories (against `origin/main`); a path no rule recognizes owes the full
+  `kind` hostPath and PVC set. Its table test is `harness/select-suites-test.sh`.
+- **Evidence goes in the MR**: the selector output, per-suite assertion tallies
+  and, for Tier 3, the `VERIFY_CHAIN_RESULT:` block.
+- Hosted CI (GitHub Actions) and scheduled scans are not wired yet; that is
+  tracked in #64. Until then every tier is run locally.
+
+Skill: `.agents/skills/verify-change` walks the three tiers and formats the
+evidence.
+
+## What Tier 1 runs
+
+| Gate | Where | Catches |
+|---|---|---|
+| `make test` | each submodule | manifests/generate drift, `fmt`, `vet`, envtest unit tests |
+| `make lint` | each submodule | `golangci-lint` findings |
+| `make api-lint` | each submodule | OpenShift `kube-api-linter` findings on `./api/...` (zero allowed) |
+| `harness/lint-pipelines.sh` | superproject | pipelines that mask an exit code |
+| `harness/path-gate.sh` | superproject | script path literals and `source`s that do not resolve |
+| `harness/iam-neutrality.sh` | superproject | IAM templates that name a site |
+| `harness/portability-gate.sh` | superproject | region, zone, account, owner or binding values in portable files |
+| `harness/zero-state-gate.sh` | superproject | zero-state helpers outside `harness/aws/e2e/lib.sh` |
+| `harness/skills-gate.sh` | superproject | skill contract, control-guard replay, `.claude/skills` wiring |
+| `scripts/sop-control/guard-test.sh` | superproject | the control guard, the verdict, chain certification, the repo hook |
+| `.agents/agents/code-chunk/guard-test.sh` | superproject | the coding-chunk guard |
+| `harness/select-suites-test.sh` | superproject | the suite selector's table |
+| `make meta-test` | superproject | the harness's own failure enforcement (ADR-0023) |
+| `make image-gate` | superproject | non-Red-Hat or upstream etcd image references |
+
+`make fips-check` (every operator pod reports FIPS mode) runs against a deployed
+lab, after `make deploy` and before the suites; it is part of `make e2e`, not of
+`make gates`.
+
+## Reading a failure
+
+Classify before fixing; the fix lives in a different place for each class.
+
+- **Product** — the operator did the wrong thing. Fix the code, add the lowest
+  layer test that would have caught it.
+- **Harness** — the suite or script is wrong (a bad assertion, a wrong path, an
+  order assumption). Fix forward in the harness; never edit a suite while a
+  chain is running it.
+- **Environment** — the lab or account, not the change (a cold registry pull,
+  kernel limits, a stopped node, a stale kubeconfig). Record it, repair the
+  environment, re-run; it is not a green result until it re-runs green.
+
+A suite that passed only because a watchdog intervened has failed
+(`scripts/watchdog.sh --report`).
+
+## Where a new test belongs
+
+Put the test at the cheapest layer that can fail for the right reason.
+
+| What you are proving | Layer | Where / how |
+|---|---|---|
+| Pure logic, a classifier, version parsing, name derivation, IAM document reflection | Go unit test | next to the code in each submodule; `make test` |
+| CRD CEL rules, admission webhook, controller reconcile against an API server | `envtest` | `make test` in the submodule (`internal/controller`, `internal/webhook`) |
+| Multi-cluster projection, VIP, rolling update, PVC mechanics, node restarts | `kind` suite | `harness/e2e/*.sh`, run as `make e2e-<suite>` |
+| Real EBS, NLB, STS, TGW, Karpenter behaviour | AWS suite | `harness/aws/e2e/*.sh`, driven by `harness/aws/e2e/run.sh` |
+| ROSA HCP behaviour (SCC posture, web identity, mixed fleet) | OpenShift verify | `scripts/openshift/verify.sh` and the `mco-rosa-verify` skill |
+| A harness script's shape (paths, pipelines, portability, zero state) | repo gate | `harness/*-gate.sh`, `harness/lint-pipelines.sh`, with a table test when it parses input |
+
+`test/e2e` inside each submodule is an unused scaffold; real end-to-end lives
+here. A bug found only by a live suite earns a cheaper regression test below it
+when the logic can be isolated.
+
+## The kind lab: mechanics and sharp edges
+
+Five `kind` clusters (`mgmt`, `dp1`..`dp4`) on rootless Podman with a local
+registry. Every make target runs inside the devcontainer `eqo-dev` through
+`podman exec`.
+
+1. **Mount check.** The container runs the tree it was *created* from. After a
+   re-checkout or move, confirm the bind mount before trusting a result:
+   `podman container inspect eqo-dev --format '{{range .Mounts}}{{.Source}}{{"\n"}}{{end}}'`.
+   Wrong tree: `make dev-down dev-up`.
+2. **Kind network.** A fresh container is not on the `kind` network, and every
+   in-container cluster call then fails with a `dial tcp ...:6443: i/o timeout`
+   that looks like a dead cluster. Fix: `podman network connect kind eqo-dev`
+   (or re-run `make clusters-up`).
+3. **Warm the ladder.** `make warm-ladder` pre-pulls the update ladder's rungs
+   so `e2e-update` never meets a cold upstream registry pull (throttling surfaces
+   as `CanaryTimedOut`). Run it after `clusters-up` and before `e2e-update`.
+4. **Watchdog.** `scripts/watchdog.sh --report` prints recorded interventions and
+   exits non-zero if there were any. An intervention is a product finding, not
+   steady state; run `--report` at the end of any unattended run.
+5. **Host kernel limits.** Five systemd-running kind nodes exhaust the defaults:
+   `fs.inotify.max_user_instances` must be at least 1024, and
+   `kernel.keys.maxkeys` (default 200) must be raised or pods fail to create
+   containers. `skills/mco-launch-kind` carries the exact commands.
+6. **CRD shape change = reset.** A spec field added or removed means
+   `make clusters-down clusters-up images deploy`, never reuse.
+7. **Order.** Suites are producers for each other (`create` → `admission` →
+   `scale` → `readvertise` → `consumer` → `replace` → `update` → `destroy`);
+   `e2e-multi`, `e2e-pvc` and `perf-smoke` are self-contained. Run an explicit
+   subset in that order; `make verify-plan` already does.
+
+## AWS and OpenShift (ROSA HCP) fleet verification
+
+**Binding versus shape.** `scripts/aws/site.env` (gitignored; profile, region,
+fleet, admin CIDRs) says *who and where*; the checked-in `scripts/aws/params.env`
+says *what shape*. OpenShift adds `scripts/openshift/site.env`. Portable files
+(docs, skills, `harness/`, `.agents/`) never carry binding values; the
+portability gate enforces it.
+
+**Control runs.** `scripts/sop-control/run.sh <skill>` executes one skill
+headlessly under `scripts/sop-control/guard.sh`. The default control model is
+`rits/thinkingmachines/Inkling-2-Small` (`MCO_CONTROL_MODEL` overrides it). The
+verdict is mechanical, from the assistant's own line-anchored markers
+(`scripts/sop-control/verdict.sh`):
+
+| rc | Meaning |
+|---|---|
+| 0 | `SOP-DONE: <skill>` printed, no `SOP-STOP:` |
+| 2 | `SOP-STOP:` printed (wins over a `DONE`) |
+| 3 | no marker, or a `DONE` naming another skill |
+
+Render a run for per-step judging with `scripts/sop-control/steps.sh <log>`; the
+rubric is `scripts/sop-control/judge.md`.
+
+**The chain.** `scripts/sop-control/aws-verify-chain.sh` runs gates, registry,
+deploy, verify-fleet and e2e, with `--dry-run` to print the plan first. It is
+**dual-certified**: the control run must print `SOP-DONE`, *and* the runner's own
+`chain-<ts>.exit` must carry `CHAIN_RESULT: PASS <n> FAIL 0 rc=0` with
+`stopped_at=-`. A model that claims success over a red chain exits 4. Each outer
+step logs UTC start, end and `elapsed=`.
+
+**ROSA, two phases.**
+- *Phase 1* attaches a standing ROSA HCP cluster named in the OpenShift binding
+  (`mco-rosa-preflight` → `-network` → `-images` → `-identity` → `-launch` →
+  `-verify`).
+- *Phase 2* creates the cluster first (`mco-rosa-create`), then hydrates it through
+  the same layers (`mco-rosa-hydrate`). The seam: with `ROSA_CLUSTER_ID` empty,
+  `scripts/openshift/lib.sh` derives the cluster fields from run state.
+
+**Witness re-run rules** (the selector prints the ones a diff triggers; evidence
+holds until the machinery it witnessed changes):
+
+| Witness | Scope | Re-run when |
+|---|---|---|
+| `L0` empty-version window | kind-only (`e2e-update`); AWS notes only, never gates | the member stamp/version path changes |
+| `W1` single-voter PVC in-place crash (ADR-0050) | kind `e2e-pvc` | in-place intent, claim retention or version classifier changes |
+| `W2` founder data hygiene, no cleaner pods (ADR-0050) | kind `e2e-create` | member projection, pod template or data-dir handling changes |
+| `samename` (#54, ADR-0049) | AWS, single hub, runs in every `merge-batch` | identity derivation, plane-namespace naming or target-group/listener tagging changes |
+
+Cross-hub same-name resolution is proven **by construction**, not by a second
+management cluster: the fleet identity is `(clusterID, namespace, name)`
+(ADR-0049), the cross-namespace case runs live in `samename`, and a unit test on
+the identity tuple covers cross-`clusterID`.
+
+**Timing.** Measured baselines (2026-12-02) and per-suite budgets are in
+`suites.md`; the chain's total `elapsed=` is recorded in its exit file.

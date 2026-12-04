@@ -43,6 +43,10 @@ findings=0
 ok_target() {
   case "$1" in
     "$ROOT/state"|"$ROOT/state/"*) return 0 ;;
+    # e2e-artifacts/ is gitignored with a directory-only pattern, which
+    # `git check-ignore` does not match until the directory exists — a
+    # fresh clone has none, so name it here like state/.
+    "$ROOT/e2e-artifacts"|"$ROOT/e2e-artifacts/"*) return 0 ;;
   esac
   git -C "$ROOT" check-ignore -q -- "$1" 2>/dev/null && return 0
   [ -e "$1" ]

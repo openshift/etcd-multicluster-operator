@@ -183,25 +183,31 @@ Command:
     oidc="$(sed -n 's/^ROSA_OIDC_CONFIG_ID=//p' "$AWS_STATE_DIR/rosa/oidc.env")"
     pub="$(aws cloudformation describe-stacks --profile "$AWS_PROFILE" --region "$AWS_REGION" --stack-name "$FLEET-rosa-$ROLE-vpc" --query "Stacks[0].Outputs[?OutputKey=='PublicSubnetIds'].OutputValue" --output text)"
     priv="$(aws cloudformation describe-stacks --profile "$AWS_PROFILE" --region "$AWS_REGION" --stack-name "$FLEET-rosa-$ROLE-vpc" --query "Stacks[0].Outputs[?OutputKey=='PrivateSubnetIds'].OutputValue" --output text)"
-    acct="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text)"
-    rosa create cluster --hosted-cp \
-      --cluster-name "$FLEET-rosa-$ROLE" \
-      --region "$AWS_REGION" \
-      --version "$version" \
-      --machine-cidr "$cidr" \
-      --compute-machine-type "m7i.xlarge" \
-      --replicas 3 \
-      --subnet-ids "$pub,$priv" \
-      --operator-roles-prefix "$FLEET-rosa-$ROLE" \
-      --oidc-config-id "$oidc" \
-      --role-arn "$INSTALLER_ROLE_ARN" \
-      --support-role-arn "$SUPPORT_ROLE_ARN" \
-      --worker-iam-role-arn "$WORKER_ROLE_ARN" \
-      --mode auto --yes
-Expect: a `Cluster '$FLEET-rosa-$ROLE' has been created.` line, then the CLI's own cluster description (ID, API URL, State: installing or pending)
-Success: the printed description names the cluster, its ID and an API URL on openshiftapps.com, and its OpenShift Version equals the pinned `$version` — the amd64-only machine pool (D7, m7i.xlarge x3 over the VPC's three private subnets) and the public endpoint are the created shape; the hosted control plane is multi-AZ by construction (rosa 1.2.68 deprecates `--multi-az` for hosted clusters)
+    INSTALLER_ROLE_ARN="$(aws iam get-role --profile "$AWS_PROFILE" --region "$AWS_REGION" --role-name "$FLEET-HCP-ROSA-Installer-Role" --query Role.Arn --output text)"
+    SUPPORT_ROLE_ARN="$(aws iam get-role --profile "$AWS_PROFILE" --region "$AWS_REGION" --role-name "$FLEET-HCP-ROSA-Support-Role" --query Role.Arn --output text)"
+    WORKER_ROLE_ARN="$(aws iam get-role --profile "$AWS_PROFILE" --region "$AWS_REGION" --role-name "$FLEET-HCP-ROSA-Worker-Role" --query Role.Arn --output text)"
+    if rosa describe cluster --cluster "$FLEET-rosa-$ROLE" --region "$AWS_REGION" >/dev/null 2>&1; then
+      rosa describe cluster --cluster "$FLEET-rosa-$ROLE" --region "$AWS_REGION"
+    else
+      rosa create cluster --hosted-cp \
+        --cluster-name "$FLEET-rosa-$ROLE" \
+        --region "$AWS_REGION" \
+        --version "$version" \
+        --machine-cidr "$cidr" \
+        --compute-machine-type "m7i.xlarge" \
+        --replicas 3 \
+        --subnet-ids "$pub,$priv" \
+        --operator-roles-prefix "$FLEET-rosa-$ROLE" \
+        --oidc-config-id "$oidc" \
+        --role-arn "$INSTALLER_ROLE_ARN" \
+        --support-role-arn "$SUPPORT_ROLE_ARN" \
+        --worker-iam-role-arn "$WORKER_ROLE_ARN" \
+        --mode auto --yes
+    fi
+Expect: either `Cluster '$FLEET-rosa-$ROLE' has been created.` followed by the CLI's initial cluster description, or (on an idempotent re-run) the existing cluster description (`State:` is `waiting`, `validating`, `pending`, `installing`, or `ready`; `API URL:` may still be empty until the hosted control plane finishes provisioning in Step 9)
+Success: the printed description names `$FLEET-rosa-$ROLE`, a non-empty `ID`, `OpenShift Version` equal to the pinned `$version`, and a non-`error` live state (`waiting`, `validating`, `pending`, `installing`, or `ready` — `API URL` on `openshiftapps.com` populates during Step 9's install wait, not at creation return). The amd64-only machine pool (D7, m7i.xlarge x3 over the VPC's three private subnets) and the public endpoint are the created shape; the hosted control plane is multi-AZ by construction (rosa 1.2.68 deprecates `--multi-az` for hosted clusters)
 On failure: stop — report the rosa error verbatim (an OCM cluster limit is an owner escalation; a version-unavailable error means re-pinning is an owner decision; do not delete and retry)
-Idempotent: yes when the cluster already exists (Step 9 converges it); a fresh name creates
+Idempotent: yes (an existing cluster prints its live description and proceeds to Step 9's wait; a fresh name creates with the three `$FLEET-HCP-ROSA-*` account-role ARNs resolved by IAM lookup)
 CI equivalent: `scripts/openshift/create.sh create $ROLE` (its cluster half — the same flags)
 
 ### Step 9: wait for ready, log in, and record the state (the seam's input)

@@ -1,6 +1,6 @@
 ---
 name: mco-suite-run
-description: "Run the AWS e2e chain — the #39 chain runner as ONE step per mode (smoke, merge-batch, or an explicit suite list), detached with step markers and a PASS/FAIL tally, then read back its exit file, CHAIN_RESULT line and the fleet's zero state. Carries references/suites.md: per suite what it proves, its preconditions and producer, its args, its duration budget and its per-act judgment boundary; the fix-forward classification (harness vs product vs environment) and the never-edit-a-running-suite rule; the #49 suite-selection table (which kind and AWS suites each change class requires) and the witness re-run scoping (L0 is a kind-only witness per #52). Covers the L4 runner-role switch. CI equivalent: the chain runner itself."
+description: "Run the AWS e2e chain — the #39 chain runner as ONE step per mode (smoke, merge-batch, or an explicit suite list), detached with step markers and a PASS/FAIL tally, then read back its exit file, CHAIN_RESULT line and the fleet's zero state. Carries references/suites.md: per suite what it proves, its preconditions and producer, its args, its duration budget and its per-act judgment boundary; the fix-forward classification (harness vs product vs environment) and the never-edit-a-running-suite rule; the #49 suite-selection table (which kind and AWS suites each change class requires) and the witness re-run scoping (L0 is a kind-only witness per #52). Covers the L4 runner-role switch. CI equivalent: the chain runner itself, driven end to end (gates, registry, deploy, verify-fleet, e2e, with the chain result certified from its own exit file) by scripts/sop-control/aws-verify-chain.sh."
 ---
 
 # Run the e2e chain (smoke / merge-batch / explicit suites)
@@ -18,12 +18,26 @@ final log line and exit code).
 
 What each suite proves, its duration budget and its judgment boundaries
 live in [`references/suites.md`](references/suites.md) — read it before
-classifying any failure. The #49 suite-selection table (which suites a
-change class requires) and the witness re-run scoping are there too;
-the CI job and the wall-time reduction stay on #49.
+classifying any failure. The #49 suite-selection table (which suites a change class requires),
+measured wall-time baselines and witness re-run scoping are there too
+(ADR-0051); hosted CI migration is tracked in #64.
 
 CI equivalent: the chain runner itself (the skill's Step 2 launches
-it); the suites it runs are the `harness/aws/e2e/*.sh` scripts.
+it); the suites it runs are the `harness/aws/e2e/*.sh` scripts. On a CI
+or host runner, `scripts/sop-control/aws-verify-chain.sh --mode
+merge-batch` is the chain equivalent of the whole skill and of the steps
+before it (Tier 3 of the #49 cadence — once per merge batch): it runs
+this skill's launch under the control runner, then **certifies the
+chain's own exit file** (`CHAIN_RESULT: PASS <n> FAIL 0 rc=0`,
+`stopped_at=-`) so a model that printed `SOP-DONE` over a red chain
+still fails the batch.
+
+The runner stamps every step marker: `CHAIN_STEP: <n>/<total> <name>
+start=<UTC ISO-8601>` and `CHAIN_STEP_DONE: <name> elapsed=<n>s
+end=<UTC ISO-8601>` (the original prefixes are unchanged), and the exit
+file records the chain's total `elapsed=<n>s` beside its
+`CHAIN_RESULT:` line — the measured wall-clock baselines in
+references/suites.md come from these.
 
 ## Inputs
 
@@ -32,7 +46,12 @@ it); the suites it runs are the `harness/aws/e2e/*.sh` scripts.
   CLAUDE_ENV_FILE, a human operator sources them once in their own
   shell). Shape values it relies on: `DATA_PLANES`.
 - **Mode parameter** — `MCO_CHAIN_MODE` in the environment of the shell
-  that runs the steps: `merge-batch` (default; the full gate),
+  that runs the steps (the control runner forwards it, and
+  `FAILURE_DOMAIN`/`TEARDOWN`, through CLAUDE_ENV_FILE): `merge-batch`
+  (default; the full gate — launch one, verify, operate one, stop one,
+  launch three, operate three, failover, stop three, move, multi,
+  readvertise, **samename**, the pool bracket, update, assert-fleet-zero,
+  verify: 18 steps),
   `smoke` (launch one → operate one → stop one), or an explicit suite
   list (space-separated, e.g. `launch:one operate:one stop:one`;
   `launch`/`operate`/`stop` need the `:one|:three` argument, the rest
@@ -128,7 +147,7 @@ Command:
     echo "chain pid $pid mode $mode log ${exit_file%.exit}.log"
     head -2 "${exit_file%.exit}.log"
 Expect: `chain pid <n> mode <mode> log .../chain-<ts>.log`, then the runner's own first lines: `[chain] mode=<mode> steps=<n> log=state/aws/<fleet>.<region>/chain-<ts>.log` and `CHAIN_STEP: 1/<n> <first step>`
-Success: the runner process started with its own log — the chain prints `CHAIN_STEP: <n>/<total> <name>` before each step, `CHAIN_STOPPED_AT: <name> rc=<rc>` on failure, and its EXIT trap clears the harness quorums, asserts the zero state and writes `chain-<ts>.exit` (rc, stopped-at, PASS/FAIL tallies) however it ends; the mode's step list and duration budget are references/suites.md's mode table
+Success: the runner process started with its own log — the chain prints `CHAIN_STEP: <n>/<total> <name>` before each step, `CHAIN_STOPPED_AT: <name> rc=<rc>` on failure, and its EXIT trap clears the harness quorums, asserts the zero state and writes `chain-<ts>.exit` (rc, stopped-at, PASS/FAIL tallies, elapsed, the CHAIN_RESULT line) however it ends; the mode's step list and duration budget are references/suites.md's mode table
 On failure: stop — the runner refused to start (check the printed usage against the arg table: launch/operate/stop need `:one|:three`, the rest take none)
 Idempotent: no (a second chain on the same fleet races the first — one chain at a time)
 CI equivalent: the chain runner is the CI equivalent; this step is its invocation
@@ -149,7 +168,7 @@ Command:
       echo "chain still running; last markers:"
       grep -E '^CHAIN_STEP' "$log" | tail -3
     fi
-Expect: either the four exit-file lines (`rc=`, `stopped_at=`, `pass=`, `fail=`) or the still-running tail with the newest CHAIN_STEP lines
+Expect: either the exit-file lines (`rc=`, `stopped_at=`, `pass=`, `fail=`, `elapsed=<n>s`, `CHAIN_RESULT: PASS <n> FAIL <n> rc=<rc>`) or the still-running tail with the newest CHAIN_STEP lines
 Success: the exit file is non-empty (proceed to Step 4) — or, while it is not, the tail's newest `CHAIN_STEP` line keeps advancing between invocations of this step (a merge-batch runs for hours; references/suites.md's duration budgets say how long each step may take): RE-RUN THIS STEP until the exit file appears
 On failure: stop — a log whose newest `CHAIN_STEP` line is unchanged across two invocations of this step (~25 minutes apart) is stalled: report the step name, the log path and the suite's last output lines (`tail -40 "$log"`); never kill a suite mid-flight to "unstick" it
 Idempotent: yes (a bounded read-only poll)
@@ -163,7 +182,7 @@ Command:
     grep -E '^CHAIN_(RESULT|STOPPED_AT)' "$log" | tail -2
     echo "PASS lines: $(grep -c '^PASS' "$log" || true)  FAIL lines: $(grep -c '^FAIL' "$log" || true)"
     grep -E '^== ' "$log" | tail -20
-Expect: the exit file's four lines, the `CHAIN_RESULT: PASS <n> FAIL <n> rc=<rc>` final line (and, additionally on a failure, `CHAIN_STOPPED_AT: <step> rc=<rc>` mid-log), the whole-log PASS/FAIL counts, and the `== <suite>: N passed, M failed` summary line of every suite that prints one (the `verify` steps are `scripts/aws/verify.sh` runs — their verdict is their exit line `all fleet connectivity checks passed`, no `==` line)
+Expect: the exit file's lines (rc, stopped_at, pass, fail, elapsed and the CHAIN_RESULT line), the `CHAIN_RESULT: PASS <n> FAIL <n> rc=<rc>` final line (and, additionally on a failure, `CHAIN_STOPPED_AT: <step> rc=<rc>` mid-log), the whole-log PASS/FAIL counts, and the `== <suite>: N passed, M failed` summary line of every suite that prints one (the `verify` steps are `scripts/aws/verify.sh` runs — their verdict is their exit line `all fleet connectivity checks passed`, no `==` line)
 Success: `rc=0`, `stopped_at=-`, `CHAIN_RESULT: PASS <n> FAIL 0 rc=0`, no `CHAIN_STOPPED_AT` line, and every suite summary line reports `0 failed` — the chain is green by its own assertion lines, never by the exit code alone
 On failure: stop — report `stopped_at`, the failing suite's summary line and its last FAIL lines; classify the failure per references/suites.md's fix-forward section (product defect / harness-shape defect / flake / environment) BEFORE fixing anything, and never edit a suite while an instance of it is running
 Idempotent: yes (read-only)

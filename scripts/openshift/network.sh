@@ -46,8 +46,12 @@ network_up() {
   # 2. EKS public endpoint allowlist: the ROSA control operator reaches the
   #    planes' public API endpoints through the ROSA VPC's NAT instance.
   #    APPEND ONLY — every existing entry belongs to another network.
+  #    update-cluster-config is asynchronous on EKS: settle any in-progress
+  #    update before reading cur, submit in parallel across planes, then wait
+  #    for every plane's update and publicAccessCidrs read-back to converge.
   local dp cur updated
   for dp in "${DATA_PLANES[@]}"; do
+    wait_eks_updates_settled "$FLEET-$dp"
     cur="$(awsx eks describe-cluster --name "$FLEET-$dp" \
       --query 'cluster.resourcesVpcConfig.publicAccessCidrs' --output text | tr '\t' ',')"
     if [[ ",$cur," == *",$ROSA_BASTION_EIP/32,"* ]]; then
@@ -57,7 +61,35 @@ network_up() {
     updated="$cur,$ROSA_BASTION_EIP/32"
     awsx eks update-cluster-config --name "$FLEET-$dp" \
       --resources-vpc-config "publicAccessCidrs=[$updated]" >/dev/null
-    log "$dp: appended $ROSA_BASTION_EIP/32 to publicAccessCidrs"
+    log "$dp: appending $ROSA_BASTION_EIP/32 to publicAccessCidrs"
+  done
+  for dp in "${DATA_PLANES[@]}"; do
+    wait_eks_updates_settled "$FLEET-$dp"
+    wait_for "$dp publicAccessCidrs includes $ROSA_BASTION_EIP/32" 180 \
+      eks_has_cidr "$FLEET-$dp" "$ROSA_BASTION_EIP/32"
+  done
+}
+
+eks_has_cidr() {
+  local cur
+  cur="$(awsx eks describe-cluster --name "$1" \
+    --query 'cluster.resourcesVpcConfig.publicAccessCidrs' --output text | tr '\t' ',')"
+  [[ ",$cur," == *",$2,"* ]]
+}
+
+eks_lacks_cidr() {
+  ! eks_has_cidr "$1" "$2"
+}
+
+wait_eks_updates_settled() {
+  local cluster="$1" uid st i
+  for uid in $(awsx eks list-updates --name "$cluster" --query 'updateIds[]' --output text 2>/dev/null); do
+    [ -n "$uid" ] || continue
+    for i in $(seq 1 60); do
+      st="$(awsx eks describe-update --name "$cluster" --update-id "$uid" --query 'update.status' --output text 2>/dev/null || echo Unknown)"
+      [ "$st" = "InProgress" ] || break
+      sleep 5
+    done
   done
 }
 
@@ -68,14 +100,20 @@ network_down() {
       --protocol tcp --port "$spec" --cidr "$MGMT_CIDR" >/dev/null 2>&1 || true
   done
   for dp in "${DATA_PLANES[@]}"; do
+    wait_eks_updates_settled "$FLEET-$dp"
     cur="$(awsx eks describe-cluster --name "$FLEET-$dp" \
       --query 'cluster.resourcesVpcConfig.publicAccessCidrs' --output text | tr '\t' ',')"
     if [[ ",$cur," == *",$ROSA_BASTION_EIP/32,"* ]]; then
       cur="${cur/,$ROSA_BASTION_EIP\/32/}"; cur="${cur/$ROSA_BASTION_EIP\/32,/}"
       awsx eks update-cluster-config --name "$FLEET-$dp" \
         --resources-vpc-config "publicAccessCidrs=[$cur]" >/dev/null
-      log "$dp: removed $ROSA_BASTION_EIP/32 from publicAccessCidrs"
+      log "$dp: removing $ROSA_BASTION_EIP/32 from publicAccessCidrs"
     fi
+  done
+  for dp in "${DATA_PLANES[@]}"; do
+    wait_eks_updates_settled "$FLEET-$dp"
+    wait_for "$dp publicAccessCidrs lacks $ROSA_BASTION_EIP/32" 180 \
+      eks_lacks_cidr "$FLEET-$dp" "$ROSA_BASTION_EIP/32"
   done
 }
 

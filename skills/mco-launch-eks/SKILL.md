@@ -185,7 +185,7 @@ Command:
       echo "control-plane target is not the fleet's EKS control member - the quorum namespace there is the external control plane's own layer's (mco-rosa-launch); step skipped"
       exit 0
     fi
-    ns="$(sed -n 's/^QUORUM_NAMESPACE="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    ns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     [ -n "$ns" ] || { echo "SHAPE-DEFECT: no QUORUM_NAMESPACE in scripts/lib.sh"; exit 1; }
     kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" create namespace "$ns" 2>/dev/null || true
     kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" get namespace "$ns" -o name

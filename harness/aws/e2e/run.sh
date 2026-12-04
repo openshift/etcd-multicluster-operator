@@ -16,7 +16,8 @@
 #                                           launch three -> operate
 #                                           three -> failover -> stop
 #                                           three -> move -> multi ->
-#                                           readvertise -> [operators at
+#                                           readvertise -> samename ->
+#                                           [operators at
 #                                           ENDPOINT_PORT_RANGE=2379-2381
 #                                           -> pool -> operators
 #                                           restored] -> update ->
@@ -24,16 +25,18 @@
 #   harness/aws/e2e/run.sh <suite[:arg]>... explicit suites, in order
 #                                           (launch/operate/stop take
 #                                           :one|:three; failover, move,
-#                                           multi, readvertise, pool,
-#                                           update and verify take no
+#                                           multi, readvertise, samename,
+#                                           pool, update and verify take no
 #                                           argument; pool is bracketed
 #                                           by the operator redeploy and
 #                                           its restore, as in
 #                                           merge-batch)
 #
 # Markers (one per step, teed to the log and stdout):
-#   CHAIN_STEP: <n>/<total> <name>     before each step
-#   CHAIN_STEP_DONE: <name>            after a step exits 0
+#   CHAIN_STEP: <n>/<total> <name> start=<UTC ISO-8601>
+#                                      before each step
+#   CHAIN_STEP_DONE: <name> elapsed=<n>s end=<UTC ISO-8601>
+#                                      after a step exits 0
 #   CHAIN_STOPPED_AT: <name> rc=<rc>   the failing step, then the chain
 #                                      exits
 #   CHAIN_RESULT: PASS <n> FAIL <n> rc=<rc>   the final line
@@ -41,7 +44,13 @@
 # Logs go to $AWS_STATE_DIR/chain-<ts>.log (tee); the EXIT trap writes
 # $AWS_STATE_DIR/chain-<ts>.exit holding rc=, stopped_at=, pass= and
 # fail= (the PASS/FAIL line counts of the whole log, the trap's own
-# zero-state lines included). The trap also restores the control
+# zero-state lines included), elapsed=<n>s (the chain's wall clock) and
+# the CHAIN_RESULT line itself — the file is self-certifying: a green
+# chain reads `CHAIN_RESULT: PASS <n> FAIL 0 rc=0` with `stopped_at=-`
+# (scripts/sop-control/aws-verify-chain.sh checks exactly that). The
+# step markers keep their original prefixes (`CHAIN_STEP: <n>/<total>
+# <name>`, `CHAIN_STEP_DONE: <name>`); the timestamps and elapsed
+# seconds are appended after the name. The trap also restores the control
 # operator's flags if the pool bracket changed them and the restore step
 # never ran, and skips the quorum clear + zero-state assert when
 # TEARDOWN=0 is set in the environment (debugging a broken chain on a
@@ -58,6 +67,7 @@ source "$(dirname "$0")/lib.sh"
 
 E2E_DIR="$(cd "$(dirname "$0")" && pwd)"
 AWS_E2E_RUN_TS="$(date -u +%Y%m%dT%H%M%SZ)"
+CHAIN_T0=$SECONDS
 LOG="$AWS_STATE_DIR/chain-$AWS_E2E_RUN_TS.log"
 EXIT_FILE="$AWS_STATE_DIR/chain-$AWS_E2E_RUN_TS.exit"
 : > "$EXIT_FILE" 2>/dev/null || true
@@ -68,7 +78,7 @@ usage: $0 smoke | merge-batch | <suite[:arg]>...
   smoke        launch one -> operate one -> stop one
   merge-batch  the full merge-batch gate (see the header comment)
   suites       launch:one|three operate:one|three stop:one|three
-               failover move multi readvertise pool update verify
+               failover move multi readvertise samename pool update verify
 EOF
   exit 2
 }
@@ -165,6 +175,7 @@ case "${1:-}" in
     add_step move s_move
     add_step multi s_multi
     add_step readvertise s_readvertise
+    add_step samename s_samename
     add_step pool-deploy s_pool_deploy
     add_step pool s_pool
     add_step pool-restore s_pool_restore
@@ -186,10 +197,12 @@ esac
 # chain after its first step.
 CHAIN_STOPPED_AT="-"
 run() {
-  local i="$1" rc=0
-  printf 'CHAIN_STEP: %d/%d %s\n' "$((i + 1))" "${#STEP_NAMES[@]}" "${STEP_NAMES[$i]}"
+  local i="$1" rc=0 step_t0 step_elapsed
+  step_t0=$SECONDS
+  printf 'CHAIN_STEP: %d/%d %s start=%s\n' "$((i + 1))" "${#STEP_NAMES[@]}" "${STEP_NAMES[$i]}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   if "${STEP_FUNCS[$i]}"; then
-    printf 'CHAIN_STEP_DONE: %s\n' "${STEP_NAMES[$i]}"
+    step_elapsed=$((SECONDS - step_t0))
+    printf 'CHAIN_STEP_DONE: %s elapsed=%ss end=%s\n' "${STEP_NAMES[$i]}" "$step_elapsed" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   else
     rc=$?
     printf 'CHAIN_STOPPED_AT: %s rc=%d\n' "${STEP_NAMES[$i]}" "$rc"
@@ -207,7 +220,7 @@ run() {
 # quorum clear and the zero-state assert (never the .exit file).
 on_exit() {
   local rc="$?"
-  local residue=0 before_failures pass fail
+  local residue=0 before_failures pass fail chain_elapsed
   if [ "${NEED_RESTORE:-0}" = 1 ]; then
     printf '[chain] restoring the control operator (deploy.sh operators, default --endpoint-port-range)\n'
     if env -u ENDPOINT_PORT_RANGE "$AWS_DIR/deploy.sh" operators; then
@@ -232,12 +245,16 @@ on_exit() {
   fi
   pass="$(grep -c '^PASS' "$LOG" 2>/dev/null || true)"
   fail="$(grep -c '^FAIL' "$LOG" 2>/dev/null || true)"
+  chain_elapsed=$((SECONDS - CHAIN_T0))
+  printf '[chain] elapsed=%ss\n' "$chain_elapsed"
   printf 'CHAIN_RESULT: PASS %d FAIL %d rc=%d\n' "${pass:-0}" "${fail:-0}" "$rc"
   {
     printf 'rc=%d\n' "$rc"
     printf 'stopped_at=%s\n' "$CHAIN_STOPPED_AT"
     printf 'pass=%d\n' "${pass:-0}"
     printf 'fail=%d\n' "${fail:-0}"
+    printf 'elapsed=%ss\n' "$chain_elapsed"
+    printf 'CHAIN_RESULT: PASS %d FAIL %d rc=%d\n' "${pass:-0}" "${fail:-0}" "$rc"
   } > "$EXIT_FILE"
 }
 trap on_exit EXIT
