@@ -65,7 +65,7 @@ network_up() {
   done
   for dp in "${DATA_PLANES[@]}"; do
     wait_eks_updates_settled "$FLEET-$dp"
-    wait_for "$dp publicAccessCidrs includes $ROSA_BASTION_EIP/32" 180 5 \
+    wait_for "$dp publicAccessCidrs includes $ROSA_BASTION_EIP/32" 180 \
       eks_has_cidr "$FLEET-$dp" "$ROSA_BASTION_EIP/32"
   done
 }
@@ -112,7 +112,7 @@ network_down() {
   done
   for dp in "${DATA_PLANES[@]}"; do
     wait_eks_updates_settled "$FLEET-$dp"
-    wait_for "$dp publicAccessCidrs lacks $ROSA_BASTION_EIP/32" 180 5 \
+    wait_for "$dp publicAccessCidrs lacks $ROSA_BASTION_EIP/32" 180 \
       eks_lacks_cidr "$FLEET-$dp" "$ROSA_BASTION_EIP/32"
   done
 }
