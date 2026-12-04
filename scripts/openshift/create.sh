@@ -357,7 +357,7 @@ create_cluster() {
     ready)
       log "$role: cluster $name already ready — converging the state record"
       ;;
-    installing|pending|validating|uninstalling)
+    installing|pending|validating|waiting|uninstalling)
       log "$role: cluster $name is $state — waiting for it"
       ;;
     error)
