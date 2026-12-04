@@ -472,6 +472,8 @@ Command:
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     img="$(sed -n 's/^ECR_ETCD_IMAGE_V3=//p' "$AWS_STATE_DIR/images.env")"
     dv="$(sed -n 's/^ETCD_DELIVERED_V3="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    oc --kubeconfig "$HOME/.kube/config" --context "$crosa" create namespace "$qns" >/dev/null 2>&1 || true
+    oc --kubeconfig "$HOME/.kube/config" --context "$crosa" label namespace "$qns" --overwrite eqo.io/openshift="$plane" >/dev/null
     oc --kubeconfig "$HOME/.kube/config" --context "$crosa" apply -f - <<EOF
     apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
     kind: EtcdCluster
@@ -580,7 +582,8 @@ Command:
     pass=0; failn=0
     if [ "$(oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n etcd-multicluster-operator \
         get deployment etcd-multicluster-operator-controller-manager -o jsonpath='{.status.readyReplicas}')" = 1 ]; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: control-operator Running on the control side"; fi
-    for dp in "${DATA_PLANES[@]:0:3}"; do
+    for dp in $(oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" get etcdcluster rosa-b-three \
+        -o jsonpath='{range .status.placement.current[*]}{.name}{"\n"}{end}'); do
       m="$(oc --kubeconfig "$HOME/.kube/config" --context "$crosa" -n "$qns" get etcdcluster rosa-b-three \
         -o jsonpath="{.status.placement.current[?(@.name==\"$dp\")].member}")"
       if oc --kubeconfig "$HOME/.kube/config" --context "$crosa" wait --for=condition=Ready "dataplane/$dp" --timeout=10s >/dev/null 2>&1; then pass=$((pass+1)); else failn=$((failn+1)); echo "FAIL: Dataplane $dp Ready on the control side"; fi
@@ -899,7 +902,7 @@ Command:
     else
       sg="$(sed -n 's/^ROSA_NODE_SG=//p' "$AWS_STATE_DIR/rosa/cluster-dp.env" 2>/dev/null || sed -n 's/^ROSA_NODE_SG=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
-    if [ -n "${VPC_CIDR[mgmt]:-}" ]; then cidr="${VPC_CIDR[mgmt]}"; else cidr="$(sed -n 's/^ROSA_MGMT_CIDR=//p' scripts/openshift/params.env)"; fi
+    if [ -n "$c" ]; then cidr="${VPC_CIDR[$c]}"; else cidr="$(sed -n 's/^ROSA_MGMT_CIDR=//p' scripts/openshift/params.env)"; fi
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
     kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" \
       wait --for=condition=QuorumHealthy etcdcluster/rosa-cross-three --timeout=1800s

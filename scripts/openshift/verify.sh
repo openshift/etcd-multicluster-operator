@@ -205,6 +205,8 @@ EOF
 pilot_b() {
   rosa_images
   source "$AWS_IMAGES_ENV"
+  crc create namespace "$QUORUM_NAMESPACE" >/dev/null 2>&1 || true
+  crc label namespace "$QUORUM_NAMESPACE" --overwrite "$OPENSHIFT_LABEL_KEY=$(rosa_plane)" >/dev/null
   cat <<EOF | crc apply -f - >/dev/null
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
@@ -358,8 +360,8 @@ verify() {
     qb_fid="$(crc -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_B" -o jsonpath='{.status.fleet.id}')"
     v "control-operator Running on the control side" \
       "[ \"\$(crc -n etcd-multicluster-operator get deployment etcd-multicluster-operator-controller-manager -o jsonpath='{.status.readyReplicas}')\" = 1 ]"
-    for dp in "${DATA_PLANES[@]:0:3}"; do
-      m="$(crc_placement_member "$QUORUM_B" "$dp")"
+    for dp in $(crc -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_B" -o jsonpath='{range .status.placement.current[*]}{.name}{"\n"}{end}'); do
+      m="$(crc_placement_member "$QUORUM_B" "$dp")" 
       v "Dataplane $dp Ready on the control side (sts profile, web identity)" \
         "crc_cond_true dataplane $dp Ready"
       v "$dp: member pod Running" \

@@ -293,6 +293,7 @@ YAML
 YAML
 
   ensure_ns etcd-multicluster-operator
+  ensure_ns "$QUORUM_NAMESPACE"
   rc -n etcd-multicluster-operator create serviceaccount \
     etcd-multicluster-operator-controller-manager \
     --dry-run=client -o yaml | rc apply -f - >/dev/null
