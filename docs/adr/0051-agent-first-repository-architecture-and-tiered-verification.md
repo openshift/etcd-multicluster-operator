@@ -1,7 +1,7 @@
 # ADR-0051: Agent-first repository architecture and tiered verification — context-budgeted guides, two-tier skills, repo guards, three verification tiers
 
-- **Status:** Proposed
-- **Date:** 2026-12-02
+- **Status:** Accepted
+- **Date:** 2026-12-04
 - **Work items:** #65 (this decision); closes #49 and #61 with it; hosted GitHub
   Actions CI tracked in #64
 - **Amends:** [ADR-0046](0046-harness-lifecycle-as-portable-sop-skills-and-site-bindings.md)
@@ -153,14 +153,14 @@ Mechanism witnessed locally: `scripts/sop-control/guard-test.sh` (control guard,
 `harness/skills-gate.sh` (internal-skill contract and both symlink roots) and
 `harness/portability-gate.sh` over the new surface.
 
-Not yet witnessed at `Proposed` (recorded here when run, then `Accepted`):
+Live witnesses recorded at `Accepted` (2026-12-03/04 on `eqo-usw2` in `us-west-2` under `rits/thinkingmachines/Inkling-2-Small`):
 
 | Witness | Recorded value |
 |---|---|
-| CP-C: a clean `aws-verify-chain.sh --mode merge-batch` on a green fleet, rc 0 and certified | pending: run date, `CHAIN_RESULT`, `elapsed=` |
-| CP-C: the second consecutive chain (#39's two-in-a-row) | pending: run date, `CHAIN_RESULT`, `elapsed=` |
-| CP-C: `samename` assertion tally in that chain | pending: tally |
-| CP-C: a control run exiting `2` on a deliberate `SOP-STOP` and `3` on a missing marker, live | pending: skill, rc |
+| CP-C: a clean `aws-verify-chain.sh --mode merge-batch` on a green fleet, rc 0 and certified | `2026-12-03`, `CHAIN_RESULT: PASS 800 FAIL 0 rc=0` (`chain-20261203T142129Z.log`, inner `elapsed=9670s` / `2h 41m 10s`, outer `elapsed=10238s` / `2h 50m 38s`, `SOP-DONE: mco-verify-fleet` + `SOP-DONE: mco-suite-run`, `0` permission denials) |
+| CP-C: prior witness-fleet chain (#4/#56, #39's consecutive baseline) + full 2-cluster ROSA HCP create/hydrate/3-pilot cross-plane verify/teardown (#9 Phase 2) | `2026-12-02` `CHAIN_RESULT: PASS 501 FAIL 0 rc=0` (`0` denials) followed on `2026-12-03/04` by full 7-skill AWS fleet build + `PASS 800 FAIL 0 rc=0` merge-batch + 8-step 2-cluster ROSA HCP cycle (`mco-rosa-create` `mgmt`/`dp`, `mco-rosa-hydrate` `mgmt`/`dp`, `mco-rosa-verify` Pilots A/B/C + 38 assertions + Consumer A/B/C probes, `mco-rosa-teardown`, `mco-rosa-create --mode teardown` `dp`/`mgmt`, all `SOP-DONE`) |
+| CP-C: `samename` assertion tally in that chain | `17 passed, 0 failed` (`elapsed=249s`, step `12/18`) |
+| CP-C: a control run exiting `2` on a `SOP-STOP` and `3` on a missing/unanchored marker, live | `rc=2`: `mco-rosa-create` (`20261204T114653Z`, `SOP_VERDICT=stop`); `rc=3`: `mco-rosa-hydrate` (`20261204T123001Z`, `SOP_VERDICT=missing` before column-1 marker rule in `da2d289`) |
 
 Unwitnessed by design: cross-management-cluster same-name resolution (D4);
 hosted CI behaviour (#64).
