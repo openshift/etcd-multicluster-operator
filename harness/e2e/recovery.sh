@@ -99,7 +99,7 @@ sweep_standing_quorums() {
   [ -n "$standing" ] || return 0
   log "deleting standing EtcdClusters: $(echo "$standing" | tr '\n' ' ')"
   for q in $standing; do
-    q="${q#etcdcluster/}"
+    q="${q#*/}"
     ns="$(fleet_ns "$QUORUM_NAMESPACE" "$q")"
     [ -n "$ns" ] && SWEEP_NS+=("$ns")
     kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdcluster "$q" --wait=false >/dev/null
