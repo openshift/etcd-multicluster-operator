@@ -347,6 +347,9 @@ IP_MEMBERS="$(placement_members "$QUORUM_NAMESPACE" "$QUORUM_NAME")"
 assert "before the move the snapshot holds one row per member (3)" \
   test "$(printf '%s\n' "$IP_BEFORE" | grep -c . || true)" = 3
 
+wait_for "EndpointReady=True (VIP listener serves)" 300 bash -c "
+  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
+      -o jsonpath='{.status.conditions[?(@.type==\"EndpointReady\")].status}')\" = True ]"
 IP_RESULTS="$(mktemp /tmp/quorum-pvc-inplace-writer-XXXXXX.results)"
 "$(dirname "$0")/writer.sh" "$CERTDIR" "$ENDPOINT" "$IP_RESULTS" &
 IP_WRITER_PID=$!
