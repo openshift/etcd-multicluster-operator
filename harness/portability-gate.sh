@@ -8,7 +8,7 @@
 #
 # Scope: the portable surface — harness suites and gates, the
 # environment IAM templates (aws/roles), skills/, the contributor layer
-# (.agents/, .claude/*.md|*.json, .gitlab/) and the root agent/contributor
+# (.agents/, .claude/*.md|*.json, .github/) and the root agent/contributor
 # docs (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, TESTING.md, REVIEW.md;
 # #65). The tests under .agents use synthetic names (gate-region-1), so
 # even they are scanned. scripts/ is the
@@ -123,7 +123,7 @@ done < <(find "$ROOT/harness" \( -name '*.sh' -o -name 'params.env' -o -name '*.
          && { [ -d "$ROOT/.agents" ] && find "$ROOT/.agents" -type f || true; } \
          && { [ -d "$ROOT/.claude" ] \
               && find "$ROOT/.claude" \( -name '*.md' -o -name '*.json' \) -type f || true; } \
-         && { [ -d "$ROOT/.gitlab" ] && find "$ROOT/.gitlab" -type f || true; } \
+         && { [ -d "$ROOT/.github" ] && find "$ROOT/.github" -type f || true; } \
          && for _doc in AGENTS.md CLAUDE.md CONTRIBUTING.md TESTING.md REVIEW.md; do \
               [ -f "$ROOT/$_doc" ] && printf '%s\n' "$ROOT/$_doc"; \
             done || true)

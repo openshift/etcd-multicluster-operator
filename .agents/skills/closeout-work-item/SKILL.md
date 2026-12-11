@@ -16,7 +16,7 @@ pushes and merges. Nothing here runs a push on the agent's behalf.
 
 For each residual the human **approved** as NEW scope (not an in-scope gap, not
 a rejected idea), file a work item with `NEEDS` and `WHAT IT RETIRES`
-(`.gitlab/issue_templates/`), a Weight, and a link back. Do this before the
+(`.github/ISSUE_TEMPLATE/`), a `priority/*` label, and a link back. Do this before the
 closeout note so the note can cite the numbers. In-scope gaps are fixed, not filed.
 
 ## 2. Post the closeout note — before merge
@@ -33,18 +33,18 @@ Posting before the merge keeps the record intact if a merge goes wrong.
 
 ## 3. Merge in dependency order
 
-1. `member-operator` MR → merge to its `main`.
-2. `control-operator` MR (rebased on the merged member API; `go mod vendor` and
+1. `member-operator` pull request → merge to its `main`.
+2. `control-operator` pull request (rebased on the merged member API; `go mod vendor` and
    `make manifests generate` already committed) → merge to its `main`.
 3. In the superproject branch: check out each submodule at its **merged `main`
    SHA** (`git -C member-operator fetch origin && git -C member-operator checkout <sha>`,
    same for control) and commit the pointer bump. A pointer at a pre-merge SHA is
    wrong.
-4. Superproject MR, description from the template with `Closes #<N>` and the
+4. Superproject pull request, description from the template with `Closes #<N>` and the
    submodule SHAs → merge.
 
 Skip a repository the work item did not touch only if its pointer already equals
-its `main`; say so in the MR.
+its `main`; say so in the pull request.
 
 ## 4. Sync checkouts
 
@@ -55,7 +55,7 @@ Remove the local `plans/<iid>-<slug>.md` scratch.
 
 ## 5. Confirm
 
-The work item is closed by the superproject MR's `Closes #N`; residuals exist
+The work item is closed by the superproject pull request's `Closes #N`; residuals exist
 and are linked; hosted CI is tracked in #64 and is not part of this closeout.
 
 ## Done when

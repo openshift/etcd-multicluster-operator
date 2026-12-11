@@ -61,7 +61,7 @@ FULL='TIER2_SUITES="e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consu
 # --- docs / agent infrastructure: no kind suite --------------------------------
 expect_line "pure docs" 'TIER2_SUITES=""' 'super:docs/adr/0051.md'
 expect_line "root docs" 'TIER2_SUITES=""' AGENTS.md CLAUDE.md CONTRIBUTING.md TESTING.md REVIEW.md DESIGN.md README.md
-expect_line "agent infra" 'TIER2_SUITES=""' '.agents/x/y.md' '.claude/settings.json' '.gitlab/ci.yml'
+expect_line "agent infra" 'TIER2_SUITES=""' '.agents/x/y.md' '.claude/settings.json' '.github/ISSUE_TEMPLATE/bug.md'
 expect_line "member docs" 'TIER2_SUITES=""' 'member:README.md' 'member:docs/notes.md'
 expect_note "docs note names the covering gates" "docs/agent-infra" 'super:docs/adr/0051.md'
 expect_lacks "docs trigger no AWS" AWS_TOUCHING 1 AGENTS.md

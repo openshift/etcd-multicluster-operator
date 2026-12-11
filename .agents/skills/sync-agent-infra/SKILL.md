@@ -62,4 +62,4 @@ gate must exit 0.
 
 Each Map row triggered by the diff has a recorded outcome (updated, or
 "unchanged because ..."), the grep checklist has no unexplained hit, and the
-MR's `sync-agent-infra` checkbox can be ticked honestly.
+pull request's `sync-agent-infra` checkbox can be ticked honestly.

@@ -66,5 +66,5 @@ Use [`0000-template.md`](0000-template.md) for new records.
   may state **current limitations** ("X is not supported") but not **plans**
   ("X will be added later"). Each limitation points at the work item that
   owns it.
-- Priorities, sequencing, TODOs, and open questions live as GitLab work
-  items on this project, never in an ADR, README, or `AGENTS.md`.
+- Priorities, sequencing, TODOs, and open questions live as GitHub
+  issues on this project, never in an ADR, README, or `AGENTS.md`.

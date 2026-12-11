@@ -1,3 +1,9 @@
+---
+name: Spike
+about: A question that ends in a decision or a measurement
+labels: ["kind/design", "needs-triage"]
+---
+
 <!-- A spike ends in a decision or a measurement, not in merged product code. -->
 
 ## Problem
@@ -19,4 +25,5 @@ The uncertainty or open decision this removes, and which work items it unblocks.
 How the answer is evidenced (a recorded measurement with its command and fleet shape,
 a witness run, a prototype's tally). Use placeholders for site values.
 
-Weight: 1 = Now / 2 = Next / 3 = Later
+Priority: set one label (CONTRIBUTING.md, stage 1) — `priority/important-soon` (Now) /
+`priority/important-longterm` (Next) / `priority/backlog` (Later). New issues start with `needs-triage`.

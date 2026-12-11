@@ -1,3 +1,9 @@
+---
+name: Feature
+about: A capability or change with NEEDS and WHAT IT RETIRES
+labels: ["kind/feature", "needs-triage"]
+---
+
 <!-- Priorities and plans live here, in the work item. No AI attribution. -->
 
 ## Problem
@@ -22,4 +28,5 @@ What `scripts/select-suites.sh` is expected to owe (see `TESTING.md`).
 - [ ] Tier 2 — targeted `kind` suites: <list>
 - [ ] Tier 3 — `scripts/sop-control/aws-verify-chain.sh` (merge batch)
 
-Weight: 1 = Now / 2 = Next / 3 = Later → <!-- set the `Weight` field -->
+Priority: set one label (CONTRIBUTING.md, stage 1) — `priority/important-soon` (Now) /
+`priority/important-longterm` (Next) / `priority/backlog` (Later). New issues start with `needs-triage`.

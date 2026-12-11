@@ -20,7 +20,7 @@ not need one (amend the ADR it touches, or leave it).
 ## Steps
 
 1. **Number.** Next free integer from `ls docs/adr/` and the numbers reserved in
-   `plans/` and open MRs (`plan-work-item`). Filename
+   `plans/` and open pull requests (`plan-work-item`). Filename
    `docs/adr/NNNN-kebab-title.md`. Copy `docs/adr/0000-template.md`.
 2. **Header** in house style (see ADR-0049, ADR-0050): title, `Status:`
    (`Proposed` while witnesses are missing), `Date:`, `Work items:`, and

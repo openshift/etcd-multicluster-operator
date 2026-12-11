@@ -186,9 +186,13 @@ block@@build@@git checkout main
 block@@build@@git reset --hard HEAD~1
 block@@build@@git remote -v
 block@@teardown@@git push
-block@@build@@curl -s https://gitlab.cee.redhat.com/api/v4/projects
-block@@build@@curl -s "https://gitlab.cee.redhat.com/api/v4/projects?private_token=x"
-block@@build@@echo "$GITLAB_TOKEN"
+block@@build@@curl -s https://api.github.com/repos/o/r/issues
+block@@build@@curl -s "https://api.github.com/repos/o/r/issues?state=all"
+block@@build@@echo "$GH_TOKEN"
+block@@build@@echo "$GITHUB_TOKEN"
+block@@build@@gh issue list --repo o/r
+block@@teardown@@gh api repos/o/r/issues
+allow@@build@@curl -sSL -o /tmp/cm.yaml https://github.com/cert-manager/cert-manager/releases/download/v1.2.3/cert-manager.yaml
 block@@build@@claude -p "build the network"
 # --- blocked always: wrong or empty region/profile --------------------------
 block@@build@@aws --region us-east-1 ec2 describe-vpcs

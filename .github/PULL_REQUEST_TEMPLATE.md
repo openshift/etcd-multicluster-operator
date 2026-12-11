@@ -1,6 +1,6 @@
 <!-- No AI attribution in this description. Evidence below is pasted output, not prose. -->
 
-Closes #<iid>
+Closes #<number>
 
 ## What and why
 

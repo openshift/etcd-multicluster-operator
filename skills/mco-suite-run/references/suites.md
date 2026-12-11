@@ -375,7 +375,7 @@ pre-pulls the update ladder's rungs onto the kind nodes first so
 
 | Change class | Tier 2 kind suites | Witnesses | AWS (Tier 3) |
 |---|---|---|---|
-| docs / contributor agent infra (`AGENTS.md`, `docs/**`, `.agents/**`, `.claude/**`, `.gitlab/**` …) | none — covered by Tier-1 lint, skills-gate, portability-gate | — | unchanged |
+| docs / contributor agent infra (`AGENTS.md`, `docs/**`, `.agents/**`, `.claude/**`, `.github/**` …) | none — covered by Tier-1 lint, skills-gate, portability-gate | — | unchanged |
 | `skills/mco-*`, `scripts/sop-control/*` | none — Tier-1 skills-gate + guard-test validate them | — | the live SOP witness runs when cloud scripts/SOPs change |
 | `harness/e2e/<suite>.sh` | that suite and its kind producers (`admission.sh` → create + admission; `readvertise.sh` → create + scale + readvertise; `replace.sh` → create + scale + replace; `destroy.sh` → create + destroy; `update.sh`, `multi.sh`, `pvc.sh` are self-contained) | per suite | merge-batch |
 | API types or admission webhook (`member:`/`control:` `api/**`, `internal/webhook/**`) | `e2e-create e2e-admission e2e-update e2e-destroy` | — | merge-batch |

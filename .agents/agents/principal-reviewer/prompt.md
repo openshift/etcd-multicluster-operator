@@ -25,7 +25,7 @@ when any `api/` file or CRD marker changed, and the ADRs the diff cites.
    idempotency and crash windows; (2) API, RBAC, IAM and security boundaries;
    (3) ADR, scope and companion infrastructure.
 3. Check churn: any file edited more than twice across the branch is a design smell.
-4. Compare the MR's verification evidence with what `scripts/select-suites.sh`
+4. Compare the pull request's verification evidence with what `scripts/select-suites.sh`
    would owe for this diff (read the script's rules; do not run live suites).
 5. Check that nothing forward-looking (`TODO`, `FIXME`, plans in ADRs) and no AI
    attribution footer was added.

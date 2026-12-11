@@ -1,3 +1,9 @@
+---
+name: Bug
+about: Wrong behaviour, with a reproduction and the regression test layer
+labels: ["kind/bug", "needs-triage"]
+---
+
 <!-- State what happens, not a theory. No AI attribution. -->
 
 ## Problem
@@ -22,4 +28,5 @@ The wrong behaviour, workaround or documented limitation that goes away.
 - [ ] Tier 2 — targeted `kind` suites: <list>
 - [ ] Tier 3 — `scripts/sop-control/aws-verify-chain.sh` (merge batch)
 
-Weight: 1 = Now / 2 = Next / 3 = Later
+Priority: set one label (CONTRIBUTING.md, stage 1) — `priority/important-soon` (Now) /
+`priority/important-longterm` (Next) / `priority/backlog` (Later). New issues start with `needs-triage`.

@@ -36,7 +36,7 @@ devcontainer; the submodule targets run wherever Go is.
   --init` when missing).
 - The **lint delta rule**: the bar is zero NEW findings against
   `main`, not zero findings. Pre-existing findings on `main` are
-  recorded (in the report or the MR), never fixed in passing — a
+  recorded (in the report or the pull request), never fixed in passing — a
   drive-by fix hides the delta the rule exists to show. Establish the
   baseline once per branch: `git -C <submodule> stash --include-untracked
   2>/dev/null || true; git -C <submodule> checkout --detach main &&

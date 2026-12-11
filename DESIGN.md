@@ -393,8 +393,8 @@ ADR-0012).
 
 ## 15. Work items
 
-Open questions, sequencing, and planned work are tracked as GitLab work
-items on this project (`scuppett/etcd-multicluster-operator`), not in this
+Open questions, sequencing, and planned work are tracked as GitHub
+issues on this project (`openshift/etcd-multicluster-operator`), not in this
 document. Known gaps that shaped the current implementation:
 
 | Gap | Work item |

@@ -1,6 +1,6 @@
 ---
 name: verify-change
-description: "Choose and run verification for a change: scripts/select-suites.sh, Tier 1 make gates, Tier 2 kind suites after warm-ladder, Tier 3 aws-verify-chain.sh with verdict.sh; format the MR evidence block."
+description: "Choose and run verification for a change: scripts/select-suites.sh, Tier 1 make gates, Tier 2 kind suites after warm-ladder, Tier 3 aws-verify-chain.sh with verdict.sh; format the pull request evidence block."
 metadata:
   internal: true
 ---
@@ -59,9 +59,9 @@ or print it).
    (product, harness, environment).
 4. Classify every failure before fixing it: product, harness, environment.
 
-## 5. The MR evidence block
+## 5. The pull request evidence block
 
-Paste into the MR (`.gitlab/merge_request_templates/Default.md`):
+Paste into the pull request (`.github/PULL_REQUEST_TEMPLATE.md`):
 
 ```
 select-suites: <output of make verify-plan>

@@ -17,7 +17,7 @@ every architectural judgment.
 - Agents propose; gates and humans dispose. A green gate is evidence, not a
   verdict on design.
 - No AI attribution noise: no `Co-Authored-By:` trailers, no "generated with"
-  footers in commits, issues, or merge requests.
+  footers in commits, issues, or pull requests.
 - Local commits may be unsigned. Nothing is pushed by an agent; the human
   pushes at closeout.
 
@@ -49,9 +49,11 @@ The issue tracker is the only home for plans and priorities. A work item states:
 
 - **NEEDS** — what must be true when it closes, in checkable terms.
 - **WHAT IT RETIRES** — the limitation, gap, or manual step that disappears.
-- **Weight** — `1` = Now, `2` = Next, `3` = Later.
+- **Priority** — one `priority/*` label: `priority/important-soon` = Now,
+  `priority/important-longterm` = Next, `priority/backlog` = Later. A new issue
+  carries `needs-triage` until it has one.
 
-Issue templates live in `.gitlab/issue_templates/` (`feature`, `bug`, `spike`).
+Issue templates live in `.github/ISSUE_TEMPLATE/` (`feature`, `bug`, `spike`).
 Do not start building an item that has no NEEDS.
 
 ### 2. Design — an ADR when the decision is architectural
@@ -110,10 +112,10 @@ Skill: `.agents/skills/verify-change`.
    and WHAT IT RETIRES), then post the closeout note on the work item
    **before** merging.
 4. Merge in dependency order: `member-operator` → `control-operator` → pointer
-   bump to the merged `main` SHAs → superproject MR with `Closes #N`.
+   bump to the merged `main` SHAs → superproject pull request with `Closes #N`.
 
-Skill: `.agents/skills/closeout-work-item`. The MR template is
-`.gitlab/merge_request_templates/Default.md`.
+Skill: `.agents/skills/closeout-work-item`. The pull request template is
+`.github/PULL_REQUEST_TEMPLATE.md`.
 
 ## Development environment
 
@@ -170,7 +172,7 @@ Internal workflow guides for the loop above (`metadata.internal: true`).
 |---|---|---|
 | `plan-work-item` | Plan | survey the three checkouts, verify premises, reserve the ADR number, write the plan and scope note |
 | `implement-from-plan` | Build | execute one chunk under the guards, regenerate in order, commit cleanly |
-| `verify-change` | Test | select and run the tiers, format the MR evidence block |
+| `verify-change` | Test | select and run the tiers, format the pull request evidence block |
 | `create-adr` | Design | number, write, index and sweep an ADR |
 | `review-branch-delta` | Review | the three `REVIEW.md` passes over the branch delta |
 | `closeout-work-item` | Closeout | residuals, closeout note, ordered merge, checkout sync |
@@ -179,15 +181,15 @@ Internal workflow guides for the loop above (`metadata.internal: true`).
 Both catalogs are discoverable as Claude Code project skills through relative
 symlinks in `.claude/skills/`; `harness/skills-gate.sh` keeps them wired.
 
-## Commit and MR hygiene
+## Commit and pull request hygiene
 
 - One concern per commit; imperative subject with a scope (`docs(sdlc): ...`);
   cite work items as `(#N)`.
 - No `TODO`/`FIXME` in code, docs, or comments. A known limitation is stated as
   current fact and cites its issue number.
-- The MR description carries `Closes #<iid>`, the submodule merge SHAs, the
+- The pull request description carries `Closes #<iid>`, the submodule merge SHAs, the
   `scripts/select-suites.sh` output, per-suite assertion tallies, and the
   `sync-agent-infra` result.
 - Do not edit generated files by hand; regenerate (`make manifests generate`).
 - Hosted CI (GitHub Actions) is not in place; it is tracked in #64. Until then
-  the gates in `TESTING.md` are run locally and their output goes in the MR.
+  the gates in `TESTING.md` are run locally and their output goes in the pull request.

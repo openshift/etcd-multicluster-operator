@@ -12,7 +12,7 @@ fleet *shape*: CIDRs, instance types, versions, pool caps. With no
 
 **Operate the fleet via `skills/`.** The runbooks this README used to
 carry are SOP skills now, one per fleet layer, versioned with the code
-(a change to a `scripts/aws/` verb updates its skill in the same MR).
+(a change to a `scripts/aws/` verb updates its skill in the same pull request).
 The authoring contract and the catalog index live in
 [`skills/README.md`](../../skills/README.md); the per-layer map:
 

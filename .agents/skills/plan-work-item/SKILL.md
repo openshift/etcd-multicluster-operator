@@ -1,6 +1,6 @@
 ---
 name: plan-work-item
-description: "Plan an accepted work item before code: survey 3 checkouts and open MRs, verify premises, audit key scope, reserve the ADR number, test chunk parallelism, write plans/<iid>-<slug>.md and a tracker scope note."
+description: "Plan an accepted work item before code: survey 3 checkouts and open pull requests, verify premises, audit key scope, reserve the ADR number, test chunk parallelism, write plans/<iid>-<slug>.md and a tracker scope note."
 metadata:
   internal: true
 ---
@@ -17,7 +17,7 @@ gitignored) and one scope note on the work item. No code in this skill.
   `git log -n 5 --oneline`, current branch. Each must be clean and at the
   merged `main` you intend to base on (`git fetch origin` is fine; nothing else
   touches remotes).
-- Open MRs and branches in the tracker that touch the same files or ADR numbers.
+- Open pull requests and branches in the tracker that touch the same files or ADR numbers.
   Overlap changes chunk order, or the plan.
 - The submodule pointers recorded by the superproject versus each submodule's
   `main`: a stale pointer is a finding to resolve first.
@@ -46,7 +46,7 @@ name states its budget; a new tag states what it is keyed on.
 
 If the change is architectural (see `create-adr`): take the next number from
 `ls docs/adr/` **and** the numbers named by other branches' `plans/` and open
-MRs. Record `ADR-NNNN reserved` in the plan. Never reuse a number.
+pull requests. Record `ADR-NNNN reserved` in the plan. Never reuse a number.
 
 ## 5. Chunk and test parallelism
 

@@ -21,7 +21,7 @@
 # control:<p>; an unprefixed path is a superproject path) — the
 # deterministic form harness/select-suites-test.sh uses.
 #
-# Formats: markdown (default, MR-ready), env (TIER1= TIER2_SUITES=
+# Formats: markdown (default, PR-ready), env (TIER1= TIER2_SUITES=
 # TIER2_NOTE= WITNESSES= AWS_TOUCHING= TIER3=, shell-sourceable) and
 # targets (one `make ...` line: Tier 1 then the Tier 2 suites).
 #
@@ -122,7 +122,7 @@ classify() {
   case "$repo" in
     super)
       case "$p" in
-        AGENTS.md|CLAUDE.md|CONTRIBUTING.md|TESTING.md|REVIEW.md|DESIGN.md|README.md|docs/*|.agents/*|.claude/*|.gitlab/*)
+        AGENTS.md|CLAUDE.md|CONTRIBUTING.md|TESTING.md|REVIEW.md|DESIGN.md|README.md|docs/*|.agents/*|.claude/*|.github/*)
           SEEN[docs]=1 ;;
         skills/*|scripts/sop-control/*)
           SEEN[skills]=1 ;;

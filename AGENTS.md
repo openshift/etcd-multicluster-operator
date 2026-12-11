@@ -58,7 +58,7 @@ The devcontainer `eqo-dev` runs the make targets via `podman exec`; its bind mou
 ## Work Tracking & Commits (binding)
 
 - Plans, priorities, open questions and follow-ups live **only** as issue-tracker work items. `plans/` is gitignored local scratch. Docs describe current state; a known limitation cites its issue number, never a plan.
-- Commits are local and unsigned-OK. **No** `Co-Authored-By:` and no AI attribution in commits, issues or MRs. Never push; the human closes out.
+- Commits are local and unsigned-OK. **No** `Co-Authored-By:` and no AI attribution in commits, issues or pull requests. Never push; the human closes out.
 - Changed a command, API, script verb or workflow? Run `.agents/skills/sync-agent-infra` — docs and skills move in the same change.
 - Hosted CI is not wired yet; it is tracked in #64.
 

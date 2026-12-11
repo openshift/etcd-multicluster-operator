@@ -172,6 +172,6 @@ watchdog-clean run is the only kind that counts as green.
 
 ## Where work is tracked
 
-Priorities, open questions, and planned work live as **GitLab work items**
-on this project, not in repository documents. ADRs record decisions and
+Priorities, open questions, and planned work live as **GitHub issues** on
+[`openshift/etcd-multicluster-operator`](https://github.com/openshift/etcd-multicluster-operator/issues), not in repository documents. ADRs record decisions and
 the limitations they carry; the issues carry what to do next.

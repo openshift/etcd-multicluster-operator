@@ -32,7 +32,7 @@
 #
 # Each outer step is logged with UTC start/end and elapsed seconds to
 # $AWS_STATE_DIR/verify-chain-<UTC-ts>.log; the run ends with a
-# VERIFY_CHAIN_RESULT: block fit to paste into an MR description.
+# VERIFY_CHAIN_RESULT: block fit to paste into a pull request description.
 #
 # Exit codes: 0 green; 2 usage; 4 chain certification failed; otherwise
 # the failing step's own code (verdict.sh: 2 = SOP-STOP, 3 = no marker).
@@ -190,7 +190,7 @@ run_step() {
   return "$rc"
 }
 
-# result_block <overall rc> <stopped-at> — the MR-ready summary
+# result_block <overall rc> <stopped-at> — the PR-ready summary
 result_block() {
   local rc="$1" stopped="$2" verdict=PASS l commit
   if [ "$rc" -ne 0 ]; then verdict=FAIL; fi

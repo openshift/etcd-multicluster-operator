@@ -4,7 +4,7 @@ How a branch is reviewed — by a human maintainer, by the `principal-reviewer`
 agent (`.agents/agents/principal-reviewer/`), or by both. Used by the skill
 `.agents/skills/review-branch-delta` and at closeout (`CONTRIBUTING.md`, stage 6).
 
-Review the whole delta across all three repositories, not one MR at a time:
+Review the whole delta across all three repositories, not one pull request at a time:
 
     git diff origin/main...HEAD                         # superproject
     git -C member-operator  diff origin/main...HEAD     # member-operator
@@ -66,7 +66,7 @@ Does it do what the work item's NEEDS says, and keep doing it after a crash?
 - **ADR accuracy.** The ADR says what the code does. Sweep for the superseded
   term: grep the active docs, ADRs, skills and comments for vocabulary the change
   retired (an ADR's own history is exempt).
-- **Verification evidence.** The MR's tiers match `scripts/select-suites.sh` for
+- **Verification evidence.** The pull request's tiers match `scripts/select-suites.sh` for
   this diff; every suite it names has a tally, every triggered witness a
   re-run. A suite skipped needs a stated reason, not silence.
 - **Companion infra (`sync-agent-infra`).** Changed commands, script verbs, APIs

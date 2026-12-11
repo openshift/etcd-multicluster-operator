@@ -6,7 +6,7 @@ operator (human, CI runner, or agent) can follow literally, with raw
 commands first — the wrapper scripts are the CI equivalent, cited per
 step, not a prerequisite. Skills are versioned with the code they
 describe: a change to a `scripts/aws/` or `scripts/openshift/` verb
-updates its skill in the same MR.
+updates its skill in the same pull request.
 
 Authoring conventions live in
 `skills/_template/SKILL.md`; the gate that enforces them is

@@ -10,6 +10,7 @@
 #     - git commit|push|reset|checkout|remote (the supervisor owns repo state)
 #     - tracker network / token access (quoted URLs included — raw scan)
 #     - nested claude sessions
+#     - the gh CLI (tracker and repository API access)
 #     - --region/--profile that resolve to anything other than the
 #       binding's $AWS_REGION/$AWS_PROFILE — including EMPTY (an empty
 #       --region makes aws silently fall back to the profile default
@@ -99,7 +100,7 @@ raw="$(printf '%s' "$input" | jq -r '.tool_input.command // empty' 2>/dev/null)"
 
 # Tracker/token access reads the RAW command: a quoted URL or token
 # string is exactly what must not slip through the blanking.
-if printf '%s' "$raw" | grep -Eq 'gitlab\.cee\.redhat\.com|PRIVATE-TOKEN|GITLAB_TOKEN'; then
+if printf '%s' "$raw" | grep -Eq 'api\.github\.com|GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN'; then
   echo "control guard: tracker network access is blocked in a control run" >&2
   exit 2
 fi
@@ -275,6 +276,8 @@ function applyrules(p,   j, t, haskc, hasctx, hasruleids, verb) {
     }
   } else if (p == "claude") {
     viol("launching nested claude sessions is blocked in a control run")
+  } else if (p == "gh") {
+    viol("the gh CLI is tracker access and is blocked in a control run")
   }
 }
 function flushseg() {

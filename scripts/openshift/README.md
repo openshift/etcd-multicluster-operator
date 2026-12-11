@@ -59,7 +59,7 @@ patterns.
 
 **Operate the layer via `skills/`.** The `mco-rosa-*` catalog entries
 arrive with #9's skills chunk, one per layer, versioned with the code
-(a change to a verb here updates its skill in the same MR). Until then
+(a change to a verb here updates its skill in the same pull request). Until then
 the scripts are the interface.
 
 | Script | What it owns |
