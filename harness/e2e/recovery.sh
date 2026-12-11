@@ -369,8 +369,9 @@ wait_for "stage 4: every member healthy" 600 \
 assert "stage 5: every sentinel intact through the full drill (re-grown quorum)" \
   sentinels_intact "$(live_endpoints)"
 etcd_client "$CERTDIR" "$(live_endpoints)" put recovery-post-recovery "post-$$" >/dev/null
-assert "stage 5: new writes succeed on the recovered quorum" \
-  bash -c "[ \"\$(etcd_client '$CERTDIR' '$(live_endpoints)' get recovery-post-recovery --print-value-only)\" = 'post-$$' ]"
+POST_VAL="$(etcd_client "$CERTDIR" "$(live_endpoints)" get recovery-post-recovery --print-value-only)"
+assert "stage 5: new writes succeed on the recovered quorum (got '$POST_VAL')" \
+  test "$POST_VAL" = "post-$$"
 
 # --- teardown: clean slate, whole fleet ------------------------------------------
 log "teardown: deleting $QUORUM_NAME"
