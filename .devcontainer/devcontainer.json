@@ -12,7 +12,6 @@
   "containerEnv": {
     "CONTAINER_HOST": "unix:///podman/podman.sock",
     "KIND_EXPERIMENTAL_PROVIDER": "podman",
-    "GOPRIVATE": "gitlab.cee.redhat.com/*",
     "DEV_CONTAINER_NAME": "eqo-dev"
   },
   "runArgs": [

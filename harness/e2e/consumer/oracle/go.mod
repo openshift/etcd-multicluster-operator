@@ -1,4 +1,4 @@
-module gitlab.cee.redhat.com/scuppett/etcd-multicluster-operator-oracle
+module github.com/openshift/etcd-multicluster-operator/harness/e2e/consumer/oracle
 
 go 1.26.0
 
