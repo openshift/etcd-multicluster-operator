@@ -53,9 +53,13 @@ case "$FORMAT" in markdown|env|targets) ;; *) usage ;; esac
 
 # Kind suites in producer (topological) order: create -> admission ->
 # scale -> readvertise -> consumer -> replace -> update -> destroy, then
-# the standalone suites.
+# the standalone suites. e2e-availability and e2e-recovery (ADR-0052) are
+# the self-contained failure-response drills, ordered before the other
+# standalone suites but never part of the fallback set: they are owed by
+# their change classes, not by every unrecognized diff.
 ORDER=(e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer
-       e2e-replace e2e-update e2e-destroy e2e-multi e2e-pvc perf-smoke)
+       e2e-replace e2e-update e2e-destroy e2e-availability e2e-recovery
+       e2e-multi e2e-pvc perf-smoke)
 FULL_KIND=(e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer
            e2e-replace e2e-update e2e-destroy e2e-pvc)
 WITNESS_ORDER=(L0 W1 W2 readvertise-1voter failover perf)
@@ -93,6 +97,10 @@ kind_suite() {
     replace)     suites e2e-create e2e-scale e2e-replace ;;
     update)      suites e2e-update; wit L0 ;;
     destroy)     suites e2e-create e2e-destroy ;;
+    # ADR-0052 drills: self-contained, no producers (they sweep standing
+    # quorums and found their own).
+    availability) suites e2e-availability ;;
+    recovery)      suites e2e-recovery ;;
     multi)       suites e2e-multi ;;
     pvc)         suites e2e-pvc; wit W1 ;;
     *)           return 1 ;;
@@ -150,8 +158,23 @@ classify() {
         esac
       else
         case "$p" in
-          internal/controller/*placement*|internal/controller/*dataplane*|internal/controller/*zone*)
+          internal/controller/*placement*)
             m=1; rule_placement ;;
+        esac
+        # ADR-0052: the dataplane/zone selection surface carries the #59
+        # probe verdicts new placements gate on; changing it owes the
+        # availability drill.
+        case "$p" in
+          internal/controller/*dataplane*|internal/controller/*zone*)
+            m=1; rule_placement; suites e2e-availability ;;
+        esac
+        # ADR-0052: the failure-response surface (#24 classifier, #31
+        # backoff, #21 per-endpoint telemetry) owes both drills — the
+        # availability acts exercise each mechanism and the recovery drill
+        # executes the runbook they gate.
+        case "$p" in
+          internal/controller/*failure*|internal/controller/*backoff*|internal/controller/*health*)
+            m=1; suites e2e-availability e2e-recovery ;;
         esac
         case "$p" in
           internal/controller/*update*|internal/controller/*version*|internal/controller/*drift*|internal/controller/*inplace*)

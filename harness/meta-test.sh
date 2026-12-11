@@ -57,6 +57,55 @@ expect_fail "4c: a failing assert() exits non-zero through finish()" \
     finish
   ' _ "$ROOT"
 
+# --- 4d: both control-identity RBAC surfaces carry the same probe grants ------
+# #59, ADR-0052: operational availability probing reads one member-operator
+# Deployment and lists the webhook Service's EndpointSlices. AWS EKS binds
+# member-operator/config/rbac/control_role.yaml (scripts/aws/sts.sh); kind
+# and ROSA bind kind/manifests/dp-rbac.yaml (scripts/kind/deploy.sh,
+# scripts/openshift/deploy.sh). The two surfaces must carry the exact same
+# narrow grants, or the probe works on one fleet shape and is forbidden on
+# another. Tier A needs no clusters: it compares the committed YAML.
+probe_grants() { # <rbac-file> — the apps + discovery.k8s.io rules, one
+  # "<group>|<resource>|<resourceName-or-*>|<verb>" line each, sorted: the
+  # canonical form compared across the two files
+  awk '
+    function flush() {
+      if (grp != "apps" && grp != "discovery.k8s.io") { grp = ""; return }
+      gsub(/[\[\]" ]/, "", res); gsub(/[\[\]" ]/, "", nam); gsub(/[\[\]" ]/, "", ver)
+      ns = split(res, sr, /[ ]*,[ ]*/)
+      nv = split(ver, vv, /[ ]*,[ ]*/)
+      nn = split(nam, nr, /[ ]*,[ ]*/)
+      for (i = 1; i <= ns; i++)
+        for (j = 1; j <= nv; j++)
+          if (nn == 0) printf "%s|%s|-|%s\n", grp, sr[i], vv[j]
+          else for (k = 1; k <= nn; k++) printf "%s|%s|%s|%s\n", grp, sr[i], nr[k], vv[j]
+      grp = ""
+    }
+    /^[[:space:]]*#/ { next }
+    /^[[:space:]]*- apiGroups:/ {
+      flush()
+      grp = $0; sub(/.*apiGroups:[[:space:]]*/, "", grp); gsub(/[\[\]"]/, "", grp)
+      res = nam = ver = ""
+      next
+    }
+    grp != "" && /[[:space:]]resources:/ { res = $0; sub(/.*resources:[[:space:]]*/, "", res); next }
+    grp != "" && /[[:space:]]resourceNames:/ { nam = $0; sub(/.*resourceNames:[[:space:]]*/, "", nam); next }
+    grp != "" && /[[:space:]]verbs:/ { ver = $0; sub(/.*verbs:[[:space:]]*/, "", ver); next }
+    END { flush() }
+  ' "$1" | sort -u
+}
+_member_grants="$(probe_grants "$ROOT/member-operator/config/rbac/control_role.yaml")"
+_kind_grants="$(probe_grants "$ROOT/kind/manifests/dp-rbac.yaml")"
+if [ -n "$_kind_grants" ] && [ "$_member_grants" = "$_kind_grants" ]; then
+  printf 'PASS  4d: the kind and AWS control-identity RBAC carry the same #59 probe grants\n'
+else
+  printf 'FAIL  4d: the control-identity RBAC surfaces diverge on the #59 probe grants\n' >&2
+  printf '      member-operator/control_role.yaml:\n%s\n' "$_member_grants" >&2
+  printf '      kind/manifests/dp-rbac.yaml:\n%s\n' "$_kind_grants" >&2
+  failures=$((failures + 1))
+fi
+unset _member_grants _kind_grants
+
 if [ "$failures" -gt 0 ]; then
   printf 'meta-test: %d check(s) failed\n' "$failures" >&2
   exit 1

@@ -743,23 +743,33 @@ t1_sampler_start() {
     reported=0
     while :; do
       n=$((n + 1))
+      # Sample QuorumHealthy BEFORE the per-member pod reads (and emit it after):
+      # over a WAN to EKS each loop takes ~10s across 6 data-plane reads, so
+      # querying mgmt at the end observed QuorumHealthy=False from the first
+      # drift restart BEFORE the next iteration emitted CHANGE for that pod.
+      # Reading qh first guarantees that any pod deletion responsible for
+      # qh=False is already visible in the same iteration's pod loop (either
+      # via deletionTimestamp or a changed/absent UID), emitting CHANGE before
+      # S <n> H False while still catching any real pre-restart H False.
+      qh="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" \
+        -o jsonpath='{.status.conditions[?(@.type=="QuorumHealthy")].status}' 2>/dev/null || true)"
       down=0; stalecount=0; changedcount=0
       for t in "$@"; do
         m="${t%%:*}"; rest="${t#*:}"; p="${rest%%:*}"
         state="$(kc "$p" -n "$(fleet_ns_of)" get pod "$m" \
-          -o jsonpath='{.metadata.uid} {.status.phase}' 2>/dev/null || true)"
+          -o jsonpath='{.metadata.uid} {.status.phase} {.metadata.deletionTimestamp}' 2>/dev/null || true)"
         if [ -z "$state" ]; then
-          pud="-"; d=1
+          pud="-"; d=1; del=""
         else
-          pud="${state%% *}"; ph="${state#* }"
-          if [ "$ph" = Running ]; then d=0; else d=1; fi
+          read -r pud ph del <<< "$state"
+          if [ "$ph" = Running ] && [ -z "$del" ]; then d=0; else d=1; fi
         fi
         st="$(kc "$p" -n "$(fleet_ns_of)" get member "$m" \
           -o jsonpath='{.status.conditions[?(@.type=="PodTemplateStale")].status}' 2>/dev/null || true)"
         if [ "$st" = True ]; then s=1; else s=0; fi
         printf 'S %d M %s %s %d %d\n' "$n" "$m" "$pud" "$d" "$s" >> "$T1_LOG"
         down=$((down + d)); stalecount=$((stalecount + s))
-        if [ "$pud" != "${preuid[$m]}" ]; then
+        if [ "$pud" != "${preuid[$m]}" ] || [ -n "$del" ]; then
           changedcount=$((changedcount + 1))
           if [ -z "${changed[$m]:-}" ]; then
             changed[$m]=1
@@ -767,8 +777,6 @@ t1_sampler_start() {
           fi
         fi
       done
-      qh="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" \
-        -o jsonpath='{.status.conditions[?(@.type=="QuorumHealthy")].status}' 2>/dev/null || true)"
       printf 'S %d H %s\n' "$n" "${qh:-unknown}" >> "$T1_LOG"
       if [ "$down" -gt 1 ]; then
         printf 'V2D %d %d members down\n' "$n" "$down" >> "$T1_LOG"

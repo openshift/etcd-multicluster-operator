@@ -38,6 +38,19 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # The two trailing read-only grants serve operational availability probing
+  # (#59, ADR-0052): the control operator reads the member operator
+  # Deployment to detect MemberOperatorUnavailable and lists the webhook
+  # Service's EndpointSlices to detect WebhookUnavailable. They must stay
+  # in sync with the AWS copy in member-operator/config/rbac/
+  # control_role.yaml — harness/meta-test.sh checks the parity.
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["etcd-multicluster-member-operator-controller-manager"]
+    verbs: ["get"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
