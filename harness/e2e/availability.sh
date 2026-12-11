@@ -183,7 +183,7 @@ restore_fleet() {
   if [ -n "${FROZEN:-}" ]; then
     read -r plane member <<< "$FROZEN"
     kubectl --context "$(kctx "$plane")" -n "$(quorum_ns 2>/dev/null || true)" \
-      exec "$member" -c etcd -- kill -CONT 1 >/dev/null 2>&1 || true
+      annotate member "$member" etcd-multicluster.managed.openshift.io/paused- >/dev/null 2>&1 || true
     FROZEN=""
   fi
   if [ -n "${IMPAIRED:-}" ]; then
@@ -306,20 +306,23 @@ clean_member_data "$PROBE_NS"
 assert "act A: the founding quorum is untouched after the act (still $(planes_csv))" \
   test "$(planes_csv)" = "$SETTLED_CSV"
 
-# --- Act B (#24): suggest, then replace, a frozen member ----------------------
-# SIGSTOP on the etcd process: the endpoint stops answering (the health
-# probe's 5s timeout fires) while the pod, its node and its plane stay
-# healthy — a sustained member failure with zero plane impairment, exactly
-# the #24 detection surface.
-log "act B: freezing one member (SuggestOnly first)"
+# --- Act B (#24): suggest, then replace, a dead member ------------------------
+# Pause the victim Member and delete its pod: member-operator honors the
+# pause annotation and does not recreate the pod, so the endpoint stops
+# answering (connection refused) while the plane stays Available=True and
+# Ready=True — a deterministic sustained single-member failure with zero
+# plane impairment. (Container PID 1 ignores SIGSTOP in Linux PID namespaces.)
+log "act B: killing one member pod while paused (SuggestOnly first)"
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$QUORUM_NAME" --type merge \
   -p '{"spec":{"autoReplace":"SuggestOnly"}}' >/dev/null
 VICTIM="${CURRENT[0]}"
 VICTIM_MEMBER="$(member_on "$VICTIM")"
 [ -n "$VICTIM_MEMBER" ] || fail "act B: no member on $VICTIM in placement.current"
-kubectl --context "$(kctx "$VICTIM")" -n "$(quorum_ns)" exec "$VICTIM_MEMBER" -c etcd -- kill -STOP 1
+kubectl --context "$(kctx "$VICTIM")" -n "$(quorum_ns)" annotate member "$VICTIM_MEMBER" \
+  etcd-multicluster.managed.openshift.io/paused=true >/dev/null
 FROZEN="$VICTIM $VICTIM_MEMBER"
-log "act B: $VICTIM_MEMBER on $VICTIM frozen (etcd SIGSTOPped)"
+kubectl --context "$(kctx "$VICTIM")" -n "$(quorum_ns)" delete pod "$VICTIM_MEMBER" --wait=true >/dev/null
+log "act B: $VICTIM_MEMBER on $VICTIM paused and pod deleted"
 
 start_writer suggest
 wait_for "act B: the frozen member reported Unhealthy" 180 \

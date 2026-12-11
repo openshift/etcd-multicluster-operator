@@ -112,7 +112,11 @@ exact TLS and data volumes — the init containers dropped, because
 kubectl --context <survivor-plane> -n <fleet-namespace> get pod <survivor-member> -o json | jq '
   {
     apiVersion: "v1", kind: "Pod",
-    metadata: {name: ("recovery-" + .metadata.name), namespace: .metadata.namespace},
+    metadata: {
+      name: ("recovery-" + .metadata.name),
+      namespace: .metadata.namespace,
+      labels: .metadata.labels
+    },
     spec: .spec
       | .initContainers = null                       # never wipe this data
       | .restartPolicy = "Never"                     # one-shot, human-owned

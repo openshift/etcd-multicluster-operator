@@ -257,7 +257,11 @@ RENDER_FILE="$(mktemp /tmp/quorum-recovery-render-XXXXXX.json)"
 kubectl --context "$(kctx "$SURVIVOR")" -n "$(quorum_ns)" get pod "$SURVIVOR_MEMBER" -o json | jq '
   {
     apiVersion: "v1", kind: "Pod",
-    metadata: {name: ("recovery-" + .metadata.name), namespace: .metadata.namespace},
+    metadata: {
+      name: ("recovery-" + .metadata.name),
+      namespace: .metadata.namespace,
+      labels: .metadata.labels
+    },
     spec: .spec
       | .initContainers = null                       # never wipe this data
       | .restartPolicy = "Never"                     # one-shot, human-owned
