@@ -24,7 +24,7 @@ human to pick ports.
 
 - **The listener quota is the wall.** Listeners per NLB are **50 and not
   adjustable**; NLBs per region are 50 (adjustable) and targets per NLB are
-  3000 (live `service-quotas`, account 641875867446, us-east-2). Each quorum
+  3000 (live `service-quotas`, the fleet account, us-east-2). Each quorum
   consumes exactly one listener (ADR-0031 D11), so one NLB fronts at most 50
   quorums.
 - **Declared ports cannot pack.** Every quorum declared
@@ -181,7 +181,7 @@ this change, and the one an IaC NLB or HAProxy owner follows in production.
 
 ## Results
 
-AWS fleet, us-east-2, profile `scuppett-dev`, 2026-11-19; control-operator
+AWS fleet, us-east-2, 2026-11-19; control-operator
 `ab31b95`, image
 `sha256:022906e711d7c1811046b0876db4969ee8707a9a87bad0863365fe72127d5e88`.
 Density run: 110 one-member quorums created in batches of ten, then a 600 s

@@ -13,8 +13,8 @@ one control-plane (hub) cluster and three data-plane member clusters,
 networked so etcd peer traffic and cross-cluster API traffic flow. The
 development host is Fedora with rootless podman only (no docker, no root).
 kind v0.33 supports podman as a provider and reuses a single `kind` network
-for all clusters. Component repositories live under
-`gitlab.cee.redhat.com/scuppett/etcd-quorum-operator{,-control,-member,-member-operand}`
+for all clusters. Component repositories live as
+`etcd-quorum-operator{,-control,-member,-member-operand}` (an internal GitLab at the time)
 with short local checkout names (`control/`, `operator/`, `operand/`)
 registered as submodules of the design repo.
 

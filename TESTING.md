@@ -26,7 +26,7 @@ Rules that make the tiers trustworthy:
 - **Selection is a floor.** `select-suites.sh` reads the diff in all three
   repositories (against `origin/main`); a path no rule recognizes owes the full
   `kind` hostPath and PVC set. Its table test is `harness/select-suites-test.sh`.
-- **Evidence goes in the MR**: the selector output, per-suite assertion tallies
+- **Evidence goes in the pull request**: the selector output, per-suite assertion tallies
   and, for Tier 3, the `VERIFY_CHAIN_RESULT:` block.
 - Hosted CI (GitHub Actions) and scheduled scans are not wired yet; that is
   tracked in #64. Until then every tier is run locally.
@@ -135,8 +135,8 @@ says *what shape*. OpenShift adds `scripts/openshift/site.env`. Portable files
 portability gate enforces it.
 
 **Control runs.** `scripts/sop-control/run.sh <skill>` executes one skill
-headlessly under `scripts/sop-control/guard.sh`. The default control model is
-`rits/thinkingmachines/Inkling-2-Small` (`MCO_CONTROL_MODEL` overrides it). The
+headlessly under `scripts/sop-control/guard.sh`. The control model is
+`MCO_CONTROL_MODEL` (environment or `scripts/aws/site.env`; Claude Code's default when unset). The
 verdict is mechanical, from the assistant's own line-anchored markers
 (`scripts/sop-control/verdict.sh`):
 

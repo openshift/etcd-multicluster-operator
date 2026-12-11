@@ -20,7 +20,8 @@ ADR-0051 (verdict codes and the in-repo Tier-3 chain).
 
 ## Default model
 
-`rits/thinkingmachines/Inkling-2-Small`. Override per run with
+Claude Code's configured default model. A site sets `MCO_CONTROL_MODEL` in
+`scripts/aws/site.env`, or per run with
 `MCO_CONTROL_MODEL=<model> scripts/sop-control/run.sh <skill>`; the chain script
 passes it through.
 

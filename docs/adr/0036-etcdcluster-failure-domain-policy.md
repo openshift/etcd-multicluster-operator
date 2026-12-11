@@ -49,8 +49,8 @@ runs on, and the **advertisement anchor** (the flat `Member.spec.nodeName` /
 and kube-proxy forwards to the pod (ADR-0030, ADR-0032). A zone guarantee
 must therefore cover both.
 
-Verified mechanisms (probed live 2026-11-11, us-east-2, profile
-`scuppett-dev`) the decision rests on:
+Verified mechanisms (probed live 2026-11-11, us-east-2) the decision
+rests on:
 
 | # | Claim |
 |---|---|

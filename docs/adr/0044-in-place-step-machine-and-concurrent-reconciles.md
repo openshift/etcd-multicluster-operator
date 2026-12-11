@@ -159,7 +159,7 @@ and fixed in control-operator `cf9c8ce`.
 
 ## Results
 
-AWS fleet, us-east-2, profile `scuppett-dev`, 2026-11-19; control-operator
+AWS fleet, us-east-2, 2026-11-19; control-operator
 `ab31b95`, image
 `sha256:022906e711d7c1811046b0876db4969ee8707a9a87bad0863365fe72127d5e88`.
 

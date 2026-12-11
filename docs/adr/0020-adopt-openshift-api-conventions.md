@@ -86,7 +86,7 @@ the openshift/api rule set) plus the checklist in
 
 ### Consciously not adopted (openshift/api repository process artifacts)
 
-Not applicable to this GitLab-hosted project: FeatureGate markers
+Not applicable to this project, which ships outside the OpenShift payload: FeatureGate markers
 (`+openshift:enable:FeatureGate`), `+openshift:compatability-gen`
 compatibility-level markers, `+openshift:api-approved` tracking
 markers, CVO `file-pattern` metadata, FeatureGate promotion e2e

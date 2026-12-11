@@ -19,8 +19,8 @@ consumed the standing `dev` cluster and never created one. #9's scope
 note left three decisions open: how clusters are created, where the
 ROSA fleet lives, and where the parked tooling goes.
 
-The #9 phase-1 plan (2026-11-26,
-`~/.hermes/plans/2026-11-26_084901-9-openshift-launch-skills.md`)
+The #9 phase-1 plan (2026-11-26, a local
+planning note)
 settled the shape before any code moved; its decisions D1–D8 are
 recorded here with their live evidence. Phase 1 (us-east-2, around the
 standing ROSA `dev`) is complete and live-proven; phase 2 (the

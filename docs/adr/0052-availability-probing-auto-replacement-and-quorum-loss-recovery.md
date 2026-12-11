@@ -269,7 +269,7 @@ merge-batch evidence:
   control-operator bugs (`6bf7063` gating `QuorumLost` on `AppliedImage != ""`,
   `05b29d0` running `observeAndProbeHealth` inside `handleAwaitingScheduling`
   when a bootstrapped quorum loses a majority of planes).
-- **CP-B (AWS EKS `eqo-usw2`, `us-west-2`, `Inkling-2-Small` SOP runner):**
+- **CP-B (AWS EKS `eqo-usw2`, `us-west-2`, site control-model SOP runner):**
   `fleet.sh up --sanity` rc=0, `mco-verify-fleet` `SOP-DONE` rc=0,
   `mco-suite-run --mode merge-batch` **678 PASS / 1 FAIL** (15/16 suites green:
   `launch-one` 26/0, `verify` rc=0, `operate-one` 12/0, `stop-one` 22/0,

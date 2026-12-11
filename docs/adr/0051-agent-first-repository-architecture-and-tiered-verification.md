@@ -73,7 +73,7 @@ Human-facing material is split out of it: `CONTRIBUTING.md` (the SDLC loop),
   shell reads of `site.env`. It stands down when `MCO_CONTROL_MODE` is set,
   because `scripts/sop-control/guard.sh` owns control runs.
 - `harness/portability-gate.sh` scans the new surface (`.agents/`, `.claude/`
-  markdown and JSON, `.gitlab/`, the root documents), so the contributor layer
+  markdown and JSON, `.github/`, the root documents), so the contributor layer
   stays site-neutral by the same rule as the skills.
 
 ### D3 — Three verification tiers, mechanical where it can be
@@ -87,8 +87,8 @@ Human-facing material is split out of it: `CONTRIBUTING.md` (the SDLC loop),
 The control run's result is mechanical: `scripts/sop-control/verdict.sh` reads
 only the assistant's line-anchored markers, and `run.sh` exits `0` (done), `2`
 (stop, which wins over a done) or `3` (no marker). The chain adds `4` when
-certification fails. The control model defaults to
-`rits/thinkingmachines/Inkling-2-Small`. In `merge-batch`, the `samename` suite
+certification fails. The control model is the site's
+`MCO_CONTROL_MODEL`. In `merge-batch`, the `samename` suite
 (ADR-0049's witness) runs every batch.
 
 ### D4 — Measured wall-time baseline; cross-hub same-name by construction
@@ -153,7 +153,7 @@ Mechanism witnessed locally: `scripts/sop-control/guard-test.sh` (control guard,
 `harness/skills-gate.sh` (internal-skill contract and both symlink roots) and
 `harness/portability-gate.sh` over the new surface.
 
-Live witnesses recorded at `Accepted` (2026-12-03/04 on `eqo-usw2` in `us-west-2` under `rits/thinkingmachines/Inkling-2-Small`):
+Live witnesses recorded at `Accepted` (2026-12-03/04 on `eqo-usw2` in `us-west-2` under the site's control model):
 
 | Witness | Recorded value |
 |---|---|

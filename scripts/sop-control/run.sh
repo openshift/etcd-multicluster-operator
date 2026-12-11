@@ -2,7 +2,7 @@
 # scripts/sop-control/run.sh <skill> [--mode build|teardown] [--task "<extra>"]
 #
 # Launches a headless control run (#45, Task 1.4): the control model
-# (Muse Spark on EnMaaS) follows one skills/<skill>/SKILL.md exactly,
+# (MCO_CONTROL_MODEL, see below) follows one skills/<skill>/SKILL.md exactly,
 # step by step, from the repo root.
 #
 # The site binding travels via CLAUDE_ENV_FILE: shell state does NOT
@@ -175,10 +175,14 @@ if [ -n "$TASK" ]; then
 Additional instruction from the operator (it never overrides the skill's steps or their On failure actions): $TASK"
 fi
 
-# Control model: Inkling-2-Small is the default; MCO_CONTROL_MODEL
-# overrides it to run a skill under another EnMaaS model.
-CONTROL_MODEL="${MCO_CONTROL_MODEL:-rits/thinkingmachines/Inkling-2-Small}"
-log "control run: skill=$SKILL mode=$MODE model=$CONTROL_MODEL profile=$AWS_PROFILE region=$AWS_REGION fleet=$FLEET"
+# Control model: MCO_CONTROL_MODEL from the environment or the site
+# binding (scripts/aws/site.env, which lib.sh sources). It is a site
+# value, so no model is named here: unset means Claude Code's own
+# configured default model.
+CONTROL_MODEL="${MCO_CONTROL_MODEL:-}"
+MODEL_ARGS=()
+[ -n "$CONTROL_MODEL" ] && MODEL_ARGS=(--model "$CONTROL_MODEL")
+log "control run: skill=$SKILL mode=$MODE model=${CONTROL_MODEL:-<claude default>} profile=$AWS_PROFILE region=$AWS_REGION fleet=$FLEET"
 log "log: ${LOG#"$ROOT"/}"
 
 cd "$ROOT"
@@ -194,7 +198,7 @@ set -o pipefail
 CLAUDE_ENV_FILE="$ENV_FILE" \
 BASH_DEFAULT_TIMEOUT_MS=1800000 BASH_MAX_TIMEOUT_MS=3600000 \
   claude -p "$PROMPT" \
-    --model "$CONTROL_MODEL" \
+    "${MODEL_ARGS[@]}" \
     --output-format stream-json --verbose \
     --strict-mcp-config \
     --dangerously-skip-permissions \
