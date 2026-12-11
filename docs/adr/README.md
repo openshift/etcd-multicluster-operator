@@ -56,7 +56,7 @@ superseding a decision happens through a new ADR that references it.
 | [0049](0049-fleet-scoped-quorum-identity.md) | Fleet-scoped quorum identity — one derived name for every fleet-global object | Accepted 2026-12-02 (#54) |
 | [0050](0050-member-data-hygiene-and-crash-safe-inplace-intent.md) | Member data hygiene and crash-safe in-place replacement — one member-scoped wipe, no cleaner pods, durable in-place intent; OpenShift SCC/PSA posture | Accepted 2026-12-02 (#4, #56) |
 | [0051](0051-agent-first-repository-architecture-and-tiered-verification.md) | Agent-first repository architecture and tiered verification — context-budgeted guides, two-tier skills, repo guards, three verification tiers | Accepted 2026-12-04 (#65; closes #49, #61 with it; hosted CI tracked in #64) |
-| [0052](0052-availability-probing-auto-replacement-and-quorum-loss-recovery.md) | Operational availability probing, auto-replacement, membership backoff and quorum-loss recovery — fast `Available` vs debounced `Ready` (#59), per-quorum backoff (#31), `QuorumLost` + survivor telemetry + pause runbook (#21), storage-aware auto-replacement (#24) | Proposed (#21, #24, #31, #59) |
+| [0052](0052-availability-probing-auto-replacement-and-quorum-loss-recovery.md) | Operational availability probing, auto-replacement, membership backoff and quorum-loss recovery — fast `Available` vs debounced `Ready` (#59), per-quorum backoff (#31), `QuorumLost` + survivor telemetry + pause runbook (#21), storage-aware auto-replacement (#24) | Accepted 2026-12-11 (#21, #24, #31, #59) |
 
 Use [`0000-template.md`](0000-template.md) for new records.
 

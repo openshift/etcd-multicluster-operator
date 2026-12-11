@@ -1,6 +1,6 @@
 # ADR-0052: Operational availability probing, auto-replacement, membership backoff and quorum-loss recovery
 
-- **Status:** Proposed (flips to Accepted with the CP-A kind and CP-B AWS witness tallies)
+- **Status:** Accepted (2026-12-11)
 - **Date:** 2026-12-11
 - **Work items:** #59 (proactive Dataplane and zone availability probing,
   debounced), #31 (bounded exponential backoff on unhealthy-cluster
@@ -250,15 +250,40 @@ them.
 
 ## Verification
 
-Proposed; the witness tallies land here at closeout:
-CP-A (kind): `make e2e-availability e2e-recovery` plus the Tier-2 suites
-the selector names; CP-B (AWS):
-`scripts/sop-control/aws-verify-chain.sh --mode merge-batch`. Unit,
-envtest and `-race` coverage lives in the control-operator chunks:
-backoff bounded-rate and `Scaling` stability (D3), unreachable-plane
-placement tolerance (D2), probe/debounce/zone table tests (D1),
-`QuorumLost` and survivor telemetry (D4), failure classification and the
-same-plane successor completion at equal image (D5).
+Accepted on 2026-12-11 with unit/envtest/`-race`, kind Tier-2, and AWS EKS
+merge-batch evidence:
+
+- **Unit, envtest & `-race` gates:** `member-operator` `make test lint api-lint`
+  PASS (0 lint, 0 api-lint); `control-operator` `make test test-race lint
+  api-lint` PASS (controller coverage ~82.1%, 0 lint, 0 api-lint) covering
+  backoff bounded-rate and `Scaling` stability (D3), unreachable-plane
+  placement tolerance (D2), probe/debounce/zone table tests (D1), `QuorumLost`
+  and survivor telemetry (D4), failure classification and same-plane successor
+  completion at equal image (D5).
+- **CP-A (kind, all 12 suites + FIPS):** **789 PASS / 0 FAIL**, `fips-check`
+  5/5, zero residue (`dp1..dp4 Ready=True Available=True MEMBERS=0`) —
+  `e2e-recovery` 34/0, `e2e-availability` 46/0, `e2e-create` 69/0,
+  `e2e-admission` 25/0, `e2e-scale` 24/0, `e2e-readvertise` 26/0,
+  `e2e-consumer` 33/0, `e2e-replace` 52/0, `e2e-update` 214/0, `e2e-destroy`
+  16/0, `e2e-multi` 119/0, `e2e-pvc` 131/0. Live CP-A uncovered and fixed two
+  control-operator bugs (`6bf7063` gating `QuorumLost` on `AppliedImage != ""`,
+  `05b29d0` running `observeAndProbeHealth` inside `handleAwaitingScheduling`
+  when a bootstrapped quorum loses a majority of planes).
+- **CP-B (AWS EKS `eqo-usw2`, `us-west-2`, `Inkling-2-Small` SOP runner):**
+  `fleet.sh up --sanity` rc=0, `mco-verify-fleet` `SOP-DONE` rc=0,
+  `mco-suite-run --mode merge-batch` **678 PASS / 1 FAIL** (15/16 suites green:
+  `launch-one` 26/0, `verify` rc=0, `operate-one` 12/0, `stop-one` 22/0,
+  `launch-three` 52/0, `operate-three` 14/0, `failover` 18/0, `stop-three`
+  30/0, `move` 28/0, `multi` 46/0, `readvertise` 25/0, `samename` 17/0,
+  `pool-deploy` rc=0, `pool` 51/0, `pool-restore` rc=0; `update` 191/1 with
+  3,851/0 writer writes and zero-state trap verified clean). The sole failure
+  (`[T1] the quorum stayed healthy through the report phase`) was verified from
+  `T1_LOG` and operator logs as a cross-WAN sampling-order race in
+  `t1_sampler_start` (not a product defect; fixed in both `update.sh` scripts
+  at closeout).
+- **Coverage boundary:** `e2e-availability` and `e2e-recovery` run on kind
+  hostPath; live AWS PVC-backed `#24`/`#21` drills and live EKS `clusterZone`
+  zone-impairment drills are tracked in #66 rather than in this merge batch.
 
 ## References
 
