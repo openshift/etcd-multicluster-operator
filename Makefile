@@ -51,6 +51,7 @@ endef
 .PHONY: dev-build dev-up dev-exec dev-down verify-env clusters-up clusters-down \
         clusters-status registry-up images deploy vip-up vip-down vip-status \
         e2e-create e2e-admission e2e-update e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-destroy e2e-multi e2e-pvc \
+        e2e-availability e2e-recovery \
         perf-smoke lint meta-test image-gate gates verify-plan warm-ladder e2e clean
 
 dev-build:
@@ -175,6 +176,27 @@ e2e-multi: dev-up
 # e2e-multi.
 e2e-pvc: dev-up
 	@$(call in-dev) harness/e2e/pvc.sh
+
+# Availability suite (#59/#24/#31, ADR-0052): a FREE plane's member
+# operator scaled to 0 flips Dataplane Available=False immediately while
+# the debounced Ready holds (no placement churn), new placements avoid the
+# impaired plane, and restoring the operator goes green again; a frozen
+# member drives auto-replacement SuggestOnly (suggests, mutates nothing)
+# then Enabled (same-plane replacement, writer durable); the control
+# operator log shows bounded unhealthy-cluster retry pacing. Self-contained
+# (creates and removes its own quorums), standalone like e2e-multi/e2e-pvc.
+e2e-availability: dev-up
+	@$(call in-dev) harness/e2e/availability.sh
+
+# Recovery drill (#21, ADR-0052, release-blocking): deliberately lose 2 of
+# 3 members (node containers stopped), assert QuorumLost=True with
+# per-survivor raft telemetry and the automatic response stood down
+# (PausedQuorumLost), then execute docs/runbooks/quorum-loss-recovery.md
+# verbatim — pause, one-shot --force-new-cluster on the survivor's own
+# data, restore, unpause, learner re-grow — and prove the sentinel keys
+# survive and new writes succeed. Self-contained.
+e2e-recovery: dev-up
+	@$(call in-dev) harness/e2e/recovery.sh
 
 # Throughput smoke (#43, ADR-0044): the shape of harness/aws/perf/
 # throughput.sh at 8 one-member quorums on kind — patched at once, rolled in

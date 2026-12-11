@@ -83,6 +83,17 @@ expect_line "destroy.sh" 'TIER2_SUITES="e2e-create e2e-destroy"' harness/e2e/des
 expect_line "update.sh is self-contained" 'TIER2_SUITES="e2e-update"' harness/e2e/update.sh
 expect_line "multi.sh is self-contained" 'TIER2_SUITES="e2e-multi"' harness/e2e/multi.sh
 expect_line "pvc.sh is self-contained" 'TIER2_SUITES="e2e-pvc"' harness/e2e/pvc.sh
+expect_line "availability.sh is self-contained" 'TIER2_SUITES="e2e-availability"' harness/e2e/availability.sh
+expect_line "recovery.sh is self-contained" 'TIER2_SUITES="e2e-recovery"' harness/e2e/recovery.sh
+
+# --- availability / recovery drills (ADR-0052) ---------------------------------
+expect_line "failure response owes both drills" \
+  'TIER2_SUITES="e2e-availability e2e-recovery"' 'control:internal/controller/failure.go'
+expect_has  "backoff owes the availability drill" TIER2_SUITES e2e-availability 'control:internal/controller/backoff.go'
+expect_has  "health telemetry owes the recovery drill" TIER2_SUITES e2e-recovery 'control:internal/controller/health.go'
+expect_line "dataplane/zone selection owes the availability drill" \
+  'TIER2_SUITES="e2e-create e2e-scale e2e-replace e2e-destroy e2e-availability e2e-multi"' 'control:internal/controller/dataplane_selector.go'
+expect_lacks "the drills are not in the fallback set" TIER2_SUITES e2e-recovery 'control:cmd/main.go'
 expect_line "the shared suite lib owes everything" "$FULL" harness/e2e/lib.sh
 expect_line "perf smoke" 'TIER2_SUITES="perf-smoke"' harness/perf/throughput-smoke.sh
 expect_line "gate scripts only" 'TIER2_SUITES=""' harness/lint-pipelines.sh harness/select-suites-test.sh scripts/select-suites.sh
