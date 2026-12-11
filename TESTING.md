@@ -82,6 +82,7 @@ Put the test at the cheapest layer that can fail for the right reason.
 | Pure logic, a classifier, version parsing, name derivation, IAM document reflection | Go unit test | next to the code in each submodule; `make test` |
 | CRD CEL rules, admission webhook, controller reconcile against an API server | `envtest` | `make test` in the submodule (`internal/controller`, `internal/webhook`) |
 | Multi-cluster projection, VIP, rolling update, PVC mechanics, node restarts | `kind` suite | `harness/e2e/*.sh`, run as `make e2e-<suite>` |
+| Availability probing, auto-replacement pacing, quorum-loss recovery (ADR-0052) | `kind` drill | `make e2e-availability` / `make e2e-recovery` (self-contained; recovery executes `docs/runbooks/quorum-loss-recovery.md` verbatim) |
 | Real EBS, NLB, STS, TGW, Karpenter behaviour | AWS suite | `harness/aws/e2e/*.sh`, driven by `harness/aws/e2e/run.sh` |
 | ROSA HCP behaviour (SCC posture, web identity, mixed fleet) | OpenShift verify | `scripts/openshift/verify.sh` and the `mco-rosa-verify` skill |
 | A harness script's shape (paths, pipelines, portability, zero state) | repo gate | `harness/*-gate.sh`, `harness/lint-pipelines.sh`, with a table test when it parses input |
@@ -118,7 +119,11 @@ registry. Every make target runs inside the devcontainer `eqo-dev` through
    `make clusters-down clusters-up images deploy`, never reuse.
 7. **Order.** Suites are producers for each other (`create` → `admission` →
    `scale` → `readvertise` → `consumer` → `replace` → `update` → `destroy`);
-   `e2e-multi`, `e2e-pvc` and `perf-smoke` are self-contained. Run an explicit
+   `e2e-multi`, `e2e-pvc` and `perf-smoke` are self-contained, as are the two
+   availability drills (ADR-0052): `e2e-availability` (#59 probing and
+   placement eligibility, #24 SuggestOnly-then-Enabled replacement, #31
+   backoff pacing) and `e2e-recovery` (the #21 quorum-loss runbook, executed
+   verbatim — release-blocking). Run an explicit
    subset in that order; `make verify-plan` already does.
 
 ## AWS and OpenShift (ROSA HCP) fleet verification

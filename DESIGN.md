@@ -198,7 +198,11 @@ an assumed topology.
   → others join as **learners**, catch up, are promoted (etcd-native, safe).
 - **Member replacement:** new member joins as learner; only after catch-up
   and verification does the operator remove the failed member — never the
-  reverse order.
+  reverse order. Sustained single-member failures are detected and replaced
+  automatically, debounced per storage backing and gated on strict safety
+  invariants (never under quorum loss, never a lone voter, never a
+  correlated multi-member failure) — `SuggestOnly` and per-CR override
+  included (ADR-0052, #24).
 - **Rolling upgrade:** one member at a time; quorum health gate between
   steps. An in-place step is recorded on the `EtcdCluster` before its
   destructive write, so an operator restart mid-step resumes it on the
@@ -212,9 +216,14 @@ an assumed topology.
   qualification.
 - **Certificate rotation:** staged, quorum-preserving, automated; alarms on
   expiry runway.
-- **Quorum loss:** operator detects, **never auto-recovers**.
-  `--force-new-cluster` is a gated, runbooked, human-invoked operation that
-  discards a member's data — the UI exposes the decision, not the button.
+- **Quorum loss:** operator detects, reports `QuorumLost` with per-survivor
+  raft telemetry, pauses every automatic response, and **never
+  auto-recovers** (ADR-0005 stands). Recovery is
+  `docs/runbooks/quorum-loss-recovery.md`: pause the quorum and survivor via
+  the `etcd-multicluster.managed.openshift.io/paused` annotation, one-shot
+  `--force-new-cluster` on the freshest survivor, then re-grow through
+  learner joins (ADR-0052, #21; drilled release-blocking by
+  `make e2e-recovery`). The system exposes the decision, not the button.
 
 ## 10. Reference deployment profiles
 
