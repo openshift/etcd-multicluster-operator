@@ -172,7 +172,16 @@ actually lost (go back to Step 0), or you are probing the wrong member.
 2. Restore the lost planes: restart their nodes, or delete their Dataplane
    objects and register replacement planes — either way, wait until every
    data plane reports `Available=True` (a plane that is not Available will
-   not receive new placements, #59).
+   not receive new placements, #59). If you restarted the original lost
+   planes (rather than replacing them), delete the stale pre-recovery
+   `Member` objects in `<fleet-namespace>` on those revived planes BEFORE
+   unpausing so the re-growing joiners receive fresh UIDs, wipe their
+   pre-recovery WALs (which belong to the old etcd cluster ID), and join
+   the survivor's recovered cluster ID cleanly:
+
+   ```sh
+   kubectl --context <revived-lost-plane> -n <fleet-namespace> delete members --all
+   ```
 
 3. Unpause — reverse order, member first:
 

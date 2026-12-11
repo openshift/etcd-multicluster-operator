@@ -323,6 +323,14 @@ for dp in "${BROKEN[@]}"; do
   wait_for "stage 4: Dataplane $dp Ready again" 300 dp_status_is "$dp" Ready True
   wait_for "stage 4: Dataplane $dp Available again" 300 dp_status_is "$dp" Available True
 done
+
+# Delete stale pre-recovery Member objects on the revived dead planes (their
+# WALs carry the pre-force-new-cluster cluster ID). Deleting them gives the
+# re-growing joiners fresh UIDs so wipe-stale-data clears the stale WAL and
+# ADR-0019 learner joins enroll them into the survivor's recovered cluster ID.
+for dp in "${BROKEN[@]}"; do
+  kubectl --context "$(kctx "$dp")" -n "$(quorum_ns)" delete members --all --wait=true >/dev/null 2>&1 || true
+done
 BROKEN=()
 
 # Unpause — member first, then the quorum (the runbook's reverse order).
