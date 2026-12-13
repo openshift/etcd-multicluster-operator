@@ -233,6 +233,10 @@ count_matches() { # <text> <pattern>
   printf '%s\n' "$1" | grep -cF "$2" || true
 }
 
+count_distinct_members() { # <text> — distinct members named by "Deleted the pod of member <m> …" lines
+  printf '%s\n' "$1" | sed -n 's/.*Deleted the pod of member //p' | cut -d' ' -f1 | sort -u | wc -l || true
+}
+
 # assert_no_snapshot_apply <label> <since> — an in-place restart replays
 # the member's OWN WAL; a member that joined as a learner received a
 # snapshot from a peer. #42's plan names this check "no SnapshotApply on
@@ -1266,10 +1270,18 @@ assert "[T1] all three pods restarted, the leader ($T1_LEADER) LAST (restart ord
     [ \"\$(grep '^CHANGE' '$T1_LOG' | tail -1 | cut -d' ' -f3)\" = '$T1_LEADER' ]"
 T1_EVENTS="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get events \
   --field-selector reason=MemberDriftRestart -o json)"
-assert "[T1] control drove exactly $MEMBER_COUNT drift restarts (MemberDriftRestart events)" \
-  bash -c "echo '$T1_EVENTS' | jq -e '([.items[] | select(.lastTimestamp >= \"$T1_SINCE\")] | length) == $MEMBER_COUNT' >/dev/null"
-assert "[T1] the leader's drift restart is the last event" \
-  bash -c "echo '$T1_EVENTS' | jq -e '([.items[] | select(.lastTimestamp >= \"$T1_SINCE\")] | sort_by(.lastTimestamp) | last | .message | contains(\"$T1_LEADER\"))' >/dev/null"
+# The K8s event channel drops repeated (same object, same reason) events
+# — the count and ordering witnesses therefore read the operator log, the
+# same channel the AWS twin trusts; the API event count is recorded, not
+# gated. Distinct-member counting also admits the sequencer's legal
+# DriftRestartBackoff retry (a member whose pod returned still stale is
+# deleted again), which a raw delete count reads as an extra restart.
+log "T1: MemberDriftRestart events visible in the API since $T1_SINCE: $(echo "$T1_EVENTS" | jq --arg since "$T1_SINCE" '[.items[] | select(.lastTimestamp >= $since)] | length' 2>/dev/null || echo '?') (recorded, not gated)"
+T1_OPLOG="$(oplog_since "$T1_SINCE")"
+assert "[T1] control drove exactly $MEMBER_COUNT distinct members' drift restarts (operator log)" \
+  test "$(count_distinct_members "$T1_OPLOG")" = "$MEMBER_COUNT"
+assert "[T1] the leader's drift restart is the last (operator log)" \
+  test -n "$(printf '%s\n' "$T1_OPLOG" | grep -F 'Deleted the pod of member' | tail -1 | grep -F "$T1_LEADER")"
 # Leadership moved off the leader BEFORE its restart (plan §8.4) — the
 # property the label above always named but no predicate read. Read
 # from the operator log (event ordering within one second is not

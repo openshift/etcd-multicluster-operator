@@ -390,6 +390,10 @@ count_matches() { # <text> <pattern>
   printf '%s\n' "$1" | grep -cF "$2" || true
 }
 
+count_distinct_members() { # <text> — distinct members named by "Deleted the pod of member <m> …" lines
+  printf '%s\n' "$1" | sed -n 's/.*Deleted the pod of member //p' | cut -d' ' -f1 | sort -u | wc -l || true
+}
+
 # assert_no_snapshot_apply <label> <since> — an in-place restart replays
 # the member's OWN WAL; a member that joined as a learner received a
 # snapshot from a peer. The grep covers etcd's own snapshot-receive
@@ -1513,8 +1517,8 @@ T1_EVENTS="$(kc mgmt -n "$QUORUM_NAMESPACE" get events \
 # live an hour, and an unscoped count includes a previous run's.
 log "T1: MemberDriftRestart events visible in the API since $T1_SINCE: $(echo "$T1_EVENTS" | jq --arg since "$T1_SINCE" '[.items[] | select(.lastTimestamp >= $since)] | length' 2>/dev/null || echo '?') (recorded, not gated)"
 T1_OPLOG="$(oplog_since "$T1_SINCE")"
-assert "[T1] control drove exactly $MEMBER_COUNT drift restarts (operator log)" \
-  test "$(count_matches "$T1_OPLOG" "Deleted the pod of member")" = "$MEMBER_COUNT"
+assert "[T1] control drove exactly $MEMBER_COUNT distinct members' drift restarts (operator log)" \
+  test "$(count_distinct_members "$T1_OPLOG")" = "$MEMBER_COUNT"
 assert "[T1] the leader's drift restart is the last (operator log)" \
   test -n "$(printf '%s\n' "$T1_OPLOG" | grep -F 'Deleted the pod of member' | tail -1 | grep -F "$T1_LEADER")"
 # Leadership moved off the leader BEFORE its restart (plan §8.4) — the
