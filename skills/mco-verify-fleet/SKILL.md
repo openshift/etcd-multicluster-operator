@@ -1174,8 +1174,9 @@ Command:
       while IFS=$'\t' read -r pod mns addr cport; do
         [ -n "$pod" ] || continue
         out="$tmp/m.$pod.metrics"
+        url="https://$addr:$cport/metrics"
         if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n "$mns" exec "$pod" -c etcd -- \
-             /bin/bash -c "curl -s --max-time 10 --cacert $ca --cert $cert --key $keyf https://$addr:$cport/metrics" \
+             curl -s --max-time 10 --cacert "$ca" --cert "$cert" --key "$keyf" "$url" \
              > "$out" 2>/dev/null && [ -s "$out" ]; then
           rtt=etcd_network_peer_round_trip_time_seconds
           fsync=etcd_disk_wal_fsync_duration_seconds

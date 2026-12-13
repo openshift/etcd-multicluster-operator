@@ -143,7 +143,7 @@ Command:
     nohup harness/aws/e2e/run.sh $mode >/dev/null 2>&1 &
     pid=$!
     sleep 15
-    exit_file="$(ls -t "$AWS_STATE_DIR"/chain-*.exit | head -1)"
+    exit_file="$(printf '%s\n' "$AWS_STATE_DIR"/chain-*.exit | sort | tail -1)"
     echo "chain pid $pid mode $mode log ${exit_file%.exit}.log"
     head -2 "${exit_file%.exit}.log"
 Expect: `chain pid <n> mode <mode> log .../chain-<ts>.log`, then the runner's own first lines: `[chain] mode=<mode> steps=<n> log=state/aws/<fleet>.<region>/chain-<ts>.log` and `CHAIN_STEP: 1/<n> <first step>`
@@ -154,7 +154,7 @@ CI equivalent: the chain runner is the CI equivalent; this step is its invocatio
 
 ### Step 3: poll for the chain's exit file (bounded; repeat while it runs)
 Command:
-    exit_file="$(ls -t "$AWS_STATE_DIR"/chain-*.exit | head -1)"
+    exit_file="$(printf '%s\n' "$AWS_STATE_DIR"/chain-*.exit | sort | tail -1)"
     log="${exit_file%.exit}.log"
     deadline=$(( $(date +%s) + 1500 ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
@@ -170,13 +170,13 @@ Command:
     fi
 Expect: either the exit-file lines (`rc=`, `stopped_at=`, `pass=`, `fail=`, `elapsed=<n>s`, `CHAIN_RESULT: PASS <n> FAIL <n> rc=<rc>`) or the still-running tail with the newest CHAIN_STEP lines
 Success: the exit file is non-empty (proceed to Step 4) — or, while it is not, the tail's newest `CHAIN_STEP` line keeps advancing between invocations of this step (a merge-batch runs for hours; references/suites.md's duration budgets say how long each step may take): RE-RUN THIS STEP until the exit file appears
-On failure: stop — a log whose newest `CHAIN_STEP` line is unchanged across two invocations of this step (~25 minutes apart) is stalled: report the step name, the log path and the suite's last output lines (`tail -40 "$log"`); never kill a suite mid-flight to "unstick" it
+On failure: stop — a log whose newest `CHAIN_STEP` line is unchanged AND whose suite output is not advancing across two invocations of this step (~25 minutes apart) is stalled: report the step name, the log path and the suite's last output lines (`tail -40 "$log"`); never kill a suite mid-flight to "unstick" it. A suite-list mode emits no `CHAIN_STEP` markers until each suite completes — for a single long suite (e.g. `update` alone, ~45–55 min per references/suites.md's duration budgets) the marker legitimately cannot advance between invocations; the witness is whether the log itself is advancing (its newest lines change between invocations), not the marker
 Idempotent: yes (a bounded read-only poll)
 CI equivalent: the chain's own runtime (the skill's poll is the operator's)
 
 ### Step 4: read back the chain's verdict
 Command:
-    exit_file="$(ls -t "$AWS_STATE_DIR"/chain-*.exit | head -1)"
+    exit_file="$(printf '%s\n' "$AWS_STATE_DIR"/chain-*.exit | sort | tail -1)"
     log="${exit_file%.exit}.log"
     cat "$exit_file"
     grep -E '^CHAIN_(RESULT|STOPPED_AT)' "$log" | tail -2
