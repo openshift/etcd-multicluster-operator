@@ -116,7 +116,7 @@ Command:
       podman exec -w /workspaces/etcd-multicluster-operator eqo-dev \
         kubectl --kubeconfig /workspaces/etcd-multicluster-operator/state/kubeconfig --context "kind-$c" \
         -n etcd-multicluster-member-operator get deployment etcd-multicluster-member-operator-controller-manager \
-        -o jsonpath="$c member operator: {.status.readyReplicas}/{.status.replicas}{"\n"}"
+        -o jsonpath="$c member operator: {.status.readyReplicas}/{.status.replicas}{\"\\n\"}"
     done
     podman exec -w /workspaces/etcd-multicluster-operator eqo-dev \
       kubectl --kubeconfig /workspaces/etcd-multicluster-operator/state/kubeconfig --context kind-mgmt \

@@ -25,6 +25,10 @@ if kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAM
   if [ -n "$QUORUM_NS" ]; then
     wait_namespaces_gone
     clean_member_data "$QUORUM_NS"
+    # The cache must not leak the retired namespace into the new quorum:
+    # quorum_ns() re-resolves from the fresh CR or trips on the unset
+    # key (set -u) and returns empty.
+    unset QUORUM_NS QUORUM_NS_KEY
   fi
 fi
 

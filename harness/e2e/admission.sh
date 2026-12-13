@@ -10,7 +10,7 @@
 # over-budget EtcdCluster and Dataplane names are denied by the CRDs' CEL
 # rules (healthy-at-budget is create.sh's W60).
 #
-# Every DENIED assertion patches the live dp1 member (read from
+# Every DENIED assertion patches the live member on the quorum's first placement plane (read from
 # status.placement.current — its name is not its plane, ND11) and is
 # side-effect-free by construction: admission rejects the write, nothing
 # lands, the control operator never sees it. Every ADMITTED mutation that
@@ -40,10 +40,16 @@ set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
 MGMT="$(kctx mgmt)"
-DP="dp1"
+# The plane is whatever the placement selector picked for the quorum —
+# load-aware placement does not guarantee dp1 (alphabetical tie-break
+# only wins when every plane reports the same member count), so the
+# suite reads it from status.placement.current like everything else.
+DP="$(kubectl --context "$(kctx mgmt)" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
+  -o jsonpath="{.status.placement.current[0].name}")"
+[ -n "$DP" ] || fail "no plane in status.placement.current"
 DCTX="$(kctx "$DP")"
 # A member's name is not its plane (ND11, #42): the member e2e-create
-# leaves on dp1 carries the control operator's -a/-b suffix, so it is
+# leaves on that plane carries the control operator's -a/-b suffix, so it is
 # read from status.placement.current, never derived from the plane name.
 MEMBER="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" \
   -o jsonpath="{.status.placement.current[?(@.name==\"$DP\")].member}")"
@@ -226,10 +232,10 @@ kubectl --context "$DCTX" delete namespace "$SCRATCH_DENY_NS" --wait=false >/dev
 
 assert "replacing spec.advertisement (the re-advertise shape) is admitted" \
   kubectl --context "$DCTX" -n "$SCRATCH_NS" patch member "$SCRATCH" --type=merge \
-    -p '{"spec":{"advertisement":{"address":"192.0.2.10","nodeName":"dp1-control-plane"}}}'
+    -p '{"spec":{"advertisement":{"address":"192.0.2.10","nodeName":"'"'"$DP"'"'-control-plane"}}}'
 assert "replacing spec.advertisement again (the restore shape) is admitted" \
   kubectl --context "$DCTX" -n "$SCRATCH_NS" patch member "$SCRATCH" --type=merge \
-    -p '{"spec":{"advertisement":{"address":"192.0.2.11","nodeName":"dp1-control-plane"}}}'
+    -p '{"spec":{"advertisement":{"address":"192.0.2.11","nodeName":"'"'"$DP"'"'-control-plane"}}}'
 rejected "clearing spec.advertisement on the scratch Member is denied" \
   "spec.advertisement may be replaced" \
   kubectl --context "$DCTX" -n "$SCRATCH_NS" patch member "$SCRATCH" --type=merge \
@@ -322,7 +328,7 @@ jq --arg name "$OVER_QUORUM" --arg f "$REMOVED_FIELD" \
 jq -n --arg name "$OVER_PLANE" '{
   apiVersion: "etcd-multicluster.managed.openshift.io/v1alpha1", kind: "Dataplane",
   metadata: {name: $name},
-  spec: {kubeconfigSecret: {name: "dp1-kubeconfig", namespace: "etcd-multicluster"}}}' > "$BUDGET_PLANE_JSON"
+  spec: {kubeconfigSecret: {name: "dp0-kubeconfig", namespace: "etcd-multicluster"}}}' > "$BUDGET_PLANE_JSON"
 rejected "an EtcdCluster named ${#OVER_QUORUM} characters is denied at admission (quorum name budget is $BUDGET_QUORUM_MAX)" \
   "must be at most $BUDGET_QUORUM_MAX characters" \
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply --dry-run=server --validate=ignore -f "$BUDGET_QUORUM_JSON"
