@@ -53,6 +53,22 @@ failure). For the raw chain, the operators must still be live for
 Step 8 (the quorum finalizers do the cleaning); the chain records the
 OIDC providers BEFORE deleting the clusters.
 
+The operator's CURRENT egress IP must be in every live cluster's
+`cluster.resourcesVpcConfig.publicAccessCidrs` before `park`/`down`
+starts: the STS posture preflight inside `clear_harness_quorums`
+issues kubectl calls with no timeout, so a cluster the host cannot
+reach makes `=== STEP quorums-zero` sit silently for as long as the
+TCP retries take (a live down was killed at nine minutes of no output
+for exactly this). Check `curl -s https://checkip.amazonaws.com`
+against each cluster's CIDR list; when it is missing, add it —
+`aws eks update-cluster-config --name <cluster> --resources-vpc-config
+"publicAccessCidrs=<the existing list plus the host address>"` — and
+wait for the CIDR to appear in the describe before re-running, since
+the clusters are about to be deleted and the change is moot afterwards.
+The context endpoints in `$AWS_STATE_DIR/kubeconfig` are also stale
+after any fleet rebuild: run `scripts/aws/clusters.sh kubeconfig`
+first, or every kubectl call dials a deleted cluster.
+
 ## Procedure
 
 ### Step 0: confirm the site binding is loaded
