@@ -234,6 +234,15 @@ declare -gA OCP_CACHE_ARM64=(
   [4.22]="sha256:10d3e5a4d1e85c7605f763ab1aff4bd552708dbb39eef18e697539df30c10e2a"
   [5.0]="sha256:b12d826d8721ef97155160355fc231ba1fad5c67008fea2c422182494d24d160")
 
+# The last-resolved ACT-PAIR CHAIN (offline fallback only, #71): the update
+# suites resolve their replace / patch / delivered-only pairs from the graph
+# at run start; this committed snapshot of one live resolution is what
+# `operand-pin.sh pairs --offline` emits (labelled cache) and what the
+# ladder/mirror publishers also serve. Its rungs can differ from the tops
+# above: a pair needs graph-COMPATIBLE endpoints, and the top of one
+# channel often reaches only the top of the next.
+# shellcheck disable=SC2034 # read by operand-pin.sh and act-pairs.sh
+OCP_PAIRS_CACHE_FILE="$(dirname "${BASH_SOURCE[0]}")/operand-pairs.cache.env"
 ETCD_IMAGE_V0="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V0_DIGEST"
 ETCD_IMAGE_V1="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V1_DIGEST"
 ETCD_IMAGE_V2="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V2_DIGEST"
