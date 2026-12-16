@@ -49,13 +49,6 @@ exception_for() {
       # a Red Hat-sourced registry image.
       [[ "$2" == *docker.io/library/registry* ]]
       ;;
-    control-operator/config/samples/etcd-multicluster_v1alpha1_etcdcluster.yaml|member-operator/config/samples/etcd-multicluster_v1alpha1_member.yaml)
-      # The submodule samples still carry the stale origin-etcd digest
-      # (b525b63b…). Submodules are not edited from the superproject
-      # chunk; the re-pin to the resolved channel top is the #71
-      # submodule follow-up, which removes this exception.
-      [[ "$2" == *origin-etcd@sha256:b525b63b* ]]
-      ;;
     *)
       return 1
       ;;

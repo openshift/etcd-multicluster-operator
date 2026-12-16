@@ -209,9 +209,9 @@ premise behind ADR-0038 ND7 / ADR-0040 V11.
   release can move the resolved v0/pf, and a live `pairs` run that differs
   from the cache requires `pairs --publish` before the AWS update suite
   runs.
-− The submodule samples and their test fixtures still carry the retired
-  `origin-etcd` digest `b525b63b…`; `harness/image-gate.sh` documents it as
-  an exception until the submodule re-pin lands (#71).
+− The submodule samples and test fixtures are static examples pinned to the
+  committed cache's V2 rung (the composed 5.0 index), not a live
+  resolution; they move only when the cache is refreshed deliberately (#71).
 − The `mixed-arch` witness is opt-in in the AWS merge-batch
   (`MIXED_ARCH=1`): it fails closed on a fleet without Graviton member
   capacity, and member pods set no `nodeSelector`, so it gates on the fleet
