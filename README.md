@@ -41,9 +41,10 @@ persistent volumes (83 assertions).
 - Submodules: [`control-operator/`](control-operator) (management-cluster operator,
   `EtcdCluster`), [`member-operator/`](member-operator) (data-plane operator,
   `Member`). Clone with `--recursive`. Members run the
-  digest-pinned OKD origin-etcd image directly (#16) — there is no
-  operand submodule; the tag→digest/version pin map lives in
-  `scripts/lib.sh`.
+  digest-pinned official OCP release-payload etcd (a composed amd64+arm64
+  index, #16, #71) directly — there is no operand submodule; the X.Y
+  channel registry and its last-resolved cache live in `scripts/lib.sh`,
+  resolved by `scripts/operand-pin.sh`.
 
 ## Skills
 
@@ -96,8 +97,8 @@ exhaust the default 128 — kind's rootless docs call for the same raise).
     make clusters-down  # remove clusters, registry, network
 
 The e2e suites prove the MVP gates: a 3-member mTLS quorum forms across
-the data planes (`create`); a controlled rolling update up the origin-etcd
-ladder (4.22/3.6.5 → 5.0/3.6.13 → 5.1/3.6.16, the top rung — #27)
+the data planes (`create`); a controlled rolling update up the operand
+ladder (4.20/3.5.x → 4.22/3.6.x → 5.0/3.6.x, the top rung — #27, #71)
 under a continuous writer loses no writes and never mutates membership
 (`update`); a single-member quorum grows to three via learner joins and
 shrinks back to the survivor with data durable and writes flowing

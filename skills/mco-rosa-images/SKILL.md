@@ -32,7 +32,7 @@ the host-side push and reverted at teardown.
   the layer's `rosa_registry`).
 - State: consumes `$AWS_STATE_DIR/images.env` (written by
   `mco-aws-registry`; `IMAGE_MEMBER_OPERATOR`,
-  `IMAGE_CONTROL_OPERATOR`, `IMAGE_VIP`, `ECR_ETCD_IMAGE_V3`).
+  `IMAGE_CONTROL_OPERATOR`, `IMAGE_VIP`, `ECR_ETCD_IMAGE_V2`).
   Writes `$AWS_STATE_DIR/rosa/puller-token` and
   `$AWS_STATE_DIR/rosa/images.env` (the resolved ROSA-side refs the
   launch layer reads).
@@ -96,7 +96,7 @@ Command:
         member-operator) src="$(sed -n 's/^IMAGE_MEMBER_OPERATOR=//p' "$AWS_STATE_DIR/images.env")" ;;
         control-operator) src="$(sed -n 's/^IMAGE_CONTROL_OPERATOR=//p' "$AWS_STATE_DIR/images.env")" ;;
         vip)              src="$(sed -n 's/^IMAGE_VIP=//p' "$AWS_STATE_DIR/images.env")" ;;
-        origin-etcd)      src="$(sed -n 's/^ECR_ETCD_IMAGE_V3=//p' "$AWS_STATE_DIR/images.env")" ;;
+        origin-etcd)      src="$(sed -n 's/^ECR_ETCD_IMAGE_V2=//p' "$AWS_STATE_DIR/images.env")" ;;
       esac
       if oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" -n eqo-openshift get imagestream "$name" >/dev/null 2>&1; then
         echo "$name: already copied to the internal registry"

@@ -117,7 +117,7 @@ CI equivalent: `scripts/openshift/preflight.sh` OIDC check
 
 ### Step 6: prove the fleet image digests are recorded
 Command:
-    for v in IMAGE_MEMBER_OPERATOR IMAGE_CONTROL_OPERATOR IMAGE_VIP ECR_ETCD_IMAGE_V3; do
+    for v in IMAGE_MEMBER_OPERATOR IMAGE_CONTROL_OPERATOR IMAGE_VIP ECR_ETCD_IMAGE_V2; do
       printf '%s=%s\n' "$v" "$(sed -n "s/^$v=//p" "$AWS_STATE_DIR/images.env")"
     done
 Expect: four lines, each `<VAR>=<image-ref>`

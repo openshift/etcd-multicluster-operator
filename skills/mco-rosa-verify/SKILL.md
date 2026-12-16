@@ -315,7 +315,7 @@ Command:
         -o jsonpath='{.items[0].spec.nodeName}')" \
       -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')"
     img="$(sed -n 's/^ROSA_IMAGE_OPERAND=//p' "$AWS_STATE_DIR/rosa/images.env")"
-    dv="$(sed -n 's/^ETCD_DELIVERED_V3="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    dv="$(sed -n 's/^ETCD_DELIVERED_V2="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
     kubectl --kubeconfig "$ckcfg" --context "$cctx" apply -f - <<EOF
     apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
     kind: EtcdCluster
@@ -470,8 +470,8 @@ Command:
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then crosa="$ROSA_CONTEXT"; else crosa="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster-mgmt.env")"; fi
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    img="$(sed -n 's/^ECR_ETCD_IMAGE_V3=//p' "$AWS_STATE_DIR/images.env")"
-    dv="$(sed -n 's/^ETCD_DELIVERED_V3="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    img="$(sed -n 's/^ECR_ETCD_IMAGE_V2=//p' "$AWS_STATE_DIR/images.env")"
+    dv="$(sed -n 's/^ETCD_DELIVERED_V2="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
     oc --kubeconfig "$HOME/.kube/config" --context "$crosa" create namespace "$qns" >/dev/null 2>&1 || true
     oc --kubeconfig "$HOME/.kube/config" --context "$crosa" label namespace "$qns" --overwrite eqo.io/openshift="$plane" >/dev/null
     oc --kubeconfig "$HOME/.kube/config" --context "$crosa" apply -f - <<EOF
@@ -627,9 +627,9 @@ Command:
     ep="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-one -o jsonpath='{.status.endpoint}')"
     secret="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-one -o jsonpath='{.status.clientSecretName}')"
     if [ "$ckcfg" = "$AWS_STATE_DIR/kubeconfig" ]; then
-      img="$(sed -n 's/^ECR_ETCD_IMAGE_V3=//p' "$AWS_STATE_DIR/images.env")"
+      img="$(sed -n 's/^ECR_ETCD_IMAGE_V2=//p' "$AWS_STATE_DIR/images.env")"
     else
-      img="$(sed -n 's/^ETCD_IMAGE_REPO="\([^"]*\)".*/\1/p' scripts/lib.sh)@$(sed -n 's/^ETCD_IMAGE_V3_DIGEST="\([^"]*\)".*/\1/p' scripts/lib.sh)"
+      img="$(sed -n 's/^ETCD_IMAGE_REPO="\([^"]*\)".*/\1/p' scripts/lib.sh)@$(sed -n 's/^ETCD_IMAGE_V2_DIGEST="\([^"]*\)".*/\1/p' scripts/lib.sh)"
     fi
     kubectl --kubeconfig "$ckcfg" --context "$cctx" apply -f - <<EOF
     apiVersion: v1
@@ -854,8 +854,8 @@ Command:
       "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qns" get pod -l app="$FLEET-rosa-vip" \
         -o jsonpath='{.items[0].spec.nodeName}')" \
       -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')"
-    img="$(sed -n 's/^ETCD_IMAGE_REPO="\([^"]*\)".*/\1/p' scripts/lib.sh)@$(sed -n 's/^ETCD_IMAGE_V3_DIGEST="\([^"]*\)".*/\1/p' scripts/lib.sh)"
-    dv="$(sed -n 's/^ETCD_DELIVERED_V3="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    img="$(sed -n 's/^ETCD_IMAGE_REPO="\([^"]*\)".*/\1/p' scripts/lib.sh)@$(sed -n 's/^ETCD_IMAGE_V2_DIGEST="\([^"]*\)".*/\1/p' scripts/lib.sh)"
+    dv="$(sed -n 's/^ETCD_DELIVERED_V2="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
     kubectl --kubeconfig "$ckcfg" --context "$cctx" apply -f - <<EOF
     apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
     kind: EtcdCluster
@@ -1070,7 +1070,7 @@ Command:
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
     ep="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-cross-three -o jsonpath='{.status.endpoint}')"
     secret="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-cross-three -o jsonpath='{.status.clientSecretName}')"
-    img="$(sed -n 's/^ETCD_IMAGE_REPO="\([^"]*\)".*/\1/p' scripts/lib.sh)@$(sed -n 's/^ETCD_IMAGE_V3_DIGEST="\([^"]*\)".*/\1/p' scripts/lib.sh)"
+    img="$(sed -n 's/^ETCD_IMAGE_REPO="\([^"]*\)".*/\1/p' scripts/lib.sh)@$(sed -n 's/^ETCD_IMAGE_V2_DIGEST="\([^"]*\)".*/\1/p' scripts/lib.sh)"
     kubectl --kubeconfig "$ckcfg" --context "$cctx" apply -f - <<EOF
     apiVersion: v1
     kind: Pod

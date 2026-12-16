@@ -8,8 +8,8 @@ description: "Build the fleet's ECR image set: the tagged repositories, podman l
 Creates the fleet's ECR repositories and fills them: one repository
 per component image (`$ECR_PREFIX-control-operator`,
 `-member-operator`, `-vip`), the operand repository
-(`$ECR_PREFIX-origin-etcd`) holding the four digest-pinned
-`origin-etcd` ladder rungs mirrored from quay with
+(`$ECR_PREFIX-origin-etcd`) holding the three digest-pinned
+ladder rungs (composed amd64+arm64 indexes, #71) mirrored with
 `skopeo copy --all --preserve-digests`, and the respin repository
 (same digests under a second name, so a live patch-level move can
 change the image reference without changing the delivered version).
@@ -36,7 +36,7 @@ needs qemu binfmt registered on the host (Step 1 proves it).
   `ECR_OPERAND_REPO`, `ECR_RESPIN_REPO`, `IMAGE_PLATFORMS`,
   `IMAGE_TAG`, `FLEET`.
 - The operand ladder pins are versioned in `scripts/lib.sh`
-  (`ETCD_IMAGE_REPO`, `ETCD_IMAGE_V0..V3_DIGEST`); every step that
+  (`ETCD_IMAGE_REPO`, `ETCD_IMAGE_V0..V2_DIGEST`); every step that
   needs them READS them from that file (single source of truth —
   never copy a pin into a skill or a manifest).
 - State: writes `$AWS_STATE_DIR/images.env` (read by
@@ -100,7 +100,7 @@ CI equivalent: none (the harness assumes an initialized checkout)
 Command:
     repo="$(sed -n 's/^ETCD_IMAGE_REPO="\(.*\)"$/\1/p' scripts/lib.sh)"
     echo "operand repo: $repo"
-    for n in V0 V1 V2 V3; do
+    for n in V0 V1 V2; do
       pin="$(sed -n "s/^ETCD_IMAGE_${n}_DIGEST=\"\\(sha256:[0-9a-f]*\\)\".*$/\\1/p" scripts/lib.sh)"
       if [ -z "$pin" ]; then
         echo "PIN-MISSING $n (ETCD_IMAGE_${n}_DIGEST not found in scripts/lib.sh)"
@@ -110,8 +110,8 @@ Command:
         echo "ROTTED $n $pin — the pinned digest no longer resolves upstream"
       fi
     done
-Expect: one operand-repo header, then four `ok <rung> <digest>` lines
-Success: all four ladder digests resolve on the upstream registry — a digest pin can rot under you (upstream re-points tags and the old digest is removed), and a rotted pin would otherwise surface as members in `ImagePullBackOff` with a tag that still looks fine; the pins are read from `scripts/lib.sh`, never restated here
+Expect: one operand-repo header, then three `ok <rung> <digest>` lines
+Success: all three ladder digests resolve on the upstream registry — a digest pin can rot under you (upstream re-points tags and the old digest is removed), and a rotted pin would otherwise surface as members in `ImagePullBackOff` with a tag that still looks fine; the pins are read from `scripts/lib.sh`, never restated here
 On failure: escalate: `SOP-ESCALATE: operand pin <rung> is rotted — re-pinning the ladder is an owner decision (prove the version inside any new digest before committing it; see the memoir's rotted-pin drill)`
 Idempotent: yes (read-only probes)
 CI equivalent: none — the memoir's rotted-pin probe; `scripts/lib.sh` documents the pin history
@@ -230,7 +230,7 @@ Command:
     src="$(sed -n 's/^ETCD_IMAGE_REPO="\(.*\)"$/\1/p' scripts/lib.sh)"
     reg="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
     creds="AWS:$(aws ecr get-login-password --profile "$AWS_PROFILE" --region "$AWS_REGION")"
-    for n in V0 V1 V2 V3; do
+    for n in V0 V1 V2; do
       v="$(sed -n "s/^ETCD_IMAGE_${n}_DIGEST=\"\\(sha256:[0-9a-f]*\\)\".*$/\\1/p" scripts/lib.sh)"
       [ -n "$v" ] || { echo "PIN-MISSING $n"; continue; }
       if skopeo inspect --raw --creds "$creds" "docker://$reg/$ECR_OPERAND_REPO@$v" >/dev/null 2>&1; then
@@ -248,7 +248,7 @@ Command:
       fi
     done
 Expect: per ladder rung, `already mirrored` (re-run) or `mirrored operand <rung> <digest> (digest preserved)`
-Success: all four rungs print a line and NO `PIN-MISSING` or `DIGEST-MISMATCH` — `skopeo copy --all --preserve-digests` makes the ECR copy addressable by the very same digest as the pin (each copy is tagged with the digest's first 12 hex characters so ECR's lifecycle cannot treat it as untagged), and the data planes pull over their NAT instance instead of from quay
+Success: all three rungs print a line and NO `PIN-MISSING` or `DIGEST-MISMATCH` — `skopeo copy --all --preserve-digests` makes the ECR copy addressable by the very same digest as the pin (each copy is tagged with the digest's first 12 hex characters so ECR's lifecycle cannot treat it as untagged), and the data planes pull over their NAT instance instead of from quay
 On failure: stop — a `DIGEST-MISMATCH` means the copy changed content in transit; report the rung and both digests
 Idempotent: yes (a rung already present in ECR is skipped)
 CI equivalent: `scripts/aws/registry.sh mirror`
@@ -294,7 +294,7 @@ Command:
       [[ "$digest" =~ ^sha256:[0-9a-f]+$ ]] || { echo "DIGEST-MISSING $c: got '${digest:-empty}'"; exit 1; }
       lines+=("$(printf 'IMAGE_%s=%s/%s@%s' "$(echo "$c" | tr 'a-z-' 'A-Z_')" "$reg" "$ECR_PREFIX-$c" "$digest")")
     done
-    for n in V0 V1 V2 V3; do
+    for n in V0 V1 V2; do
       v="$(sed -n "s/^ETCD_IMAGE_${n}_DIGEST=\"\\(sha256:[0-9a-f]*\\)\".*$/\\1/p" scripts/lib.sh)"
       [[ "$v" =~ ^sha256:[0-9a-f]+$ ]] || { echo "PIN-MISSING $n"; exit 1; }
       lines+=("ECR_ETCD_IMAGE_${n}=$reg/$ECR_OPERAND_REPO@$v")
@@ -303,7 +303,7 @@ Command:
     out="$AWS_STATE_DIR/images.env"
     printf '%s\n' "${lines[@]}" > "$out"
     cat "$out"
-Expect: a header comment, `ECR_REGISTRY=<registry>`, one `IMAGE_<COMPONENT>=<registry>/<repo>@sha256:<digest>` line per component, four `ECR_ETCD_IMAGE_V<n>=...@sha256:<digest>` lines, and `ECR_ETCD_RESPIN_REPO=<registry>/<repo>`
+Expect: a header comment, `ECR_REGISTRY=<registry>`, one `IMAGE_<COMPONENT>=<registry>/<repo>@sha256:<digest>` line per component, three `ECR_ETCD_IMAGE_V<n>=...@sha256:<digest>` lines, and `ECR_ETCD_RESPIN_REPO=<registry>/<repo>`
 Success: every image line is a digest reference (`@sha256:`) and every component of `ECR_COMPONENTS` appears — this file is what `mco-launch-eks` reads (by line, never sourced blindly); a missing or tag-only reference fails the deploy layer loudly
 On failure: stop — a `None` digest means that repository has no `$IMAGE_TAG` image; re-run its build step
 Idempotent: yes (rewrites the same file)
@@ -348,7 +348,7 @@ The converged end state, re-queried after the last step (build mode):
   list for every platform of `$IMAGE_PLATFORMS` (a single-arch push
   does not fail cleanly — Auto Mode launches a whole extra node of
   the other architecture to run it).
-- Step 10: the operand repository holds all four ladder digests, each
+- Step 10: the operand repository holds all three ladder digests, each
   addressable by the pin's own digest (digest equality proven in the
   step).
 - Step 11: the respin repository holds the V0 and V1 digests, byte
