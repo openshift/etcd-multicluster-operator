@@ -140,9 +140,9 @@ EOF
 # egress).
 control_probe_image() {
   if control_is_fleet_eks; then
-    source "$AWS_IMAGES_ENV"; echo "$ECR_ETCD_IMAGE_V3"
+    source "$AWS_IMAGES_ENV"; echo "$ECR_ETCD_IMAGE_V2"
   else
-    echo "$ETCD_IMAGE_V3"
+    echo "$ETCD_IMAGE_V2"
   fi
 }
 
@@ -190,7 +190,7 @@ metadata:
 spec:
   members: 1
   image: $ROSA_IMAGE_OPERAND
-  deliveredVersion: $ETCD_DELIVERED_V3
+  deliveredVersion: $ETCD_DELIVERED_V2
   endpoint:
     provider: external
     host: $vip_ip
@@ -216,8 +216,8 @@ metadata:
   labels: {"$OPENSHIFT_LABEL_KEY": "$(rosa_plane)"}
 spec:
   members: 3
-  image: $ECR_ETCD_IMAGE_V3
-  deliveredVersion: $ETCD_DELIVERED_V3
+  image: $ECR_ETCD_IMAGE_V2
+  deliveredVersion: $ETCD_DELIVERED_V2
   failureDomain: clusterZone
   endpoint:
     provider: aws-nlb
@@ -274,8 +274,8 @@ metadata:
   labels: {"$OPENSHIFT_LABEL_KEY": "$plane"}
 spec:
   members: 3
-  image: $ETCD_IMAGE_V3
-  deliveredVersion: $ETCD_DELIVERED_V3
+  image: $ETCD_IMAGE_V2
+  deliveredVersion: $ETCD_DELIVERED_V2
   endpoint:
     provider: external
     host: $(vip_ip)
@@ -439,7 +439,7 @@ verify() {
   fi
   if part_a_applies; then
     c_ep="$(kcc -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_C" -o jsonpath='{.status.endpoint}')"
-    c_out="$(etcdctl_pod kcc "$QUORUM_NAMESPACE" "$QUORUM_C" "$c_ep" "$ETCD_IMAGE_V3" || true)"
+    c_out="$(etcdctl_pod kcc "$QUORUM_NAMESPACE" "$QUORUM_C" "$c_ep" "$ETCD_IMAGE_V2" || true)"
     echo "$c_out" | sed 's/^/  C /'
     if printf '%s' "$c_out" | grep -q 'is healthy'; then
       echo "PASS: cross-plane consumer: etcdctl healthy through the VIP (members on both plane types)"; pass=$((pass+1))

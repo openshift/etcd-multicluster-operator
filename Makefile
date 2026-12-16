@@ -99,7 +99,7 @@ registry-up: dev-up
 images: dev-up
 	@$(call in-dev) scripts/kind/images.sh all
 
-# Pre-pull the update ladder rungs (V2 on dp3, V3 on every data plane) so the
+# Pre-pull the update ladder rungs (V1 on dp3, V2 on every data plane) so the
 # update suite never hits a cold quay.io pull and its CanaryTimedOut budget
 # (#49). Needs clusters-up; does not rebuild anything.
 warm-ladder: dev-up

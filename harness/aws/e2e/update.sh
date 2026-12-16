@@ -15,17 +15,15 @@
 # replacement moves), and etcdctl runs from a per-quorum client pod on
 # dp4 over the Transit Gateway.
 #
-#   A1  4.20@ECR -> 4.20@respin   delivered 4.20.0  -> 4.20.19  in place
-#   A2  4.20@respin -> 4.20@ECR   delivered 4.20.19 -> 4.20.20  in place
-#   A3  4.20@ECR -> 4.22@ECR      delivered 4.20.20 -> 4.22.0   replace
-#       (etcd 3.5.26 -> 3.6.5: the real minor crossing / WAL line)
-#   A4  4.22@ECR -> 4.22@respin   delivered 4.22.0  -> 4.22.19  in place
-#   A5  4.22@respin -> 5.0@ECR    delivered 4.22.19 -> 5.0.0    in place
-#       (etcd PATCH move 3.6.5 -> 3.6.16 under a delivered minor; the
-#       delivered dimension no longer triggers replacement, #44)
-#   A6  5.0@ECR -> 5.1@ECR        delivered 5.0.0   -> 5.1.0    in place
-#       (delivered-only move, operand unchanged: 5.0 and 5.1 both run
-#       3.6.16 — the image swap restarts the pods, nothing else)
+#   A1  4.20@ECR -> 4.20@respin   delivered V0 -> V0+1      in place
+#   A2  4.20@respin -> 4.20@ECR   delivered V0+1 -> V0+2    in place
+#   A3  4.20@ECR -> 4.22@ECR      delivered V0+2 -> V1      replace
+#       (etcd 3.5.x -> 3.6.x: the real minor crossing / WAL line)
+#   A4  4.22@ECR -> 4.22@respin   delivered V1 -> V1+1      in place
+#   A5  4.22@respin -> 5.0@ECR    delivered V1+1 -> V2      in place
+#       (delivered-only move, operand class unchanged: 4.22 and 5.0 both
+#       run etcd 3.6.16 — the image swap restarts the pods, nothing else;
+#       V<n> are lib.sh's resolved release versions, #71)
 #
 # The patch-level rungs are SYNTHETIC (ADR-0040 V11): no same-minor image
 # pair exists upstream, so A1/A2/A4 move between the ECR mirror and the
@@ -50,10 +48,10 @@
 #       Member's stamp empties with its pod, and the stamp returns no
 #       later than PodRunning=True.
 #   L2  the floor witness (#44, replaces the deleted L1): from the top
-#       rung, spec.image is patched to the 4.22 ECR digest with delivered
+#       rung, spec.image is patched to the 4.20 ECR digest with delivered
 #       unchanged — admitted as a legal respin, then REFUSED before any
 #       restart: ImageVerified=False/BelowObservedVersion, measuredImage
-#       names {V1, 3.6.5}, and the member/pod identity snapshot is
+#       names {V0, 3.5.x}, and the member/pod identity snapshot is
 #       IDENTICAL. Reverting restores ImageVerified=True, still identical.
 #   T0  the #48 init-only witness on the live fleet: the member-operator
 #       pods are rolled over the standing healthy quorum — zero member
@@ -124,10 +122,10 @@ R1=eqo-update-r1
 R3=eqo-update-r3
 # Synthetic patch declarations (ADR-0040 V11): each patch-level act
 # declares the next patch number; the image content never changes.
-PATCH_V0_A="$ETCD_DELIVERED_PATCH" # 4.20.19 — onto the 4.20 respin (A1)
-PATCH_V0_B="4.20.20"               # back onto the ECR reference (A2)
-PATCH_V1_A="4.22.19"               # onto the 4.22 respin (A4)
-PATCH_R1="4.20.21"                 # the R1 witness's conservative-wins write
+PATCH_V0_A="$ETCD_DELIVERED_PATCH" # V0+1 — onto the 4.20 respin (A1)
+PATCH_V0_B="$(bump_patch "$ETCD_DELIVERED_V0" 2)" # V0+2: back onto the ECR reference (A2)
+PATCH_V1_A="$(bump_patch "$ETCD_DELIVERED_V1" 1)" # V1+1: onto the 4.22 respin (A4)
+PATCH_R1="$(bump_patch "$ETCD_DELIVERED_V0" 3)" # V0+3: the R1 witness's conservative-wins write
 PATCH_R3="$PATCH_R1"               # R3: the same write on a 3-member quorum
 
 # The ladder's ECR mirrors (registry.sh mirror; the binding's images.env carries the
@@ -136,7 +134,6 @@ PATCH_R3="$PATCH_R1"               # R3: the same write on a 3-member quorum
 IMG_V0="${ECR_ETCD_IMAGE_V0:?images.env predates #42 — run scripts/aws/registry.sh all}"
 IMG_V1="${ECR_ETCD_IMAGE_V1:?}"
 IMG_V2="${ECR_ETCD_IMAGE_V2:?}"
-IMG_V3="${ECR_ETCD_IMAGE_V3:?}"
 IMG_V0_RESPIN="$ETCD_RESPIN_REPO@$ETCD_IMAGE_V0_DIGEST"
 IMG_V1_RESPIN="$ETCD_RESPIN_REPO@$ETCD_IMAGE_V1_DIGEST"
 
@@ -471,7 +468,7 @@ replacing_drove_the_move() {
 # record: the act's outage is complete in the writer's log. An act's
 # completion signals (applied advanced, QuorumHealthy=True) do not cover
 # the write path — in the #44 kind branch tier every in-place act's
-# writer outage outlived them, by 8 s (A1) to 62 s (A6, whose tail ran
+# writer outage outlived them, by 8 s (A1) to 62 s (the since-retired A6, whose tail ran
 # into L2 and T0's zero budgets). Bounded: a write path that never
 # recovers fails the suite. (Kind bbeca29.)
 writer_recovered() {
@@ -1041,7 +1038,7 @@ while read -r _member_plane _member_name; do
     cert_covers_pod_ip "$_member_plane" "$_member_name"
 done < <(placement_members_q "$NAME")
 
-# One continuous writer across every act (A1-A6, S1): puts a counter with
+# One continuous writer across every act (A1-A5, S1): puts a counter with
 # retries; the no-lost-writes oracle is its last acknowledged value. The
 # writer targets the quorum's NLB URL, never the member endpoints: every
 # act replaces or restarts members, and each replacement recreates its
@@ -1052,14 +1049,14 @@ start_writer "$NAME"
 sleep 5 # a few acknowledged writes before the first act
 
 # ============================================================================
-# A1: 4.20@ECR -> 4.20@respin, delivered 4.20.0 -> 4.20.19 — in place.
+# A1: 4.20@ECR -> 4.20@respin, delivered V0 -> V0+1 — in place.
 # SYNTHETIC rung (ADR-0040 V11): the respin is the same digest under the
 # respin repository; only the reference and the declaration move.
 # ============================================================================
 log "act A1 rung note: SYNTHETIC — $IMG_V0_RESPIN is the 4.20 digest under the ECR respin repository"
 act_in_place A1 "$IMG_V0_RESPIN" "$PATCH_V0_A" "$ETCD_VERSION_V0"
 
-# A2: 4.20@respin -> 4.20@ECR, delivered 4.20.19 -> 4.20.20 — in place.
+# A2: 4.20@respin -> 4.20@ECR, delivered V0+1 -> V0+2 — in place.
 log "act A2 rung note: SYNTHETIC — back onto the ECR reference of the same digest"
 act_in_place A2 "$IMG_V0" "$PATCH_V0_B" "$ETCD_VERSION_V0"
 
@@ -1129,8 +1126,8 @@ assert_placement "after S1 (the gap-path evacuation)"
 restore_plane "$S1_EVAC"
 
 # ============================================================================
-# A3: 4.20@ECR -> 4.22@ECR, delivered 4.20.20 -> 4.22.0 — replace (the
-# real WAL-line crossing: etcd 3.5.26 -> 3.6.5 is a minor crossing; the
+# A3: 4.20@ECR -> 4.22@ECR, delivered V0+2 -> V1 — replace (the
+# real WAL-line crossing: etcd 3.5.x -> 3.6.x is a minor crossing; the
 # delivered minor is admission ordering only, #44).
 # ============================================================================
 start_replace_act
@@ -1138,23 +1135,17 @@ declare_update "$IMG_V1" "$ETCD_DELIVERED_V1"
 finish_replace_act A3 "$IMG_V1" "$ETCD_DELIVERED_V1" "$ETCD_VERSION_V1"
 
 # ============================================================================
-# A4: 4.22@ECR -> 4.22@respin, delivered 4.22.0 -> 4.22.19 — in place.
+# A4: 4.22@ECR -> 4.22@respin, delivered V1 -> V1+1 — in place.
 # ============================================================================
 log "act A4 rung note: SYNTHETIC — $IMG_V1_RESPIN is the 4.22 digest under the ECR respin repository"
 act_in_place A4 "$IMG_V1_RESPIN" "$PATCH_V1_A" "$ETCD_VERSION_V1"
 
-# A5: 4.22@respin -> 5.0@ECR, delivered 4.22.19 -> 5.0.0 — IN PLACE
-# (#44, ADR-0042 M6): the measured etcd line moves 3.6.5 -> 3.6.16, a
-# PATCH move, so the delivered minor no longer triggers replacement.
-log "act A5 rung note: etcd PATCH move under a delivered minor — in place under the measured-line classifier"
+# A5: 4.22@respin -> 5.0@ECR, delivered V1+1 -> V2 — IN PLACE
+# (#44, ADR-0042 M6): 4.22 and 5.0 run the SAME measured etcd line, so
+# this is the delivered-only move — the image swap restarts the pods on
+# the new digest and nothing else moves (the replace act is A3).
+log "act A5 rung note: delivered-only move, operand class unchanged — the image swap is the only restart"
 act_in_place A5 "$IMG_V2" "$ETCD_DELIVERED_V2" "$ETCD_VERSION_V2"
-
-# A6: 5.0@ECR -> 5.1@ECR, delivered 5.0.0 -> 5.1.0 — IN PLACE with the
-# operand UNCHANGED (both rungs run etcd 3.6.16): the delivered-only-move
-# witness. The image swap restarts the pods on the new digest; nothing
-# else moves.
-log "act A6 rung note: delivered-only move, operand unchanged — the image swap is the only restart"
-act_in_place A6 "$IMG_V3" "$ETCD_DELIVERED_V3" "$ETCD_VERSION_V3"
 
 # ============================================================================
 # L0: the empty-version window (#44, ADR-0042 §6.2/OD-3) — RECORDED, NOT
@@ -1248,12 +1239,12 @@ while :; do
   fi
   sleep 1
 done
-note "[L0] $L0_MEMBER's stamp on its new pod: '$(kc "$L0_PLANE" -n "$(fleet_ns_of)" get member "$L0_MEMBER" -o jsonpath='{.status.etcdVersion}')' (want $ETCD_VERSION_V3, no later than PodRunning=True — kind gates the ordering)"
+note "[L0] $L0_MEMBER's stamp on its new pod: '$(kc "$L0_PLANE" -n "$(fleet_ns_of)" get member "$L0_MEMBER" -o jsonpath='{.status.etcdVersion}')' (want $ETCD_VERSION_V2, no later than PodRunning=True — kind gates the ordering)"
 wait_for "L0: MembersReady=True again" "$((2 * NODE_LAUNCH_S + 300))" bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"MembersReady\")].status}')\" = True ]"
 wait_healthy 900
-note "[L0] $L0_MEMBER's serverVersion refreshed on the EtcdCluster: '$(q_field "$NAME" "{.status.memberStatuses[?(@.name==\"$L0_MEMBER\")].serverVersion}")' (want $ETCD_VERSION_V3)"
+note "[L0] $L0_MEMBER's serverVersion refreshed on the EtcdCluster: '$(q_field "$NAME" "{.status.memberStatuses[?(@.name==\"$L0_MEMBER\")].serverVersion}")' (want $ETCD_VERSION_V2)"
 note "[L0] raft member IDs across the pod bounce: before='$L0_BEFORE_IDS' after='$(member_ids)' (want unchanged: a bounce, not a replacement)"
 # The write path must recover (writer_recovered fails if it never does —
 # that is suite integrity, not an L0 gate); the failure COUNT across the
@@ -1263,8 +1254,8 @@ note "[L0] writer failures across the pod bounce (got $(( $(writer_failures "$NA
 note "[L0] canary pods left after the act (want none; the image never changed): $(canary_pods)"
 
 # ============================================================================
-# Admission matrix (ADR-0040 V3, reshaped by #44; the quorum sits at 5.1.0
-# / etcd 3.6.16). Every denied write is side-effect-free: admission
+# Admission matrix (ADR-0040 V3, reshaped by #44; the quorum sits at the 5.0
+# rung / etcd 3.6.16). Every denied write is side-effect-free: admission
 # rejects it. The etcdVersion clear/re-set rows are GONE with the field:
 # there is no etcd-line declaration to clear or re-set, and the floor
 # lives at the roll gate (L2 below witnesses it). The field's absence is
@@ -1273,7 +1264,7 @@ note "[L0] canary pods left after the act (want none; the image never changed): 
 rejected "delivered version moving backwards is denied" \
   "may never move backwards" \
   kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$NAME" --type merge \
-    -p '{"spec":{"deliveredVersion":"5.0.0"}}'
+    -p "{\"spec\":{\"deliveredVersion\":\"$(bump_patch "$ETCD_DELIVERED_V2" -1)\"}}"
 rejected "pre-release delivered string is denied by shape" \
   "three numeric components" \
   kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$NAME" --type merge \
@@ -1282,9 +1273,9 @@ rejected "raising deliveredVersion without a new image is denied (declaration ah
   "requires a new spec.image" \
   kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$NAME" --type merge \
     -p '{"spec":{"deliveredVersion":"5.2.0"}}'
-assert "spec.image unchanged after the denied writes" test "$(q_field "$NAME" '{.spec.image}')" = "$IMG_V3"
+assert "spec.image unchanged after the denied writes" test "$(q_field "$NAME" '{.spec.image}')" = "$IMG_V2"
 assert "spec.deliveredVersion unchanged after the denied writes" \
-  test "$(q_field "$NAME" '{.spec.deliveredVersion}')" = "$ETCD_DELIVERED_V3"
+  test "$(q_field "$NAME" '{.spec.deliveredVersion}')" = "$ETCD_DELIVERED_V2"
 # spec.dataplanes is gone from the API (#42, ADR-0039): a create carrying
 # it is pruned silently, so the absence is asserted on the SERVED CRD
 # schema, never on a write.
@@ -1303,29 +1294,29 @@ assert "the quorum is still healthy after the admission matrix" bash -c "
 # ============================================================================
 # L2: the floor witness (#44, ADR-0042 M4) — replaces the deleted L1
 # (there is no declaration to lie about; the measurement is the line).
-# From the top rung, spec.image is patched to the 4.22 ECR digest (runs
-# etcd 3.6.5 < the observed floor 3.6.16) with delivered unchanged:
+# From the top rung, spec.image is patched to the 4.20 ECR digest (runs
+# etcd 3.5.x < the observed floor 3.6.x) with delivered unchanged:
 # ADMITTED as a legal respin, then refused BEFORE any restart —
-# ImageVerified=False/BelowObservedVersion, measuredImage={V1, 3.6.5},
+# ImageVerified=False/BelowObservedVersion, measuredImage={V0, 3.5.x},
 # and the member/pod identity snapshot IDENTICAL. Reverting the image
 # restores ImageVerified=True with the snapshot still identical.
 # ============================================================================
-log "act L2: the floor witness — patching spec.image to the 4.22 ECR digest (etcd $ETCD_VERSION_V1 < floor $ETCD_VERSION_V3), delivered unchanged"
+log "act L2: the floor witness — patching spec.image to the 4.20 ECR digest (etcd $ETCD_VERSION_V0 < floor $ETCD_VERSION_V2), delivered unchanged"
 L2_IDENTITY_BEFORE="$(quorum_identity)"
 L2_WFAIL_BEFORE="$(writer_failures "$NAME")"
 start_reason_poller "$NAME"
 assert "[L2] the regressed image write is ADMITTED (a legal respin; the floor is the roll gate's, not admission's)" \
   kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$NAME" --type merge \
-    -p "{\"spec\":{\"image\":\"$IMG_V1\"}}"
-wait_for "L2: ImageVerified=False/BelowObservedVersion and measuredImage={V1, $ETCD_VERSION_V1}" 300 bash -c "
+    -p "{\"spec\":{\"image\":\"$IMG_V0\"}}"
+wait_for "L2: ImageVerified=False/BelowObservedVersion and measuredImage={V0, $ETCD_VERSION_V0}" 300 bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"ImageVerified\")].status}/{.status.conditions[?(@.type==\"ImageVerified\")].reason}')\" = False/BelowObservedVersion ] &&
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
-      -o jsonpath='{.status.measuredImage.image}')\" = '$IMG_V1' ] &&
+      -o jsonpath='{.status.measuredImage.image}')\" = '$IMG_V0' ] &&
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
-      -o jsonpath='{.status.measuredImage.etcdVersion}')\" = '$ETCD_VERSION_V1' ]"
+      -o jsonpath='{.status.measuredImage.etcdVersion}')\" = '$ETCD_VERSION_V0' ]"
 assert "[L2] appliedImage never advanced to the refused image (still the top rung)" \
-  test "$(applied_image)" = "$IMG_V3"
+  test "$(applied_image)" = "$IMG_V2"
 assert "[L2] the member/pod identity snapshot is IDENTICAL (no restart, no replacement — refused before any restart)" \
   test "$L2_IDENTITY_BEFORE" = "$(quorum_identity)"
 # The measurement deletes every canary it read, but the pod OBJECT's
@@ -1348,7 +1339,7 @@ assert_writer_bounded "L2" "$L2_WFAIL_BEFORE" 0
 log "act L2: reverting spec.image to the top rung (one spec write, one gate pass — no declaration to clear)"
 assert "[L2] the revert write is ADMITTED" \
   kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$NAME" --type merge \
-    -p "{\"spec\":{\"image\":\"$IMG_V3\"}}"
+    -p "{\"spec\":{\"image\":\"$IMG_V2\"}}"
 wait_for "L2: ImageVerified=True on the reverted image" 300 bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"ImageVerified\")].status}')\" = True ]"
@@ -1357,7 +1348,7 @@ assert "[L2] no roll mechanic ever engaged (no InPlaceRolling or Replacing sampl
   bash -c "! grep -qE 'InPlaceRolling|Replacing' '$REASONS_LOG'"
 assert "[L2] the identity snapshot is still IDENTICAL after the revert" \
   test "$L2_IDENTITY_BEFORE" = "$(quorum_identity)"
-assert "[L2] appliedImage is the top rung again" test "$(applied_image)" = "$IMG_V3"
+assert "[L2] appliedImage is the top rung again" test "$(applied_image)" = "$IMG_V2"
 
 # ============================================================================
 # T0: the #48 init-only witness (#44, ADR-0042 §6.7) on the live fleet —
@@ -1405,7 +1396,7 @@ done < <(placement_members_q "$NAME")
 T0_OLD_UID="$(kc "$T0_PLANE" -n "$(fleet_ns_of)" get pod "$T0_MEMBER" -o jsonpath='{.metadata.uid}')"
 T0_WFAIL_RETURN="$(writer_failures "$NAME")"
 kc "$T0_PLANE" -n "$(fleet_ns_of)" delete pod "$T0_MEMBER" --wait=false >/dev/null
-wait_stamped_return "T0" "$T0_PLANE" "$T0_MEMBER" "$T0_OLD_UID" "$ETCD_VERSION_V3"
+wait_stamped_return "T0" "$T0_PLANE" "$T0_MEMBER" "$T0_OLD_UID" "$ETCD_VERSION_V2"
 wait_healthy 900
 assert_writer_bounded "T0-return" "$T0_WFAIL_RETURN" 1
 
@@ -1535,9 +1526,9 @@ assert "[T1] every Member kept its identity and its claim (a drift restart is no
   test "$T1_BEFORE_SNAP" = "$(member_snapshot)"
 while read -r plane member; do
   [ -n "$member" ] || continue
-  assert "[T1] $member's stamp refreshed on its new pod (etcd $ETCD_VERSION_V3)" \
+  assert "[T1] $member's stamp refreshed on its new pod (etcd $ETCD_VERSION_V2)" \
     bash -c "[ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$plane -n $(fleet_ns_of) get member $member \
-        -o jsonpath='{.status.etcdVersion}')\" = '$ETCD_VERSION_V3' ]"
+        -o jsonpath='{.status.etcdVersion}')\" = '$ETCD_VERSION_V2' ]"
   assert "[T1] $member's pod carries the pod-template-hash record again (rendered == live, no loop)" \
     bash -c "[ -n \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-$plane -n $(fleet_ns_of) get pod $member \
         -o jsonpath='{.metadata.annotations.etcd-multicluster\\.managed\\.openshift\\.io/pod-template-hash}')\" ]"
@@ -1546,7 +1537,7 @@ assert "[T1] no PodTemplateStale remains" no_member_stale
 assert "[T1] DriftRolling=False/Completed (the sequencer finished)" \
   bash -c "[ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"DriftRolling\")].status}/{.status.conditions[?(@.type==\"DriftRolling\")].reason}')\" = False/Completed ]"
-assert_all_report "T1" "$ETCD_VERSION_V3"
+assert_all_report "T1" "$ETCD_VERSION_V2"
 assert_writer_bounded "T1" "$T1_WFAIL_BEFORE" "$MEMBER_COUNT"
 assert_placement "after T1 (the coordinated drift roll)"
 
@@ -1714,10 +1705,10 @@ delete_scratch_quorum "$R3"
 # and every pool NLB gone with its last listener (the operator deletes it;
 # the harness only reads AWS state).
 # ============================================================================
-assert "top-rung state reached before teardown (appliedImage is the 5.1 ECR digest pin)" \
-  test "$(applied_image)" = "$IMG_V3"
-assert "top-rung state reached before teardown (appliedVersion is $ETCD_DELIVERED_V3)" \
-  test "$(applied_version)" = "$ETCD_DELIVERED_V3"
+assert "top-rung state reached before teardown (appliedImage is the 5.0 ECR digest pin)" \
+  test "$(applied_image)" = "$IMG_V2"
+assert "top-rung state reached before teardown (appliedVersion is $ETCD_DELIVERED_V2)" \
+  test "$(applied_version)" = "$ETCD_DELIVERED_V2"
 while read -r _member_plane _member_name; do
   [ -n "$_member_name" ] || continue
   assert "[top] $_member_name's serving certificate carries its pod IP (ND12)" \

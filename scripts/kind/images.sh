@@ -76,15 +76,15 @@ warm_pull() {
 }
 
 # warm-ladder (#49): pre-pull the update ladder rungs the update suite
-# lands on its planes — V2 on dp3, V3 on dp1..dp4 — so a cold quay.io pull
+# lands on its planes — V1 on dp3, V2 on dp1..dp4 — so a cold registry pull
 # never eats the suite's canary budget (CanaryTimedOut). Sequential: the
 # nodes share one uplink, and a parallel burst is what times out. The pins
 # are lib.sh's digests; a re-pinned rung needs no edit here.
 warm_ladder() {
   local c
-  warm_pull dp3 "$ETCD_IMAGE_V2"
+  warm_pull dp3 "$ETCD_IMAGE_V1"
   for c in "${DATA_PLANES[@]}"; do
-    warm_pull "$c" "$ETCD_IMAGE_V3"
+    warm_pull "$c" "$ETCD_IMAGE_V2"
   done
 }
 

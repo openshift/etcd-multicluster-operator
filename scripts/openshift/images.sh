@@ -45,7 +45,7 @@ images_up() {
     [member-operator]="$IMAGE_MEMBER_OPERATOR"
     [control-operator]="$IMAGE_CONTROL_OPERATOR"
     [vip]="$IMAGE_VIP"
-    [origin-etcd]="$ECR_ETCD_IMAGE_V3"
+    [origin-etcd]="$ECR_ETCD_IMAGE_V2"
   )
   for name in member-operator control-operator vip origin-etcd; do
     if rc -n "$OPENSHIFT_IMAGE_NS" get imagestream "$name" >/dev/null 2>&1; then

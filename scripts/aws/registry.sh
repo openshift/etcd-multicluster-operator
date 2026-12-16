@@ -126,12 +126,16 @@ build() {
 
 mirror() {
   local reg creds v digest
+  # The ladder's operand is now a composed index (#71): there is no
+  # public source repo to copy from any more (Rev 4). The compose-publish
+  # step that fills the fleet's ECR repo lands with #71 Chunk 2.
+  fail "operand mirror needs the compose-publish step (#71 Chunk 2): the ladder is composed indexes, not copyable origin-etcd tags"
   reg="$(ecr_registry)"
   creds="AWS:$(awsx ecr get-login-password)"
   # V0 (4.20 / etcd 3.5.26) joined the ladder as its bottom rung (#42,
   # ADR-0038): the etcd-dimension rule needs the real 3.5 -> 3.6
   # crossing on AWS too.
-  for v in "$ETCD_IMAGE_V0_DIGEST" "$ETCD_IMAGE_V1_DIGEST" "$ETCD_IMAGE_V2_DIGEST" "$ETCD_IMAGE_V3_DIGEST"; do
+  for v in "$ETCD_IMAGE_V0_DIGEST" "$ETCD_IMAGE_V1_DIGEST" "$ETCD_IMAGE_V2_DIGEST"; do
     if skopeo inspect --raw --creds "$creds" \
          "docker://$reg/$ECR_OPERAND_REPO@$v" >/dev/null 2>&1; then
       log "operand $v already mirrored"
@@ -202,7 +206,6 @@ digests() {
     printf 'ECR_ETCD_IMAGE_V0=%s/%s@%s\n' "$reg" "$ECR_OPERAND_REPO" "$ETCD_IMAGE_V0_DIGEST"
     printf 'ECR_ETCD_IMAGE_V1=%s/%s@%s\n' "$reg" "$ECR_OPERAND_REPO" "$ETCD_IMAGE_V1_DIGEST"
     printf 'ECR_ETCD_IMAGE_V2=%s/%s@%s\n' "$reg" "$ECR_OPERAND_REPO" "$ETCD_IMAGE_V2_DIGEST"
-    printf 'ECR_ETCD_IMAGE_V3=%s/%s@%s\n' "$reg" "$ECR_OPERAND_REPO" "$ETCD_IMAGE_V3_DIGEST"
     printf 'ECR_ETCD_RESPIN_REPO=%s/%s\n' "$reg" "$ECR_RESPIN_REPO"
   } > "$out"
   mv "$out" "$AWS_IMAGES_ENV"

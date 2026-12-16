@@ -13,7 +13,7 @@
 #      land on the least-loaded planes, never stacked onto the busiest one
 #   2. lifecycle isolation: writers on q2/q3 while q1 is rolled up the
 #      ladder (a per-quorum in-place roll under the measured-line
-#      classifier, #44: V1 -> V3 is an etcd patch move, so members
+#      classifier, #44: V1 -> V2 keeps the etcd line, so members
 #      restart on their own planes and placement is unmoved) and its
 #      member pod is killed, then q1 is deleted — zero failed writes and
 #      zero lost writes for q2/q3, no q1 residue. q2/q3 keep their own
@@ -435,28 +435,28 @@ act_isolation() {
   start_writer q3-isolation "$q3cd" "$q3eps" "$q3_prefix"
 
   # The churn is q1's alone, so it is a version move — a per-quorum
-  # in-place roll (#44, ADR-0042 M6: V1 -> V3 is an etcd PATCH move,
-  # 3.6.5 -> 3.6.16, so members restart in place on retained data and
-  # placement does not move) and no other quorum is touched. A Dataplane
+  # in-place roll (#44, ADR-0042 M6: V1 -> V2 keeps the measured etcd
+  # line — a delivered-only move — so members restart in place on
+  # retained data and placement does not move) and no other quorum is touched. A Dataplane
   # deletion would evacuate every quorum's member on the plane (shared
   # hosting, ND10).
-  log "act 2: rolling q1 up to ${ETCD_VERSION_V3} (delivered ${ETCD_DELIVERED_V3}) while q2/q3 serve"
+  log "act 2: rolling q1 up to ${ETCD_VERSION_V2} (delivered ${ETCD_DELIVERED_V2}) while q2/q3 serve"
   q1_planes_before="$(placement_planes "$QUORUM_NAMESPACE" q1 | tr ' ' '\n' | sort | paste -sd, -)"
   q1_ids_before="$(etcd_client "$q1cd" "$(endpoints_of "$QUORUM_NAMESPACE" q1)" member list -w json \
     | jq -r '.members[].ID' | sort | paste -sd, -)"
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster q1 --type merge \
-    -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V3\",\"deliveredVersion\":\"$ETCD_DELIVERED_V3\"}}" >/dev/null
-  wait_for "q1 appliedImage=${ETCD_IMAGE_V3##*@} and appliedVersion=$ETCD_DELIVERED_V3" 900 bash -c "
+    -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V2\",\"deliveredVersion\":\"$ETCD_DELIVERED_V2\"}}" >/dev/null
+  wait_for "q1 appliedImage=${ETCD_IMAGE_V2##*@} and appliedVersion=$ETCD_DELIVERED_V2" 900 bash -c "
     [ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster q1 \
-        -o jsonpath='{.status.appliedImage}')\" = '$ETCD_IMAGE_V3' ] &&
+        -o jsonpath='{.status.appliedImage}')\" = '$ETCD_IMAGE_V2' ] &&
     [ \"\$(kubectl --context '$MGMT' -n '$QUORUM_NAMESPACE' get etcdcluster q1 \
-        -o jsonpath='{.status.appliedVersion}')\" = '$ETCD_DELIVERED_V3' ]"
+        -o jsonpath='{.status.appliedVersion}')\" = '$ETCD_DELIVERED_V2' ]"
   wait_healthy "$QUORUM_NAMESPACE" q1 180
   assert "q1's placement did not move across the in-place roll (same planes, same members)" \
     test "$(placement_planes "$QUORUM_NAMESPACE" q1 | tr ' ' '\n' | sort | paste -sd, -)" = "$q1_planes_before"
   q1_ids_after="$(etcd_client "$q1cd" "$(endpoints_of "$QUORUM_NAMESPACE" q1)" member list -w json \
     | jq -r '.members[].ID' | sort | paste -sd, -)"
-  assert "q1's member IDs unchanged (etcd patch move: restart in place, not replacement)" \
+  assert "q1's member IDs unchanged (same etcd line: restart in place, not replacement)" \
     test "$q1_ids_before" = "$q1_ids_after"
   assert_placement "after q1's in-place roll" "$QUORUM_NAMESPACE" q1
 

@@ -67,14 +67,15 @@ down() {
 }
 
 # Respin publishing (#42, ADR-0038 ND7): no same-minor image pair exists
-# upstream (4.22 and 4.22.0 are the same digest, likewise 5.0/5.1), so a
+# in the cache (one release per channel), so a
 # live patch-level move is declared on a RESPIN reference — the same
 # operand digest under a second repository name in the local registry.
 # The digest MUST be preserved: a respin is a new reference, never new
 # content, and the ladder pins the operand by digest. The update suite
 # (harness/e2e/update.sh) labels the rung synthetic in its own log.
-# The source is the quay.io Red-Hat image; the destination is the
-# harness's own registry, so the image gate stays green.
+# The source is the composed index in the harness's own registry (#71:
+# $OPERAND_REPO_NAME, published by the compose-publish step); the
+# destination is the same registry, so the image gate stays green.
 respin() {
   command -v skopeo >/dev/null 2>&1 \
     || fail "skopeo not found — rebuild the devcontainer first (make dev-down dev-up)"
@@ -96,7 +97,8 @@ respin() {
     # ECR mirror); the suite references the respin by digest.
     tag="${d:7:12}"
     skopeo copy --all --preserve-digests --dest-tls-verify=false \
-      "docker://$ETCD_IMAGE_REPO@$d" "docker://$repo:$tag"
+      --src-tls-verify=false \
+      "docker://$reg_ip:5000/$OPERAND_REPO_NAME@$d" "docker://$repo:$tag"
     digest="$(skopeo inspect --raw --tls-verify=false "docker://$repo@$d" \
       | sha256sum | cut -d' ' -f1)" # lint-ok: pipefail
     [ "sha256:$digest" = "$d" ] \
