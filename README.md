@@ -89,7 +89,7 @@ exhaust the default 128 — kind's rootless docs call for the same raise).
 
     make verify-env     # tool + podman-socket checks inside the devcontainer
     make clusters-up    # mgmt + dp1-4 on one podman network, + registry
-    make images         # both operator images, VIP and oracle (the operand is origin-etcd, pulled from quay.io)
+    make images         # both operator images, VIP and oracle; the operand is the composed OpenShift payload etcd index (scripts/operand-pin.sh publish, needs the pull secret file)
     make deploy         # cert-manager on mgmt, dp identities, operators
     make e2e            # create -> scale -> consumer -> replace -> destroy (update deferred to #33)
     make e2e-multi      # three quorums on the same planes, shared VIP (ADR-0030)

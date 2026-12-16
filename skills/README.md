@@ -26,7 +26,7 @@ not a prerequisite for it.
 | `mco-aws-vpc` | the network layer: one VPC + bastion/NAT per member plus the VIP VPC | `scripts/aws/network.sh` |
 | `mco-aws-tgw` | the Transit Gateway: attachments, routes, the ICMP proof | `scripts/aws/tgw.sh` |
 | `mco-aws-eks-cluster` | the EKS Auto Mode clusters and the member NodePools | `scripts/aws/clusters.sh` |
-| `mco-aws-registry` | the ECR image set: operators, operand mirror, respins, digests | `scripts/aws/registry.sh` |
+| `mco-aws-registry` | the ECR image set: operators, the composed operand index, respins, digests | `scripts/aws/registry.sh` |
 | `mco-aws-identity` | the fleet's AWS identities: IRSA, dp-admin, access entries, LBCs | `scripts/aws/sts.sh` + `scripts/aws/lbc.sh` |
 | `mco-launch-eks` | the operators and Dataplanes on the fleet (deploy) | `scripts/aws/deploy.sh` |
 | `mco-verify-fleet` | the fleet's paths and policies, as raw read-only queries | `scripts/aws/verify.sh` |

@@ -87,13 +87,17 @@ On failure: stop — a NOT-reachable cluster after a fresh `clusters-up` is the 
 Idempotent: yes (read-only)
 CI equivalent: `make clusters-status`
 
-### Step 5: ensure the registry and publish the images
+### Step 5: ensure the registry, publish the ladder's composed indexes and the images
 Command:
     make registry-up
+    for n in V0 V1 V2; do
+      ver="$(sed -n "s/^ETCD_DELIVERED_${n}=\"\([0-9.]*\)\".*$/\1/p" scripts/lib.sh)"
+      bash scripts/operand-pin.sh publish "$ver" --target kind-registry --offline | grep -E '^(publish\.|operand\.source)'
+    done
     make images
-Expect: registry-up's pinning lines (or the already-attached no-op), then per image a build and `pushed kind-registry:5000/<image>:dev` line, ending with the respin lines (`respinned sha256:<digest> (digest preserved)`, or `respin <digest> already published` on a re-run)
-Success: every component logs `pushed kind-registry:5000/<image>:dev`, and the respin lines carry the SAME digests as the ladder pins in `scripts/lib.sh` (the update suite's synthetic rungs) — a later `podman exec eqo-dev skopeo inspect --tls-verify=false docker://kind-registry:5000/<image>:dev | jq -r .Digest` answers a digest for each (the operators and VIP, and the oracle); the operand itself is NOT built (members run the digest-pinned OKD image directly, and the respins copy it)
-On failure: stop — a build failure names the submodule (`git submodule update --init`); a push failure is the registry's network attachment (Step 3); never run `make images` concurrently with an AWS `registry.sh build` (the multi-arch base tags race in local storage)
+Expect: registry-up's pinning lines (or the already-attached no-op); per ladder rung `operand.source=cache` and `publish.verified=digest-equal,archs=amd64,arm64` (the host-side compose-and-publish of the rung's two official payload components into the registry's `etcd-payload` repo, read back after the push); then, from `make images`, per image a build and `pushed kind-registry:5000/<image>:dev` line, the ladder lines (`rung <X.Y> (<X.Y.Z>) ... already in the registry (both arches read back)`) and the respin lines (`respinned sha256:<digest> (digest preserved, both arches read back)`, or `respin <digest> already published` on a re-run). Add `--platform linux/amd64,linux/arm64` to `scripts/kind/images.sh <operators|vip|oracle>` to build a first-party image as a multi-arch list (read back per arch; the arm64 Go builds run under qemu and take 10-30 minutes per module); the default stays the host-native single image
+Success: every component logs `pushed kind-registry:5000/<image>:dev`, the ladder rungs are served whole by the registry, and the respin lines carry the SAME digests as the ladder pins in `scripts/lib.sh` (the update suite's synthetic rungs) — a later `podman exec eqo-dev skopeo inspect --tls-verify=false docker://kind-registry:5000/<image>:dev | jq -r .Digest` answers a digest for each (the operators and VIP, and the oracle); the operand itself is NOT built: the ladder rungs are COMPOSED amd64+arm64 indexes of the official OpenShift payload etcd (#71), published once per registry life, and the respins copy them (the amd64 kind nodes pick the amd64 child). The publish needs the OpenShift pull secret, a PRIVATE HOST FILE (`OCP_PULL_SECRET_FILE`, default `$HOME/.docker/openshift.json`; console.redhat.com → Pull Secret; never commit it) — which is why the loop runs on the host; `make images` skips rungs the registry already serves, so the devcontainer never needs the file
+On failure: stop — a build failure names the submodule (`git submodule update --init`); a push failure is the registry's network attachment (Step 3); a missing pull secret or a stale cached pin (`composing the cached components gives ... not the cached index`) fails the publish loudly — obtain the secret, or escalate the stale cache (refreshing it is an owner decision); never run `make images` concurrently with an AWS `registry.sh build` (the multi-arch base tags race in local storage)
 Idempotent: yes (pushes overwrite `:dev`; respins skip already-published digests)
 CI equivalent: `make images`
 
@@ -161,7 +165,8 @@ The converged end state, re-queried after the last step:
 
 - Step 4: all five clusters healthy on their node IPs.
 - Step 5: every component image inspectable in the local registry, the
-  respin digests equal to the ladder pins.
+  ladder's composed indexes served whole (both arches) under the pinned
+  digests, the respin digests equal to the ladder pins.
 - Step 7: control operator `1/1`, member operators `1/1` on dp1–dp4,
   every Dataplane `Ready=True`, and (from Step 6's output) both
   webhooks' CA bundles injected and the VIP watch loop running.

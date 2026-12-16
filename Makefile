@@ -100,8 +100,10 @@ images: dev-up
 	@$(call in-dev) scripts/kind/images.sh all
 
 # Pre-pull the update ladder rungs (V1 on dp3, V2 on every data plane) so the
-# update suite never hits a cold quay.io pull and its CanaryTimedOut budget
-# (#49). Needs clusters-up; does not rebuild anything.
+# update suite never hits a cold registry pull and its CanaryTimedOut budget
+# (#49): the refs are composed-index digests, the amd64 nodes pull the amd64
+# child (#71). Needs clusters-up and the ladder in the registry (make images);
+# does not rebuild anything.
 warm-ladder: dev-up
 	@$(call in-dev) scripts/kind/images.sh warm-ladder
 
