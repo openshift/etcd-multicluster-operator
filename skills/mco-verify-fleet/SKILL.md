@@ -51,8 +51,9 @@ placement, zero-residue) runs unchanged against the target.
   `DP_ADMIN_ROLE`, `CONTROL_K8S_GROUP`.
 - State: `$AWS_STATE_DIR/kubeconfig` (contexts). The IAM templates it
   re-renders live in the submodules and `aws/roles/` (as in
-  `mco-aws-identity`). The probe image is the digest-pinned OKD etcd
-  operand base (`PROBE_IMAGE`, default in `scripts/aws/verify.sh`).
+  `mco-aws-identity`). The probe image is the digest-pinned composed
+  etcd operand index (`PROBE_IMAGE`, default the ECR top rung, set in
+  `scripts/aws/probe-lib.sh`; ADR-0053).
 - The quorum namespace is read from `scripts/lib.sh` where a check
   needs it.
 

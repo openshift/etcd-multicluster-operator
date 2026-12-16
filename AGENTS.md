@@ -49,7 +49,7 @@ The devcontainer `eqo-dev` runs the make targets via `podman exec`; its bind mou
 - `Member.spec` is immutable after projection (ADR-0037). The version floor is the trailing-edge **measured** etcd version (ADR-0040, ADR-0042), never an image tag.
 - Fleet identity is `(clusterID, namespace, name)` (ADR-0049); derived names obey the 63-character budget (#60).
 - Zero cloud IAM and zero `nodes` RBAC on member planes; member pods set no `securityContext` so OpenShift `restricted-v2` admits them (ADR-0046, ADR-0050).
-- Red Hat / OKD images are pinned by digest only (`harness/image-gate.sh`, ADR-0033).
+- Red Hat images are pinned by digest only (`harness/image-gate.sh`, ADR-0033). The operand is the composed amd64+arm64 index of official OCP-payload etcd digests, resolved by `scripts/operand-pin.sh` (ADR-0053).
 - Shell state does NOT persist across your Bash calls: re-derive values by read-only query; never `source` a binding in a skill step.
 - Site bindings (`scripts/aws/site.env`, `scripts/openshift/site.env`) are gitignored. Never read them, never hardcode their values (region, zone id, account id, fleet, profile) into portable files (`harness/portability-gate.sh`). Shape lives in `params.env`; binding in `site.env`.
 - Generated and vendored files (`zz_generated.*`, `config/crd/bases/*`, `config/rbac/role.yaml`, `PROJECT`, `control-operator/vendor/`) are regenerated, never hand-edited. `scripts/claude-repo-guard.sh` (`.claude/settings.json`) blocks it.
