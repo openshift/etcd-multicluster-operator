@@ -44,6 +44,18 @@ plan-print-and-confirm gate.
   runs the steps (Step 0 confirms; the control runner loads them via
   CLAUDE_ENV_FILE, a human operator sources them once in their own
   shell). This skill takes no other arguments.
+- The OpenShift pull secret, a PRIVATE FILE (`OCP_PULL_SECRET_FILE`,
+  carried by the gitignored site bindings; default
+  `$HOME/.docker/openshift.json`). The operand this launch pins is the composed amd64+arm64 index
+  in the fleet ECR; the secret is the host prerequisite for composing and
+  publishing a missing or stale rung from the official payload components
+  (`scripts/operand-pin.sh`, `mco-aws-registry`), so the launch stops
+  before the first apply rather than on a rung that cannot be healed from
+  this host. The clusters and ECR never see it. Get it at console.redhat.com →
+  OpenShift → Downloads → Pull Secret, save it to that private path
+  (mode 0600), never commit or copy it; personal quay push credentials
+  stay in podman's `auth.json`, never in this file. Step 0 fails closed
+  without it.
 - The control-plane target: `CONTROL_PLANE_CTX` (optional; an external
   control cluster's context in the caller's own kubeconfig — the mixed
   shape's ROSA control cluster). Unset means the fleet's own EKS
@@ -72,14 +84,16 @@ apply.
 
 ## Procedure
 
-### Step 0: confirm the site binding is loaded
+### Step 0: confirm the site binding is loaded and the pull secret is readable
 Command:
     printf '%s %s %s %s\n' "$AWS_PROFILE" "$AWS_REGION" "$FLEET" "${#AWS_CLUSTERS[@]}"
-Expect: one line: `<profile> <region> <fleet> <member-count>`
-Success: all four fields are non-empty and the member count matches the shape (`AWS_CLUSTERS` in scripts/aws/params.env)
-On failure: stop — the binding is not loaded. Under the control runner that means CLAUDE_ENV_FILE is not set; a human operator loads it once in their own shell with `set -a; source scripts/aws/site.env; source scripts/aws/params.env; set +a; export AWS_STATE_DIR="$PWD/state/aws/$FLEET.$AWS_REGION"` (from the repository root) and re-runs this step
+    secret="${OCP_PULL_SECRET_FILE:-$HOME/.docker/openshift.json}"
+    if [ -r "$secret" ]; then echo "pull secret: readable at $secret"; else echo "PULL-SECRET-MISSING $secret"; exit 1; fi
+Expect: one line: `<profile> <region> <fleet> <member-count>`, then `pull secret: readable at <path>` (the path is printed, the contents never are)
+Success: all four fields are non-empty and the member count matches the shape (`AWS_CLUSTERS` in scripts/aws/params.env), and the pull secret is a readable private file
+On failure: stop — the binding is not loaded. Under the control runner that means CLAUDE_ENV_FILE is not set; a human operator loads it once in their own shell with `set -a; source scripts/aws/site.env; source scripts/aws/params.env; set +a; export AWS_STATE_DIR="$PWD/state/aws/$FLEET.$AWS_REGION"` (from the repository root) and re-runs this step. `PULL-SECRET-MISSING <path>` means no readable pull secret: obtain it (Inputs — console.redhat.com → Pull Secret, saved to that private path, never committed) or point `OCP_PULL_SECRET_FILE` at it in the site binding, then re-run
 Idempotent: yes (read-only)
-CI equivalent: `scripts/aws/lib.sh` sourcing the binding before params.env
+CI equivalent: `scripts/aws/lib.sh` sourcing the binding before params.env; `scripts/lib.sh` `require_pull_secret` for the pull secret
 
 ### Step 1: prove the cluster layer answers
 Command:

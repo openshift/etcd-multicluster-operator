@@ -239,13 +239,17 @@ On failure: stop — report the build error
 Idempotent: yes (as Step 7)
 CI equivalent: `scripts/aws/registry.sh build vip`
 
-### Step 10: publish the composed operand index for every ladder rung
+### Step 10: publish the composed operand index for every ladder rung and every rung of the committed act-pair chain
 Command:
     reg="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
     creds="AWS:$(aws ecr get-login-password --profile "$AWS_PROFILE" --region "$AWS_REGION")"
-    for n in V0 V1 V2; do
-      v="$(sed -n "s/^ETCD_IMAGE_${n}_DIGEST=\"\\(sha256:[0-9a-f]*\\)\".*$/\\1/p" scripts/lib.sh)"
-      ver="$(sed -n "s/^ETCD_DELIVERED_${n}=\"\\([0-9.]*\\)\".*$/\\1/p" scripts/lib.sh)"
+    rungs="$(for n in V0 V1 V2; do
+        echo "$n $(sed -n "s/^ETCD_DELIVERED_${n}=\"\\([0-9.]*\\)\".*$/\\1/p" scripts/lib.sh) $(sed -n "s/^ETCD_IMAGE_${n}_DIGEST=\"\\(sha256:[0-9a-f]*\\)\".*$/\\1/p" scripts/lib.sh)"
+      done
+      for r in v0 pf v1 v2; do
+        echo "chain-$r $(sed -n "s/^rung\\.$r\\.version=//p" scripts/operand-pairs.cache.env) $(sed -n "s/^rung\\.$r\\.index=//p" scripts/operand-pairs.cache.env)"
+      done)"
+    while read -r n ver v; do
       [ -n "$v" ] && [ -n "$ver" ] || { echo "PIN-MISSING $n"; continue; }
       if skopeo inspect --raw --creds "$creds" "docker://$reg/$ECR_OPERAND_REPO@$v" >/dev/null 2>&1; then
         echo "operand $n $v already mirrored"
@@ -262,9 +266,9 @@ Command:
         echo "READ-BACK-MISMATCH $n: want $v, ECR serves sha256:$digest ($archs)"
       fi
       rm -f "/tmp/operand-$n.json"
-    done
-Expect: per ladder rung, `publish.*` lines from the verb (or `already mirrored` on a re-run), then `operand <rung> <digest> read back: digest equal, archs amd64,arm64`
-Success: all three rungs print the read-back line and NO `PIN-MISSING` or `READ-BACK-MISMATCH` — the verb composes the rung's two official component digests (from the cached pin, the pull secret authenticating the source pulls), pushes the list in the `v2s2` format so ECR's digest EQUALS the pin (the verb asserts it, then reads the index back), and tags it with the digest's first 12 hex characters so ECR's lifecycle cannot treat it as untagged; the data planes pull over their NAT instance and node IAM, never from quay. One ref serves both arches
+    done <<<"$rungs"
+Expect: per ladder rung and per chain rung (the committed chain repeats a rung the ladder already carries — those print `already mirrored`), `publish.*` lines from the verb (or `already mirrored` on a re-run), then `operand <rung> <digest> read back: digest equal, archs amd64,arm64`
+Success: every rung prints the read-back line and NO `PIN-MISSING` or `READ-BACK-MISMATCH` — a rung a LIVE act-pair resolution picks beyond the cache is published by `scripts/operand-pin.sh pairs --publish ecr` (the AWS update suite fails closed, naming it, when ECR lacks one) — the verb composes the rung's two official component digests (from the cached pin, the pull secret authenticating the source pulls), pushes the list in the `v2s2` format so ECR's digest EQUALS the pin (the verb asserts it, then reads the index back), and tags it with the digest's first 12 hex characters so ECR's lifecycle cannot treat it as untagged; the data planes pull over their NAT instance and node IAM, never from quay. One ref serves both arches
 On failure: stop — a `READ-BACK-MISMATCH` means ECR does not serve the composed index whole (a rewritten list or a missing arch child would break mixed-arch members at pull time); report the rung and both digests. A verb failure naming a stale cache is the Step 3 escalation
 Idempotent: yes (a rung ECR already serves is skipped, then read back again)
 CI equivalent: `scripts/aws/registry.sh mirror`
@@ -273,8 +277,11 @@ CI equivalent: `scripts/aws/registry.sh mirror`
 Command:
     reg="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
     creds="AWS:$(aws ecr get-login-password --profile "$AWS_PROFILE" --region "$AWS_REGION")"
-    for n in V0 V1; do
-      v="$(sed -n "s/^ETCD_IMAGE_${n}_DIGEST=\"\\(sha256:[0-9a-f]*\\)\".*$/\\1/p" scripts/lib.sh)"
+    rungs="$(for n in V0 V1; do
+        echo "$n $(sed -n "s/^ETCD_IMAGE_${n}_DIGEST=\"\\(sha256:[0-9a-f]*\\)\".*$/\\1/p" scripts/lib.sh)"
+      done
+      for r in v0 v1; do echo "chain-$r $(sed -n "s/^rung\\.$r\\.index=//p" scripts/operand-pairs.cache.env)"; done)"
+    while read -r n v; do
       [ -n "$v" ] || { echo "PIN-MISSING $n"; continue; }
       if skopeo inspect --raw --creds "$creds" "docker://$reg/$ECR_RESPIN_REPO@$v" >/dev/null 2>&1; then
         echo "respin $v already published"
@@ -292,8 +299,8 @@ Command:
       else
         echo "DIGEST-MISMATCH $n: want $v, respin repo has sha256:$digest ($archs)"
       fi
-    done
-Expect: per respin rung (V0, V1), `already published` or `respinned <rung> <digest> ... (digest preserved, archs amd64,arm64)`
+    done <<<"$rungs"
+Expect: per respin rung (V0, V1 and the committed chain's v0/v1; a digest shared with a ladder rung prints `already published`), `already published` or `respinned <rung> <digest> ... (digest preserved, archs amd64,arm64)`
 Success: both rungs print a line and NO `PIN-MISSING` or `DIGEST-MISMATCH` — a respin is a new reference, NEVER new content: the same composed index (digest AND both arch children) under a second repository name, copied ECR → ECR so the data planes keep pulling over the NAT instance; the suites reference the respin by digest
 On failure: stop — report the rung and both digests
 Idempotent: yes (a rung already in the respin repo is skipped)

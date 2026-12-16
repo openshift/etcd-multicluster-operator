@@ -1,6 +1,6 @@
 ---
 name: mco-rosa-create
-description: "Create the fleet's ROSA HCP clusters with the rosa CLI (Phase 2): read-only preflight (CLI, login, headroom, live version pin, quota, CIDR freedom, keep-set), the fleet account roles, the managed OIDC config + operator roles, then per role (mgmt|dp) the VPC + bastion stacks from the fleet's own vendored templates and rosa create cluster --hosted-cp with an amd64-only machine pool, polled to ready, the cluster-admin oc login and the run-state record the hydrate seam reads. Delete (cluster, role-prefixed IAM, the stacks, a report-only residual sweep) is the teardown procedure. CI equivalent: scripts/openshift/create.sh."
+description: "Create the fleet's ROSA HCP clusters with the rosa CLI (Phase 2): read-only preflight (CLI, login, headroom, live version pin, quota, CIDR freedom, keep-set), the fleet account roles, the managed OIDC config + operator roles, then per role (mgmt|dp) the VPC + bastion stacks from the fleet's own vendored templates and rosa create cluster --hosted-cp with an amd64 machine pool (D7, a compute choice — nothing is cordoned), polled to ready, the cluster-admin oc login and the run-state record the hydrate seam reads. Delete (cluster, role-prefixed IAM, the stacks, a report-only residual sweep) is the teardown procedure. CI equivalent: scripts/openshift/create.sh."
 ---
 
 # ROSA cluster creation (Phase 2: created clusters, ADR-0047)
@@ -19,9 +19,9 @@ own validation rejects `rosa create cluster --hosted-cp` without
 templates the fleet's own network layer uses (`aws/cfn/vpc.yaml` +
 `bastion.yaml` in NAT-instance mode): one egress EIP per cluster —
 exactly the subject of the network layer's `publicAccessCidrs` append.
-The machine pool is AMD64-ONLY (D7): the operand ladder is amd64-only,
-so a created cluster pins an amd64 instance type and never needs the
-standing cluster's arm64 cordon workaround.
+The machine pool is amd64 (D7): a compute choice, no longer an operand
+gate (#71) — the operand is the composed amd64+arm64 index and nothing
+is cordoned anywhere; an arm64 pool for created clusters is #63's call.
 
 **Where raw commands end and the script begins.** Every mutating step
 below is a RAW `aws`/`rosa` command wherever the control guard allows
@@ -48,7 +48,7 @@ written.
   Set `ROLE=mgmt` (or `ROLE=dp`) in the shell that runs the steps;
   every step re-reads `$ROLE` and fails closed when it is neither.
 - Shape values it relies on: `ROSA_MGMT_CIDR`/`ROSA_DP_CIDR`,
-  `ROSA_COMPUTE_MACHINE_TYPE` (m7i.xlarge, amd64-only D7),
+  `ROSA_COMPUTE_MACHINE_TYPE` (m7i.xlarge, the amd64 compute pin D7),
   `ROSA_COMPUTE_REPLICAS` (3 — a multiple of the private-subnet
   count), `VPC_AZ_COUNT`, `VPC_SUBNET_BITS`,
   `VPC_ENABLE_SSM_ENDPOINTS`, `VPC_ENABLE_ECR_ENDPOINTS`,
@@ -205,7 +205,7 @@ Command:
         --mode auto --yes
     fi
 Expect: either `Cluster '$FLEET-rosa-$ROLE' has been created.` followed by the CLI's initial cluster description, or (on an idempotent re-run) the existing cluster description (`State:` is `waiting`, `validating`, `pending`, `installing`, or `ready`; `API URL:` may still be empty until the hosted control plane finishes provisioning in Step 9)
-Success: the printed description names `$FLEET-rosa-$ROLE`, a non-empty `ID`, `OpenShift Version` equal to the pinned `$version`, and a non-`error` live state (`waiting`, `validating`, `pending`, `installing`, or `ready` — `API URL` on `openshiftapps.com` populates during Step 9's install wait, not at creation return). The amd64-only machine pool (D7, m7i.xlarge x3 over the VPC's three private subnets) and the public endpoint are the created shape; the hosted control plane is multi-AZ by construction (rosa 1.2.68 deprecates `--multi-az` for hosted clusters)
+Success: the printed description names `$FLEET-rosa-$ROLE`, a non-empty `ID`, `OpenShift Version` equal to the pinned `$version`, and a non-`error` live state (`waiting`, `validating`, `pending`, `installing`, or `ready` — `API URL` on `openshiftapps.com` populates during Step 9's install wait, not at creation return). The amd64 machine pool (D7, m7i.xlarge x3 over the VPC's three private subnets) and the public endpoint are the created shape; the hosted control plane is multi-AZ by construction (rosa 1.2.68 deprecates `--multi-az` for hosted clusters)
 On failure: stop — report the rosa error verbatim (an OCM cluster limit is an owner escalation; a version-unavailable error means re-pinning is an owner decision; do not delete and retry)
 Idempotent: yes (an existing cluster prints its live description and proceeds to Step 9's wait; a fresh name creates with the three `$FLEET-HCP-ROSA-*` account-role ARNs resolved by IAM lookup)
 CI equivalent: `scripts/openshift/create.sh create $ROLE` (its cluster half — the same flags)

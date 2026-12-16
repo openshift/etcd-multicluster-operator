@@ -29,6 +29,18 @@ the host-side push and reverted at teardown.
   runs the steps (Step 0 confirms BOTH bindings; the control runner
   loads them via CLAUDE_ENV_FILE, a human operator sources them once
   in their own shell). This skill takes no other arguments.
+- The OpenShift pull secret, a PRIVATE FILE (`OCP_PULL_SECRET_FILE`,
+  carried by the gitignored site bindings; default
+  `$HOME/.docker/openshift.json`). This layer copies the composed operand index the fleet ECR
+  serves; the secret is the host prerequisite for the one thing that can
+  make that index appear or heal — composing and publishing a rung from
+  the official payload components (`scripts/operand-pin.sh publish`,
+  `mco-aws-registry`) — so a missing or stale ECR rung is fixed from this
+  host instead of discovered half-way through a copy. Get it at console.redhat.com →
+  OpenShift → Downloads → Pull Secret, save it to that private path
+  (mode 0600), never commit or copy it; personal quay push credentials
+  stay in podman's `auth.json`, never in this file. Step 0 fails closed
+  without it.
 - Shape values it relies on: the OpenShift layer's image namespace
   (`eqo-openshift`) and puller serviceaccount (`eqo-puller`) from
   `scripts/openshift/params.env`, and the internal registry's
@@ -51,15 +63,17 @@ the first push.
 
 ## Procedure
 
-### Step 0: confirm BOTH bindings are loaded (AWS fleet + OpenShift site)
+### Step 0: confirm BOTH bindings are loaded (AWS fleet + OpenShift site) and the pull secret is readable
 Command:
     printf '%s %s %s %s\n' "$AWS_PROFILE" "$AWS_REGION" "$FLEET" "${#AWS_CLUSTERS[@]}"
     oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" whoami
-Expect: one line `<profile> <region> <fleet> <member-count>`, then one line naming the logged-in OpenShift user
+    secret="${OCP_PULL_SECRET_FILE:-$HOME/.docker/openshift.json}"
+    if [ -r "$secret" ]; then echo "pull secret: readable at $secret"; else echo "PULL-SECRET-MISSING $secret"; exit 1; fi
+Expect: one line `<profile> <region> <fleet> <member-count>`, then one line naming the logged-in OpenShift user, then `pull secret: readable at <path>` (the path is printed, the contents never are)
 Success: all four AWS fields are non-empty and the member count matches the shape (`AWS_CLUSTERS` in scripts/aws/params.env), and the oc line prints a user name — the OpenShift binding rides the AWS one (the context `$ROSA_CONTEXT` in `~/.kube/config` IS the binding, the way `scripts/openshift/lib.sh` exports KUBECONFIG and pins oc to it)
-On failure: stop — the binding is not loaded. Under the control runner that means CLAUDE_ENV_FILE is not set; a human operator loads it once in their own shell with `set -a; source scripts/aws/site.env; source scripts/aws/params.env; set +a; export AWS_STATE_DIR="$PWD/state/aws/$FLEET.$AWS_REGION"; source scripts/openshift/site.env` (from the repository root) and re-runs this step
+On failure: stop — the binding is not loaded. Under the control runner that means CLAUDE_ENV_FILE is not set; a human operator loads it once in their own shell with `set -a; source scripts/aws/site.env; source scripts/aws/params.env; set +a; export AWS_STATE_DIR="$PWD/state/aws/$FLEET.$AWS_REGION"; source scripts/openshift/site.env` (from the repository root) and re-runs this step. `PULL-SECRET-MISSING <path>` means no readable pull secret: obtain it (Inputs — console.redhat.com → Pull Secret, saved to that private path, never committed) or point `OCP_PULL_SECRET_FILE` at it in the site binding, then re-run
 Idempotent: yes (read-only)
-CI equivalent: `scripts/openshift/lib.sh` failing closed on the seven `ROSA_*` site-binding fields
+CI equivalent: `scripts/openshift/lib.sh` failing closed on the seven `ROSA_*` site-binding fields; `scripts/lib.sh` `require_pull_secret` for the pull secret
 
 ### Step 1: expose the internal registry's default route
 Command:

@@ -105,9 +105,15 @@ registry. Every make target runs inside the devcontainer `eqo-dev` through
    in-container cluster call then fails with a `dial tcp ...:6443: i/o timeout`
    that looks like a dead cluster. Fix: `podman network connect kind eqo-dev`
    (or re-run `make clusters-up`).
-3. **Warm the ladder.** `make warm-ladder` pre-pulls the update ladder's rungs
-   so `e2e-update` never meets a cold upstream registry pull (throttling surfaces
-   as `CanaryTimedOut`). Run it after `clusters-up` and before `e2e-update`.
+3. **Resolve the act pairs, warm the ladder.** `make update-pairs` (HOST: it
+   needs the Cincinnati graph, the OpenShift pull secret and qemu) resolves the
+   update suite's replace / patch / delivered-only pairs from the update
+   graphs, publishes each rung to the kind registry and writes
+   `state/operand-pairs.env`; `OPERAND_PIN_OFFLINE=1` uses the labelled
+   committed cache instead (the suite's output says so). `make warm-ladder`
+   then pre-pulls those rungs so `e2e-update` never meets a cold registry pull
+   (throttling surfaces as `CanaryTimedOut`). Run both after `clusters-up` and
+   before `e2e-update`; the suite fails closed without a fresh pairs file.
 4. **Watchdog.** `scripts/watchdog.sh --report` prints recorded interventions and
    exits non-zero if there were any. An intervention is a product finding, not
    steady state; run `--report` at the end of any unattended run.
@@ -173,6 +179,7 @@ holds until the machinery it witnessed changes):
 | `W1` single-voter PVC in-place crash (ADR-0050) | kind `e2e-pvc` | in-place intent, claim retention or version classifier changes |
 | `W2` founder data hygiene, no cleaner pods (ADR-0050) | kind `e2e-create` | member projection, pod template or data-dir handling changes |
 | `samename` (#54, ADR-0049) | AWS, single hub, runs in every `merge-batch` | identity derivation, plane-namespace naming or target-group/listener tagging changes |
+| `mixed-arch` (#71) | AWS, opt-in in `merge-batch` (`MIXED_ARCH=1`) or named explicitly; needs Graviton member capacity | the operand index, the first-party multi-arch builds or the member NodePool shape change |
 
 Cross-hub same-name resolution is proven **by construction**, not by a second
 management cluster: the fleet identity is `(clusterID, namespace, name)`

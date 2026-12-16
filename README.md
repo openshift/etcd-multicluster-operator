@@ -98,9 +98,10 @@ exhaust the default 128 — kind's rootless docs call for the same raise).
 
 The e2e suites prove the MVP gates: a 3-member mTLS quorum forms across
 the data planes (`create`); a controlled rolling update up the operand
-ladder (4.20/3.5.x → 4.22/3.6.x → 5.0/3.6.x, the top rung — #27, #71)
-under a continuous writer loses no writes and never mutates membership
-(`update`); a single-member quorum grows to three via learner joins and
+ladder (4.20/3.5.x → 4.22/3.6.x → 5.0/3.6.x, the top rung — #27, #71; the
+update suite resolves its replace / patch / delivered-only pairs from the
+update graphs at run start, `make update-pairs`) under a continuous writer
+loses no writes and never mutates membership (`update`); a single-member quorum grows to three via learner joins and
 shrinks back to the survivor with data durable and writes flowing
 throughout (`scale`, ADR-0019); a healthy member is retired onto the
 fourth data plane and a dead plane's member is replaced while the

@@ -1,6 +1,6 @@
 ---
 name: mco-rosa-teardown
-description: "Tear the OpenShift layer down label-scoped, leaving the ROSA cluster(s) standing and clean: uncordon the recorded arm64 nodes, the three pilot quorums, the VIP, the Dataplanes both directions, the operators/namespaces/CRDs per cluster, the probe pods, the cross-plane pilot's recorded node-SG rules, the network openings and registry defaultRoute per record, the TGW detach for every CREATED cluster's VPC, and the IAM role + trust append. Only eqo.io/openshift-labelled objects and the layer's tagged IAM — never the Red Hat-managed infrastructure. CI equivalent: scripts/openshift/teardown.sh."
+description: "Tear the OpenShift layer down label-scoped, leaving the ROSA cluster(s) standing and clean: uncordon any node a pre-#71 run cordoned (nothing cordons since the operand became the composed amd64+arm64 index), the three pilot quorums, the VIP, the Dataplanes both directions, the operators/namespaces/CRDs per cluster, the probe pods, the cross-plane pilot's recorded node-SG rules, the network openings and registry defaultRoute per record, the TGW detach for every CREATED cluster's VPC, and the IAM role + trust append. Only eqo.io/openshift-labelled objects and the layer's tagged IAM — never the Red Hat-managed infrastructure. CI equivalent: scripts/openshift/teardown.sh."
 ---
 
 # OpenShift teardown (label-scoped reversal, ROSA clusters stay)
@@ -47,9 +47,10 @@ it needs (nothing assumes a build step ran in this session).
   (the quorums `rosa-one` / `rosa-b-three` / `rosa-cross-three`, the
   plane from `scripts/openshift/params.env`, image namespace
   `eqo-openshift`, `$FLEET-rosa-control`, `$FLEET-rosa-vip`).
-- State: `$AWS_STATE_DIR/rosa/cordoned-nodes` (the cordon list
-  `mco-rosa-verify` Step 2 recorded; absent on a single-arch cluster
-  or after a clean run) and `$AWS_STATE_DIR/rosa/pilot-c-sg` (the
+- State: `$AWS_STATE_DIR/rosa/cordoned-nodes` (the cordon list a
+  PRE-#71 `mco-rosa-verify` run recorded — since #71 pilot A cordons
+  nothing and asserts both arches instead; absent on every current
+  run) and `$AWS_STATE_DIR/rosa/pilot-c-sg` (the
   cross-plane pilot's node-SG rules, `mco-rosa-verify` Steps 17/19
   recorded; absent when the pilot never ran).
 
@@ -94,7 +95,7 @@ reverse of `mco-rosa-preflight` → `mco-rosa-network` →
 `mco-rosa-images` → `mco-rosa-identity` → `mco-rosa-launch` →
 `mco-rosa-verify`.
 
-### Step 1: uncordon the recorded arm64 nodes (the member side)
+### Step 1: uncordon any recorded legacy-cordoned nodes (the member side)
 Command:
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then
       mctx="$ROSA_CONTEXT"

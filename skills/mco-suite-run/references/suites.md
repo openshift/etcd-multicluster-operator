@@ -14,7 +14,7 @@ that can include one are budgeted in multiples of it).
 | Mode | Steps | Duration budget |
 |---|---|---|
 | `smoke` | launch one → operate one → stop one | ~30–45 min |
-| `merge-batch` | launch one → verify → operate one → stop one → launch three → operate three → failover → stop three → move → multi → readvertise → samename → operators@2379-2381 → pool → operators restored → update → assert-fleet-zero → verify (18 steps) | ~2.5–3.5 h (update alone is ~45–55 min) — see the measured baseline below |
+| `merge-batch` | launch one → verify → operate one → stop one → launch three → operate three → failover → stop three → move → multi → readvertise → samename → operators@2379-2381 → pool → operators restored → update → [mixed-arch when `MIXED_ARCH=1`] → assert-fleet-zero → verify (18 steps; 19 with the witness) | ~2.5–3.5 h (update alone is ~45–55 min) — see the measured baseline below |
 | explicit `<suite[:arg]>...` | the named suites, in order (pool is bracketed by the operator redeploy and its restore, as in merge-batch) | the sum of the suites' budgets |
 
 The runner prints `CHAIN_STEP: <n>/<total> <name> start=<UTC ISO-8601>`
@@ -260,16 +260,32 @@ on its first suites.
 
 ### update
 
-- **Proves:** the version ladder (#42/#44, ADR-0040/0042) under one
-  continuous writer: in-place patch acts on the respin rungs (member
-  IDs unchanged, successor Member uids on the SAME claims — the
-  retention contract), the minor-crossing act replaces join-first
-  (`-a/-b` suffix flip, placement UNCHANGED, promotions before
-  removals), the S1 gap path (Dataplane deletion → re-selection), the
-  admission matrix, the L2 floor refusal, the #48 T0/T1 operator-roll
-  and drift witnesses, and the R1/R3 conservative-wins witnesses.
+- **Proves:** the version ladder (#42/#44, ADR-0040/0042; #71) under
+  one continuous writer, walking ONE chain of RESOLVED act pairs
+  (`scripts/operand-pin.sh pairs`: the update graphs' nodes + edges pick
+  compatible endpoints, etcd is measured on every release): the
+  synthetic respin acts A1/A2 (same digest, new reference), the REPLACE
+  pair A3 (a cross-channel step whose measured etcd crosses a minor —
+  join-first, `-a/-b` suffix flip, placement UNCHANGED, promotions
+  before removals), the PATCH pair A4 (a real in-channel z-edge with a
+  measured patch delta, in place: member IDs unchanged, successor
+  Member uids on the SAME claims — the retention contract) and the
+  DELIVERED-ONLY pair A5 (same measured etcd, another release), each
+  asserting its classification outcome from the measured delta; plus
+  the S1 gap path (Dataplane deletion → re-selection), the admission
+  matrix, the L2 floor refusal, the #48 T0/T1 operator-roll and drift
+  witnesses, and the R1/R3 conservative-wins witnesses.
 - **Preconditions:** `registry.sh all` (rungs, respins, operators) and
-  `deploy.sh all`, every Dataplane Ready; self-contained.
+  `deploy.sh all`, every Dataplane Ready; the suite resolves its act
+  pairs at run start on the host (live graph + pull secret + qemu) and
+  fails closed when a required act has no pair or a resolved rung is
+  not served by ECR (`operand-pin.sh pairs --publish ecr`, a
+  supervisor-owned AWS-phase act; `registry.sh mirror` covers the
+  committed cache's rungs). `OPERAND_PIN_OFFLINE=1` runs on the
+  labelled committed cache (`ACT PAIRS: source=CACHE` at the start and
+  the end of the output — a cache run never passes for a fresh
+  resolution); `OPERAND_PAIRS_REUSE=1` reuses a still-fresh
+  `state/operand-pairs.env`. Self-contained.
 - **Args:** none.
 - **Duration budget:** ~45–55 min measured (2026-12-02 baseline; the old
   3–5 h figure assumed a cold node launch per act member — see the
@@ -286,6 +302,34 @@ on its first suites.
   member returns running, the quorum healthy, the write path recovers).
 - **Teardown:** the suite deletes its own quorums and ends with the
   shared zero-state assert.
+
+### mixed-arch
+
+- **Proves:** the #71 witness that ONE quorum runs on BOTH
+  architectures from ONE composed index: three members, at least one on
+  an amd64 node and one on an arm64 (Graviton) node, every member pod
+  pinning the SAME index digest (`ECR_ETCD_IMAGE_V2`), the quorum
+  healthy, each member's resolved image the index or its own
+  architecture's child (never the other's), every member reporting the
+  SAME measured etcd line, and a write on one member read back through
+  another across the architecture boundary.
+- **Preconditions:** the operand rung mirrored as the composed index (ECR
+  serves it whole, both arches read back — checked first), every
+  Dataplane Ready, and member capacity of BOTH architectures on the data
+  planes (a Graviton NodePool, #63). The suite creates no node pool.
+- **Args:** none. Opt-in inside `merge-batch` with `MIXED_ARCH=1`; name it
+  explicitly otherwise.
+- **Duration budget:** ~15–25 min (one quorum launch, possibly a node
+  launch per member).
+- **Judgment boundary:** the placement is the control operator's
+  (load-aware, no nodeSelector on member pods), so the mix is a property
+  of the fleet's NodePool shape: a run whose members all land on one
+  architecture FAILS (and names each member's plane, node and
+  architecture) — fix the NodePools, never relax the assertion. A fleet
+  offering only one architecture fails the precondition before any
+  quorum is created.
+- **Teardown:** the suite deletes its own quorum and ends with the shared
+  zero-state assert.
 
 ### verify
 
@@ -369,7 +413,10 @@ Tier 2 kind suites run in producer order — `e2e-create` →
 `e2e-replace` → `e2e-update` → `e2e-destroy` — with the self-contained
 `e2e-multi`, `e2e-pvc` and `perf-smoke` after them. `make warm-ladder`
 pre-pulls the update ladder's rungs onto the kind nodes first so
-`e2e-update` never meets a cold `quay.io` pull (`CanaryTimedOut`).
+`e2e-update` never meets a cold registry pull (`CanaryTimedOut`); run
+`make update-pairs` on the host before it (the update suite's replace /
+patch / delivered-only pairs are resolved from the update graphs there
+and the suite fails closed without them).
 
 ### The change-class table
 

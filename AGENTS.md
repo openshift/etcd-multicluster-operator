@@ -36,7 +36,7 @@ Both tiers are symlinked into `.claude/skills/` (`harness/skills-gate.sh` enforc
 | `make gates` | Tier 1, owed on every commit: `test lint api-lint` in BOTH submodules, then superproject `lint meta-test image-gate` |
 | `make verify-plan` | `scripts/select-suites.sh`: the kind suites, witnesses and AWS flag this branch owes |
 | `make lint` | superproject gates (pipelines, paths, portability, zero-state, skills, guard tests) |
-| `make warm-ladder` | pre-pull the update ladder rungs before `e2e-update` |
+| `make update-pairs` / `make warm-ladder` | host-side: resolve the update suite's act pairs from the graphs; pre-pull the rungs before `e2e-update` |
 | `make e2e` | the kind suite chain (`e2e-*` targets run singly) |
 | `scripts/sop-control/run.sh <skill>` | headless control run; exit 0 `SOP-DONE`, 2 `SOP-STOP`, 3 no marker |
 | `scripts/sop-control/aws-verify-chain.sh` | Tier 3 AWS chain, once per merge batch; certifies the chain's own exit file |

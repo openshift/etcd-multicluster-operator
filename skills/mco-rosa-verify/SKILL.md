@@ -1,6 +1,6 @@
 ---
 name: mco-rosa-verify
-description: "Prove both OpenShift directions plus the cross-plane quorum end to end: the three acceptance pilots — rosa-one (1 member on the ROSA plane behind the external VIP, arm64 workers cordoned and recorded), rosa-b-three (3 members on the fleet's first three EKS planes behind the operator's own aws-nlb, failureDomain clusterZone so the founding skips the kubeconfigSecret plane), and rosa-cross-three (members on the ROSA plane AND EKS planes in one quorum, the ladder's public digest-pinned operand) — then the assertion battery (Dataplane/EtcdCluster conditions, member pods, PVCs, SCC posture, the NLB pool, placement) and consumer etcdctl endpoint-health probes through both endpoint tiers, polling probe pods by status.phase. CI equivalent: scripts/openshift/verify.sh."
+description: "Prove both OpenShift directions plus the cross-plane quorum end to end: the three acceptance pilots — rosa-one (1 member on the ROSA plane behind the external VIP, the composed operand index proven to serve both arches and nothing cordoned), rosa-b-three (3 members on the fleet's first three EKS planes behind the operator's own aws-nlb, failureDomain clusterZone so the founding skips the kubeconfigSecret plane), and rosa-cross-three (members on the ROSA plane AND EKS planes in one quorum — a filed residual unless CROSS_PLANE_OPERAND names a ref pullable on both plane types) — then the assertion battery (Dataplane/EtcdCluster conditions, member pods, PVCs, SCC posture, the NLB pool, placement) and consumer etcdctl endpoint-health probes through both endpoint tiers, polling probe pods by status.phase. CI equivalent: scripts/openshift/verify.sh."
 ---
 
 # OpenShift verify layer (pilots + assertion battery)
@@ -25,7 +25,7 @@ the cross-plane pilot's EtcdClusters land on the **control-plane
 target** (the fleet's EKS control member, `CONTROL_PLANE_CTX`, or the
 control record), part B's on the **control-side ROSA cluster** (the
 standing binding's or the control record's), and every member-side act
-(cordon, namespaces, pull secrets, the VIP) on the **member-side
+(namespaces, pull secrets, the VIP) on the **member-side
 cluster** (the dp record's, the active record's, or the standing
 binding's). Each step derives its targets the way `mco-rosa-launch`'s
 steps do; the CI verb does the same through `scripts/openshift/lib.sh`'s
@@ -51,18 +51,31 @@ distinct zone. Phase 1 lands the same three planes (they are the only
 sts Dataplanes there), so the pilot is one path across shapes and
 stronger for the policy: its battery asserts `PlacementVerified`.
 
-Two PoC-hardened mechanics live here and nowhere else: cordoning the
-member cluster's arm64 workers for the amd64-only operand ladder (the
-node list recorded to state, uncordoned by `mco-rosa-teardown`), and
-polling probe pods by `status.phase` (a short-lived etcdctl run
-completes before a Ready condition could ever observe it). The
-cross-plane pilot adds a third, its own recorded state: the node-SG
-ingress rules it opens (the co-member peer path and the second external
-quorum's VIP port) are written to
-`$AWS_STATE_DIR/rosa/pilot-c-sg` and revoked by `mco-rosa-teardown` —
-the cordon-list precedent (a pilot-scoped act, recorded and reverted;
-the network layer's own opening deliberately covers only the control
-VPC's path).
+Two PoC-hardened mechanics live here and nowhere else: asserting that
+the composed operand index serves BOTH arches on the member plane
+instead of steering pods off arm64 workers (#71: the operand is the
+composed amd64+arm64 index, so nothing is cordoned; teardown still
+uncordons a list a pre-#71 run recorded), and polling probe pods by
+`status.phase` (a short-lived etcdctl run completes before a Ready
+condition could ever observe it). The cross-plane pilot adds a third,
+its own recorded state: the node-SG ingress rules it opens (the
+co-member peer path and the second external quorum's VIP port) are
+written to `$AWS_STATE_DIR/rosa/pilot-c-sg` and revoked by
+`mco-rosa-teardown` (a pilot-scoped act, recorded and reverted; the
+network layer's own opening deliberately covers only the control VPC's
+path).
+
+The operand ref is pinned PER PLANE TYPE (#71 Rev 4): the composed index
+is private (the fleet ECR and the ROSA internal registry hold copies of
+one digest), so EKS-side pilots and probes use the ECR ref, ROSA-only
+pilots and probes use the internal-registry mirror
+(`ROSA_IMAGE_OPERAND`), and the cross-plane quorum — ROSA and EKS
+members in ONE quorum, one `spec.image` — has no ref that resolves on
+both: it is the filed RESIDUAL (it needs an ECR-token pull secret on
+the ROSA consumers or a per-plane ref rewrite). The cross-plane steps
+(17-22 and the battery's cross-plane group) therefore run only when
+`CROSS_PLANE_OPERAND` names a ref the operator made pullable on both
+plane types, and otherwise print a `RESIDUAL` line and skip.
 
 ## Inputs
 
@@ -85,8 +98,7 @@ VPC's path).
   `$AWS_STATE_DIR/rosa/puller-token` (`mco-rosa-images` — one run per
   cluster in the mixed fleet), `$AWS_STATE_DIR/images.env`
   (`mco-aws-registry`, the ECR operand ref for the members on EKS
-  planes). Writes `$AWS_STATE_DIR/rosa/cordoned-nodes` (the arm64
-  cordon list `mco-rosa-teardown` uncordones) and
+  planes). Writes
   `$AWS_STATE_DIR/rosa/pilot-c-sg` (the cross-plane pilot's node-SG
   rules, revoked by `mco-rosa-teardown`).
 
@@ -183,7 +195,7 @@ On failure: stop — run `mco-rosa-launch` first; report which read was short an
 Idempotent: yes (read-only)
 CI equivalent: `scripts/openshift/verify.sh` (its opening reads, through lib.sh's rmc/crc/kcc seams)
 
-### Step 2: pilot A — cordon the arm64 workers (recorded for teardown)
+### Step 2: pilot A — assert the operand index serves both arches (nothing is cordoned)
 Command:
     c=""
     for m in "${AWS_CLUSTERS[@]}"; do case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac; done
@@ -203,20 +215,24 @@ Command:
     else
       mctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$AWS_STATE_DIR/rosa/cluster.env")"
     fi
-    mkdir -p "$AWS_STATE_DIR/rosa"
-    : > "$AWS_STATE_DIR/rosa/cordoned-nodes"
-    for n in $(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" get nodes -o json \
-        | jq -r '.items[] | select(.status.nodeInfo.architecture!="amd64") | .metadata.name'); do
-      oc --kubeconfig "$HOME/.kube/config" --context "$mctx" adm cordon "$n" >/dev/null
-      echo "$n" >> "$AWS_STATE_DIR/rosa/cordoned-nodes"
-      echo "cordoned arm64 node $n (operand image is amd64-only)"
-    done
-    echo "cordoned $(wc -l < "$AWS_STATE_DIR/rosa/cordoned-nodes") node(s)"
-Expect: one `cordoned arm64 node <n>` line per non-amd64 worker, then the count (zero on a single-arch cluster — fine: the created clusters are amd64-only, #9 D7)
-Success: every non-amd64 worker on the MEMBER-side cluster is cordoned and its name recorded in `$AWS_STATE_DIR/rosa/cordoned-nodes` — the operand ladder (quay origin-etcd and its ECR mirror) is amd64-only and a mixed-arch member cluster (the standing binding's) must keep member and VIP pods off arm64 workers for the pilot; `mco-rosa-teardown` uncordons EXACTLY the recorded list
-On failure: stop — report the node and the cordon error
-Idempotent: yes (re-cordoning is a no-op; the list is rebuilt from the live node query, never appended)
-CI equivalent: `scripts/openshift/verify.sh pilot-a` (its cordon loop, through rmc)
+    want="$(sed -n 's/^ECR_ETCD_IMAGE_V2=.*@//p' "$AWS_STATE_DIR/images.env")"
+    pin="$(sed -n 's/^ROSA_IMAGE_OPERAND=//p' "$AWS_STATE_DIR/rosa/images.env")"
+    repo="$(sed -n 's/^ETCD_IMAGE_REPO="\([^"]*\)".*/\1/p' scripts/lib.sh)"; repo="${repo##*/}"
+    digest="$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n eqo-openshift get imagestream "$repo" \
+      -o jsonpath='{.status.tags[?(@.tag=="main")].items[0].image}')"
+    archs="$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n eqo-openshift get imagestream "$repo" -o json \
+      | jq -r '[.status.tags[]? | select(.tag == "main") | .items[0].dockerImageManifests[]?.architecture] | unique | join(" ")')"
+    census="$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" get nodes -o json \
+      | jq -r '[.items[] | select(.spec.unschedulable != true) | .status.nodeInfo.architecture] | group_by(.) | map("\(.[0]) x\(length)") | join(", ")')"
+    echo "operand pin ${pin##*@}; ECR rung $want; imagestream $repo main $digest archs [${archs:-recorded-by-digest}]; schedulable workers: $census"
+    [ "${pin##*@}" = "$want" ] && [ "$digest" = "$want" ] \
+      && { [ -z "$archs" ] || { [[ " $archs " == *" amd64 "* ]] && [[ " $archs " == *" arm64 "* ]]; }; } \
+      && echo "OPERAND-BOTH-ARCHES" || echo "OPERAND-NOT-COMPOSED"
+Expect: one summary line naming the pinned digest, the ECR rung's digest, the imagestream's `main` digest and the arches it lists, and the schedulable worker census (nothing is cordoned), then `OPERAND-BOTH-ARCHES`
+Success: the `ROSA_IMAGE_OPERAND` pin, the ECR rung and the imagestream's `main` tag name ONE digest — the composed index, whole — and where the cluster records the manifest list it lists BOTH `amd64` and `arm64` (a single-arch child would hash to a different digest). The operand is the composed amd64+arm64 index and the first-party images are multi-arch, so no worker is cordoned: a member or VIP pod lands on whichever arch the scheduler picks (the old arm64 cordon is retired, #71). `mco-rosa-teardown` still uncordons a `cordoned-nodes` list a pre-#71 run recorded
+On failure: stop — `OPERAND-NOT-COMPOSED` means the internal-registry stream is not the composed index (a single-arch tag or a leftover of the retired origin-etcd mirror): re-run `mco-rosa-images` — its imagestream rule deletes and re-copies such a stream, never patches it
+Idempotent: yes (read-only)
+CI equivalent: `scripts/openshift/verify.sh pilot-a` (its assert-both-arches check, through rmc)
 
 ### Step 3: pilot A — prove the VIP stands and read its address
 Command:
@@ -362,7 +378,7 @@ Command:
       wait --for=condition=QuorumHealthy etcdcluster/rosa-one --timeout=900s
 Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-one condition met` (the member pod schedules, its PVC binds and the quorum forms; minutes on a cold node)
 Success: the condition is met — one member Running on the ROSA plane, placed by the control-plane target's operator through the kubeconfigSecret Dataplane
-On failure: stop — read `kubectl ... -n "$qns" describe etcdcluster rosa-one` and the member pod's events on the member cluster (`oc ... -n rosa-one get pods`); a pending member on an arm64 node is Step 2's cordon missing — re-run Step 2, then this step
+On failure: stop — read `kubectl ... -n "$qns" describe etcdcluster rosa-one` and the member pod's events on the member cluster (`oc ... -n rosa-one get pods`); a pending member on an arm64 node means the operand index does not serve arm64 on that plane — re-run Step 2 (it asserts the index serves both arches), then `mco-rosa-images` if it reports `OPERAND-NOT-COMPOSED`
 Idempotent: yes (the wait re-reads the condition)
 CI equivalent: `scripts/openshift/verify.sh pilot-a` (its QuorumHealthy wait)
 
@@ -629,7 +645,7 @@ Command:
     if [ "$ckcfg" = "$AWS_STATE_DIR/kubeconfig" ]; then
       img="$(sed -n 's/^ECR_ETCD_IMAGE_V2=//p' "$AWS_STATE_DIR/images.env")"
     else
-      img="$(sed -n 's/^ETCD_IMAGE_REPO="\([^"]*\)".*/\1/p' scripts/lib.sh)@$(sed -n 's/^ETCD_IMAGE_V2_DIGEST="\([^"]*\)".*/\1/p' scripts/lib.sh)"
+      img="$(sed -n 's/^ROSA_IMAGE_OPERAND=//p' "$AWS_STATE_DIR/rosa/images.env")"
     fi
     kubectl --kubeconfig "$ckcfg" --context "$cctx" apply -f - <<EOF
     apiVersion: v1
@@ -654,7 +670,7 @@ Command:
         secret: {secretName: $secret}
     EOF
 Expect: `pod/etcdctl-check-a created` — NOT `pod/etcdctl-check-a unchanged`: an unchanged pod is a PREVIOUS run's completed probe whose logs would be stale (the CI verb deletes the probe pod before and after; the control guard reserves pod deletes for teardown mode, so this skill uses the apply's own `created` line as the staleness tripwire and `mco-rosa-teardown` reaps the completed pod)
-Success: the apply prints `created`, so the pod is THIS run's probe, mounting the quorum's client secret on the control-plane target; its image resolves there by target type — the ECR operand on the fleet's EKS control member, the ladder's public digest-pinned ref on an external or ROSA control target
+Success: the apply prints `created`, so the pod is THIS run's probe, mounting the quorum's client secret on the control-plane target; its image resolves there by target type — the ECR operand on the fleet's EKS control member, the internal-registry copy of the SAME composed-index digest (`ROSA_IMAGE_OPERAND`) on an external or ROSA control target (the index is private since #71 Rev 4, so there is no public ref to fall back to)
 On failure: stop — a collision with a previous run's completed `etcdctl-check` pod means the teardown's reap step did not run; run `mco-rosa-teardown`'s probe-reap step (teardown mode) or delete the pod by hand, then re-run this step
 Idempotent: no (each run needs a fresh pod; the completed pod is inert — restartPolicy Never holds no node — until reaped)
 CI equivalent: `scripts/openshift/verify.sh verify` (its part A consumer probe)
@@ -792,6 +808,7 @@ Command:
       fi
     fi
     [ "$pa" = 1 ] || { echo "cross-plane pilot skipped: no control member in this shape, or the only created cluster is the control record"; exit 0; }
+    [ -n "${CROSS_PLANE_OPERAND:-}" ] || { echo "RESIDUAL (#71 Rev 4): the cross-plane mixed quorum is not run — no operand ref resolves on both plane types (the composed index is private); set CROSS_PLANE_OPERAND to a ref pullable on both plane types to run it"; exit 0; }
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then
       sg="$ROSA_NODE_SG"
     elif [ -f "$AWS_STATE_DIR/rosa/cluster-dp.env" ]; then
@@ -816,12 +833,12 @@ Command:
     done
     echo "peer ingress recorded in $AWS_STATE_DIR/rosa/pilot-c-sg"
 Expect: one `peer ingress` (or `already allows`) line per EKS data plane, then the recorded line
-Success: the MEMBER plane's node SG admits the member NodePort range from EVERY EKS plane's VPC CIDR — not just the two the cross-plane quorum ends up on: load-aware selection (#53) picks the two least-loaded EKS planes at founding (pilot B already placed one member on each), and the SG must be open before the quorum forms — which planes host its co-members is only known afterwards. The co-members' node-SNAT'd peer dials arrive at the ROSA member's advertised node IP (ADR-0041's cross-plane address model: cross-plane peers arrive SNAT'd to the dialing node's IP). The network layer's own node-SG opening deliberately covers only the CONTROL VPC's path (consumers and the control operator), so the co-member path is this pilot's own: recorded in `$AWS_STATE_DIR/rosa/pilot-c-sg` (the exact triples) and revoked by `mco-rosa-teardown` — the cordon-list precedent. The reverse direction needs nothing: the EKS planes' cluster SGs already admit the whole NodePort range from `FLEET_SUMMARY_CIDR`
+Success: the MEMBER plane's node SG admits the member NodePort range from EVERY EKS plane's VPC CIDR — not just the two the cross-plane quorum ends up on: load-aware selection (#53) picks the two least-loaded EKS planes at founding (pilot B already placed one member on each), and the SG must be open before the quorum forms — which planes host its co-members is only known afterwards. The co-members' node-SNAT'd peer dials arrive at the ROSA member's advertised node IP (ADR-0041's cross-plane address model: cross-plane peers arrive SNAT'd to the dialing node's IP). The network layer's own node-SG opening deliberately covers only the CONTROL VPC's path (consumers and the control operator), so the co-member path is this pilot's own: recorded in `$AWS_STATE_DIR/rosa/pilot-c-sg` (the exact triples) and revoked by `mco-rosa-teardown` — a pilot-scoped act, recorded and reverted. The reverse direction needs nothing: the EKS planes' cluster SGs already admit the whole NodePort range from `FLEET_SUMMARY_CIDR`
 On failure: stop — report the authorize error; never widen the CIDR set beyond the co-member planes' own /16s
 Idempotent: yes (an existing exact rule is skipped; the record file is rebuilt, never appended)
 CI equivalent: `scripts/openshift/verify.sh pilot-c` (its peer-ingress loop)
 
-### Step 18: cross-plane pilot — apply EtcdCluster rosa-cross-three (public operand, external VIP)
+### Step 18: cross-plane pilot — apply EtcdCluster rosa-cross-three (CROSS_PLANE_OPERAND, external VIP)
 Command:
     c=""
     for m in "${AWS_CLUSTERS[@]}"; do case " ${DATA_PLANES[*]} " in *" $m "*) ;; *) c="$m" ;; esac; done
@@ -834,6 +851,7 @@ Command:
       fi
     fi
     [ "$pa" = 1 ] || { echo "cross-plane pilot skipped: no control member in this shape, or the only created cluster is the control record"; exit 0; }
+    [ -n "${CROSS_PLANE_OPERAND:-}" ] || { echo "RESIDUAL (#71 Rev 4): the cross-plane mixed quorum is not run — no operand ref resolves on both plane types (the composed index is private); set CROSS_PLANE_OPERAND to a ref pullable on both plane types to run it"; exit 0; }
     if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
       cctx="$CONTROL_PLANE_CTX"; ckcfg="$HOME/.kube/config"
     elif [ -n "$c" ]; then
@@ -854,7 +872,7 @@ Command:
       "$(oc --kubeconfig "$HOME/.kube/config" --context "$mctx" -n "$qns" get pod -l app="$FLEET-rosa-vip" \
         -o jsonpath='{.items[0].spec.nodeName}')" \
       -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')"
-    img="$(sed -n 's/^ETCD_IMAGE_REPO="\([^"]*\)".*/\1/p' scripts/lib.sh)@$(sed -n 's/^ETCD_IMAGE_V2_DIGEST="\([^"]*\)".*/\1/p' scripts/lib.sh)"
+    img="$CROSS_PLANE_OPERAND"
     dv="$(sed -n 's/^ETCD_DELIVERED_V2="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
     kubectl --kubeconfig "$ckcfg" --context "$cctx" apply -f - <<EOF
     apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
@@ -872,7 +890,7 @@ Command:
         host: $vip_ip
     EOF
 Expect: `etcdcluster.etcd-multicluster.managed.openshift.io/rosa-cross-three created` (or `configured` or `unchanged`)
-Success: the EtcdCluster stands on the CONTROL-PLANE TARGET with THREE members under the DEFAULT cluster policy — the founding is the ROSA plane (`dp0-rosa`, which wins the load-aware tie-break at equal load, #53) plus the two least-loaded EKS planes, read back from `status.placement.current`: one quorum with members on BOTH plane types. The single `spec.image` is the ladder's PUBLIC source ref, digest-pinned — `quay.io/openshift/origin-etcd@<the V3 rung digest>` — the same manifest the ECR mirror and the internal-registry copies carry, the one ref that resolves on BOTH plane types (ROSA nodes have no ECR credentials; EKS nodes cannot resolve the ROSA internal registry), and the `@sha256` form satisfies the EtcdCluster CRD's digest-pin CEL (#44 OD-2). The endpoint is the member cluster's external VIP (never the operator's NLB — aws-nlb targets member POD IPs, not routable from the NLB's VPC on ROSA's OVN pod network)
+Success: the EtcdCluster stands on the CONTROL-PLANE TARGET with THREE members under the DEFAULT cluster policy — the founding is the ROSA plane (`dp0-rosa`, which wins the load-aware tie-break at equal load, #53) plus the two least-loaded EKS planes, read back from `status.placement.current`: one quorum with members on BOTH plane types. The single `spec.image` is `CROSS_PLANE_OPERAND` — a digest-pinned ref the operator has made pullable on BOTH plane types (the composed index is private since #71 Rev 4: ROSA nodes have no ECR credentials and EKS nodes cannot resolve the ROSA internal registry, so whoever supplies this ref owns the ECR-token pull secret or per-plane rewrite that makes it resolve — this skill never fakes one), and the `@sha256` form satisfies the EtcdCluster CRD's digest-pin CEL (#44 OD-2). The endpoint is the member cluster's external VIP (never the operator's NLB — aws-nlb targets member POD IPs, not routable from the NLB's VPC on ROSA's OVN pod network)
 On failure: stop — report the apply error; a CEL rejection of the image means the ref is not digest-pinned (re-read the ladder digest from scripts/lib.sh, never hand-type it)
 Idempotent: yes (apply converges)
 CI equivalent: `scripts/openshift/verify.sh pilot-c` (its EtcdCluster apply, through kcc)
@@ -890,6 +908,7 @@ Command:
       fi
     fi
     [ "$pa" = 1 ] || { echo "cross-plane pilot skipped: no control member in this shape, or the only created cluster is the control record"; exit 0; }
+    [ -n "${CROSS_PLANE_OPERAND:-}" ] || { echo "RESIDUAL (#71 Rev 4): the cross-plane mixed quorum is not run — no operand ref resolves on both plane types (the composed index is private); set CROSS_PLANE_OPERAND to a ref pullable on both plane types to run it"; exit 0; }
     if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
       cctx="$CONTROL_PLANE_CTX"; ckcfg="$HOME/.kube/config"
     elif [ -n "$c" ]; then
@@ -922,7 +941,7 @@ Command:
     printf 'vip %s %s %s\n' "$sg" "$port" "$cidr" >> "$AWS_STATE_DIR/rosa/pilot-c-sg"
 Expect: `... condition met` (the three members form raft ACROSS the planes over the Step 17 peer ingress; minutes — cold pulls and node launches), then `endpoint <url> (VIP port <port>)`, then one VIP-port ingress line
 Success: the cross-plane quorum is healthy and the operator has published the consumer URL — the VIP port for this SECOND external quorum is then admitted into the member plane's node SG from the CONTROL VPC: the operator health-probes the VIP FROM the control plane (EndpointReady's own gate) and the network layer opened only the FIRST external quorum's port (2379), so this port is the pilot's own, recorded beside the peer rules and revoked by teardown. The scope is the control VPC's /16 — which VPC plays control follows the shape (the EKS control member's `VPC_CIDR[mgmt]`, the control record's `ROSA_MGMT_CIDR`), never a literal
-On failure: stop — a QuorumHealthy timeout with a placement refusal names the missing planes; an ImagePullBackOff on an EKS member means the public ref is stale (the ladder's digest is measured, re-read it from scripts/lib.sh); an empty `status.endpoint` means the operator has not published the URL yet — wait, never guess the port
+On failure: stop — a QuorumHealthy timeout with a placement refusal names the missing planes; an ImagePullBackOff on a member means `CROSS_PLANE_OPERAND` does not resolve on that member's plane type (the filed residual's mechanism is missing there); an empty `status.endpoint` means the operator has not published the URL yet — wait, never guess the port
 Idempotent: yes (the wait re-reads the condition; an existing exact rule is skipped)
 CI equivalent: `scripts/openshift/verify.sh pilot-c` (its QuorumHealthy wait + VIP-port ingress)
 
@@ -939,6 +958,7 @@ Command:
       fi
     fi
     [ "$pa" = 1 ] || { echo "cross-plane pilot skipped: no control member in this shape, or the only created cluster is the control record"; exit 0; }
+    [ -n "${CROSS_PLANE_OPERAND:-}" ] || { echo "RESIDUAL (#71 Rev 4): the cross-plane mixed quorum is not run — no operand ref resolves on both plane types (the composed index is private); set CROSS_PLANE_OPERAND to a ref pullable on both plane types to run it"; exit 0; }
     if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
       cctx="$CONTROL_PLANE_CTX"; ckcfg="$HOME/.kube/config"
     elif [ -n "$c" ]; then
@@ -1005,6 +1025,7 @@ Command:
       fi
     fi
     [ "$pa" = 1 ] || { echo "cross-plane pilot skipped: no control member in this shape, or the only created cluster is the control record"; exit 0; }
+    [ -n "${CROSS_PLANE_OPERAND:-}" ] || { echo "RESIDUAL (#71 Rev 4): the cross-plane mixed quorum is not run — no operand ref resolves on both plane types (the composed index is private); set CROSS_PLANE_OPERAND to a ref pullable on both plane types to run it"; exit 0; }
     if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
       cctx="$CONTROL_PLANE_CTX"; ckcfg="$HOME/.kube/config"
     elif [ -n "$c" ]; then
@@ -1059,6 +1080,7 @@ Command:
       fi
     fi
     [ "$pa" = 1 ] || { echo "cross-plane pilot skipped: no control member in this shape, or the only created cluster is the control record"; exit 0; }
+    [ -n "${CROSS_PLANE_OPERAND:-}" ] || { echo "RESIDUAL (#71 Rev 4): the cross-plane mixed quorum is not run — no operand ref resolves on both plane types (the composed index is private); set CROSS_PLANE_OPERAND to a ref pullable on both plane types to run it"; exit 0; }
     if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
       cctx="$CONTROL_PLANE_CTX"; ckcfg="$HOME/.kube/config"
     elif [ -n "$c" ]; then
@@ -1070,7 +1092,7 @@ Command:
     if [ -n "${ROSA_CLUSTER_ID:-}" ]; then plane="$(sed -n 's/^ROSA_PLANE=//p' scripts/openshift/params.env)"; else plane="$(sed -n 's/^ROSA_DP_PLANE=//p' scripts/openshift/params.env)"; fi
     ep="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-cross-three -o jsonpath='{.status.endpoint}')"
     secret="$(kubectl --kubeconfig "$ckcfg" --context "$cctx" -n "$qns" get etcdcluster rosa-cross-three -o jsonpath='{.status.clientSecretName}')"
-    img="$(sed -n 's/^ETCD_IMAGE_REPO="\([^"]*\)".*/\1/p' scripts/lib.sh)@$(sed -n 's/^ETCD_IMAGE_V2_DIGEST="\([^"]*\)".*/\1/p' scripts/lib.sh)"
+    img="$CROSS_PLANE_OPERAND"
     kubectl --kubeconfig "$ckcfg" --context "$cctx" apply -f - <<EOF
     apiVersion: v1
     kind: Pod
@@ -1094,7 +1116,7 @@ Command:
         secret: {secretName: $secret}
     EOF
 Expect: `pod/etcdctl-check-c created` — the same staleness rule as Step 13 (this probe shares the control-plane target's cluster with consumer A's, but consumer A's pod is Completed and reaped or inert; a collision means a previous run's pod stands — see Step 13's On failure)
-Success: the apply prints `created` — the probe runs on the control-plane target with the SAME public digest-pinned ref as the quorum's members (it resolves on every cluster with egress) and mounts the rosa-cross-three client secret, dialing the VIP endpoint through the Step 19 port ingress
+Success: the apply prints `created` — the probe runs on the control-plane target with the SAME `CROSS_PLANE_OPERAND` ref as the quorum's members and mounts the rosa-cross-three client secret, dialing the VIP endpoint through the Step 19 port ingress
 On failure: stop — same collision rule as Step 13
 Idempotent: no (each run needs a fresh pod)
 CI equivalent: `scripts/openshift/verify.sh verify` (its cross-plane consumer probe)
@@ -1112,6 +1134,7 @@ Command:
       fi
     fi
     [ "$pa" = 1 ] || { echo "cross-plane pilot skipped: no control member in this shape, or the only created cluster is the control record"; exit 0; }
+    [ -n "${CROSS_PLANE_OPERAND:-}" ] || { echo "RESIDUAL (#71 Rev 4): the cross-plane mixed quorum is not run — no operand ref resolves on both plane types (the composed index is private); set CROSS_PLANE_OPERAND to a ref pullable on both plane types to run it"; exit 0; }
     if [ -n "${CONTROL_PLANE_CTX:-}" ]; then
       cctx="$CONTROL_PLANE_CTX"; ckcfg="$HOME/.kube/config"
     elif [ -n "$c" ]; then
@@ -1203,12 +1226,10 @@ their shapes, never a silent omission).
 - **environment blip** — expired oc/AWS sessions; the VIP's node IP
   changing (a rescheduled VIP Deployment changes the external
   endpoint host — the EtcdCluster's SAN then mismatches: re-run from
-  Step 5 after re-reading Step 3); an arm64 member placement (Step 2
-  not run — the cordon list is the record, re-run Step 2 then the
-  pilot step); the public quay ref's digest rotting upstream (a
-  member's ImagePullBackOff naming the ladder's repository — the
-  digest is re-measured by the ladder's own procedure, never
-  hand-pinned here).
+  Step 5 after re-reading Step 3); an ImagePullBackOff on a
+  composed-index ref (the internal-registry stream is not the
+  composed index: `mco-rosa-images` re-copies it; the ladder's digests
+  derive from immutable payload digests and never rot, #71).
 
 Three mechanics the executor may NOT improvise around: probe pods are
 polled by `status.phase` (Steps 14/16/23), never by the Ready
@@ -1227,12 +1248,12 @@ route's /8.
   everything the operators project for them (member namespaces, PVCs
   — the operators' own, not this skill's), the `rosa-one` namespace
   and its pull secret on the member-side cluster, the VIP ConfigMap's
-  rendered content, the cordon state file, the pilot-c-sg state file
+  rendered content, the pilot-c-sg state file
   with its recorded node-SG rules, and three probe pods
   (`etcdctl-check`, one per cluster that ran a consumer probe,
   Completed and inert until reaped).
-- Never touches: the member cluster's own nodes beyond the cordon
-  (recorded, uncordoned by teardown), any AWS object beyond the
+- Never touches: the member cluster's own nodes (nothing is cordoned,
+  #71), any AWS object beyond the
   pilot's two recorded node-SG ingress triples (the NLB is the
   operator's own, created under its scoped policy), the fleet's
   quorums or operators, and no k8s object outside the
