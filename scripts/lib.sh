@@ -32,68 +32,115 @@ registry_api() {
 QUORUM_NAME="cluster1"
 QUORUM_NAMESPACE="${QUORUM_NAMESPACE:-etcd-multicluster}"  # operators + kubeconfig secrets on mgmt; overridable for a second hub (#54 W2)
 
-# Operand image ladder (#16, re-based by #42 / ADR-0038; #44, ADR-0042):
-# members run the OKD build of OpenShift's etcd, quay.io/openshift/
-# origin-etcd, directly — digest-pinned. The operator MEASURES the etcd
+# Operand image ladder (#16, #42/ADR-0038, #44/ADR-0042; re-sourced by
+# #71): members run the official OpenShift release-payload etcd — the RH
+# strictfips build — digest-pinned, never the OKD origin-etcd tags
+# (mutable; they drifted three times). The operator MEASURES the etcd
 # line by executing the image (the canary preflight and the pod-start
-# stamp, ADR-0042); nothing declares it any more — spec.etcdVersion is
-# retired. This map is the measurement truth the suites assert against
-# (Member.status.etcdVersion, memberStatuses[*].serverVersion,
-# status.measuredImage); the tag -> digest and tag -> delivered maps
-# below remain the harness's operational control. Every rung's etcd
-# version below was MEASURED with `etcd --version` inside the pinned
-# image on 2026-11-14 (#42; the 5.0 rung's stale 3.6.13 declaration is
-# corrected here):
-#   4.20 -> etcd 3.5.26   4.22 -> etcd 3.6.5
-#   5.0  -> etcd 3.6.16   5.1  -> etcd 3.6.16 (same operand)
-# The ladder STOPS at 5.1 / etcd 3.6.16 (#27): 3.7.0 is too new for
-# this project (it does not track the leading edge), and an in-place
-# roll onto it panics on any member whose WAL crosses a version line
-# while downgrades are denied at admission (ADR-0018/0025) — a quorum
-# at the top rung has no rung left. Updates past 3.6.16 become
-# replace-based so no member ever carries WAL across a version line.
-# Do not add a higher rung.
-# 4.20 (etcd 3.5.26) is the BOTTOM rung (#42, ADR-0038): it crosses the
-# 3.5 -> 3.6 WAL line one minor lower, so the etcd-dimension
-# classification rule is witnessed live on real images. 5.0 and 5.1 run
-# the SAME etcd (3.6.16), so the V2 -> V3 rung moves the delivered
-# dimension only.
-ETCD_IMAGE_REPO="quay.io/openshift/origin-etcd"
-ETCD_IMAGE_V0_DIGEST="sha256:3ecd805fb196c13db09f4c203101449bf632683ca037c8a293705eaedc150415" # tag 4.20, etcd 3.5.26 (measured 2026-11-14)
-ETCD_IMAGE_V1_DIGEST="sha256:8e2ec5973ea5bec500b2652e69eeb3a6a94fe6fd2ef4ac9aadcacf562e887722" # tag 4.22, etcd 3.6.5 (measured 2026-11-14)
-# tag 5.0 was repointed upstream on 2026-11-09: the previous digest
-# (sha256:b8958953…) now 404s from quay and must not be pinned. 4.22 and
-# 5.1 are unchanged.
-ETCD_IMAGE_V2_DIGEST="sha256:330bdb7c6abfc7d9a06bf1f198ccffa7cb54e809f5b4fe095c7e66c66502e915" # tag 5.0, etcd 3.6.16 (measured 2026-11-14; the digest runs 3.6.16, not the 3.6.13 once declared — corrected by #42)
-ETCD_IMAGE_V3_DIGEST="sha256:3cd40ceb6e0fada9ffafa7a254de5b09f2f8a284e012abea390fdf3d2171c016" # tag 5.1, etcd 3.6.16 (re-pinned 2026-12-04: upstream re-pointed the tag and removed 6209448d…, the same drift 5.0/5.1 hit on 2026-11-09 and 2026-11-26; new digest proven live to run etcd 3.6.16, RH go1.26.10 strictfips, amd64 — no ladder-semantics change; top rung, #27)
+# stamp, ADR-0042); nothing declares it — spec.etcdVersion is retired.
+#
+# The codebase carries ONLY the X.Y CHANNEL REGISTRY below (4.20, 4.22,
+# 5.0): per channel, the Cincinnati channel name, the expected etcd class
+# and the per-major art repo. z-versions are DATA, not code: the quorum
+# creator names a full X.Y.Z and `scripts/operand-pin.sh resolve <X.Y.Z>`
+# (graph -> payload -> per-arch component digests -> composed index ->
+# measured etcd, both arches) emits the spec.image digest and
+# spec.deliveredVersion pair to apply. Test tooling only: runtime
+# operator code never consults the update graph (#71, D6).
+#
+# THE LADDER HAS THREE RUNGS (V0 = 4.20, V1 = 4.22, V2 = 5.0; V2 is the
+# top). There is no 5.1 rung; no fourth rung exists (#71 Rev 2).
+#
+# Payload components are arch-specific single manifests; no multi-arch
+# component digest exists upstream. The ladder's operand is therefore a
+# COMPOSED manifest list (Docker v2 list; children = the SAME release's
+# verbatim amd64 + arm64 component digests), one ref serving any arch on
+# any plane. It is published to a registry WE run — the kind registry for
+# local verification, the fleet's private ECR for AWS (#71 Rev 4), never
+# a public repo — and the index digest is the same in every copy. The
+# repo NAME lives here, once.
+OPERAND_REPO_NAME="etcd-payload"                   # composed-index repo name — change it HERE only
+ETCD_IMAGE_REPO="$REGISTRY_PULL_HOST/$OPERAND_REPO_NAME" # kind ladder source; ECR's name derives from OPERAND_REPO_NAME in aws/params.env
+OCP_GRAPH_URL="https://api.openshift.com/api/upgrades_info/v1/graph" # public, no auth; TEST TOOLING ONLY
+OCP_ARCHES=(amd64 arm64)                           # Cincinnati arch names; mixed-arch quorums need both
+OCP_CHANNELS=(4.20 4.22 5.0)                       # ladder order, bottom to top
+
+# The registry proper — one entry per X.Y.
+declare -gA OCP_CHANNEL_NAME=(                     # Cincinnati channel
+  [4.20]="stable-4.20" [4.22]="stable-4.22" [5.0]="stable-5.0")
+declare -gA OCP_CHANNEL_ETCD_CLASS=(               # expected measured etcd class (major.minor)
+  [4.20]="3.5.x" [4.22]="3.6.x" [5.0]="3.6.x")
+declare -gA OCP_CHANNEL_ART_REPO=(                 # component repo; differs per OCP major
+  [4.20]="quay.io/openshift-release-dev/ocp-v4.0-art-dev"
+  [4.22]="quay.io/openshift-release-dev/ocp-v4.0-art-dev"
+  [5.0]="quay.io/openshift-release-dev/ocp-v5.0-art-dev")
+
+# LAST-RESOLVED CACHE — an OFFLINE FALLBACK ONLY, NOT a source of truth.
+# Pasted from `scripts/operand-pin.sh resolve <X.Y.Z>` output on
+# 2026-12-16. Refresh by re-running resolve for each channel's chosen
+# z-version and pasting the emitted values; `operand-pin.sh verify-cache`
+# flags a stale entry. The kind harness and `scripts/aws/registry.sh`
+# consume the ETCD_*_V<n> lines below, so a run on them is a run on the
+# CACHED pin, not a fresh resolution; `operand-pin.sh resolve --offline`
+# says so ("operand.source=cache"). The V<n> lines stay one literal each
+# so skills can read them with sed (never copy a pin into a skill).
+# V<n> is OCP_CHANNELS[n]; the per-arch component digests are the
+# verbatim payload children of the composed index.
+# 4.20 -> 4.20.49   amd64 1fa63105b91b…  arm64 f315476ba939…  etcd 3.5.26 (ededd4b7d)
+# 4.22 -> 4.22.25   amd64 7145c7d512dd…  arm64 10d3e5a4d1e8…  etcd 3.6.16 (17e2f911f)
+# 5.0  -> 5.0.4     amd64 8a8728b7e89a…  arm64 b12d826d8721…  etcd 3.6.16 (bf7b78cc7)
+ETCD_IMAGE_V0_DIGEST="sha256:30e9ecc408135b3ed3d40dc026af7c8bba1392d84b07a2e7f7dbf3491012a95c" # 4.20 composed index
+ETCD_IMAGE_V1_DIGEST="sha256:4a158b795e9630a1dc3fd80bb84ba93c2b05400f16a19b0a3f86f3b01bb039fc" # 4.22 composed index
+ETCD_IMAGE_V2_DIGEST="sha256:35ff01f47f14cc9f732b3da4d9be9d16281d9c5750a45c6f019a761a17bd06a4" # 5.0 composed index (top rung)
+# Measured etcd per rung (the assertion truth: Member.status.etcdVersion,
+# memberStatuses[*].serverVersion, status.measuredImage). 4.22 and 5.0
+# run the SAME etcd line today, so V1 -> V2 moves the delivered
+# dimension only; the replace act is V0 -> V1 (3.5 -> 3.6 WAL line).
+ETCD_VERSION_V0="3.5.26" # 4.20.49, measured both arches 2026-12-16
+ETCD_VERSION_V1="3.6.16" # 4.22.25, measured both arches 2026-12-16
+ETCD_VERSION_V2="3.6.16" # 5.0.4,   measured both arches 2026-12-16
+# Delivered rungs (#42, ADR-0038 D1; #44, ADR-0042 M6): the OpenShift
+# release version spec.deliveredVersion declares per image rung — the
+# resolved X.Y.Z. The delivered dimension is admission-ordering only; it
+# never triggers replacement (the measured etcd line does), and the
+# operator validates shape and ordering only, so this map stays the
+# operational control.
+ETCD_DELIVERED_V0="4.20.49"
+ETCD_DELIVERED_V1="4.22.25"
+ETCD_DELIVERED_V2="5.0.4"
+
+declare -gA OCP_CACHE_VERSION=([4.20]="$ETCD_DELIVERED_V0" [4.22]="$ETCD_DELIVERED_V1" [5.0]="$ETCD_DELIVERED_V2")
+declare -gA OCP_CACHE_INDEX=([4.20]="$ETCD_IMAGE_V0_DIGEST" [4.22]="$ETCD_IMAGE_V1_DIGEST" [5.0]="$ETCD_IMAGE_V2_DIGEST")
+declare -gA OCP_CACHE_ETCD=([4.20]="$ETCD_VERSION_V0" [4.22]="$ETCD_VERSION_V1" [5.0]="$ETCD_VERSION_V2")
+declare -gA OCP_CACHE_AMD64=(
+  [4.20]="sha256:1fa63105b91b4110ed3b2d8f36e89a82781eca11529f25b125063e80264190d7"
+  [4.22]="sha256:7145c7d512ddad2aa42da95db215a67997fdce7411123ccfc1264ba3d45689bf"
+  [5.0]="sha256:8a8728b7e89af7479accaf37e24c2ee04c61259f09b98cfb4d22bcea0b2f4f86")
+declare -gA OCP_CACHE_ARM64=(
+  [4.20]="sha256:f315476ba939fb8ae4f43b86250dbc4d0fe0144c2241908331771a6592fb69b1"
+  [4.22]="sha256:10d3e5a4d1e85c7605f763ab1aff4bd552708dbb39eef18e697539df30c10e2a"
+  [5.0]="sha256:b12d826d8721ef97155160355fc231ba1fad5c67008fea2c422182494d24d160")
+
 ETCD_IMAGE_V0="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V0_DIGEST"
 ETCD_IMAGE_V1="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V1_DIGEST"
 ETCD_IMAGE_V2="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V2_DIGEST"
-ETCD_IMAGE_V3="$ETCD_IMAGE_REPO@$ETCD_IMAGE_V3_DIGEST"
-ETCD_VERSION_V0="3.5.26"  # origin-etcd:4.20 (measured 2026-11-14)
-ETCD_VERSION_V1="3.6.5"   # origin-etcd:4.22 (measured 2026-11-14)
-ETCD_VERSION_V2="3.6.16"  # origin-etcd:5.0  (measured 2026-11-14; was declared 3.6.13 — corrected by #42)
-ETCD_VERSION_V3="3.6.16"  # origin-etcd:5.1  (measured 2026-11-14)
-# Delivered rungs (#42, ADR-0038 D1; #44, ADR-0042 M6): the OpenShift/
-# container version spec.deliveredVersion declares per image rung. The
-# delivered dimension is admission-ordering only — it never triggers
-# replacement (the measured etcd line does) — and the operator still
-# validates shape and ordering only: it cannot verify a digest against a
-# declaration, so this map remains the operational control.
-ETCD_DELIVERED_V0="4.20.0" # origin-etcd:4.20 (measured 2026-11-14)
-ETCD_DELIVERED_V1="4.22.0" # origin-etcd:4.22 (measured 2026-11-14)
-ETCD_DELIVERED_V2="5.0.0"  # origin-etcd:5.0  (measured 2026-11-14)
-ETCD_DELIVERED_V3="5.1.0"  # origin-etcd:5.1  (measured 2026-11-14)
-# Synthetic patch rung (ADR-0038 ND7): no same-minor image pair exists
-# upstream (4.22 and 4.22.0 are the same digest, likewise 5.0/5.1), so a
-# live patch-level move is declared on a RESPIN reference — the same
-# digest under a second repository name, published by
+
+# bump_patch <X.Y.Z> <n> — X.Y.(Z+n): the synthetic patch declarations
+# (below) stay ahead of their rung's delivered version wherever the cache
+# is re-resolved, so no z-bump invalidates the update suites' ordering.
+bump_patch() {
+  local v="${1%%-*}" n="$2"
+  printf '%s.%s.%s\n' "${v%%.*}" "$(cut -d. -f2 <<<"$v")" "$(( ${v##*.} + n ))"
+}
+# Synthetic patch rung (ADR-0038 ND7): no same-minor image pair exists in
+# the cache, so a live patch-level move is declared on a RESPIN reference
+# — the same digest under a second repository name, published by
 # `scripts/kind/registry.sh respin` (kind) and `scripts/aws/registry.sh
 # respin` (ECR, where ETCD_RESPIN_REPO is re-pointed by the aws libs).
-ETCD_DELIVERED_PATCH="4.20.19" # synthetic, declared on the 4.20 respin image
+ETCD_DELIVERED_PATCH="$(bump_patch "$ETCD_DELIVERED_V0" 1)" # synthetic, declared on the 4.20 respin image
 ETCD_RESPIN_REPO="$REGISTRY_PULL_HOST/etcd-operand-respin"
-ETCD_IMAGE_V0_RESPIN="$ETCD_RESPIN_REPO@$ETCD_IMAGE_V0_DIGEST" # etcd 3.5.26, same digest as V0 (measured 2026-11-14)
-ETCD_IMAGE_V1_RESPIN="$ETCD_RESPIN_REPO@$ETCD_IMAGE_V1_DIGEST" # etcd 3.6.5,  same digest as V1 (measured 2026-11-14)
+ETCD_IMAGE_V0_RESPIN="$ETCD_RESPIN_REPO@$ETCD_IMAGE_V0_DIGEST" # same digest as V0
+ETCD_IMAGE_V1_RESPIN="$ETCD_RESPIN_REPO@$ETCD_IMAGE_V1_DIGEST" # same digest as V1
 CERT_MANAGER_VERSION="v1.21.3"
 
 # VIP (ADR-0022/0030): ONE shared L4 endpoint fronting every quorum —
