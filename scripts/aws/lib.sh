@@ -24,6 +24,12 @@ if [ ! -f "$SITE_ENV" ]; then
 fi
 # shellcheck disable=SC1090,SC1091 # the binding is site-local and gitignored
 source "$SITE_ENV"
+# params.env derives the operand repo name from scripts/lib.sh (#71): a
+# caller that sourced this file first still gets it.
+if [ -z "${OPERAND_REPO_NAME:-}" ]; then
+  # shellcheck source-path=SCRIPTDIR source=../lib.sh
+  source "$AWS_DIR/../lib.sh"
+fi
 # shellcheck source-path=SCRIPTDIR source=params.env
 source "$AWS_DIR/params.env"
 for _v in AWS_PROFILE AWS_REGION FLEET EKS_ADMIN_CIDRS; do

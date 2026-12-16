@@ -29,6 +29,72 @@ registry_api() {
   podman inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$REGISTRY_NAME"
 }
 
+# registry_read_host — host:port a skopeo READ (inspect/copy source) uses
+# for the local registry: the kind-network address from inside the
+# devcontainer (registry_api); REGISTRY_READ_HOST overrides it (a host
+# run, where the container IP does not route, sets it to localhost:5001
+# or a throwaway registry's port).
+registry_read_host() {
+  if [ -n "${REGISTRY_READ_HOST:-}" ]; then printf '%s\n' "$REGISTRY_READ_HOST"; return 0; fi
+  local ip; ip="$(registry_api)"
+  [ -n "$ip" ] || return 1
+  printf '%s:5000\n' "$ip"
+}
+
+# index_verify <repo-ref> <index-digest> [skopeo flags...] — the digest
+# READ-BACK every composed-index copy owes (#71): re-inspect what the
+# registry actually holds and prove it is the index, whole.
+#   1. the manifest bytes served at <repo-ref>@<index-digest> hash to that
+#      digest (a mirror that rewrote the list fails here);
+#   2. it is a manifest list / OCI index;
+#   3. BOTH arch children (OCP_ARCHES) are listed, each child's bytes hash
+#      to its listed digest, and its image config reports that arch
+#      (a mirror that silently served one arch fails here).
+# Prints nothing on success but fills INDEX_CHILD[<arch>]=<digest>; on
+# failure it logs the reason and returns 1 (callers fail closed).
+# Extra args pass to skopeo (--tls-verify=false, --authfile, --creds).
+declare -gA INDEX_CHILD=()
+index_verify() {
+  local repo="$1" want="$2" tmp raw arch child got cfg rc=0
+  shift 2
+  INDEX_CHILD=()
+  tmp="$(mktemp -d)"
+  raw="$tmp/index.json"
+  if ! skopeo inspect --raw "$@" "docker://$repo@$want" > "$raw" 2>"$tmp/err"; then
+    log "read-back: cannot fetch $repo@$want: $(tr '\n' ' ' < "$tmp/err")"
+    rm -rf "$tmp"; return 1
+  fi
+  got="sha256:$(sha256sum "$raw" | cut -d' ' -f1)"
+  if [ "$got" != "$want" ]; then
+    log "read-back: $repo serves index $got, want $want (digest changed in transit)"
+    rm -rf "$tmp"; return 1
+  fi
+  case "$(jq -r '.mediaType // empty' "$raw")" in
+    application/vnd.docker.distribution.manifest.list.v2+json|application/vnd.oci.image.index.v1+json) ;;
+    *) log "read-back: $repo@$want is not a manifest list (single-arch image?)"; rm -rf "$tmp"; return 1 ;;
+  esac
+  for arch in "${OCP_ARCHES[@]}"; do
+    child="$(jq -r --arg a "$arch" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a) | .digest][0] // empty' "$raw")"
+    if [ -z "$child" ]; then
+      log "read-back: index $want carries no linux/$arch child"; rc=1; continue
+    fi
+    if ! skopeo inspect --raw "$@" "docker://$repo@$child" > "$tmp/child-$arch.json" 2>/dev/null; then
+      log "read-back: $arch child $child is not retrievable from $repo"; rc=1; continue
+    fi
+    if [ "sha256:$(sha256sum "$tmp/child-$arch.json" | cut -d' ' -f1)" != "$child" ]; then
+      log "read-back: $arch child bytes do not hash to $child"; rc=1; continue
+    fi
+    cfg="$(skopeo inspect --config --override-os linux --override-arch "$arch" "$@" "docker://$repo@$want" 2>/dev/null \
+      | jq -r '.architecture // empty' || true)"
+    if [ "$cfg" != "$arch" ]; then
+      log "read-back: the $arch child's image config reports '${cfg:-nothing}', not $arch"; rc=1; continue
+    fi
+    INDEX_CHILD[$arch]="$child"
+  done
+  rm -rf "$tmp"
+  return "$rc"
+}
+
 QUORUM_NAME="cluster1"
 QUORUM_NAMESPACE="${QUORUM_NAMESPACE:-etcd-multicluster}"  # operators + kubeconfig secrets on mgmt; overridable for a second hub (#54 W2)
 

@@ -8,6 +8,8 @@
 #   operand-pin.sh resolve <X.Y.Z> [--offline]   resolve and emit the pin
 #   operand-pin.sh latest <X.Y>                  the channel's top release
 #   operand-pin.sh verify-cache                  re-resolve every cached entry
+#   operand-pin.sh publish <X.Y.Z> --target <kind-registry|ecr> [--offline]
+#                                                compose and PUBLISH the index
 #
 # resolve, live:
 #   1. the public graph (api.openshift.com, no auth), per arch, for the
@@ -41,6 +43,25 @@
 #   operand.etcd.sha= operand.index.digest=
 #   spec.image= spec.deliveredVersion= spec.measuredEtcdVersion=
 #
+# publish: resolve (as above; --offline composes from the cached component
+# digests instead and asserts the result equals the cached index), then
+# push the composed list to the target with the SAME v2s2 format, so the
+# published index digest EQUALS the digest the resolver computed — asserted
+# here, along with a read-back of the pushed index (its bytes hash to the
+# digest, BOTH arch children are present, retrievable and report their
+# arch; index_verify in lib.sh). Targets:
+#   kind-registry  the local kind registry: <push host>/$OPERAND_REPO_NAME,
+#                  push host $OPERAND_KIND_PUSH_HOST (default
+#                  $REGISTRY_PUSH_HOST, localhost:5001); loopback hosts
+#                  only. Quorums pull it as $ETCD_IMAGE_REPO.
+#   ecr            the fleet's private ECR repo $ECR_OPERAND_REPO, rendered
+#                  from the AWS site binding (scripts/aws/site.env). Needs
+#                  AWS credentials and the repo (registry.sh repos): it
+#                  FAILS CLOSED without them, and is run only at the
+#                  supervisor-owned AWS cue point (#71, Rev 4).
+# The index is tagged with its digest's first 12 hex characters (a tag
+# ECR's lifecycle cannot treat as untagged); pins are by digest only.
+#
 # --offline (or OPERAND_PIN_OFFLINE=1) emits the last-resolved cache
 # entry from scripts/lib.sh instead — only for the cached release, with
 # operand.source=cache so a cache run never passes for a fresh
@@ -62,9 +83,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# need_tools [tool...] — default: everything a live resolution runs
 need_tools() {
-  local t
-  for t in curl jq oc podman; do
+  local t tools=("$@")
+  [ ${#tools[@]} -gt 0 ] || tools=(curl jq oc podman)
+  for t in "${tools[@]}"; do
     command -v "$t" >/dev/null 2>&1 || fail "missing tool: $t"
   done
 }
@@ -129,6 +152,45 @@ measure() {
   printf '%s %s\n' "$v" "$s"
 }
 
+# pull_component <arch> <art-repo> — authenticated pull of one arch's
+# component (by its verbatim digest, R_COMP) into the local storage.
+pull_component() {
+  local arch="$1" art="$2" ref="$2@${R_COMP[$1]}"
+  log "pulling $arch component ${R_COMP[$arch]:0:19}…"
+  podman pull -q --authfile "$SECRET_FILE" --platform "linux/$arch" "$ref" >/dev/null \
+    || fail "pull of $ref ($arch) failed — is the pull secret current?"
+}
+
+# compose_local <art-repo> — compose a manifest list from the SAME
+# release's verbatim component digests (R_COMP) and compute the index
+# digest locally (sets LIST, R_INDEX). Nothing is pushed to a registry.
+compose_local() {
+  local art="$1" arch
+  WORK="${WORK:-$(mktemp -d /tmp/eqo-operand-pin.XXXXXX)}"
+  LIST="eqo-operand-pin-$$"
+  podman manifest rm "$LIST" >/dev/null 2>&1 || true
+  podman manifest create "$LIST" >/dev/null
+  for arch in "${OCP_ARCHES[@]}"; do
+    podman manifest add "$LIST" "$art@${R_COMP[$arch]}" >/dev/null \
+      || fail "cannot add the $arch component to the composed list"
+  done
+  local layout="$WORK/layout"
+  rm -rf "$layout"
+  podman manifest push --format v2s2 --all "$LIST" "oci:$layout" >/dev/null 2>&1 \
+    || fail "cannot write the composed list to the local OCI layout (local only; nothing is pushed to a registry)"
+  R_INDEX="$(jq -r '.manifests[0].digest' "$layout/index.json")"
+  [[ "$R_INDEX" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "no index digest in the local layout"
+  local idx="$layout/blobs/sha256/${R_INDEX#sha256:}"
+  [ "$(sha256sum "$idx" | cut -d' ' -f1)" = "${R_INDEX#sha256:}" ] \
+    || fail "index blob does not hash to its digest"
+  for arch in "${OCP_ARCHES[@]}"; do
+    [ "$(jq -r --arg a "$arch" '[.manifests[] | select(.platform.architecture == $a) | .digest][0] // empty' "$idx")" = "${R_COMP[$arch]}" ] \
+      || fail "composed index does not carry the $arch component ${R_COMP[$arch]} verbatim"
+  done
+  [ "$(jq -r '.manifests | length' "$idx")" = "${#OCP_ARCHES[@]}" ] \
+    || fail "composed index has unexpected children"
+}
+
 # resolve_core <X.Y.Z> — live resolution; fills R_* (see emit)
 resolve_core() {
   local version="$1" arch channel gfile payload comp ref m
@@ -161,10 +223,8 @@ resolve_core() {
 
   # Pull (authenticated) and measure each arch.
   for arch in "${OCP_ARCHES[@]}"; do
+    pull_component "$arch" "$art"
     ref="$art@${R_COMP[$arch]}"
-    log "pulling $arch component ${R_COMP[$arch]:0:19}…"
-    podman pull -q --authfile "$SECRET_FILE" --platform "linux/$arch" "$ref" >/dev/null \
-      || fail "pull of $ref ($arch) failed — is the pull secret current?"
     m="$(measure "$ref" "$arch")"
     R_ETCD[$arch]="${m%% *}"
     R_SHA[$arch]="${m##* }"
@@ -182,28 +242,7 @@ resolve_core() {
   [ "$class" = "$want" ] \
     || fail "measured etcd $R_MEASURED is class $class but the registry expects $want for $V_XY — update the registry only after deciding the ladder change is intended"
 
-  # Compose from the same release's verbatim digests; index digest locally.
-  LIST="eqo-operand-pin-$$"
-  podman manifest rm "$LIST" >/dev/null 2>&1 || true
-  podman manifest create "$LIST" >/dev/null
-  for arch in "${OCP_ARCHES[@]}"; do
-    podman manifest add "$LIST" "$art@${R_COMP[$arch]}" >/dev/null \
-      || fail "cannot add the $arch component to the composed list"
-  done
-  local layout="$WORK/layout"
-  podman manifest push --format v2s2 --all "$LIST" "oci:$layout" >/dev/null 2>&1 \
-    || fail "cannot write the composed list to the local OCI layout (local only; nothing is pushed to a registry)"
-  R_INDEX="$(jq -r '.manifests[0].digest' "$layout/index.json")"
-  [[ "$R_INDEX" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "no index digest in the local layout"
-  local idx="$layout/blobs/sha256/${R_INDEX#sha256:}"
-  [ "$(sha256sum "$idx" | cut -d' ' -f1)" = "${R_INDEX#sha256:}" ] \
-    || fail "index blob does not hash to its digest"
-  for arch in "${OCP_ARCHES[@]}"; do
-    [ "$(jq -r --arg a "$arch" '[.manifests[] | select(.platform.architecture == $a) | .digest][0] // empty' "$idx")" = "${R_COMP[$arch]}" ] \
-      || fail "composed index does not carry the $arch component ${R_COMP[$arch]} verbatim"
-  done
-  [ "$(jq -r '.manifests | length' "$idx")" = "${#OCP_ARCHES[@]}" ] \
-    || fail "composed index has unexpected children"
+  compose_local "$art"
 }
 
 # resolve_cache <X.Y.Z> — the committed last-resolved entry, labelled as cache
@@ -293,9 +332,138 @@ cmd_verify_cache() {
   [ "$bad" -eq 0 ] || exit 1
 }
 
+# ---------------------------------------------------------------- publish
+
+P_VERSION=""
+P_TARGET=""
+P_OFFLINE=""
+T_PUSH_REPO=""   # where the index is pushed (host-side address)
+T_PIN_REPO=""    # the repo spec.image names (where quorums pull it)
+T_FLAGS=()       # podman/skopeo flags shared by the push and the read-back
+
+publish_parse() {
+  P_OFFLINE="${OPERAND_PIN_OFFLINE:-}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --target) [ $# -ge 2 ] || usage; P_TARGET="$2"; shift ;;
+      --target=*) P_TARGET="${1#--target=}" ;;
+      --offline) P_OFFLINE=1 ;;
+      -*) usage ;;
+      *) [ -z "$P_VERSION" ] || usage; P_VERSION="$1" ;;
+    esac
+    shift
+  done
+  [ -n "$P_VERSION" ] && [ -n "$P_TARGET" ] || usage
+  case "$P_TARGET" in
+    kind-registry|ecr) ;;
+    *) fail "unknown --target '$P_TARGET' (kind-registry|ecr)" ;;
+  esac
+}
+
+# target_kind — the local kind registry. Loopback hosts only: this verb
+# never publishes to a remote registry from the kind target.
+target_kind() {
+  local host="${OPERAND_KIND_PUSH_HOST:-$REGISTRY_PUSH_HOST}"
+  case "$host" in
+    localhost:[0-9]*|127.0.0.1:[0-9]*|\[::1\]:[0-9]*) ;;
+    *) fail "the kind-registry target is local only: '$host' is not a loopback host:port (OPERAND_KIND_PUSH_HOST)" ;;
+  esac
+  curl -fsS --max-time 5 "http://$host/v2/" >/dev/null 2>&1 \
+    || fail "no registry answers at $host — run scripts/kind/registry.sh up, or point OPERAND_KIND_PUSH_HOST at a local registry"
+  T_PUSH_REPO="$host/$OPERAND_REPO_NAME"
+  T_PIN_REPO="$ETCD_IMAGE_REPO"
+  T_FLAGS=(--tls-verify=false)
+}
+
+# target_ecr — the fleet's private ECR repo, rendered from the AWS site
+# binding (aws/lib.sh was sourced by the dispatcher). Fails closed without
+# the binding, credentials or the repository: the live publish is run by
+# the supervisor at the AWS cue point (#71, Rev 4).
+target_ecr() {
+  declare -F require_identity >/dev/null \
+    || fail "the ecr target needs the AWS site binding (scripts/aws/site.env): it is owner-gated and runs at the AWS cue point"
+  need_tools aws podman skopeo jq
+  require_identity
+  local reg
+  reg="$(ecr_registry)"
+  awsx ecr describe-repositories --repository-names "$ECR_OPERAND_REPO" >/dev/null 2>&1 \
+    || fail "ECR repository $ECR_OPERAND_REPO does not exist in $reg — run scripts/aws/registry.sh repos first"
+  WORK="${WORK:-$(mktemp -d /tmp/eqo-operand-pin.XXXXXX)}"
+  awsx ecr get-login-password \
+    | podman login --username AWS --password-stdin --authfile "$WORK/ecr-auth.json" "$reg" >/dev/null
+  T_PUSH_REPO="$reg/$ECR_OPERAND_REPO"
+  T_PIN_REPO="$T_PUSH_REPO"
+  T_FLAGS=(--authfile "$WORK/ecr-auth.json")
+}
+
+# publish_push — push the composed list in the SAME format the resolver
+# hashed, then prove the registry holds exactly that index.
+publish_push() {
+  local arch pushed tag="${R_INDEX:7:12}"
+  rm -f "$WORK/pushed.digest"
+  log "pushing the composed index to $T_PUSH_REPO:$tag"
+  podman manifest push --format v2s2 --all "${T_FLAGS[@]}" \
+    --digestfile "$WORK/pushed.digest" "$LIST" "docker://$T_PUSH_REPO:$tag" >/dev/null 2>"$WORK/push.err" \
+    || fail "push to $T_PUSH_REPO failed: $(tail -n 3 "$WORK/push.err" | tr '\n' ' ')"
+  pushed="$(cat "$WORK/pushed.digest")"
+  [ "$pushed" = "$R_INDEX" ] \
+    || fail "the published index digest $pushed does not equal the resolver's $R_INDEX (a format drift rewrote the list)"
+  # Read-back: the registry's own copy, by digest — not the push's word.
+  index_verify "$T_PUSH_REPO" "$R_INDEX" "${T_FLAGS[@]}" \
+    || fail "read-back of $T_PUSH_REPO@$R_INDEX failed — the registry does not serve the composed index whole"
+  for arch in "${OCP_ARCHES[@]}"; do
+    [ "${INDEX_CHILD[$arch]}" = "${R_COMP[$arch]}" ] \
+      || fail "read-back: the $arch child is ${INDEX_CHILD[$arch]}, the resolver composed ${R_COMP[$arch]}"
+  done
+  log "read-back OK: $T_PUSH_REPO@$R_INDEX serves ${OCP_ARCHES[*]} (digest equals the resolver's)"
+}
+
+cmd_publish() {
+  case "$P_TARGET" in
+    kind-registry) need_tools curl jq podman skopeo; target_kind ;;
+    ecr)           target_ecr ;;
+  esac
+  OPERAND_PIN_REPO="${OPERAND_PIN_REPO:-$T_PIN_REPO}"
+  if [ -n "$P_OFFLINE" ]; then
+    # Cache run: compose from the cached component digests and require the
+    # result to equal the cached index (a stale cache fails closed). The
+    # etcd line is the cache's, not measured — the output says source=cache.
+    need_tools jq podman skopeo
+    need_secret
+    local want arch art
+    resolve_cache "$P_VERSION"
+    want="$R_INDEX"
+    art="${OCP_CHANNEL_ART_REPO[$V_XY]}"
+    for arch in "${OCP_ARCHES[@]}"; do pull_component "$arch" "$art"; done
+    compose_local "$art"
+    [ "$R_INDEX" = "$want" ] \
+      || fail "offline: composing the cached components gives $R_INDEX, not the cached index $want — the cache is stale; resolve live and update scripts/lib.sh"
+  else
+    resolve_core "$P_VERSION"
+  fi
+  publish_push
+  emit
+  printf 'publish.target=%s\n' "$P_TARGET"
+  printf 'publish.ref=%s@%s\n' "$T_PUSH_REPO" "$R_INDEX"
+  printf 'publish.verified=digest-equal,archs=%s\n' "$(IFS=,; echo "${OCP_ARCHES[*]}")"
+}
+
 case "${1:-}" in
   resolve)      shift; cmd_resolve "$@" ;;
   latest)       shift; cmd_latest "$@" ;;
   verify-cache) shift; cmd_verify_cache ;;
+  publish)
+    shift; publish_parse "$@"
+    if [ "$P_TARGET" = ecr ]; then
+      # The fleet binding is sourced at top level (params.env declares
+      # arrays; inside a function they would be local). aws/lib.sh fails
+      # closed itself when the binding is absent or incomplete.
+      _site="${MCO_SITE_ENV:-$(dirname "${BASH_SOURCE[0]}")/aws/site.env}"
+      [ -f "$_site" ] \
+        || fail "the ecr target renders its repo from the AWS site binding ($_site is absent) — publishing to the fleet ECR is owner-gated and runs at the AWS cue point (#71); use --target kind-registry locally"
+      # shellcheck source-path=SCRIPTDIR source=aws/lib.sh
+      source "$(dirname "${BASH_SOURCE[0]}")/aws/lib.sh"
+    fi
+    cmd_publish ;;
   *)            usage ;;
 esac
