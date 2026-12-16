@@ -43,8 +43,11 @@
 # only zoned ones — with the ECR operand; pilot C's default-policy
 # founding takes the ROSA plane plus the two least-loaded EKS planes
 # (read back from its status.placement.current, never assumed) with the
-# ladder's PUBLIC digest-pinned operand — the same manifest the ECR
-# mirror and the internal-registry copies carry.
+# ladder's composed operand ref ($ETCD_IMAGE_V2). NB (#71 Rev 4): that
+# index is PRIVATE now (fleet ECR / internal registry copies of one
+# digest), so no single ref resolves on both plane types — the true
+# cross-plane mixed quorum is a filed residual (it needs an ECR-token pull
+# secret on the ROSA consumers) and pilot C waits on the harness chunk.
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"
 
@@ -134,15 +137,18 @@ EOF
 }
 
 # control_probe_image — the consumer probe image on the control-plane
-# target: the ECR operand when the target is the fleet's EKS control
-# member (phase 1), else the ladder's public digest-pinned ref (an
-# external or ROSA control target; resolves on any cluster with
-# egress).
+# target: the fleet ECR's composed operand index when the target is the
+# fleet's EKS control member (phase 1), else the ROSA internal-registry
+# copy of the SAME index digest (ROSA_IMAGE_OPERAND, written by
+# images.sh up: an external or ROSA control target has no ECR node
+# credentials, and the index the ladder pins is private — #71 Rev 4 — so
+# there is no public ref to fall back to). The two refs name one digest;
+# the probe only needs an image with etcdctl on the target.
 control_probe_image() {
   if control_is_fleet_eks; then
     source "$AWS_IMAGES_ENV"; echo "$ECR_ETCD_IMAGE_V2"
   else
-    echo "$ETCD_IMAGE_V2"
+    rosa_images; echo "$ROSA_IMAGE_OPERAND"
   fi
 }
 
@@ -151,9 +157,10 @@ pilot_a() {
   local vip_ip plane
   plane="$(rosa_plane)"
 
-  # The operand ladder (quay origin-etcd and its ECR mirror) is amd64-only.
-  # Keep member and VIP pods off arm64 workers for the pilot by cordoning
-  # them (a MIXED-ARCH member cluster — the standing binding's; the created
+  # The cordon below predates the composed operand (#71): the ladder's
+  # index now serves arm64, and #71's harness chunk flips this block to an
+  # assert-both-arches check. Until then, keep member and VIP pods off
+  # arm64 workers for the pilot by cordoning them (a MIXED-ARCH member cluster — the standing binding's; the created
   # clusters are amd64-only, #9 D7, and the loop finds nothing); teardown
   # uncordons exactly the nodes recorded here.
   : > "$ROSA_STATE/cordoned-nodes"
@@ -162,7 +169,7 @@ pilot_a() {
       '.items[] | select(.status.nodeInfo.architecture!="amd64") | .metadata.name'); do
     rmc adm cordon "$n" >/dev/null
     echo "$n" >> "$ROSA_STATE/cordoned-nodes"
-    log "cordoned arm64 node $n (operand image is amd64-only)"
+    log "cordoned arm64 node $n (pilot A stays amd64 until the #71 harness chunk flips the cordon)"
   done
 
   # The VIP exists first (on the member side): its node IP is the
@@ -261,10 +268,12 @@ pilot_c() {
   #    cluster policy (the founding is $plane — the unzoned plane wins
   #    the load-aware tie-break, #53 — plus the two least-loaded EKS
   #    planes, read back from status.placement.current), the ladder's
-  #    PUBLIC digest-pinned operand (the one ref that resolves on BOTH
-  #    plane types — ROSA nodes have no ECR credentials, EKS nodes
-  #    cannot resolve the ROSA internal registry), external endpoint on
-  #    the member cluster's VIP.
+  #    digest-pinned operand — STALE since #71 Rev 4: the origin-etcd tag
+  #    was the one ref that resolved on BOTH plane types, and the composed
+  #    index is private (ROSA nodes have no ECR credentials, EKS nodes
+  #    cannot resolve the ROSA internal registry); the cross-plane
+  #    residual and this pilot's rework belong to the harness chunk —
+  #    external endpoint on the member cluster's VIP.
   cat <<EOF | kcc apply -f - >/dev/null
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster

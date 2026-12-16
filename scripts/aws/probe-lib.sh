@@ -17,11 +17,14 @@
 
 # The digest-pinned probe image (same as node-probe.sh): has bash, curl,
 # getent, python3 and socat (nc is absent). The default is the operand
-# ladder's TOP RUNG as mirrored into the fleet's ECR (ECR_ETCD_IMAGE_V2,
-# from the binding's images.env — registry.sh digests writes it). There is
-# no literal fallback: an upstream tag that rots mid-run fails the verify
-# battery's probe pods with ImagePullBackOff (fe4dcc… did, 2026-11-26),
-# so the probe fails closed without a digest instead.
+# ladder's TOP RUNG as published to the fleet's ECR (ECR_ETCD_IMAGE_V2,
+# from the binding's images.env — registry.sh digests writes it): the
+# COMPOSED amd64+arm64 index, so the probe pod starts on an amd64 or a
+# Graviton node alike. The rot that used to fail this battery (a mutable
+# upstream tag drifted: fe4dcc… ImagePullBackOff, 2026-11-26) is gone — the
+# pin is an immutable payload-derived digest; `operand-pin.sh verify-cache`
+# asserts the cached pin still equals a live resolution. There is no
+# literal fallback: the probe fails closed without a digest instead.
 if [ -z "${PROBE_IMAGE:-}" ]; then
   PROBE_IMAGE="${ECR_ETCD_IMAGE_V2:-}"
   if [ -z "$PROBE_IMAGE" ] && [ -r "$AWS_IMAGES_ENV" ]; then
