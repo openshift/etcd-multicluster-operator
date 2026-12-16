@@ -421,6 +421,7 @@ document. Known gaps that shaped the current implementation:
 | M11 | One-swap member replacement; dead-retiree ordering; retired-plane janitor | 0021 |
 | #4, #56 | Stale-data wipe in every member pod (founders too), no cleaner pods, OpenShift SCC/PSA posture; crash-safe in-place replacement (durable intent + retained-claim provenance) | 0050 |
 | #65, #49, #61 | Agent-first repository architecture: context-budgeted `AGENTS.md`, two-tier skills, repo guards, three-tier verification with a mechanical selector and certified Tier-3 chain (hosted CI: #64) | 0051 |
+| #71 | Official OCP release-payload operand: a composed amd64+arm64 index of verbatim per-arch etcd digests (mixed-arch quorums, one digest-pinned ref), an X.Y channel registry with `operand-pin.sh resolve`, graph-resolved update-suite act pairs (test tooling only), the pull secret as a private prerequisite | 0053 |
 
 Multi-tenancy on a shared data plane — pod-network members, API-server
 allocated NodePorts, density-aware placement and one shared VIP fronting
