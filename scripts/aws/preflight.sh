@@ -61,25 +61,33 @@ else
 fi
 
 # The first VPC_AZ_COUNT zone names by Fn::GetAZs order (alphabetical),
-# then the member instance type's offerings in this region.
+# then each member instance type's offerings in this region.
 first_azs="$(awsx ec2 describe-availability-zones \
   --query 'AvailabilityZones[].ZoneName' --output json \
   | jq -r "sort | .[0:$VPC_AZ_COUNT] | join(\" \")")"
-offerings="$(awsx ec2 describe-instance-type-offerings --location-type availability-zone \
-  --filters "Name=instance-type,Values=$MEMBER_INSTANCE_TYPE" \
-  --query 'InstanceTypeOfferings[].Location' --output text | tr '\t' '\n' | sort -u | paste -sd' ' -)"
-missing_az=""
-for az in $first_azs; do
-  case " $offerings " in
-    *" $az "*) ;;
-    *) missing_az+=" $az" ;;
-  esac
+# One check per DISTINCT member instance type of the effective shape
+# (MEMBER_INSTANCE_TYPES per plane, else the single MEMBER_INSTANCE_TYPE):
+# every type must be offered in every one of the first VPC_AZ_COUNT zones,
+# since the dynamic pool may launch a node in any of them.
+member_types="$(member_instance_types_distinct)"
+log "member instance shape: $(member_instance_shape)"
+for itype in $member_types; do
+  offerings="$(awsx ec2 describe-instance-type-offerings --location-type availability-zone \
+    --filters "Name=instance-type,Values=$itype" \
+    --query 'InstanceTypeOfferings[].Location' --output text | tr '\t' '\n' | sort -u | paste -sd' ' -)"
+  missing_az=""
+  for az in $first_azs; do
+    case " $offerings " in
+      *" $az "*) ;;
+      *) missing_az+=" $az" ;;
+    esac
+  done
+  if [ -z "$missing_az" ]; then
+    pass "region: $itype offered in the first $VPC_AZ_COUNT AZs ($first_azs)"
+  else
+    bad "region: $itype not offered in:$missing_az (first $VPC_AZ_COUNT AZs: $first_azs)"
+  fi
 done
-if [ -z "$missing_az" ]; then
-  pass "region: $MEMBER_INSTANCE_TYPE offered in the first $VPC_AZ_COUNT AZs ($first_azs)"
-else
-  bad "region: $MEMBER_INSTANCE_TYPE not offered in:$missing_az (first $VPC_AZ_COUNT AZs: $first_azs)"
-fi
 
 eks_status="$(awsx eks describe-cluster-versions --cluster-versions "$EKS_VERSION" \
   --query 'clusterVersions[0].status' --output text 2>/dev/null || echo None)"

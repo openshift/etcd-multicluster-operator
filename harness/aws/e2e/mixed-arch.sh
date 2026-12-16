@@ -14,7 +14,8 @@
 # suite proves live is the SUPPLY and the MIX, never a placement it forces:
 # the control operator places by load (#53, ADR-0048) and member pods set no
 # nodeSelector, so which nodes host the members is the fleet's NodePool
-# shape (#63's instance-type machinery owns the Graviton pools). The suite
+# shape (params.env's per-plane MEMBER_INSTANCE_TYPES gives a plane Graviton
+# member capacity, #71). The suite
 # therefore (a) gates on the fleet OFFERING both architectures to member
 # pods and (b) asserts the placement it got IS mixed, failing closed — never
 # green on a single-architecture run — and naming each member's plane, node
@@ -23,7 +24,8 @@
 # Preconditions: scripts/aws/registry.sh all (the operand rung mirrored as
 # the composed index, both arches read back), scripts/aws/deploy.sh all, every
 # Dataplane Ready, and member capacity of BOTH architectures on the data
-# planes (a Graviton NodePool; see skills/mco-aws-eks-cluster).
+# planes (MEMBER_INSTANCE_TYPES, e.g. dp1-dp3 i4i.large + dp4 i8g.large; see
+# scripts/aws/params.env and skills/mco-aws-eks-cluster).
 #
 # Usage: mixed-arch.sh        (no arguments; builds and removes its own quorum)
 set -euo pipefail
@@ -79,7 +81,7 @@ for dp in "${DATA_PLANES[@]}"; do
 done
 for a in "${OCP_ARCHES[@]}"; do
   [[ " $FLEET_ARCHES " == *" $a "* ]] \
-    || fail "no data plane offers $a member capacity (offered: ${FLEET_ARCHES:-none}) — the mixed-arch witness needs both architectures on the fleet: add a Graviton member NodePool (#63, skills/mco-aws-eks-cluster) and re-run"
+    || fail "no data plane offers $a member capacity (offered: ${FLEET_ARCHES:-none}) — the mixed-arch witness needs both architectures on the fleet: give a plane a Graviton type in MEMBER_INSTANCE_TYPES (scripts/aws/params.env), converge with clusters.sh member-pools, and re-run"
 done
 
 # ---------------------------------------------------------------------------
@@ -153,7 +155,7 @@ done
 assert "the placement is MIXED: members on both architectures (${MIX})" bash -c "
   [[ ' $MIX ' == *' amd64 '* ]] && [[ ' $MIX ' == *' arm64 '* ]]"
 if [[ " $MIX " != *" amd64 "* ]] || [[ " $MIX " != *" arm64 "* ]]; then
-  note "mixed-arch placement not achieved: $(for dp in "${PLACED[@]}"; do printf '%s=%s ' "$dp" "${MEMBER_ARCH[$dp]}"; done) — the NodePool shape decides the architecture a member lands on; give at least one data plane Graviton-only member capacity and another amd64-only, so every placement of $MEMBER_COUNT members is mixed (#63)"
+  note "mixed-arch placement not achieved: $(for dp in "${PLACED[@]}"; do printf '%s=%s ' "$dp" "${MEMBER_ARCH[$dp]}"; done) — the NodePool shape decides the architecture a member lands on; give at least one data plane Graviton-only member capacity and another amd64-only (MEMBER_INSTANCE_TYPES in scripts/aws/params.env, then clusters.sh member-pools); with one member per plane, every placement of $MEMBER_COUNT members is mixed only when two planes are Graviton and two amd64 (#71)"
 fi
 
 # One measured etcd line across the architectures: each member reports its

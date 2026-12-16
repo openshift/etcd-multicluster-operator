@@ -17,7 +17,10 @@
 # gets Auto Mode's built-in node
 # pools; each data plane gets the eqo-member NodeClass (all three private
 # subnets) and ONE dynamic, unpinned eqo-member NodePool (#8, ADR-0036),
-# MEMBER_INSTANCE_TYPE on-demand. There are no static pools and no node is
+# on-demand member instance type — the plane's own entry of
+# MEMBER_INSTANCE_TYPES (params.env; the mixed-arch shape gives one plane
+# Graviton), else the single MEMBER_INSTANCE_TYPE; lib.sh's
+# render_member_nodepool renders it. There are no static pools and no node is
 # kept warm: a pending member pod makes Karpenter launch a node in the
 # pod's zone. The pool carries no taints or member labels: members, the
 # plane's operator and its Load Balancer Controller run on ordinary
@@ -212,7 +215,10 @@ node_access_entry() {
 # volumes reschedule in their volume's zone, re-advertising on the new node's
 # IP (Karpenter folds bound-PV topology into launches).
 apply_member_pool() {
-  local c="$1" sg subnet_terms sub replicas p
+  local c="$1" sg subnet_terms sub replicas p pool
+  # Render the plane's pool FIRST: a bad per-plane shape (list length,
+  # entry) must stop before anything is retired or applied.
+  pool="$(render_member_nodepool "$c")"
   sg="$(cluster_sg "$c")"
   subnet_terms=""
   for sub in $(stack_output "$(vpc_stack "$c")" PrivateSubnetIds | tr ',' ' '); do
@@ -243,32 +249,9 @@ spec:
 $subnet_terms  securityGroupSelectorTerms:
     - id: $sg
 ---
-apiVersion: karpenter.sh/v1
-kind: NodePool
-metadata:
-  name: $MEMBER_DYNAMIC_POOL
-spec:
-  limits:
-    nodes: $MEMBER_DYNAMIC_MAX_NODES
-  disruption:
-    consolidationPolicy: WhenEmpty
-    consolidateAfter: 5m
-  template:
-    spec:
-      nodeClassRef:
-        group: eks.amazonaws.com
-        kind: NodeClass
-        name: eqo-member
-      expireAfter: $MEMBER_EXPIRE_AFTER
-      requirements:
-        - key: node.kubernetes.io/instance-type
-          operator: In
-          values: ["$MEMBER_INSTANCE_TYPE"]
-        - key: karpenter.sh/capacity-type
-          operator: In
-          values: ["on-demand"]
+$pool
 EOF
-  log "$c: NodeClass eqo-member + $MEMBER_DYNAMIC_POOL (one dynamic pool, <=$MEMBER_DYNAMIC_MAX_NODES nodes, unpinned, no static pools)"
+  log "$c: NodeClass eqo-member + $MEMBER_DYNAMIC_POOL (one dynamic pool, $(member_instance_type "$c") on-demand, <=$MEMBER_DYNAMIC_MAX_NODES nodes, unpinned, no static pools)"
 }
 
 # write_kubeconfig <c> — the context, then drop the AWS_PROFILE that
