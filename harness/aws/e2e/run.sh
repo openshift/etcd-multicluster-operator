@@ -21,12 +21,14 @@
 #                                           ENDPOINT_PORT_RANGE=2379-2381
 #                                           -> pool -> operators
 #                                           restored] -> update ->
-#                                           assert_fleet_zero -> verify
+#                                           [mixed-arch, when MIXED_ARCH=1]
+#                                           -> assert_fleet_zero -> verify
 #   harness/aws/e2e/run.sh <suite[:arg]>... explicit suites, in order
 #                                           (launch/operate/stop take
 #                                           :one|:three; failover, move,
 #                                           multi, readvertise, samename,
-#                                           pool, update and verify take no
+#                                           pool, update, mixed-arch and
+#                                           verify take no
 #                                           argument; pool is bracketed
 #                                           by the operator redeploy and
 #                                           its restore, as in
@@ -78,7 +80,8 @@ usage: $0 smoke | merge-batch | <suite[:arg]>...
   smoke        launch one -> operate one -> stop one
   merge-batch  the full merge-batch gate (see the header comment)
   suites       launch:one|three operate:one|three stop:one|three
-               failover move multi readvertise samename pool update verify
+               failover move multi readvertise samename pool update
+               mixed-arch verify
 EOF
   exit 2
 }
@@ -116,6 +119,11 @@ s_pool_deploy()    { NEED_RESTORE=1; ENDPOINT_PORT_RANGE=$POOL_PORT_RANGE "$AWS_
 s_pool()           { ENDPOINT_PORT_RANGE=$POOL_PORT_RANGE "$E2E_DIR/pool.sh"; }
 s_pool_restore()   { env -u ENDPOINT_PORT_RANGE "$AWS_DIR/deploy.sh" operators; NEED_RESTORE=0; }
 s_update()         { "$E2E_DIR/update.sh"; }
+# The #71 mixed-arch witness: one quorum with amd64 AND arm64 members on the
+# one composed index digest. It fails closed unless the fleet offers both
+# architectures to member pods (a Graviton NodePool, #63), so merge-batch
+# runs it only when MIXED_ARCH=1; name it explicitly otherwise.
+s_mixed_arch()     { "$E2E_DIR/mixed-arch.sh"; }
 # The zero-state step fails the chain when its asserts fail (assert only
 # counts; the step converts the count into an exit code for run()).
 s_assert_zero() {
@@ -140,11 +148,11 @@ add_explicit() {
         one|three) add_step "$suite-$arg" "s_${suite}_${arg}" ;;
         *) printf '%s\n' "suite $suite needs :one or :three (got '$1')" >&2; usage ;;
       esac ;;
-    failover|move|multi|readvertise|samename|update|verify)
+    failover|move|multi|readvertise|samename|update|mixed-arch|verify)
       if [ -n "$arg" ]; then
         printf '%s\n' "suite $suite takes no argument (got '$1')" >&2; usage
       fi
-      add_step "$suite" "s_${suite}" ;;
+      add_step "$suite" "s_${suite//-/_}" ;;
     pool)
       if [ -n "$arg" ]; then
         printf '%s\n' "suite pool takes no argument (got '$1')" >&2; usage
@@ -180,6 +188,7 @@ case "${1:-}" in
     add_step pool s_pool
     add_step pool-restore s_pool_restore
     add_step update s_update
+    if [ "${MIXED_ARCH:-0}" = 1 ]; then add_step mixed-arch s_mixed_arch; fi
     add_step assert-fleet-zero s_assert_zero
     add_step verify s_verify ;;
   ""|-h|--help) usage ;;

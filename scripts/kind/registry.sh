@@ -9,6 +9,7 @@
 # ephemeral, so re-run `scripts/kind/images.sh` after recreation.
 set -euo pipefail
 source "$(dirname "$0")/../lib.sh"
+source "$(dirname "$0")/../act-pairs.sh"
 
 usage() { echo "usage: $0 up|down|respin" >&2; exit 2; }
 [ $# -eq 1 ] || usage
@@ -91,7 +92,9 @@ respin() {
     || fail "registry $REGISTRY_NAME has no kind-network IP — run 'scripts/kind/registry.sh up' first (REGISTRY_READ_HOST overrides)"
   local repo d tag
   repo="$host/${ETCD_RESPIN_REPO#*/}"
-  for d in "$ETCD_IMAGE_V0_DIGEST" "$ETCD_IMAGE_V1_DIGEST"; do
+  # The respin set: the resolved chain's V0/V1 (state/operand-pairs.env,
+  # `make update-pairs`) and the cache's (act-pairs.sh respin_digests).
+  for d in $(respin_digests); do
     if index_verify "$repo" "$d" --tls-verify=false 2>/dev/null; then
       log "respin $d already published (both arches read back)"
       continue

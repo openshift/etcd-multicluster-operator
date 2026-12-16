@@ -19,6 +19,7 @@
 # after the other.
 set -euo pipefail
 source "$(dirname "$0")/../lib.sh"
+source "$(dirname "$0")/../act-pairs.sh"
 
 usage() { echo "usage: $0 all|operators|vip|oracle|respin|ladder|warm-ladder [--platform linux/amd64,linux/arm64]" >&2; exit 2; }
 [ $# -ge 1 ] || usage
@@ -142,19 +143,19 @@ build_oracle() {
 # index digest. A stale cache fails closed there: re-resolve (operand-pin.sh
 # resolve), update lib.sh, then re-run.
 ladder() {
-  local xy want ver host
+  local want ver host
   host="$(registry_read_host)" || fail "registry $REGISTRY_NAME has no kind-network IP — run 'scripts/kind/registry.sh up' first (REGISTRY_READ_HOST overrides)"
-  for xy in "${OCP_CHANNELS[@]}"; do
-    want="${OCP_CACHE_INDEX[$xy]}"
-    ver="${OCP_CACHE_VERSION[$xy]}"
+  # The cached rungs: each channel's top, plus the bottom channel's
+  # patch-pair "from" release (the update suites' chain starts there).
+  while read -r ver want; do
     if index_verify "$host/$OPERAND_REPO_NAME" "$want" --tls-verify=false 2>/dev/null; then
-      log "rung $xy ($ver) $want already in the registry (both arches read back)"
+      log "rung $ver $want already in the registry (both arches read back)"
       continue
     fi
     require_pull_secret
-    log "rung $xy ($ver): publishing $want"
+    log "rung $ver: publishing $want"
     "$ROOT/scripts/operand-pin.sh" publish "$ver" --target kind-registry --offline >/dev/null
-  done
+  done < <(ladder_rungs)
 }
 
 # Respin: delegate to the registry script (it owns the local registry
@@ -179,7 +180,16 @@ warm_pull() {
 # is what times out. The pins are lib.sh's digests; a re-pinned rung needs
 # no edit here (run `ladder` first so the index is in the registry).
 warm_ladder() {
-  local c
+  local c f
+  # The rungs the update suite lands are the RESOLVED chain's when
+  # `make update-pairs` ran (state/operand-pairs.env), else the cache's.
+  f="$(pairs_default_file)"
+  if [ -r "$f" ]; then
+    act_pairs_load "$f" "${OPERAND_PAIRS_MAX_AGE_H:-24}" \
+      || fail "the act pairs at $f do not load — re-run make update-pairs"
+  else
+    log "no act pairs at $f — warming the committed cache's rungs (run make update-pairs for the resolved ones)"
+  fi
   warm_pull dp3 "$ETCD_IMAGE_V1"
   for c in "${DATA_PLANES[@]}"; do
     warm_pull "$c" "$ETCD_IMAGE_V2"

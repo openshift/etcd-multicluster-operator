@@ -30,12 +30,22 @@ source "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/lib.sh"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/aws/lib.sh"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
+source "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/act-pairs.sh"
 set -euo pipefail
 
 KCFG="$AWS_STATE_DIR/kubeconfig"
 [ -f "$KCFG" ] || fail "no fleet kubeconfig at $KCFG"
 # shellcheck source=/dev/null
 source "$AWS_IMAGES_ENV"
+# Self-label (#71): the rung refs below are the committed last-resolved
+# CACHE of scripts/lib.sh (what registry.sh mirrored), not a fresh graph
+# resolution, and the run says so. The update suite resolves its act pairs
+# at run start and prints THAT label instead (OPERAND_PINS_LABEL_SKIP=1).
+if [ -z "${OPERAND_PINS_LABEL_SKIP:-}" ]; then
+  log "operand pins: the committed last-resolved CACHE (scripts/lib.sh) — V0 $ETCD_DELIVERED_V0 / V1 $ETCD_DELIVERED_V1 / V2 $ETCD_DELIVERED_V2 — not a fresh graph resolution"
+fi
 OPERAND="${ECR_ETCD_IMAGE_V2:?run scripts/aws/registry.sh digests}"
 # Version of the operand rung mirrored as ECR_ETCD_IMAGE_V2 (lib.sh ladder).
 # These are shared with every script that sources this library; unused here

@@ -42,6 +42,7 @@
 # new content.
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/../lib.sh"
+source "$(dirname "$0")/../act-pairs.sh"
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"
 
@@ -141,23 +142,24 @@ build() {
 # composition source pulls need the OpenShift pull secret, checked before
 # the first one. Idempotent: a second run publishes nothing.
 mirror() {
-  local reg creds xy want ver todo=0
+  local reg creds want ver todo=0
   reg="$(ecr_registry)"
   creds="AWS:$(awsx ecr get-login-password)"
-  # V0 (4.20 / etcd 3.5.26) is the ladder's bottom rung (#42, ADR-0038): the
-  # etcd-dimension rule needs the real 3.5 -> 3.6 crossing on AWS too.
-  for xy in "${OCP_CHANNELS[@]}"; do
-    want="${OCP_CACHE_INDEX[$xy]}"
-    ver="${OCP_CACHE_VERSION[$xy]}"
+  # V0 (the bottom channel) is the ladder's bottom rung (#42, ADR-0038): the
+  # etcd-dimension rule needs the real minor crossing on AWS too. The cached
+  # rungs are each channel's top plus the patch-pair "from" release (the
+  # update suite's chain walks it, #71); releases a LIVE resolution picks
+  # beyond the cache are published by `operand-pin.sh pairs --publish ecr`.
+  while read -r ver want; do
     if index_verify "$reg/$ECR_OPERAND_REPO" "$want" --creds "$creds" 2>/dev/null; then
-      log "operand $xy ($ver) $want already mirrored (both arches read back)"
+      log "operand $ver $want already mirrored (both arches read back)"
       continue
     fi
     if [ "$todo" = 0 ]; then require_pull_secret; todo=1; fi
-    log "operand $xy ($ver): composing and publishing $want"
+    log "operand $ver: composing and publishing $want"
     "$ROOT/scripts/operand-pin.sh" publish "$ver" --target ecr --offline >/dev/null
-    log "mirrored operand $xy ($ver) $want"
-  done
+    log "mirrored operand $ver $want"
+  done < <(ladder_rungs)
 }
 
 # Respin publishing (#42, ADR-0038 ND7): copy the mirrored rungs into
@@ -170,7 +172,9 @@ respin() {
   local reg creds v tag
   reg="$(ecr_registry)"
   creds="AWS:$(awsx ecr get-login-password)"
-  for v in "$ETCD_IMAGE_V0_DIGEST" "$ETCD_IMAGE_V1_DIGEST"; do
+  # The respin set: the resolved chain's V0/V1 (state/operand-pairs.env)
+  # and the cache's (act-pairs.sh respin_digests).
+  for v in $(respin_digests); do
     if index_verify "$reg/$ECR_RESPIN_REPO" "$v" --creds "$creds" 2>/dev/null; then
       log "respin $v already published (both arches read back)"
       continue

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AWS fleet e2e: update — roll one quorum up the origin-etcd ladder under
+# AWS fleet e2e: update — roll one quorum up the OCP payload etcd ladder under
 # the MEASURED version model (#44, ADR-0042), exercising BOTH update
 # mechanics on the ECR-mirrored rungs, under one continuous writer.
 # Classification keys on the measured etcd line (ADR-0042 M6):
@@ -15,21 +15,44 @@
 # replacement moves), and etcdctl runs from a per-quorum client pod on
 # dp4 over the Transit Gateway.
 #
-#   A1  4.20@ECR -> 4.20@respin   delivered V0 -> V0+1      in place
-#   A2  4.20@respin -> 4.20@ECR   delivered V0+1 -> V0+2    in place
-#   A3  4.20@ECR -> 4.22@ECR      delivered V0+2 -> V1      replace
-#       (etcd 3.5.x -> 3.6.x: the real minor crossing / WAL line)
-#   A4  4.22@ECR -> 4.22@respin   delivered V1 -> V1+1      in place
-#   A5  4.22@respin -> 5.0@ECR    delivered V1+1 -> V2      in place
-#       (delivered-only move, operand class unchanged: 4.22 and 5.0 both
-#       run etcd 3.6.16 — the image swap restarts the pods, nothing else;
-#       V<n> are lib.sh's resolved release versions, #71)
+# THE REAL-VERSION ACT PAIRS ARE RESOLVED AT RUN START, never written
+# here (#71): this suite runs `scripts/operand-pin.sh pairs` on the host (the
+# Cincinnati graphs' nodes + edges give the compatible endpoints; etcd is
+# MEASURED on every release) and walks the resulting chain with one quorum:
 #
-# The patch-level rungs are SYNTHETIC (ADR-0040 V11): no same-minor image
-# pair exists upstream, so A1/A2/A4 move between the ECR mirror and the
-# respin repository of the SAME digest — a new reference, never new
-# content. In-place acts assert member IDs unchanged, the same placement
-# and successor Member UIDs on the SAME claims (retention + adoption,
+#   bottom  V0       created at the first channel's resolved release
+#   A1  V0@ECR     -> V0@respin delivered V0 -> V0+1                in place
+#   A2  V0@respin  -> V0@ECR    delivered V0+1 -> V0+2              in place
+#       (A1/A2 are SYNTHETIC respins, ADR-0040 V11: the same digest under
+#       the respin repository)
+#   A3  V0         -> PF        REPLACE    cross-channel step, measured etcd
+#                                          crosses a minor (the WAL line)
+#   A4  PF         -> V1        PATCH      in-channel z-edge, measured etcd
+#                                          differs at the patch level: in place
+#   A5  V1         -> V2        DELIVERED-ONLY  same measured etcd, another
+#                                          release: the image swap restarts
+#                                          the pods, nothing else
+#
+# V0/V1/V2 are the registry channels in ladder order (scripts/lib.sh), PF an
+# older release of V1's channel; every version and etcd line is the RESOLVED
+# value. Each pair act asserts its classification OUTCOME from the measured
+# delta (recomputed here, apart from the resolver) and the suite fails closed
+# when a required act has no valid pair, or when a resolved rung is not
+# served by ECR (publish it first: scripts/operand-pin.sh pairs --publish ecr
+# — an owner-gated AWS-phase act — or registry.sh mirror for the cached
+# rungs). A run on the committed CACHE (OPERAND_PIN_OFFLINE=1) says so at the
+# start and at the end and never passes for a fresh resolution;
+# OPERAND_PAIRS_REUSE=1 reuses an existing, still-fresh
+# state/operand-pairs.env instead of resolving again.
+#
+# Legacy acts whose pairing source changed: A3 (was V0->V1, now the resolved
+# replace pair V0->PF), A4 (was the synthetic V1->V1@respin patch rung —
+# ADR-0040 V11 "no same-minor image pair exists upstream" — now a REAL
+# in-channel patch pair) and A5 (was V1@respin->V2, now the resolved
+# delivered-only pair); R1/R3/L2 read the resolved V0/V1/V2. A1/A2 stay
+# synthetic. In-place acts assert member IDs unchanged, the same placement
+# and successor Member UIDs on the SAME
+# claims (retention + adoption,
 # PVC-backed on this fleet), InPlaceRolling in flight and no snapshot
 # apply in the member logs; replacement acts assert member IDs changed,
 # the -a/-b member-name suffix flipped, and status.placement UNCHANGED —
@@ -64,8 +87,8 @@
 #       then control's drift sequencer restarts them ONE at a time,
 #       leader last, raft IDs and claims intact, conditions clearing as
 #       each returns.
-#   R1  conservative-wins witness on a second 1-member quorum at 4.20:
-#       delivered patch-only + etcd 3.5 -> 3.6 crossing => REPLACE, proven
+#   R1  conservative-wins witness on a second 1-member quorum at V0:
+#       delivered patch-only + the measured etcd crossing a minor => REPLACE, proven
 #       by a changed member ID and Updating/Replacing. The successor lands
 #       on ANOTHER plane: the quorum's only member and its replacement
 #       must not share a failure domain for the duration of the roll
@@ -101,7 +124,13 @@
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
+export OPERAND_PINS_LABEL_SKIP=1 # the act-pairs label below replaces lib.sh's cache-pins label
 source "$(dirname "$0")/lib.sh"
+
+# Resolve the act pairs at run start (host: tools + pull secret present),
+# validate the chain, print the source label (live | CACHE) and re-point
+# V0/V1/V2 (and PF) at the resolved releases.
+act_pairs_resolve_and_load
 
 NAME=eqo-update
 # shellcheck disable=SC2034 # read by the sourced lib's dump_state
@@ -120,22 +149,25 @@ REPLACE_BUDGET=$((MEMBER_COUNT * (NODE_LAUNCH_S + 800)))
 # hand-pinned 2379/2381/2383 this suite used to need.
 R1=eqo-update-r1
 R3=eqo-update-r3
-# Synthetic patch declarations (ADR-0040 V11): each patch-level act
-# declares the next patch number; the image content never changes.
-PATCH_V0_A="$ETCD_DELIVERED_PATCH" # V0+1 — onto the 4.20 respin (A1)
+# Synthetic respin declarations (ADR-0040 V11): each respin act declares
+# the next patch number; the image content never changes.
+PATCH_V0_A="$ETCD_DELIVERED_PATCH" # V0+1 — onto the V0 respin (A1)
 PATCH_V0_B="$(bump_patch "$ETCD_DELIVERED_V0" 2)" # V0+2: back onto the ECR reference (A2)
-PATCH_V1_A="$(bump_patch "$ETCD_DELIVERED_V1" 1)" # V1+1: onto the 4.22 respin (A4)
 PATCH_R1="$(bump_patch "$ETCD_DELIVERED_V0" 3)" # V0+3: the R1 witness's conservative-wins write
 PATCH_R3="$PATCH_R1"               # R3: the same write on a 3-member quorum
 
-# The ladder's ECR mirrors (registry.sh mirror; the binding's images.env carries the
-# digest references) and the respin references (registry.sh respin — the
-# same digests under the respin repository, re-pointed at ECR by the lib).
-IMG_V0="${ECR_ETCD_IMAGE_V0:?images.env predates #42 — run scripts/aws/registry.sh all}"
-IMG_V1="${ECR_ETCD_IMAGE_V1:?}"
-IMG_V2="${ECR_ETCD_IMAGE_V2:?}"
+# The resolved rungs' ECR references: the composed index digest is the same
+# in every registry copy, so each ref is the fleet's operand repo (the
+# binding's images.env names it) at the RESOLVED digest — and the respin
+# references (registry.sh respin — the same digests under the respin
+# repository, re-pointed at ECR by the lib).
+_ecr_operand_repo="${ECR_ETCD_IMAGE_V2:?images.env predates #71 — run scripts/aws/registry.sh all}"
+_ecr_operand_repo="${_ecr_operand_repo%@*}"
+IMG_V0="$_ecr_operand_repo@$ETCD_IMAGE_V0_DIGEST"
+IMG_PF="$_ecr_operand_repo@$ETCD_IMAGE_PF_DIGEST"
+IMG_V1="$_ecr_operand_repo@$ETCD_IMAGE_V1_DIGEST"
+IMG_V2="$_ecr_operand_repo@$ETCD_IMAGE_V2_DIGEST"
 IMG_V0_RESPIN="$ETCD_RESPIN_REPO@$ETCD_IMAGE_V0_DIGEST"
-IMG_V1_RESPIN="$ETCD_RESPIN_REPO@$ETCD_IMAGE_V1_DIGEST"
 
 TMP="$(mktemp -d)"
 cleanup() {
@@ -229,10 +261,10 @@ spec:
   terminationGracePeriodSeconds: 0
   containers:
   - name: etcdctl
-    # The bottom rung's etcdctl (3.5.26): the kind suite drove the whole
-    # ladder with a 3.5 etcdctl against both 3.5.26 and 3.6.16 servers
-    # (the devcontainer's own binary), so that is the proven direction
-    # for a client that must span the ladder.
+    # The bottom rung's etcdctl (V0, the oldest etcd line of the chain): the
+    # kind suite drove the whole ladder with an etcdctl of the oldest line
+    # against older and newer servers alike (the devcontainer's own binary),
+    # so that is the proven direction for a client that must span the ladder.
     image: $IMG_V0
     command: ["/bin/sh", "-c", "sleep 86400"]
     volumeMounts:
@@ -923,10 +955,18 @@ YAML
 # Ready, the operators on this branch's images.
 # ============================================================================
 creds="AWS:$(awsx ecr get-login-password)"
-for ref in "$IMG_V0_RESPIN" "$IMG_V1_RESPIN"; do
-  skopeo inspect --raw --creds "$creds" "docker://$ref" >/dev/null 2>&1 \
-    || fail "respin $ref not published — run 'scripts/aws/registry.sh all' first"
+# Every resolved rung's composed index is served by ECR, both arches read
+# back (index_verify): a resolved release the fleet has not mirrored is a
+# precondition failure with the publish command, never a mid-suite pull error.
+for _rung in V0 PF V1 V2; do
+  _idx="ACT_${_rung}_INDEX"
+  index_verify "$_ecr_operand_repo" "${!_idx}" --creds "$creds" \
+    || fail "the resolved $_rung rung ${!_idx} is not served by ECR (both arches) — publish it first: scripts/operand-pin.sh pairs --publish ecr${OPERAND_PIN_OFFLINE:+ --offline} (owner-gated AWS-phase act; registry.sh mirror covers the cached rungs)"
 done
+log "every resolved rung is served by ECR (both arches read back)"
+# the V0 respin: A1/A2 move onto it
+skopeo inspect --raw --creds "$creds" "docker://$IMG_V0_RESPIN" >/dev/null 2>&1 \
+  || fail "respin $IMG_V0_RESPIN not published — run 'scripts/aws/registry.sh respin' (OPERAND_PAIRS_FILE names the resolved pairs, default state/operand-pairs.env)"
 log "respin references published in ECR"
 for dp in "${DATA_PLANES[@]}"; do
   wait_for "Dataplane $dp Ready" 180 bash -c "
@@ -951,15 +991,15 @@ else
 fi
 
 # ============================================================================
-# Clean slate: the main quorum at the ladder's bottom rung, 4.20 / etcd
-# 3.5.26. Every harness-owned standing quorum (earlier suites in the
+# Clean slate: the main quorum at the chain's bottom rung (V0, the first
+# channel's resolved release). Every harness-owned standing quorum (earlier suites in the
 # chain) is deleted with the operators live, so their finalizers retire
 # the NLB listeners/target groups, the namespaces and the member PVCs;
 # foreign quorums are never touched (#39: the shared helper).
 # ============================================================================
 clear_harness_quorums
 
-log "creating $NAME at the ladder's bottom rung (4.20 / etcd $ETCD_VERSION_V0 / delivered $ETCD_DELIVERED_V0), port assigned by the operator"
+log "creating $NAME at the chain's bottom, V0 (etcd $ETCD_VERSION_V0 / delivered $ETCD_DELIVERED_V0), port assigned by the operator"
 kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<YAML
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
@@ -985,15 +1025,15 @@ client_pod_for "$NAME"
 assert_placement "bottom-rung launch"
 assert "[bottom] placement settled (current counts spec.members, equals target)" \
   placement_settled "$NAME"
-assert "[bottom] appliedImage is the 4.20 ECR digest pin" test "$(applied_image)" = "$IMG_V0"
+assert "[bottom] appliedImage is the bottom rung ECR digest pin" test "$(applied_image)" = "$IMG_V0"
 assert "[bottom] appliedVersion is $ETCD_DELIVERED_V0" test "$(applied_version)" = "$ETCD_DELIVERED_V0"
 # The canary measured spec.image at creation (OD-5: report only, never a
 # creation gate) — through the ECR mirror references, under the dp-admin
 # identity — and every founding pod stamped its version at start.
-assert "[bottom] ImageVerified=True/Verified (the canary measured the 4.20 ECR digest at creation)" \
+assert "[bottom] ImageVerified=True/Verified (the canary measured the bottom rung ECR digest at creation)" \
   bash -c "[ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"ImageVerified\")].status}/{.status.conditions[?(@.type==\"ImageVerified\")].reason}')\" = True/Verified ]"
-assert "[bottom] measuredImage records the 4.20 ECR digest at etcd $ETCD_VERSION_V0" \
+assert "[bottom] measuredImage records the bottom rung ECR digest at etcd $ETCD_VERSION_V0" \
   bash -c "[ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.measuredImage.image}')\" = '$IMG_V0' ] &&
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
@@ -1049,14 +1089,46 @@ start_writer "$NAME"
 sleep 5 # a few acknowledged writes before the first act
 
 # ============================================================================
-# A1: 4.20@ECR -> 4.20@respin, delivered V0 -> V0+1 — in place.
+# run_pair_act <label> <class> <image> <delivered> <from-etcd> <to-etcd> —
+# one RESOLVED pair act: the expected mechanic is computed from the MEASURED
+# etcd delta (never from a version written in this suite), must equal the
+# class's required mechanic and the one the resolver recorded, and the act
+# then runs the mechanic the delta dictates.
+# ============================================================================
+run_pair_act() {
+  local label="$1" class="$2" image="$3" delivered="$4" from="$5" to="$6" mech want recorded up
+  mech="$(etcd_mechanic "$from" "$to")"
+  up="${class^^}"
+  case "$class" in
+    patch|delivered) want=in-place ;;
+    replace)         want=replace ;;
+    *) fail "unknown pair class $class" ;;
+  esac
+  recorded="ACT_${up}_MECHANIC"
+  log "act $label: the resolved $class pair — etcd $from -> $to is a '$(etcd_delta "$from" "$to")' move (the resolver recorded: ${!recorded})"
+  assert "[$label] the resolved $class pair classifies $want by its measured etcd delta ($from -> $to)" \
+    test "$mech" = "$want"
+  assert "[$label] the suite's own classification equals the resolver's recorded mechanic" \
+    test "$mech" = "${!recorded}"
+  case "$mech" in
+    in-place) act_in_place "$label" "$image" "$delivered" "$to" ;;
+    replace)
+      start_replace_act
+      declare_update "$image" "$delivered"
+      finish_replace_act "$label" "$image" "$delivered" "$to" ;;
+    *) fail "[$label] the resolved pair classifies '$mech' (not a legal forward move)" ;;
+  esac
+}
+
+# ============================================================================
+# A1: V0@ECR -> V0@respin, delivered V0 -> V0+1 — in place.
 # SYNTHETIC rung (ADR-0040 V11): the respin is the same digest under the
 # respin repository; only the reference and the declaration move.
 # ============================================================================
-log "act A1 rung note: SYNTHETIC — $IMG_V0_RESPIN is the 4.20 digest under the ECR respin repository"
+log "act A1 rung note: SYNTHETIC — $IMG_V0_RESPIN is the V0 digest under the ECR respin repository"
 act_in_place A1 "$IMG_V0_RESPIN" "$PATCH_V0_A" "$ETCD_VERSION_V0"
 
-# A2: 4.20@respin -> 4.20@ECR, delivered V0+1 -> V0+2 — in place.
+# A2: V0@respin -> V0@ECR, delivered V0+1 -> V0+2 — in place.
 log "act A2 rung note: SYNTHETIC — back onto the ECR reference of the same digest"
 act_in_place A2 "$IMG_V0" "$PATCH_V0_B" "$ETCD_VERSION_V0"
 
@@ -1126,26 +1198,26 @@ assert_placement "after S1 (the gap-path evacuation)"
 restore_plane "$S1_EVAC"
 
 # ============================================================================
-# A3: 4.20@ECR -> 4.22@ECR, delivered V0+2 -> V1 — replace (the
-# real WAL-line crossing: etcd 3.5.x -> 3.6.x is a minor crossing; the
-# delivered minor is admission ordering only, #44).
+# A3: V0 -> PF, delivered V0+2 -> PF's release — the REPLACE pair (a
+# cross-channel step whose measured etcd crosses a minor: the real WAL-line
+# crossing; the delivered minor is admission ordering only, #44).
 # ============================================================================
-start_replace_act
-declare_update "$IMG_V1" "$ETCD_DELIVERED_V1"
-finish_replace_act A3 "$IMG_V1" "$ETCD_DELIVERED_V1" "$ETCD_VERSION_V1"
+log "act A3: the REPLACE pair — $ACT_V0_VERSION -> $ACT_PF_VERSION (graph link: $ACT_REPLACE_LINK)"
+run_pair_act A3 replace "$IMG_PF" "$ETCD_DELIVERED_PF" "$ETCD_VERSION_V0" "$ETCD_VERSION_PF"
 
 # ============================================================================
-# A4: 4.22@ECR -> 4.22@respin, delivered V1 -> V1+1 — in place.
+# A4: PF -> V1 — the PATCH pair (an in-channel z-edge whose measured etcd
+# differs at the patch level), in place. REAL: both ends are official
+# releases (ADR-0040 V11's synthetic respin rung is retired for this act).
 # ============================================================================
-log "act A4 rung note: SYNTHETIC — $IMG_V1_RESPIN is the 4.22 digest under the ECR respin repository"
-act_in_place A4 "$IMG_V1_RESPIN" "$PATCH_V1_A" "$ETCD_VERSION_V1"
+log "act A4: the PATCH pair is REAL — $ACT_PF_VERSION -> $ACT_V1_VERSION (graph link: $ACT_PATCH_LINK)"
+run_pair_act A4 patch "$IMG_V1" "$ETCD_DELIVERED_V1" "$ETCD_VERSION_PF" "$ETCD_VERSION_V1"
 
-# A5: 4.22@respin -> 5.0@ECR, delivered V1+1 -> V2 — IN PLACE
-# (#44, ADR-0042 M6): 4.22 and 5.0 run the SAME measured etcd line, so
-# this is the delivered-only move — the image swap restarts the pods on
-# the new digest and nothing else moves (the replace act is A3).
-log "act A5 rung note: delivered-only move, operand class unchanged — the image swap is the only restart"
-act_in_place A5 "$IMG_V2" "$ETCD_DELIVERED_V2" "$ETCD_VERSION_V2"
+# A5: V1 -> V2 — the DELIVERED-ONLY pair, IN PLACE (#44, ADR-0042 M6): the
+# two releases measure the SAME etcd, so the image swap restarts the pods
+# on the new digest and nothing else moves.
+log "act A5 rung note: the DELIVERED-ONLY pair (link $ACT_DELIVERED_LINK) — the image swap is the only restart"
+run_pair_act A5 delivered "$IMG_V2" "$ETCD_DELIVERED_V2" "$ETCD_VERSION_V1" "$ETCD_VERSION_V2"
 
 # ============================================================================
 # L0: the empty-version window (#44, ADR-0042 §6.2/OD-3) — RECORDED, NOT
@@ -1254,8 +1326,8 @@ note "[L0] writer failures across the pod bounce (got $(( $(writer_failures "$NA
 note "[L0] canary pods left after the act (want none; the image never changed): $(canary_pods)"
 
 # ============================================================================
-# Admission matrix (ADR-0040 V3, reshaped by #44; the quorum sits at the 5.0
-# rung / etcd 3.6.16). Every denied write is side-effect-free: admission
+# Admission matrix (ADR-0040 V3, reshaped by #44; the quorum sits at the top
+# rung V2). Every denied write is side-effect-free: admission
 # rejects it. The etcdVersion clear/re-set rows are GONE with the field:
 # there is no etcd-line declaration to clear or re-set, and the floor
 # lives at the roll gate (L2 below witnesses it). The field's absence is
@@ -1301,7 +1373,7 @@ assert "the quorum is still healthy after the admission matrix" bash -c "
 # and the member/pod identity snapshot IDENTICAL. Reverting the image
 # restores ImageVerified=True with the snapshot still identical.
 # ============================================================================
-log "act L2: the floor witness — patching spec.image to the 4.20 ECR digest (etcd $ETCD_VERSION_V0 < floor $ETCD_VERSION_V2), delivered unchanged"
+log "act L2: the floor witness — patching spec.image to the V0 ECR digest (etcd $ETCD_VERSION_V0 < floor $ETCD_VERSION_V2), delivered unchanged"
 L2_IDENTITY_BEFORE="$(quorum_identity)"
 L2_WFAIL_BEFORE="$(writer_failures "$NAME")"
 start_reason_poller "$NAME"
@@ -1575,11 +1647,11 @@ R1_BEFORE_ID="$(etcdc "$R1" member list -w json | jq -r '.members[0].ID')"
 assert "[R1] witness quorum runs the bottom rung" \
   test "$(q_field "$R1" '{.status.appliedImage}')" = "$IMG_V0"
 
-log "act R1: declaring the 4.22 image with a PATCH-ONLY delivered move ($PATCH_R1) — the MEASURED line crosses 3.5 -> 3.6 (a minor), so the verdict must be REPLACE"
+log "act R1: declaring the V1 image with a PATCH-ONLY delivered move ($PATCH_R1) — the MEASURED line crosses $ETCD_VERSION_V0 -> $ETCD_VERSION_V1 (a minor), so the verdict must be REPLACE"
 start_reason_poller "$R1"
 kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$R1" --type merge \
   -p "{\"spec\":{\"image\":\"$IMG_V1\",\"deliveredVersion\":\"$PATCH_R1\"}}" >/dev/null
-wait_for "$R1 applied the 4.22 image" "$((2 * (NODE_LAUNCH_S + 420)))" bash -c "
+wait_for "$R1 applied the V1 image" "$((2 * (NODE_LAUNCH_S + 420)))" bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $R1 \
       -o jsonpath='{.status.appliedImage}')\" = '$IMG_V1' ]"
 wait_for "$R1 healthy after the replacement" 900 bash -c "
@@ -1637,12 +1709,12 @@ assert "[R3] witness quorum runs the bottom rung on $MEMBER_COUNT members" \
 start_writer "$R3"
 sleep 5 # a few acknowledged writes before the move
 
-log "act R3: declaring the 4.22 image with a PATCH-ONLY delivered move ($PATCH_R3) — the MEASURED line crosses 3.5 -> 3.6 (a minor), so every member must be REPLACED"
+log "act R3: declaring the V1 image with a PATCH-ONLY delivered move ($PATCH_R3) — the MEASURED line crosses $ETCD_VERSION_V0 -> $ETCD_VERSION_V1 (a minor), so every member must be REPLACED"
 R3_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 start_reason_poller "$R3"
 kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$R3" --type merge \
   -p "{\"spec\":{\"image\":\"$IMG_V1\",\"deliveredVersion\":\"$PATCH_R3\"}}" >/dev/null
-wait_for "$R3 applied the 4.22 image and $PATCH_R3" "$REPLACE_BUDGET" bash -c "
+wait_for "$R3 applied the V1 image and $PATCH_R3" "$REPLACE_BUDGET" bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $R3 \
       -o jsonpath='{.status.appliedImage}')\" = '$IMG_V1' ] &&
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $R3 \
@@ -1676,7 +1748,7 @@ while read -r _r3_plane _r3_member _; do
   wait_for "[R3] predecessor $_r3_member is gone from $_r3_plane (no orphan left by the post-flip pass, F5.2)" 300 \
     bash -c "! kubectl --kubeconfig '$KCFG' --context $FLEET-$_r3_plane -n $R3 get member '$_r3_member' 2>/dev/null"
 done <<< "$R3_BEFORE_PLACEMENT"
-assert "[R3] measuredImage records the measured line {4.22, $ETCD_VERSION_V1} (the canary's record, not a declaration)" \
+assert "[R3] measuredImage records the measured line {V1, $ETCD_VERSION_V1} (the canary's record, not a declaration)" \
   bash -c "[ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $R3 \
       -o jsonpath='{.status.measuredImage.image}')\" = '$IMG_V1' ] &&
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $R3 \
@@ -1705,7 +1777,7 @@ delete_scratch_quorum "$R3"
 # and every pool NLB gone with its last listener (the operator deletes it;
 # the harness only reads AWS state).
 # ============================================================================
-assert "top-rung state reached before teardown (appliedImage is the 5.0 ECR digest pin)" \
+assert "top-rung state reached before teardown (appliedImage is the V2 ECR digest pin)" \
   test "$(applied_image)" = "$IMG_V2"
 assert "top-rung state reached before teardown (appliedVersion is $ETCD_DELIVERED_V2)" \
   test "$(applied_version)" = "$ETCD_DELIVERED_V2"
@@ -1726,4 +1798,5 @@ kc "$CLIENT_DP" delete namespace "$CLIENT_NS" --ignore-not-found --wait=false >/
 # orphans, no pool NLB.
 assert_fleet_zero
 
+act_pairs_label
 finish
