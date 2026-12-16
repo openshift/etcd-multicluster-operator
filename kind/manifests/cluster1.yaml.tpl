@@ -13,8 +13,8 @@ metadata:
   namespace: etcd-multicluster
 spec:
   members: 3
-  # Bottom rung of the origin-etcd ladder (scripts/lib.sh, #16/#42);
-  # the update suite rolls up from here. 4.20 runs etcd 3.5.26 — the
+  # V0 rung of the OCP payload etcd ladder (scripts/lib.sh, #16/#42, #71);
+  # the update suite rolls up from here. 4.20 runs etcd 3.5.x — the
   # real 3.5 -> 3.6 WAL line crossing one minor lower (ADR-0038).
   # Digest-pinned; the operator MEASURES the etcd line by executing the
   # image (#44, ADR-0042) — nothing declares it — and deliveredVersion
