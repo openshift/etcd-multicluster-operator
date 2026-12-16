@@ -15,7 +15,7 @@ KIND_NETWORK="kind"
 KIND_NODE_SUFFIX="-control-plane"
 
 REGISTRY_NAME="kind-registry"
-REGISTRY_PUSH_HOST="localhost:5001"     # build/push path (service-side loopback)
+REGISTRY_PUSH_HOST="${REGISTRY_PUSH_HOST:-localhost:5001}" # build/push path (service-side loopback; overridable for a throwaway test registry)
 REGISTRY_PULL_HOST="kind-registry:5000" # image-reference path (node-side name)
 
 # registry_api — the registry's HTTP API as seen from INSIDE the
@@ -50,14 +50,18 @@ registry_read_host() {
 #   3. BOTH arch children (OCP_ARCHES) are listed, each child's bytes hash
 #      to its listed digest, and its image config reports that arch
 #      (a mirror that silently served one arch fails here).
+# The arches required are OCP_ARCHES (the composed operand) unless
+# INDEX_VERIFY_ARCHES (space-separated, e.g. "amd64 arm64") names others
+# — a first-party image built for a different platform list.
 # Prints nothing on success but fills INDEX_CHILD[<arch>]=<digest>; on
 # failure it logs the reason and returns 1 (callers fail closed).
 # Extra args pass to skopeo (--tls-verify=false, --authfile, --creds).
 declare -gA INDEX_CHILD=()
 index_verify() {
-  local repo="$1" want="$2" tmp raw arch child got cfg rc=0
+  local repo="$1" want="$2" tmp raw arch child got cfg rc=0 archs
   shift 2
   INDEX_CHILD=()
+  read -ra archs <<<"${INDEX_VERIFY_ARCHES:-${OCP_ARCHES[*]}}"
   tmp="$(mktemp -d)"
   raw="$tmp/index.json"
   if ! skopeo inspect --raw "$@" "docker://$repo@$want" > "$raw" 2>"$tmp/err"; then
@@ -73,7 +77,7 @@ index_verify() {
     application/vnd.docker.distribution.manifest.list.v2+json|application/vnd.oci.image.index.v1+json) ;;
     *) log "read-back: $repo@$want is not a manifest list (single-arch image?)"; rm -rf "$tmp"; return 1 ;;
   esac
-  for arch in "${OCP_ARCHES[@]}"; do
+  for arch in "${archs[@]}"; do
     child="$(jq -r --arg a "$arch" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a) | .digest][0] // empty' "$raw")"
     if [ -z "$child" ]; then
       log "read-back: index $want carries no linux/$arch child"; rc=1; continue
@@ -93,6 +97,45 @@ index_verify() {
   done
   rm -rf "$tmp"
   return "$rc"
+}
+
+# platform_arches <linux/amd64,linux/arm64> — "amd64 arm64"
+platform_arches() {
+  local p out=()
+  for p in ${1//,/ }; do out+=("${p#linux/}"); done
+  printf '%s\n' "${out[*]}"
+}
+
+# require_binfmt <platform...> — a non-native platform builds under qemu
+# emulation (the operator images are cgo builds, #14, ADR-0033: the Red Hat
+# FIPS builder carries no aarch64 cross toolchain), which needs qemu binfmt
+# registered on the build host. arm64 Go builds under qemu are SLOW (10-30
+# minutes per module): build one platform after the other, with long timeouts.
+require_binfmt() {
+  local p
+  for p in "$@"; do
+    case "$p" in
+      linux/amd64) : ;;
+      linux/arm64)
+        if [ ! -f /proc/sys/fs/binfmt_misc/qemu-aarch64 ] ||
+           ! grep -q '^enabled' /proc/sys/fs/binfmt_misc/qemu-aarch64; then
+          fail "arm64 builds run under emulation (cgo, #14) but qemu-aarch64 binfmt is not registered — install qemu-user-static and restart systemd-binfmt"
+        fi
+        ;;
+      *) fail "no emulation check for platform $p" ;;
+    esac
+  done
+}
+
+# pull_secret_file / require_pull_secret — the OpenShift pull secret is a
+# PRIVATE file prerequisite (#71, D4): OCP_PULL_SECRET_FILE (carried by the
+# gitignored site bindings), default ~/.docker/openshift.json. The path is
+# named in a failure, the contents never are; nothing copies it.
+pull_secret_file() { printf '%s\n' "${OCP_PULL_SECRET_FILE:-$HOME/.docker/openshift.json}"; }
+require_pull_secret() {
+  local f; f="$(pull_secret_file)"
+  [ -r "$f" ] \
+    || fail "pull secret not readable at $f — save your OpenShift pull secret (console.redhat.com -> Pull Secret) to that private path, or point OCP_PULL_SECRET_FILE at it. Never commit it."
 }
 
 QUORUM_NAME="cluster1"

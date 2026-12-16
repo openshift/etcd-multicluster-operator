@@ -73,7 +73,7 @@ usage() {
   exit 2
 }
 
-SECRET_FILE="${OCP_PULL_SECRET_FILE:-$HOME/.docker/openshift.json}"
+SECRET_FILE="$(pull_secret_file)"
 WORK=""
 LIST=""
 
@@ -92,12 +92,9 @@ need_tools() {
   done
 }
 
-# Fail closed on an unset/unreadable pull secret. The path is named, the
-# contents never are.
-need_secret() {
-  [ -r "$SECRET_FILE" ] \
-    || fail "pull secret not readable at $SECRET_FILE — save your OpenShift pull secret (console.redhat.com -> Pull Secret) to that private path, or point OCP_PULL_SECRET_FILE at it. Never commit it."
-}
+# Fail closed on an unset/unreadable pull secret (lib.sh): the path is
+# named, the contents never are.
+need_secret() { require_pull_secret; }
 
 # parse_version <X.Y.Z> — sets V_XY; fails on a malformed or unregistered version.
 parse_version() {
@@ -338,6 +335,9 @@ P_VERSION=""
 P_TARGET=""
 P_OFFLINE=""
 T_PUSH_REPO=""   # where the index is pushed (host-side address)
+T_READ_REPO=""   # where skopeo reads it back (same as the push repo unless the
+                 # caller is the devcontainer, which reaches the kind registry
+                 # over the kind network, lib.sh registry_api)
 T_PIN_REPO=""    # the repo spec.image names (where quorums pull it)
 T_FLAGS=()       # podman/skopeo flags shared by the push and the read-back
 
@@ -368,9 +368,16 @@ target_kind() {
     localhost:[0-9]*|127.0.0.1:[0-9]*|\[::1\]:[0-9]*) ;;
     *) fail "the kind-registry target is local only: '$host' is not a loopback host:port (OPERAND_KIND_PUSH_HOST)" ;;
   esac
-  curl -fsS --max-time 5 "http://$host/v2/" >/dev/null 2>&1 \
-    || fail "no registry answers at $host — run scripts/kind/registry.sh up, or point OPERAND_KIND_PUSH_HOST at a local registry"
+  local read="$host"
+  if ! curl -fsS --max-time 5 "http://$host/v2/" >/dev/null 2>&1; then
+    # The devcontainer's loopback is not the host's: podman pushes through
+    # the host socket, but skopeo/curl read the registry over the kind net.
+    read="$(registry_read_host 2>/dev/null || true)"
+    { [ -n "$read" ] && curl -fsS --max-time 5 "http://$read/v2/" >/dev/null 2>&1; } \
+      || fail "no registry answers at $host — run scripts/kind/registry.sh up, or point OPERAND_KIND_PUSH_HOST at a local registry"
+  fi
   T_PUSH_REPO="$host/$OPERAND_REPO_NAME"
+  T_READ_REPO="$read/$OPERAND_REPO_NAME"
   T_PIN_REPO="$ETCD_IMAGE_REPO"
   T_FLAGS=(--tls-verify=false)
 }
@@ -392,6 +399,7 @@ target_ecr() {
   awsx ecr get-login-password \
     | podman login --username AWS --password-stdin --authfile "$WORK/ecr-auth.json" "$reg" >/dev/null
   T_PUSH_REPO="$reg/$ECR_OPERAND_REPO"
+  T_READ_REPO="$T_PUSH_REPO"
   T_PIN_REPO="$T_PUSH_REPO"
   T_FLAGS=(--authfile "$WORK/ecr-auth.json")
 }
@@ -409,13 +417,13 @@ publish_push() {
   [ "$pushed" = "$R_INDEX" ] \
     || fail "the published index digest $pushed does not equal the resolver's $R_INDEX (a format drift rewrote the list)"
   # Read-back: the registry's own copy, by digest — not the push's word.
-  index_verify "$T_PUSH_REPO" "$R_INDEX" "${T_FLAGS[@]}" \
-    || fail "read-back of $T_PUSH_REPO@$R_INDEX failed — the registry does not serve the composed index whole"
+  index_verify "$T_READ_REPO" "$R_INDEX" "${T_FLAGS[@]}" \
+    || fail "read-back of $T_READ_REPO@$R_INDEX failed — the registry does not serve the composed index whole"
   for arch in "${OCP_ARCHES[@]}"; do
     [ "${INDEX_CHILD[$arch]}" = "${R_COMP[$arch]}" ] \
       || fail "read-back: the $arch child is ${INDEX_CHILD[$arch]}, the resolver composed ${R_COMP[$arch]}"
   done
-  log "read-back OK: $T_PUSH_REPO@$R_INDEX serves ${OCP_ARCHES[*]} (digest equals the resolver's)"
+  log "read-back OK: $T_READ_REPO@$R_INDEX serves ${OCP_ARCHES[*]} (digest equals the resolver's)"
 }
 
 cmd_publish() {
@@ -444,7 +452,7 @@ cmd_publish() {
   publish_push
   emit
   printf 'publish.target=%s\n' "$P_TARGET"
-  printf 'publish.ref=%s@%s\n' "$T_PUSH_REPO" "$R_INDEX"
+  printf 'publish.ref=%s@%s\n' "$T_READ_REPO" "$R_INDEX"
   printf 'publish.verified=digest-equal,archs=%s\n' "$(IFS=,; echo "${OCP_ARCHES[*]}")"
 }
 
