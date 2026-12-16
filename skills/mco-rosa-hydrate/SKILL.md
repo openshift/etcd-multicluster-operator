@@ -137,8 +137,8 @@ CI equivalent: `scripts/openshift/network.sh up`
 Command:
     bash scripts/openshift/images.sh up
 Expect: per the script's logs: the registry route line, four `copied`/`already copied` lines, and the `wrote .../images.env (operand pinned at ...)` line
-Success: `$AWS_STATE_DIR/rosa/images.env` holds the four in-cluster refs with the operand DIGEST-PINNED — re-read the operand with `sed -n 's/^ROSA_IMAGE_OPERAND=//p' "$AWS_STATE_DIR/rosa/images.env"` and confirm it ends `@sha256:...`; `bash scripts/openshift/images.sh verify` prints `6/6 ok` (the same procedure as `mco-rosa-images`; the registry and puller identity are the created cluster's own)
-On failure: retry once (skopeo's own `--retry-times 3` covers blob transients), then stop — the `--dest-creds` rule and the broken-imagestream rule in `mco-rosa-images`'s taxonomy apply unchanged
+Success: `$AWS_STATE_DIR/rosa/images.env` holds the four in-cluster refs with the operand DIGEST-PINNED — re-read the operand with `sed -n 's/^ROSA_IMAGE_OPERAND=//p' "$AWS_STATE_DIR/rosa/images.env"` and confirm it ends `@sha256:...`; `bash scripts/openshift/images.sh verify` prints `7/7 ok` (the operand stream is the ECR rung's composed index; the same procedure as `mco-rosa-images`; the registry and puller identity are the created cluster's own)
+On failure: retry once (skopeo's own `--retry-times 3` covers blob transients), then stop — the `--dest-creds` rule and the broken-imagestream rule in `mco-rosa-images`'s taxonomy (delete and re-copy a stale operand stream, never patch) apply unchanged
 Idempotent: yes (an existing imagestream is skipped)
 CI equivalent: `scripts/openshift/images.sh up`
 
@@ -217,7 +217,7 @@ names `--kubeconfig "$HOME/.kube/config"` and the context read from
   attachment `available`, its route tables carrying the summary CIDR,
   the node-SG rules and every plane's allowlist entry.
 - Step 5 (`mco-rosa-images`): `bash scripts/openshift/images.sh
-  verify` prints `6/6 ok`.
+  verify` prints `7/7 ok`.
 - Step 6 (`mco-rosa-identity`): the control role resolves with the
   CONTROL record's issuer trust and the dp-admin append in place — or
   the step printed its dp-role skip line (the member plane is
