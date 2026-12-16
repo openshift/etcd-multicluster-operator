@@ -45,10 +45,19 @@ known_cluster "$c" || fail "unknown cluster '$c'"
 KCFG="$AWS_STATE_DIR/kubeconfig"
 CTX="$FLEET-$c"
 NS=eqo-probe
-# The operand base image (#16): OKD etcd, amd64, has sh/bash/curl/findmnt/
-# dd. Pinned by digest; fio is not in it, so the fsync test uses dd
-# oflag=dsync.
-PROBE_IMAGE="${PROBE_IMAGE:-${ETCD_IMAGE_V3:-quay.io/openshift/origin-etcd@sha256:3cd40ceb6e0fada9ffafa7a254de5b09f2f8a284e012abea390fdf3d2171c016}}"
+# The operand base image (#16, #71): the official payload etcd, a
+# composed amd64+arm64 index served from the fleet's ECR; has sh/bash/
+# curl/findmnt/dd. Pinned by digest: the ladder's TOP RUNG as mirrored by
+# registry.sh (ECR_ETCD_IMAGE_V2 in the binding's images.env). Fails
+# closed without it — there is no literal fallback to rot. fio is not in
+# it, so the fsync test uses dd oflag=dsync.
+if [ -z "${PROBE_IMAGE:-}" ]; then
+  PROBE_IMAGE="${ECR_ETCD_IMAGE_V2:-}"
+  if [ -z "$PROBE_IMAGE" ] && [ -r "$AWS_IMAGES_ENV" ]; then
+    PROBE_IMAGE="$(sed -n 's/^ECR_ETCD_IMAGE_V2=//p' "$AWS_IMAGES_ENV")"
+  fi
+fi
+[ -n "$PROBE_IMAGE" ] || fail "no probe image: run scripts/aws/registry.sh all (writes ECR_ETCD_IMAGE_V2 to $AWS_IMAGES_ENV) or set PROBE_IMAGE"
 MEMBER_DATA_ROOT="${MEMBER_DATA_ROOT:-/var/lib/etcd-quorum}"
 # Certificate paths inside a member pod (member-operator, ADR-0030); the
 # server certificate also authorises the readiness client, so it scrapes
