@@ -74,36 +74,40 @@ down() {
 # content, and the ladder pins the operand by digest. The update suite
 # (harness/e2e/update.sh) labels the rung synthetic in its own log.
 # The source is the composed index in the harness's own registry (#71:
-# $OPERAND_REPO_NAME, published by the compose-publish step); the
-# destination is the same registry, so the image gate stays green.
+# $OPERAND_REPO_NAME, published by `scripts/kind/images.sh ladder` /
+# `operand-pin.sh publish --target kind-registry`); the destination is the
+# same registry, so the image gate stays green. The copy is `--all`
+# (the index lands whole, both arch children) and is READ BACK per arch
+# (index_verify): a respin that kept one arch would break a mixed-arch
+# member at pull time.
 respin() {
   command -v skopeo >/dev/null 2>&1 \
     || fail "skopeo not found — rebuild the devcontainer first (make dev-down dev-up)"
   # skopeo runs inside the devcontainer, where REGISTRY_PUSH_HOST (the
   # host loopback) does not route — reach the registry over the kind
-  # network instead (lib.sh registry_api, #42).
-  local reg_ip
-  reg_ip="$(registry_api)"
-  [ -n "$reg_ip" ] || fail "registry $REGISTRY_NAME has no kind-network IP — run 'scripts/kind/registry.sh up' first"
-  local repo d digest tag
-  repo="$reg_ip:5000/${ETCD_RESPIN_REPO#*/}"
+  # network instead (lib.sh registry_read_host, #42).
+  local host
+  host="$(registry_read_host)" \
+    || fail "registry $REGISTRY_NAME has no kind-network IP — run 'scripts/kind/registry.sh up' first (REGISTRY_READ_HOST overrides)"
+  local repo d tag
+  repo="$host/${ETCD_RESPIN_REPO#*/}"
   for d in "$ETCD_IMAGE_V0_DIGEST" "$ETCD_IMAGE_V1_DIGEST"; do
-    if skopeo inspect --raw --tls-verify=false "docker://$repo@$d" >/dev/null 2>&1; then
-      log "respin $d already published"
+    if index_verify "$repo" "$d" --tls-verify=false 2>/dev/null; then
+      log "respin $d already published (both arches read back)"
       continue
     fi
     # Tag with the digest's first 12 hex characters so the image has a
     # tag the registry cannot treat as untagged (same convention as the
     # ECR mirror); the suite references the respin by digest.
     tag="${d:7:12}"
+    index_verify "$host/$OPERAND_REPO_NAME" "$d" --tls-verify=false \
+      || fail "the composed index $d is not in $OPERAND_REPO_NAME (both arches) — run 'scripts/kind/images.sh ladder' first"
     skopeo copy --all --preserve-digests --dest-tls-verify=false \
       --src-tls-verify=false \
-      "docker://$reg_ip:5000/$OPERAND_REPO_NAME@$d" "docker://$repo:$tag"
-    digest="$(skopeo inspect --raw --tls-verify=false "docker://$repo@$d" \
-      | sha256sum | cut -d' ' -f1)" # lint-ok: pipefail
-    [ "sha256:$digest" = "$d" ] \
-      || fail "respin digest changed in transit: want $d, registry has sha256:$digest"
-    log "respinned $d (digest preserved)"
+      "docker://$host/$OPERAND_REPO_NAME@$d" "docker://$repo:$tag"
+    index_verify "$repo" "$d" --tls-verify=false \
+      || fail "respin of $d is not the whole composed index (digest or an arch child changed in transit)"
+    log "respinned $d (digest preserved, both arches read back)"
   done
 }
 
