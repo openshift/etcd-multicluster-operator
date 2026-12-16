@@ -124,11 +124,13 @@ build() {
   for c in "${comps[@]}"; do build_one "$c"; done
 }
 
+# shellcheck disable=SC2317 # the body is unreachable by design until Chunk 2
 mirror() {
   local reg creds v digest
   # The ladder's operand is now a composed index (#71): there is no
   # public source repo to copy from any more (Rev 4). The compose-publish
-  # step that fills the fleet's ECR repo lands with #71 Chunk 2.
+  # step that fills the fleet's ECR repo lands with #71 Chunk 2. The
+  # body below stays as the shape that step replaces.
   fail "operand mirror needs the compose-publish step (#71 Chunk 2): the ladder is composed indexes, not copyable origin-etcd tags"
   reg="$(ecr_registry)"
   creds="AWS:$(awsx ecr get-login-password)"
@@ -246,6 +248,7 @@ case "$CMD" in
   respin)  respin ;;
   digests) digests ;;
   down)    down ;;
+  # shellcheck disable=SC2317 # mirror fails closed until #71 Chunk 2
   all)     repos; login; build; mirror; respin; digests ;;
   *) usage ;;
 esac
