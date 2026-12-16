@@ -59,8 +59,12 @@ QUORUM_NAMESPACE="${QUORUM_NAMESPACE:-etcd-multicluster}"  # operators + kubecon
 # local verification, the fleet's private ECR for AWS (#71 Rev 4), never
 # a public repo — and the index digest is the same in every copy. The
 # repo NAME lives here, once.
-OPERAND_REPO_NAME="etcd-payload"                   # composed-index repo name — change it HERE only
-ETCD_IMAGE_REPO="$REGISTRY_PULL_HOST/$OPERAND_REPO_NAME" # kind ladder source; ECR's name derives from OPERAND_REPO_NAME in aws/params.env
+# The harness registry's repo for the composed index — ONE literal line
+# (skills read it with sed, and skills-gate requires the extraction to
+# expand); the bare repo name derives from it. Change the name HERE only.
+# (= $REGISTRY_PULL_HOST/<OPERAND_REPO_NAME>; the kind ladder source.)
+ETCD_IMAGE_REPO="kind-registry:5000/etcd-payload"
+OPERAND_REPO_NAME="${ETCD_IMAGE_REPO##*/}"         # composed-index repo name, registry-independent (#71 Chunk 2 derives the fleet ECR repo from it)
 OCP_GRAPH_URL="https://api.openshift.com/api/upgrades_info/v1/graph" # public, no auth; TEST TOOLING ONLY
 OCP_ARCHES=(amd64 arm64)                           # Cincinnati arch names; mixed-arch quorums need both
 OCP_CHANNELS=(4.20 4.22 5.0)                       # ladder order, bottom to top
