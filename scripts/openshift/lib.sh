@@ -335,6 +335,33 @@ rosa_images() {
   source "$ROSA_IMAGES_ENV"
 }
 
+# Imagestream read-backs on the ACTIVE record's cluster (images.sh verify and
+# verify.sh pilot A share them, #71).
+# stream_main_digest <imagestream> — the digest the stream's main tag resolved to
+stream_main_digest() {
+  rc -n "$OPENSHIFT_IMAGE_NS" get imagestream "$1" \
+    -o jsonpath='{.status.tags[?(@.tag=="main")].items[0].image}' 2>/dev/null || true
+}
+
+# stream_main_archs <imagestream> — the arches the stream's main tag lists
+# for a manifest list (status...dockerImageManifests), sorted, space-
+# separated; EMPTY when the cluster records no list (the digest equality
+# the callers also require is then the proof: a single-arch child has a
+# different digest than the index).
+stream_main_archs() {
+  rc -n "$OPENSHIFT_IMAGE_NS" get imagestream "$1" -o json 2>/dev/null \
+    | jq -r '[.status.tags[]? | select(.tag == "main") | .items[0].dockerImageManifests[]?.architecture] | unique | join(" ")' \
+    || true # lint-ok: pipefail
+}
+
+# stream_serves_both <arch list> — the list covers every OCP_ARCHES arch
+stream_serves_both() {
+  local a
+  for a in "${OCP_ARCHES[@]}"; do
+    [[ " $1 " == *" $a "* ]] || return 1
+  done
+}
+
 # rosa_registry — the internal registry's in-cluster service DNS name.
 rosa_registry() { echo "image-registry.openshift-image-registry.svc.cluster.local:5000"; }
 

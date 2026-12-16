@@ -33,31 +33,6 @@ usage() { echo "usage: $0 up|verify" >&2; exit 2; }
 [ $# -eq 1 ] || usage
 cmd="$1"
 
-# stream_main_digest <imagestream> — the digest the stream's main tag resolved to
-stream_main_digest() {
-  rc -n "$OPENSHIFT_IMAGE_NS" get imagestream "$1" \
-    -o jsonpath='{.status.tags[?(@.tag=="main")].items[0].image}' 2>/dev/null || true
-}
-
-# stream_main_archs <imagestream> — the arches the stream's main tag lists
-# for a manifest list (status...dockerImageManifests), sorted, space-
-# separated; EMPTY when the cluster records no list (the digest equality
-# the callers also require is then the proof: a single-arch child has a
-# different digest than the index).
-stream_main_archs() {
-  rc -n "$OPENSHIFT_IMAGE_NS" get imagestream "$1" -o json 2>/dev/null \
-    | jq -r '[.status.tags[]? | select(.tag == "main") | .items[0].dockerImageManifests[]?.architecture] | unique | join(" ")' \
-    || true # lint-ok: pipefail
-}
-
-# stream_serves_both <arch list> — the list covers every OCP_ARCHES arch
-stream_serves_both() {
-  local a
-  for a in "${OCP_ARCHES[@]}"; do
-    [[ " $1 " == *" $a "* ]] || return 1
-  done
-}
-
 images_up() {
   source "$AWS_IMAGES_ENV"
   local route pass name

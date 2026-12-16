@@ -64,7 +64,7 @@ the scripts are the interface.
 
 | Script | What it owns |
 |---|---|
-| `create.sh` | Phase 2 cluster creation (runs BEFORE any cluster exists — sources the AWS binding + both shapes, not the site binding): `preflight` (rosa CLI/login, cluster-count headroom, the version pin read live, VPC/EIP quota, machine-CIDR freedom, the keep-set), `account-roles` / `operator-roles` (the fleet's rosa IAM + the managed OIDC config, idempotent), `create <mgmt\|dp>` (the VPC + bastion stacks from the fleet's own vendored templates — a hosted cluster REQUIRES a pre-configured VPC, and the fleet pattern gives the one egress EIP the network layer's allowlist append needs — then `rosa create cluster --hosted-cp`, amd64-only machine pool, poll to ready, `rosa create admin` + oc login, and the state record `cluster-<role>.env` + the `cluster.env` hydration pointer), `delete <mgmt\|dp>` (the cluster, the role-prefixed IAM, the stacks, a report-only residual sweep), `status` |
+| `create.sh` | Phase 2 cluster creation (runs BEFORE any cluster exists — sources the AWS binding + both shapes, not the site binding): `preflight` (rosa CLI/login, cluster-count headroom, the version pin read live, VPC/EIP quota, machine-CIDR freedom, the keep-set), `account-roles` / `operator-roles` (the fleet's rosa IAM + the managed OIDC config, idempotent), `create <mgmt\|dp>` (the VPC + bastion stacks from the fleet's own vendored templates — a hosted cluster REQUIRES a pre-configured VPC, and the fleet pattern gives the one egress EIP the network layer's allowlist append needs — then `rosa create cluster --hosted-cp`, amd64 machine pool (D7, a compute choice — nothing is cordoned), poll to ready, `rosa create admin` + oc login, and the state record `cluster-<role>.env` + the `cluster.env` hydration pointer), `delete <mgmt\|dp>` (the cluster, the role-prefixed IAM, the stacks, a report-only residual sweep), `status` |
 | `preflight.sh` | read-only pre-flight: AWS identity, the oc session (cluster-admin), the fleet kubeconfig, the ROSA VPC's summary-CIDR→TGW routing, the ROSA OIDC provider's IAM registration, the fleet image digests, cert-manager on ROSA |
 | `network.sh` | `attach`/`detach`: the ROSA VPC on the fleet TGW (delegated to the fleet's tgw layer — one path, any VPC ID attaches the same way); `up`/`down`: the additive node-SG ingress (the mgmt VPC CIDR only, derived from the fleet shape) and the EKS `publicAccessCidrs` append/remove of the ROSA bastion EIP |
 | `images.sh` | the fleet ECR images copied into the ROSA internal registry (skopeo `--all --preserve-digests`, `--dest-creds` from the oc token; the operand is the composed index under the same digest, and a stale single-arch imagestream is deleted and re-copied), the puller SA + per-namespace pull secrets, `verify` read-back of the imagestreams |
@@ -124,7 +124,10 @@ green by construction (all changes additive under this directory).
   `seccompProfile: RuntimeDefault` (+ `runAsNonRoot`) explicitly so
   PSA-`enforce: restricted` namespaces work — a one-line
   member-operator change, deliberately not made here.
-- **ROSA HCP mixed-arch**: the operand ladder is amd64-only, so the
-  pilot cordons arm64 workers (recorded in state, uncordoned at
-  teardown). #9's cluster-creation work makes new clusters amd64-only;
-  the standing cluster keeps the cordon mechanism as a recorded gap.
+- **ROSA HCP mixed-arch**: nothing is cordoned (#71). The operand is
+  the composed amd64+arm64 index (the internal-registry copy keeps the
+  ECR rung's digest) and the first-party images are multi-arch, so pilot
+  A ASSERTS that the member plane's operand index serves both arches
+  instead of steering pods off arm64 workers. Teardown still uncordons
+  a `cordoned-nodes` list left by a pre-#71 run. Created clusters keep
+  the amd64 machine pool (D7) as a compute choice, not an operand gate.
