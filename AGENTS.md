@@ -36,12 +36,12 @@ Both tiers are symlinked into `.claude/skills/` (`harness/skills-gate.sh` enforc
 | `make gates` | Tier 1, owed on every commit: `test lint api-lint` in BOTH submodules, then superproject `lint meta-test image-gate` |
 | `make verify-plan` | `scripts/select-suites.sh`: the kind suites, witnesses and AWS flag this branch owes |
 | `make lint` | superproject gates (pipelines, paths, portability, zero-state, skills, guard tests) |
-| `make update-pairs` / `make warm-ladder` | host-side: resolve the update suite's act pairs from the graphs; pre-pull the rungs before `e2e-update` |
+| `make update-pairs` → `make respin` → `make warm-ladder` | resolve the update suite's act pairs from the graphs (host-side), publish the respin references for the RESOLVED rungs, pre-pull the rungs; in this order, before `e2e-update` |
 | `make e2e` | the kind suite chain (`e2e-*` targets run singly) |
 | `scripts/sop-control/run.sh <skill>` | headless control run; exit 0 `SOP-DONE`, 2 `SOP-STOP`, 3 no marker |
 | `scripts/sop-control/aws-verify-chain.sh` | Tier 3 AWS chain, once per merge batch; certifies the chain's own exit file |
 
-The devcontainer `eqo-dev` runs the make targets via `podman exec`; its bind mount must be THIS checkout (`TESTING.md`).
+The devcontainer `eqo-dev` runs the make targets via `podman exec`; its bind mount must be THIS checkout (`TESTING.md`). In a fresh worktree, create the gitignored site bindings and run `make verify-plan` host-side (`CONTRIBUTING.md`, "Fresh worktrees").
 
 ## Architectural Invariants (things agents get wrong)
 

@@ -152,6 +152,11 @@ ladder() {
       log "rung $ver $want already in the registry (both arches read back)"
       continue
     fi
+    # The publish loop runs on the HOST: the pull secret lives there
+    # (OCP_PULL_SECRET_FILE) and the devcontainer holds none, so an in-dev
+    # run that finds a rung missing stops here by design.
+    [ -r "$(pull_secret_file)" ] \
+      || fail "rung $ver ($want) is not in the registry and the publish loop needs the pull secret, which lives on the HOST (OCP_PULL_SECRET_FILE, default ~/.docker/openshift.json), not in the devcontainer — publish from a host shell: 'make update-pairs' (resolved rungs) or 'scripts/kind/images.sh ladder', then re-run"
     require_pull_secret
     log "rung $ver: publishing $want"
     "$ROOT/scripts/operand-pin.sh" publish "$ver" --target kind-registry --offline >/dev/null

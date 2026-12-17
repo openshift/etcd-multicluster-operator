@@ -1,9 +1,10 @@
 # ADR-0053: Official OCP release-payload operand — a composed multi-arch index, an X.Y channel registry, graph-resolved test pairs
 
-- **Status:** Proposed (#71) — Accepted when the kind chain and the AWS
-  merge-batch chain (with the `mixed-arch` witness) have run on the merged
-  tree; see Verification
-- **Date:** 2026-12-16
+- **Status:** Accepted (#71) — witnessed by the kind chain (2026-12-16: all
+  ten Tier-2 suites, the `source=live` pairs chain) and the AWS merge-batch
+  chain with the `mixed-arch` witness (2026-12-17: `CHAIN_RESULT: PASS 818
+  FAIL 0 rc=0`); see Verification
+- **Date:** 2026-12-16 (Accepted 2026-12-17)
 - **Work items:** #71 (gates #63's Graviton legs)
 - **Supersedes in part:** [ADR-0025](0025-origin-etcd-operand-and-explicit-etcdversion.md)
   — decision 1's image source (the OKD `origin-etcd` tags) and its "pin map is a
@@ -230,16 +231,27 @@ Where the witnesses live, and what has run:
 - **Offline guards:** `harness/image-gate.sh` (the retired-source ban and the
   secret-hygiene check), `harness/meta-test.sh`, `harness/select-suites-test.sh`,
   `scripts/sop-control/guard-test.sh` and the skills-gate replay.
-- **Owed before Accepted:** the kind chain on the merged tree (`make images`,
-  `make update-pairs`, `make warm-ladder`, `make e2e-update`) and the AWS
-  merge-batch chain including `mixed-arch` and the ROSA pilots with the
-  composed index; the ECR publish itself is not yet witnessed.
+- **Kind chain, 2026-12-16** (fresh five-cluster lab on the merged tree):
+  `make images`, `make deploy`, `make update-pairs` (`source=live`: the chain
+  4.20.46 → replace → 4.22.22 → patch → 4.22.25 → delivered → 5.0.4, every
+  rung composed and published with both-arch read-back), `make warm-ladder`,
+  then all ten Tier-2 suites green (create, admission, scale, readvertise,
+  consumer, replace, update, destroy, multi, pvc). The update suite ended with
+  `appliedImage` the V2 digest pin and `appliedVersion` 5.0.4.
+- **AWS merge-batch chain, 2026-12-17** (`MIXED_ARCH=1`, commit `4e055c5`):
+  `CHAIN_RESULT: PASS 818 FAIL 0 rc=0`, certified from the chain's own exit
+  file, zero state clean afterwards. The update suite ran `source=live` with
+  every rung served from the private ECR.
+- **`mixed-arch` witness, same chain:** quorum `eqo-mixed`, three members on
+  two amd64 nodes (dp1, dp2) and one Graviton4 arm64 node (dp3), all pinning
+  the same composed ref `etcd-multicluster-etcd-payload@sha256:35ff01f4…`,
+  each running its own arch's child, all reporting etcd 3.6.16;
+  `QuorumHealthy=True` 113 s after apply.
 
 ## Residual / unwitnessed boundaries
 
-- The ECR publish, the ECR → ROSA internal-registry copy and the live
-  mixed-arch quorum (amd64 + arm64 members, one digest) are code-complete
-  and unwitnessed.
+- The ECR → ROSA internal-registry copy and the ROSA pilots with the composed
+  index are code-complete and not witnessed by this item's chains.
 - Operator and VIP images build multi-arch in code; the arm64 legs run
   under emulation and have not been run end to end.
 - Nothing here claims FIPS posture beyond the build family: the measured

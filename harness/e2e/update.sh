@@ -730,14 +730,14 @@ _reg_read="$(registry_read_host)" || fail "no kind-network address for the local
 for _rung in PF V0 V1 V2; do
   _idx="ACT_${_rung}_INDEX"
   index_verify "$_reg_read/$OPERAND_REPO_NAME" "${!_idx}" --tls-verify=false \
-    || fail "the $_rung rung ${!_idx} is not served by the local registry (both arches) — run 'make update-pairs' on the host (publishes the resolved rungs)"
+    || fail "the $_rung rung ${!_idx} is not served by the local registry (both arches) — run 'make update-pairs' on the host (publishes the resolved rungs), then 'make respin' (the respin references follow the RESOLVED rungs), then retry"
 done
 log "every resolved rung is served by the local registry (both arches read back)"
 d="$ETCD_IMAGE_V0_DIGEST" # the V0 respin: A1/A2 move onto it
 curl -sf -o /dev/null \
   -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json' \
   "http://$(registry_api):5000/v2/etcd-operand-respin/manifests/$d" \
-  || fail "respin $d not published — run 'make images' first, or 'scripts/kind/registry.sh respin' with the resolved pairs (OPERAND_PAIRS_FILE, default state/operand-pairs.env)"
+  || fail "respin $d not published — the respin references follow the RESOLVED rungs, so the order is: 'make update-pairs' (host) -> 'make respin' -> retry; 'make images' run BEFORE 'make update-pairs' respins the cache's rungs, not the resolved ones (OPERAND_PAIRS_FILE, default state/operand-pairs.env)"
 log "respin references published in the local registry"
 for dp in "${DATA_PLANES[@]}"; do
   wait_for "Dataplane $dp Ready" 180 bash -c "

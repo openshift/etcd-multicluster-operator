@@ -52,7 +52,7 @@ endef
         clusters-status registry-up images deploy vip-up vip-down vip-status \
         e2e-create e2e-admission e2e-update e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-destroy e2e-multi e2e-pvc \
         e2e-availability e2e-recovery \
-        perf-smoke lint meta-test image-gate gates verify-plan update-pairs warm-ladder e2e clean
+        perf-smoke lint meta-test image-gate gates verify-plan update-pairs respin warm-ladder e2e clean
 
 dev-build:
 	$(PODMAN) build --build-arg DEV_UID=$(DEV_UID) --build-arg DEV_GID=$(DEV_GID) \
@@ -108,9 +108,20 @@ images: dev-up
 # at most OPERAND_PAIRS_MAX_AGE_H old). OPERAND_PIN_OFFLINE=1 resolves from
 # the committed last-resolved CACHE instead — the file and the suite's
 # output then say so; a cache run never passes for a fresh resolution.
-# Needs registry-up (the local registry on the host loopback).
+# Needs registry-up (the local registry on the host loopback). Follow with
+# `make respin` (the respin references for the resolved rungs).
 update-pairs:
 	@scripts/operand-pin.sh pairs --publish kind-registry --out state/operand-pairs.env >/dev/null
+
+# Publish the respin references for the RESOLVED pairs
+# (state/operand-pairs.env): the same rung digests under the respin
+# repository the update suite's synthetic acts move onto. Run AFTER
+# `make update-pairs`: `make images` run before it respins the committed
+# cache's rungs, not the resolved ones, and e2e-update fails closed. No pull
+# secret needed (the rungs are already in the registry); in-dev, like the
+# other registry targets.
+respin: dev-up
+	@$(call in-dev) scripts/kind/registry.sh respin
 
 # Pre-pull the update ladder rungs (V1 on dp3, V2 on every data plane) so the
 # update suite never hits a cold registry pull and its CanaryTimedOut budget

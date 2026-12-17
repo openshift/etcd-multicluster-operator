@@ -110,8 +110,10 @@ registry. Every make target runs inside the devcontainer `eqo-dev` through
    update suite's replace / patch / delivered-only pairs from the update
    graphs, publishes each rung to the kind registry and writes
    `state/operand-pairs.env`; `OPERAND_PIN_OFFLINE=1` uses the labelled
-   committed cache instead (the suite's output says so). `make warm-ladder`
-   then pre-pulls those rungs so `e2e-update` never meets a cold registry pull
+   committed cache instead (the suite's output says so). `make respin` then
+   publishes the respin references for the RESOLVED rungs (`make images` run
+   before `update-pairs` respins the cache's rungs and `e2e-update` fails
+   closed). `make warm-ladder` then pre-pulls those rungs so `e2e-update` never meets a cold registry pull
    (throttling surfaces as `CanaryTimedOut`). Run both after `clusters-up` and
    before `e2e-update`; the suite fails closed without a fresh pairs file.
 4. **Watchdog.** `scripts/watchdog.sh --report` prints recorded interventions and

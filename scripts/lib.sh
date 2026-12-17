@@ -29,13 +29,21 @@ registry_api() {
   podman inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$REGISTRY_NAME"
 }
 
+# in_devcontainer — true when this shell runs inside the eqo-dev
+# devcontainer (the `container` env podman sets, or the /workspace(s)
+# bind mount as the working directory), false on the host.
+in_devcontainer() {
+  [ -n "${container:-}" ] || [[ "$PWD" == /workspace* ]]
+}
+
 # registry_read_host — host:port a skopeo READ (inspect/copy source) uses
 # for the local registry: the kind-network address from inside the
-# devcontainer (registry_api); REGISTRY_READ_HOST overrides it (a host
-# run, where the container IP does not route, sets it to localhost:5001
-# or a throwaway registry's port).
+# devcontainer (registry_api); on the HOST that address does not route, so
+# the default there is the published loopback (localhost:5001). An explicit
+# REGISTRY_READ_HOST always wins (a throwaway registry's port, #42).
 registry_read_host() {
   if [ -n "${REGISTRY_READ_HOST:-}" ]; then printf '%s\n' "$REGISTRY_READ_HOST"; return 0; fi
+  if ! in_devcontainer; then printf 'localhost:5001\n'; return 0; fi
   local ip; ip="$(registry_api)"
   [ -n "$ip" ] || return 1
   printf '%s:5000\n' "$ip"

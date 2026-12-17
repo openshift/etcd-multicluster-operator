@@ -33,7 +33,7 @@ Skip when the selector says none. Otherwise, in the devcontainer:
    in-container cluster calls time out).
 2. Lab up and current: `make clusters-up images deploy` (after a CRD shape
    change, `clusters-down` first; never reuse).
-3. `make update-pairs` (host-side; resolves the update suite's act pairs from the graphs) then `make warm-ladder` before any plan that includes `e2e-update`.
+3. `make update-pairs` (host-side; resolves the update suite's act pairs from the graphs) then `make respin` (the respin references for the RESOLVED rungs; `make images` before `update-pairs` does not cover them) then `make warm-ladder` before any plan that includes `e2e-update`.
 4. Run the selected targets in the selector's order (`make e2e-create e2e-admission ...`).
 5. `scripts/watchdog.sh --report` after unattended runs; an intervention is a
    failure.
