@@ -135,6 +135,11 @@ expect_line "scripts/openshift is AWS touching" 'AWS_TOUCHING=1' scripts/openshi
 expect_line "harness/aws is AWS touching" 'AWS_TOUCHING=1' harness/aws/e2e/run.sh
 expect_line "aws/ templates are AWS touching" 'AWS_TOUCHING=1' aws/roles/harness-runner.policy.json.tpl
 expect_has  "failover witness on the endpoint tier" WITNESSES failover 'control:internal/endpoint/nlb.go'
+# The act-pair resolver and its committed cache (#71) feed BOTH update suites.
+expect_line "the act-pair resolver is AWS touching" 'AWS_TOUCHING=1' scripts/operand-pin.sh
+expect_line "the act-pair resolver owes the full kind set" "$FULL" scripts/act-pairs.sh
+expect_line "the committed pair cache is AWS touching" 'AWS_TOUCHING=1' scripts/operand-pairs.cache.env
+expect_line "the mixed-arch witness is AWS touching" 'AWS_TOUCHING=1' harness/aws/e2e/mixed-arch.sh
 
 # --- fallback: anything unclassified -------------------------------------------------------
 expect_line "unknown control path" "$FULL" 'control:cmd/main.go'

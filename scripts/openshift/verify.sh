@@ -24,7 +24,7 @@
 #     or the control record);
 #   - part B's lands on the CONTROL-SIDE ROSA cluster (crc: the standing
 #     binding's or the control record's);
-#   - member-side acts (cordon, namespaces, pull secrets, the VIP)
+#   - member-side acts (namespaces, pull secrets, the VIP)
 #     run on the MEMBER-side cluster (rmc: the dp record's, the active
 #     record's, or the standing binding's). The member-side layer verb
 #     deploy.sh vip reads the ACTIVE record, so the pilots invoke it
@@ -42,9 +42,25 @@
 # lands on the fleet's EKS planes — all three on the mixed fleet, the
 # only zoned ones — with the ECR operand; pilot C's default-policy
 # founding takes the ROSA plane plus the two least-loaded EKS planes
-# (read back from its status.placement.current, never assumed) with the
-# ladder's PUBLIC digest-pinned operand — the same manifest the ECR
-# mirror and the internal-registry copies carry.
+# (read back from its status.placement.current, never assumed).
+#
+# THE OPERAND REF IS PINNED PER PLANE TYPE (#71 Rev 4). The composed index
+# is private — one digest, three copies, each resolvable only where its
+# registry is: the fleet ECR (EKS nodes pull it with the node role) and
+# the ROSA internal registry (ROSA nodes pull it with the imagestream
+# secret). The policy:
+#   EKS-side pilots (pilot B, the EKS-control probes)   the ECR ref
+#                                                       ($ECR_ETCD_IMAGE_V2)
+#   ROSA-only pilots (pilot A, the ROSA-control probe)  the internal-registry
+#                                                       mirror ($ROSA_IMAGE_OPERAND)
+#   cross-plane (pilot C: ROSA + EKS members in ONE     NO ref resolves on both
+#   quorum, one spec.image)                             -- the filed RESIDUAL
+# The cross-plane mixed quorum needs an ECR-token imagePullSecret on the
+# ROSA consumers (12 h refresh) or a per-plane ref rewrite; it is deferred
+# to closeout and no current suite or #63 leg requires it. Pilot C does NOT
+# fake a ref: it runs only when CROSS_PLANE_OPERAND names a ref the operator
+# has made pullable on both plane types, and is otherwise SKIPPED with a
+# RESIDUAL line (as is the battery's cross-plane section).
 # shellcheck source-path=SCRIPTDIR
 source "$(dirname "$0")/lib.sh"
 
@@ -57,8 +73,8 @@ case "$cmd" in
 esac
 
 # The pilot-scoped node-SG openings pilot C makes and teardown.sh
-# reverts by the exact recorded triples (the arm64-cordon precedent: a
-# pilot-scoped act recorded in state). The network layer's own node-SG
+# reverts by the exact recorded triples (a pilot-scoped act recorded in
+# state). The network layer's own node-SG
 # opening deliberately covers only the control VPC's path (consumers
 # and the control operator); the cross-plane co-member peer path and
 # the SECOND external quorum's VIP port are the cross-plane pilot's
@@ -79,7 +95,7 @@ sg_allows() {
 # output. <kube-cmd> is the full client command prefix, e.g. "kcc",
 # "crc" or "kc dp1"; <image> must resolve on the cluster that runs the
 # probe (ECR on an EKS control member, the internal-registry copy on a
-# ROSA control side, the public ladder ref anywhere).
+# ROSA control side — the per-plane-type policy in the header).
 etcdctl_pod() {
   local kcmd="$1" ns="$2" name="$3" endpoint="$4" image="$5" secret
   secret="$($kcmd -n "$ns" get etcdcluster "$name" -o jsonpath='{.status.clientSecretName}')"
@@ -134,16 +150,44 @@ EOF
 }
 
 # control_probe_image — the consumer probe image on the control-plane
-# target: the ECR operand when the target is the fleet's EKS control
-# member (phase 1), else the ladder's public digest-pinned ref (an
-# external or ROSA control target; resolves on any cluster with
-# egress).
+# target: the fleet ECR's composed operand index when the target is the
+# fleet's EKS control member (phase 1), else the ROSA internal-registry
+# copy of the SAME index digest (ROSA_IMAGE_OPERAND, written by
+# images.sh up: an external or ROSA control target has no ECR node
+# credentials, and the index the ladder pins is private — #71 Rev 4 — so
+# there is no public ref to fall back to). The two refs name one digest;
+# the probe only needs an image with etcdctl on the target.
 control_probe_image() {
   if control_is_fleet_eks; then
-    source "$AWS_IMAGES_ENV"; echo "$ECR_ETCD_IMAGE_V3"
+    source "$AWS_IMAGES_ENV"; echo "$ECR_ETCD_IMAGE_V2"
   else
-    echo "$ETCD_IMAGE_V3"
+    rosa_images; echo "$ROSA_IMAGE_OPERAND"
   fi
+}
+
+# assert_operand_both_arches — the member plane's operand ref names the
+# composed index, and the imagestream behind it serves EVERY arch of
+# OCP_ARCHES (images.sh's check, shared via lib.sh): the digest equals the
+# ECR rung's (a single-arch child would hash differently) and, where the
+# cluster records the list, both arches are listed. Fails closed. The
+# worker census is logged for the record — nothing is cordoned.
+assert_operand_both_arches() {
+  local want digest archs census
+  # shellcheck source=/dev/null
+  source "$AWS_IMAGES_ENV"
+  want="${ECR_ETCD_IMAGE_V2##*@}"
+  [ "${ROSA_IMAGE_OPERAND##*@}" = "$want" ] \
+    || fail "pilot A operand $ROSA_IMAGE_OPERAND is not the ECR rung's composed index $want — re-run scripts/openshift/images.sh up"
+  digest="$(stream_main_digest "$OPERAND_REPO_NAME")"
+  archs="$(stream_main_archs "$OPERAND_REPO_NAME")"
+  [ "$digest" = "$want" ] \
+    || fail "imagestream $OPERAND_REPO_NAME main is '${digest:-unresolved}', not the composed index $want (delete and re-copy: scripts/openshift/images.sh up)"
+  if [ -n "$archs" ]; then
+    stream_serves_both "$archs" \
+      || fail "imagestream $OPERAND_REPO_NAME lists only '$archs', not every arch of ${OCP_ARCHES[*]} (single-arch tag: delete and re-copy)"
+  fi
+  census="$(rmc get nodes -o json | jq -r '[.items[] | select(.spec.unschedulable != true) | .status.nodeInfo.architecture] | group_by(.) | map("\(.[0]) x\(length)") | join(", ")')"
+  log "operand index $want serves ${archs:-both arches (digest-equal to the ECR rung)} on the member plane; schedulable workers: ${census:-none} (nothing cordoned)"
 }
 
 pilot_a() {
@@ -151,19 +195,13 @@ pilot_a() {
   local vip_ip plane
   plane="$(rosa_plane)"
 
-  # The operand ladder (quay origin-etcd and its ECR mirror) is amd64-only.
-  # Keep member and VIP pods off arm64 workers for the pilot by cordoning
-  # them (a MIXED-ARCH member cluster — the standing binding's; the created
-  # clusters are amd64-only, #9 D7, and the loop finds nothing); teardown
-  # uncordons exactly the nodes recorded here.
-  : > "$ROSA_STATE/cordoned-nodes"
-  local n
-  for n in $(rmc get nodes -o json | jq -r \
-      '.items[] | select(.status.nodeInfo.architecture!="amd64") | .metadata.name'); do
-    rmc adm cordon "$n" >/dev/null
-    echo "$n" >> "$ROSA_STATE/cordoned-nodes"
-    log "cordoned arm64 node $n (operand image is amd64-only)"
-  done
+  # ASSERT BOTH ARCHES, cordon nothing (#71). The operand is the composed
+  # amd64+arm64 index and the first-party images are multi-arch, so a
+  # mixed-arch member cluster (the standing binding's) runs member and VIP
+  # pods on whichever worker the scheduler picks; the old arm64 cordon is
+  # retired. What this pilot now proves up front is the SUPPLY: the
+  # internal-registry copy the quorum pins is the ECR rung's index, whole.
+  assert_operand_both_arches
 
   # The VIP exists first (on the member side): its node IP is the
   # quorum's endpoint host (and a certificate SAN), declared at
@@ -190,12 +228,12 @@ metadata:
 spec:
   members: 1
   image: $ROSA_IMAGE_OPERAND
-  deliveredVersion: $ETCD_DELIVERED_V3
+  deliveredVersion: $ETCD_DELIVERED_V2
   endpoint:
     provider: external
     host: $vip_ip
 EOF
-  log "EtcdCluster $QUORUM_A created on the control-plane target (1 member: founding placement is load-aware with a name tie-break and $plane wins the tie at load 0 — its internal-registry image resolves nowhere else)"
+  log "EtcdCluster $QUORUM_A created on the control-plane target (1 member: founding placement is load-aware with a name tie-break and $plane wins the tie at load 0 — its internal-registry image resolves nowhere else, on whichever arch of worker it lands)"
   quorum_wait mgmt "$QUORUM_A" QuorumHealthy 900
   with_member_pointer "$OPENSHIFT_DIR/deploy.sh" vip sync
   quorum_wait mgmt "$QUORUM_A" EndpointReady 300
@@ -216,8 +254,8 @@ metadata:
   labels: {"$OPENSHIFT_LABEL_KEY": "$(rosa_plane)"}
 spec:
   members: 3
-  image: $ECR_ETCD_IMAGE_V3
-  deliveredVersion: $ETCD_DELIVERED_V3
+  image: $ECR_ETCD_IMAGE_V2
+  deliveredVersion: $ETCD_DELIVERED_V2
   failureDomain: clusterZone
   endpoint:
     provider: aws-nlb
@@ -229,9 +267,18 @@ EOF
   log "part B green: quorum healthy, NLB endpoint answering"
 }
 
+# cross_plane_enabled — a CROSS_PLANE_OPERAND ref was supplied (see the
+# header's per-plane-type policy): without one the cross-plane pilot and
+# its battery section do not run.
+cross_plane_enabled() { [ -n "${CROSS_PLANE_OPERAND:-}" ]; }
+cross_plane_residual() {
+  log "RESIDUAL (#71 Rev 4): the cross-plane mixed quorum is not run — the composed operand index is private (fleet ECR + the ROSA internal registry), so no single spec.image resolves on both plane types; it needs an ECR-token pull secret on the ROSA consumers or a per-plane ref rewrite. Set CROSS_PLANE_OPERAND to a ref pullable on both plane types to run it."
+}
+
 pilot_c() {
   local plane dp cidr port ep member_sg
   plane="$(rosa_plane)"; member_sg="$MEMBER_NODE_SG"
+  cross_plane_enabled || { cross_plane_residual; return 0; }
 
   # 1. The cross-plane PEER ingress: the member plane's node SG admits
   #    the member NodePort range from EVERY EKS plane's VPC CIDR — the
@@ -260,11 +307,12 @@ pilot_c() {
   # 2. The EtcdCluster on the control-plane target: 3 members, default
   #    cluster policy (the founding is $plane — the unzoned plane wins
   #    the load-aware tie-break, #53 — plus the two least-loaded EKS
-  #    planes, read back from status.placement.current), the ladder's
-  #    PUBLIC digest-pinned operand (the one ref that resolves on BOTH
-  #    plane types — ROSA nodes have no ECR credentials, EKS nodes
-  #    cannot resolve the ROSA internal registry), external endpoint on
-  #    the member cluster's VIP.
+  #    planes, read back from status.placement.current), the digest-pinned
+  #    operand named by CROSS_PLANE_OPERAND — the one ref that must resolve
+  #    on BOTH plane types (the composed index is private: ROSA nodes have
+  #    no ECR credentials, EKS nodes cannot resolve the ROSA internal
+  #    registry, so the supplier of this ref owns that mechanism; see the
+  #    header) — external endpoint on the member cluster's VIP.
   cat <<EOF | kcc apply -f - >/dev/null
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
@@ -274,13 +322,13 @@ metadata:
   labels: {"$OPENSHIFT_LABEL_KEY": "$plane"}
 spec:
   members: 3
-  image: $ETCD_IMAGE_V3
-  deliveredVersion: $ETCD_DELIVERED_V3
+  image: $CROSS_PLANE_OPERAND
+  deliveredVersion: $ETCD_DELIVERED_V2
   endpoint:
     provider: external
     host: $(vip_ip)
 EOF
-  log "EtcdCluster $QUORUM_C created on the control-plane target (3 members, the public digest-pinned operand: founding takes $plane + the two least-loaded EKS planes, load-aware #53)"
+  log "EtcdCluster $QUORUM_C created on the control-plane target (3 members, the CROSS_PLANE_OPERAND digest-pinned ref: founding takes $plane + the two least-loaded EKS planes, load-aware #53)"
   quorum_wait mgmt "$QUORUM_C" QuorumHealthy 1800
 
   # 3. The VIP's port for this quorum: the operator publishes it in
@@ -381,7 +429,7 @@ verify() {
     echo "== part B skipped: no control side =="
   fi
 
-  if part_a_applies; then
+  if part_a_applies && cross_plane_enabled; then
     echo "== cross-plane: one quorum, members on both plane types =="
     qc_member="$(kcc -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_C" \
       -o jsonpath="{.status.placement.current[?(@.name==\"$plane\")].member}")"
@@ -410,6 +458,9 @@ verify() {
       v "$dp: member data on etcd-gp3 PVC (Bound)" \
         "[ \"\$(kc $dp -n $qc_fid get pvc $m-data -o jsonpath='{.status.phase}')\" = Bound ]"
     done
+  elif part_a_applies; then
+    cross_plane_residual
+    echo "== cross-plane skipped: RESIDUAL (#71 Rev 4) — no operand ref resolves on both plane types; set CROSS_PLANE_OPERAND to run it =="
   else
     echo "== cross-plane skipped: no control-plane target with a member side =="
   fi
@@ -437,9 +488,9 @@ verify() {
       echo "FAIL: part B consumer: etcdctl healthy through the NLB (control side -> EKS planes)"; failn=$((failn+1))
     fi
   fi
-  if part_a_applies; then
+  if part_a_applies && cross_plane_enabled; then
     c_ep="$(kcc -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_C" -o jsonpath='{.status.endpoint}')"
-    c_out="$(etcdctl_pod kcc "$QUORUM_NAMESPACE" "$QUORUM_C" "$c_ep" "$ETCD_IMAGE_V3" || true)"
+    c_out="$(etcdctl_pod kcc "$QUORUM_NAMESPACE" "$QUORUM_C" "$c_ep" "$CROSS_PLANE_OPERAND" || true)"
     echo "$c_out" | sed 's/^/  C /'
     if printf '%s' "$c_out" | grep -q 'is healthy'; then
       echo "PASS: cross-plane consumer: etcdctl healthy through the VIP (members on both plane types)"; pass=$((pass+1))

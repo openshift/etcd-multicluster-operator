@@ -26,18 +26,18 @@ not a prerequisite for it.
 | `mco-aws-vpc` | the network layer: one VPC + bastion/NAT per member plus the VIP VPC | `scripts/aws/network.sh` |
 | `mco-aws-tgw` | the Transit Gateway: attachments, routes, the ICMP proof | `scripts/aws/tgw.sh` |
 | `mco-aws-eks-cluster` | the EKS Auto Mode clusters and the member NodePools | `scripts/aws/clusters.sh` |
-| `mco-aws-registry` | the ECR image set: operators, operand mirror, respins, digests | `scripts/aws/registry.sh` |
+| `mco-aws-registry` | the ECR image set: operators, the composed operand index, respins, digests | `scripts/aws/registry.sh` |
 | `mco-aws-identity` | the fleet's AWS identities: IRSA, dp-admin, access entries, LBCs | `scripts/aws/sts.sh` + `scripts/aws/lbc.sh` |
 | `mco-launch-eks` | the operators and Dataplanes on the fleet (deploy) | `scripts/aws/deploy.sh` |
 | `mco-verify-fleet` | the fleet's paths and policies, as raw read-only queries | `scripts/aws/verify.sh` |
-| `mco-rosa-create` | Phase 2 cluster creation: preflight (CLI, login, headroom, live version pin, quota, CIDR freedom, keep-set), account roles, managed OIDC + operator roles, then per role (mgmt\|dp) the VPC + bastion stacks and `rosa create cluster --hosted-cp` (amd64-only pool), polled to ready with the cluster-admin login and the run-state record (delete = teardown) | `scripts/openshift/create.sh` |
+| `mco-rosa-create` | Phase 2 cluster creation: preflight (CLI, login, headroom, live version pin, quota, CIDR freedom, keep-set), account roles, managed OIDC + operator roles, then per role (mgmt\|dp) the VPC + bastion stacks and `rosa create cluster --hosted-cp` (amd64 pool, D7), polled to ready with the cluster-admin login and the run-state record (delete = teardown) | `scripts/openshift/create.sh` |
 | `mco-rosa-hydrate` | a created cluster through the SAME layers with the state-derived binding (`ROSA_CLUSTER_ID` empty → `lib.sh`'s seam reads run state): network, images, identity (the control side's, issuer-scoped to the control record — a dp-role hydration skips it), launch (part A against the control-plane target when the hydrated cluster is a member side, part B when it is the control side) — the layer skills' own sequencing | the `scripts/openshift` layer verbs |
 | `mco-rosa-preflight` | the OpenShift layers' read-only pre-flight: bindings, oc session, TGW routing, OIDC, images, cert-manager | `scripts/openshift/preflight.sh` |
 | `mco-rosa-network` | the ROSA VPC on the fleet TGW, the node-SG ingress, the API allowlist append (detach/revert in teardown) | `scripts/openshift/network.sh` |
 | `mco-rosa-images` | the fleet ECR images copied into the ROSA internal registry + the puller identity | `scripts/openshift/images.sh` |
 | `mco-rosa-identity` | the control operator's web-identity role + the dp-admin trust append (revert in teardown) | `scripts/openshift/iam.sh` |
 | `mco-rosa-launch` | both directions on the ROSA cluster(s): member operator + VIP on the member side, the kubeconfigSecret Dataplane on the control-plane target (part A — the EKS control member, `CONTROL_PLANE_CTX`, or the control record), control operator + sts Dataplanes on the control side (part B) | `scripts/openshift/deploy.sh` |
-| `mco-rosa-verify` | the three pilot quorums (part A on the member plane, part B clusterZone on the EKS planes, the cross-plane quorum with the public digest-pinned operand), the assertion battery and the consumer etcdctl probes | `scripts/openshift/verify.sh` |
+| `mco-rosa-verify` | the three pilot quorums (part A on the member plane, part B clusterZone on the EKS planes, the cross-plane quorum, a filed residual unless `CROSS_PLANE_OPERAND` names a ref pullable on both plane types; pilot A asserts both arches, nothing is cordoned), the assertion battery and the consumer etcdctl probes | `scripts/openshift/verify.sh` |
 | `mco-rosa-teardown` | label-scoped reversal of the OpenShift layers per record (the created clusters' TGW detach included), leaving the ROSA clusters standing | `scripts/openshift/teardown.sh` |
 | `mco-quorum-lifecycle` | one EtcdCluster's lifecycle with raw kubectl (the pilot) | `launch/operate/stop` suites |
 | `mco-suite-run` | the e2e chain (smoke / merge-batch / explicit suites) | `harness/aws/e2e/run.sh` |

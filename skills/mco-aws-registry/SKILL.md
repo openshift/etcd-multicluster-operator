@@ -1,6 +1,6 @@
 ---
 name: mco-aws-registry
-description: "Build the fleet's ECR image set: the tagged repositories, podman login, multi-arch builds of the operators and VIP pushed as manifest lists, the origin-etcd operand ladder mirrored with digest preservation, the respin repository (same digests under a second name), and the digests env the deploy steps read. Host: needs podman + the submodule checkouts. CI equivalent: scripts/aws/registry.sh."
+description: "Build the fleet's ECR image set: the tagged repositories, podman login, multi-arch builds of the operators and VIP pushed as manifest lists (read back per arch), the operand ladder's composed amd64+arm64 index published to ECR under the pinned digests (operand-pin.sh), the respin repository (same digests under a second name), and the digests env the deploy steps read. Host: needs podman + the submodule checkouts + the OpenShift pull secret file. CI equivalent: scripts/aws/registry.sh."
 ---
 
 # Fleet image registry (ECR)
@@ -8,13 +8,19 @@ description: "Build the fleet's ECR image set: the tagged repositories, podman l
 Creates the fleet's ECR repositories and fills them: one repository
 per component image (`$ECR_PREFIX-control-operator`,
 `-member-operator`, `-vip`), the operand repository
-(`$ECR_PREFIX-origin-etcd`) holding the four digest-pinned
-`origin-etcd` ladder rungs mirrored from quay with
-`skopeo copy --all --preserve-digests`, and the respin repository
+(`$ECR_OPERAND_REPO`, `$ECR_PREFIX-etcd-payload`) holding the three
+digest-pinned ladder rungs, and the respin repository
 (same digests under a second name, so a live patch-level move can
 change the image reference without changing the delivered version).
-The operators and VIP are built for `$IMAGE_PLATFORMS` (the control
-member's nodes are arm64, the data planes amd64) as a manifest list.
+The operand rungs are COMPOSED indexes (#71): a Docker manifest list
+whose two children are the SAME OpenShift release's official amd64 and
+arm64 etcd component digests, verbatim. They are composed and published
+by `scripts/operand-pin.sh publish <X.Y.Z> --target ecr` (the `v2s2` list
+format, so the digest ECR holds EQUALS the pinned one) and read back
+after every publish. The operators and VIP are built for
+`$IMAGE_PLATFORMS` (the control member's nodes are arm64, the data
+planes amd64 or Graviton; `--platform` overrides) as a manifest list,
+also read back per arch.
 The resolved digest references land in `$AWS_STATE_DIR/images.env`,
 which `mco-launch-eks` reads; nothing is baked into manifests.
 
@@ -36,9 +42,19 @@ needs qemu binfmt registered on the host (Step 1 proves it).
   `ECR_OPERAND_REPO`, `ECR_RESPIN_REPO`, `IMAGE_PLATFORMS`,
   `IMAGE_TAG`, `FLEET`.
 - The operand ladder pins are versioned in `scripts/lib.sh`
-  (`ETCD_IMAGE_REPO`, `ETCD_IMAGE_V0..V3_DIGEST`); every step that
+  (`ETCD_IMAGE_V0..V2_DIGEST` — composed-index digests — with each
+  rung's `ETCD_DELIVERED_V<n>` release); every step that
   needs them READS them from that file (single source of truth —
   never copy a pin into a skill or a manifest).
+- The OpenShift pull secret, a PRIVATE FILE (`OCP_PULL_SECRET_FILE`,
+  carried by the gitignored site bindings; default
+  `$HOME/.docker/openshift.json`). Composition pulls the official
+  payload components from `quay.io/openshift-release-dev` with it
+  (`--authfile`), on the host only; ECR and the clusters never see it.
+  Get it at console.redhat.com → OpenShift → Downloads → Pull Secret,
+  save it to that private path (mode 0600), never commit or copy it;
+  personal quay push credentials stay in podman's `auth.json`. Step 3
+  fails closed without it.
 - State: writes `$AWS_STATE_DIR/images.env` (read by
   `mco-launch-eks` and the e2e suites). Consumes nothing else.
 
@@ -47,8 +63,9 @@ needs qemu binfmt registered on the host (Step 1 proves it).
 The clusters do NOT need to exist — this layer only needs the account
 and the host. Steps 1–3 are the precondition gate: the tool chain
 (including the arm64 emulation), the submodule checkouts the builds
-need, and the operand pins still resolving upstream (a rotted pin
-fails here, before anything is half-mirrored).
+need, and the pull secret plus the cached ladder pins still equalling a
+live resolution (a stale pin fails here, before anything is
+half-published).
 
 ## Procedure
 
@@ -96,25 +113,16 @@ On failure: stop — run `git submodule update --init` and re-run this step
 Idempotent: yes (read-only)
 CI equivalent: none (the harness assumes an initialized checkout)
 
-### Step 3: prove the operand ladder pins still resolve (rotted-pin probe)
+### Step 3: prove the pull secret and the cached ladder pins (cache vs live)
 Command:
-    repo="$(sed -n 's/^ETCD_IMAGE_REPO="\(.*\)"$/\1/p' scripts/lib.sh)"
-    echo "operand repo: $repo"
-    for n in V0 V1 V2 V3; do
-      pin="$(sed -n "s/^ETCD_IMAGE_${n}_DIGEST=\"\\(sha256:[0-9a-f]*\\)\".*$/\\1/p" scripts/lib.sh)"
-      if [ -z "$pin" ]; then
-        echo "PIN-MISSING $n (ETCD_IMAGE_${n}_DIGEST not found in scripts/lib.sh)"
-      elif skopeo inspect --format '{{.Digest}}' "docker://$repo@$pin" >/dev/null 2>&1; then
-        echo "ok $n $pin"
-      else
-        echo "ROTTED $n $pin — the pinned digest no longer resolves upstream"
-      fi
-    done
-Expect: one operand-repo header, then four `ok <rung> <digest>` lines
-Success: all four ladder digests resolve on the upstream registry — a digest pin can rot under you (upstream re-points tags and the old digest is removed), and a rotted pin would otherwise surface as members in `ImagePullBackOff` with a tag that still looks fine; the pins are read from `scripts/lib.sh`, never restated here
-On failure: escalate: `SOP-ESCALATE: operand pin <rung> is rotted — re-pinning the ladder is an owner decision (prove the version inside any new digest before committing it; see the memoir's rotted-pin drill)`
-Idempotent: yes (read-only probes)
-CI equivalent: none — the memoir's rotted-pin probe; `scripts/lib.sh` documents the pin history
+    secret="${OCP_PULL_SECRET_FILE:-$HOME/.docker/openshift.json}"
+    if [ -r "$secret" ]; then echo "pull secret: readable at $secret"; else echo "PULL-SECRET-MISSING $secret"; exit 1; fi
+    bash scripts/operand-pin.sh verify-cache
+Expect: `pull secret: readable at <path>`, then three `cache <X.Y> (<X.Y.Z>): matches a live resolution` lines (the path is printed, the contents never are)
+Success: every cached rung re-resolves LIVE (update graph → payload → per-arch component digests → composed index, both arches measured) to the same index digest, component digests and etcd version that `scripts/lib.sh` pins. The old rotted-pin class is GONE: the pins derive from immutable payload digests and the index is composed from them, so nothing upstream can re-point a pin under you — this probe now only asserts the committed cache still equals what a fresh resolution gives
+On failure: no pull secret → stop and obtain it (Inputs). A `STALE or unresolvable` line → escalate: `SOP-ESCALATE: the cached ladder pin <X.Y> no longer equals a live resolution — refreshing the cache (operand-pin.sh resolve <X.Y.Z>, then update scripts/lib.sh) is an owner decision`
+Idempotent: yes (read-only: pulls components into the host's podman storage, pushes nothing)
+CI equivalent: `scripts/operand-pin.sh verify-cache`
 
 ### Step 4: resolve the account registry
 Command:
@@ -172,9 +180,11 @@ Command:
     tmp="$(mktemp -d)"
     podman manifest push --all --digestfile "$tmp/digest" "$manifest" "docker://$ref"
     echo "pushed $ref ($(cat "$tmp/digest"))"
+    skopeo inspect --raw --creds "AWS:$(aws ecr get-login-password --profile "$AWS_PROFILE" --region "$AWS_REGION")" "docker://$reg/$repo@$(cat "$tmp/digest")" \
+      | jq -r '"read-back platforms: " + ([.manifests[] | "\(.platform.os)/\(.platform.architecture)"] | sort | join(","))'
     rm -rf "$tmp"
-Expect: podman build output for both platforms (the arm64 leg runs under emulation and is the slow one), then one `pushed <ref> (<sha256-digest>)` line
-Success: the pushed line names `$ECR_PREFIX-control-operator:$IMAGE_TAG` and a `sha256:` digest — a stale local manifest list is removed first because `podman build --manifest` APPENDS to an existing list
+Expect: podman build output for both platforms (the arm64 leg runs under emulation and is SLOW — 10 to 30 minutes per Go module; the platforms build one after the other, so give the step a long timeout), one `pushed <ref> (<sha256-digest>)` line, then `read-back platforms: linux/amd64,linux/arm64` (one entry per `$IMAGE_PLATFORMS`; `--platform` on `registry.sh build` overrides the list)
+Success: the pushed line names `$ECR_PREFIX-control-operator:$IMAGE_TAG` and a `sha256:` digest, and the READ-BACK of that digest from ECR lists every requested platform — a stale local manifest list is removed first because `podman build --manifest` APPENDS to an existing list
 On failure: stop — report the build error; do not push a partial manifest
 Idempotent: yes (rebuilds and re-pushes the same tag; the digest changes only when the source does)
 CI equivalent: `scripts/aws/registry.sh build control-operator`
@@ -195,9 +205,11 @@ Command:
     tmp="$(mktemp -d)"
     podman manifest push --all --digestfile "$tmp/digest" "$manifest" "docker://$ref"
     echo "pushed $ref ($(cat "$tmp/digest"))"
+    skopeo inspect --raw --creds "AWS:$(aws ecr get-login-password --profile "$AWS_PROFILE" --region "$AWS_REGION")" "docker://$reg/$repo@$(cat "$tmp/digest")" \
+      | jq -r '"read-back platforms: " + ([.manifests[] | "\(.platform.os)/\(.platform.architecture)"] | sort | join(","))'
     rm -rf "$tmp"
 Expect: as Step 7, for `$ECR_PREFIX-member-operator`
-Success: one `pushed` line naming the member-operator repository and a `sha256:` digest
+Success: one `pushed` line naming the member-operator repository and a `sha256:` digest, then the read-back platform line (both arches, so member-operator pods schedule on Graviton planes)
 On failure: stop — report the build error
 Idempotent: yes (as Step 7)
 CI equivalent: `scripts/aws/registry.sh build member-operator`
@@ -218,47 +230,58 @@ Command:
     tmp="$(mktemp -d)"
     podman manifest push --all --digestfile "$tmp/digest" "$manifest" "docker://$ref"
     echo "pushed $ref ($(cat "$tmp/digest"))"
+    skopeo inspect --raw --creds "AWS:$(aws ecr get-login-password --profile "$AWS_PROFILE" --region "$AWS_REGION")" "docker://$reg/$repo@$(cat "$tmp/digest")" \
+      | jq -r '"read-back platforms: " + ([.manifests[] | "\(.platform.os)/\(.platform.architecture)"] | sort | join(","))'
     rm -rf "$tmp"
 Expect: as Step 7, for `$ECR_PREFIX-vip` (built from `kind/vip/Containerfile` — the VIP's build file is a Containerfile, not a Dockerfile)
-Success: one `pushed` line naming the vip repository and a `sha256:` digest
+Success: one `pushed` line naming the vip repository and a `sha256:` digest, then the read-back platform line
 On failure: stop — report the build error
 Idempotent: yes (as Step 7)
 CI equivalent: `scripts/aws/registry.sh build vip`
 
-### Step 10: mirror the operand ladder with digest preservation
+### Step 10: publish the composed operand index for every ladder rung and every rung of the committed act-pair chain
 Command:
-    src="$(sed -n 's/^ETCD_IMAGE_REPO="\(.*\)"$/\1/p' scripts/lib.sh)"
     reg="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
     creds="AWS:$(aws ecr get-login-password --profile "$AWS_PROFILE" --region "$AWS_REGION")"
-    for n in V0 V1 V2 V3; do
-      v="$(sed -n "s/^ETCD_IMAGE_${n}_DIGEST=\"\\(sha256:[0-9a-f]*\\)\".*$/\\1/p" scripts/lib.sh)"
-      [ -n "$v" ] || { echo "PIN-MISSING $n"; continue; }
+    rungs="$(for n in V0 V1 V2; do
+        echo "$n $(sed -n "s/^ETCD_DELIVERED_${n}=\"\\([0-9.]*\\)\".*$/\\1/p" scripts/lib.sh) $(sed -n "s/^ETCD_IMAGE_${n}_DIGEST=\"\\(sha256:[0-9a-f]*\\)\".*$/\\1/p" scripts/lib.sh)"
+      done
+      for r in v0 pf v1 v2; do
+        echo "chain-$r $(sed -n "s/^rung\\.$r\\.version=//p" scripts/operand-pairs.cache.env) $(sed -n "s/^rung\\.$r\\.index=//p" scripts/operand-pairs.cache.env)"
+      done)"
+    while read -r n ver v; do
+      [ -n "$v" ] && [ -n "$ver" ] || { echo "PIN-MISSING $n"; continue; }
       if skopeo inspect --raw --creds "$creds" "docker://$reg/$ECR_OPERAND_REPO@$v" >/dev/null 2>&1; then
-        echo "operand $v already mirrored"
-        continue
-      fi
-      skopeo copy --all --preserve-digests --dest-creds "$creds" \
-        "docker://$src@$v" "docker://$reg/$ECR_OPERAND_REPO:${v:7:12}"
-      digest="$(skopeo inspect --raw --creds "$creds" "docker://$reg/$ECR_OPERAND_REPO:${v:7:12}" \
-        | sha256sum | cut -d' ' -f1)"
-      if [ "sha256:$digest" = "$v" ]; then
-        echo "mirrored operand $n $v (digest preserved)"
+        echo "operand $n $v already mirrored"
       else
-        echo "DIGEST-MISMATCH $n: want $v, ECR has sha256:$digest"
+        bash scripts/operand-pin.sh publish "$ver" --target ecr --offline | grep -E '^(publish\.|operand\.index\.digest)'
       fi
-    done
-Expect: per ladder rung, `already mirrored` (re-run) or `mirrored operand <rung> <digest> (digest preserved)`
-Success: all four rungs print a line and NO `PIN-MISSING` or `DIGEST-MISMATCH` — `skopeo copy --all --preserve-digests` makes the ECR copy addressable by the very same digest as the pin (each copy is tagged with the digest's first 12 hex characters so ECR's lifecycle cannot treat it as untagged), and the data planes pull over their NAT instance instead of from quay
-On failure: stop — a `DIGEST-MISMATCH` means the copy changed content in transit; report the rung and both digests
-Idempotent: yes (a rung already present in ECR is skipped)
+      # Independent read-back: the bytes ECR serves hash to the pin, and BOTH arch children are listed.
+      skopeo inspect --raw --creds "$creds" "docker://$reg/$ECR_OPERAND_REPO@$v" > "/tmp/operand-$n.json"
+      digest="$(sha256sum "/tmp/operand-$n.json" | cut -d' ' -f1)"
+      archs="$(jq -r '[.manifests[] | .platform.architecture] | sort | join(",")' "/tmp/operand-$n.json")"
+      if [ "sha256:$digest" = "$v" ] && [ "$archs" = "amd64,arm64" ]; then
+        echo "operand $n $v read back: digest equal, archs $archs"
+      else
+        echo "READ-BACK-MISMATCH $n: want $v, ECR serves sha256:$digest ($archs)"
+      fi
+      rm -f "/tmp/operand-$n.json"
+    done <<<"$rungs"
+Expect: per ladder rung and per chain rung (the committed chain repeats a rung the ladder already carries — those print `already mirrored`), `publish.*` lines from the verb (or `already mirrored` on a re-run), then `operand <rung> <digest> read back: digest equal, archs amd64,arm64`
+Success: every rung prints the read-back line and NO `PIN-MISSING` or `READ-BACK-MISMATCH` — a rung a LIVE act-pair resolution picks beyond the cache is published by `scripts/operand-pin.sh pairs --publish ecr` (the AWS update suite fails closed, naming it, when ECR lacks one) — the verb composes the rung's two official component digests (from the cached pin, the pull secret authenticating the source pulls), pushes the list in the `v2s2` format so ECR's digest EQUALS the pin (the verb asserts it, then reads the index back), and tags it with the digest's first 12 hex characters so ECR's lifecycle cannot treat it as untagged; the data planes pull over their NAT instance and node IAM, never from quay. One ref serves both arches
+On failure: stop — a `READ-BACK-MISMATCH` means ECR does not serve the composed index whole (a rewritten list or a missing arch child would break mixed-arch members at pull time); report the rung and both digests. A verb failure naming a stale cache is the Step 3 escalation
+Idempotent: yes (a rung ECR already serves is skipped, then read back again)
 CI equivalent: `scripts/aws/registry.sh mirror`
 
 ### Step 11: publish the respin rungs (same digests, second name)
 Command:
     reg="$(aws sts get-caller-identity --profile "$AWS_PROFILE" --region "$AWS_REGION" --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
     creds="AWS:$(aws ecr get-login-password --profile "$AWS_PROFILE" --region "$AWS_REGION")"
-    for n in V0 V1; do
-      v="$(sed -n "s/^ETCD_IMAGE_${n}_DIGEST=\"\\(sha256:[0-9a-f]*\\)\".*$/\\1/p" scripts/lib.sh)"
+    rungs="$(for n in V0 V1; do
+        echo "$n $(sed -n "s/^ETCD_IMAGE_${n}_DIGEST=\"\\(sha256:[0-9a-f]*\\)\".*$/\\1/p" scripts/lib.sh)"
+      done
+      for r in v0 v1; do echo "chain-$r $(sed -n "s/^rung\\.$r\\.index=//p" scripts/operand-pairs.cache.env)"; done)"
+    while read -r n v; do
       [ -n "$v" ] || { echo "PIN-MISSING $n"; continue; }
       if skopeo inspect --raw --creds "$creds" "docker://$reg/$ECR_RESPIN_REPO@$v" >/dev/null 2>&1; then
         echo "respin $v already published"
@@ -267,16 +290,18 @@ Command:
       tag="${v:7:12}"
       skopeo copy --all --preserve-digests --src-creds "$creds" --dest-creds "$creds" \
         "docker://$reg/$ECR_OPERAND_REPO@$v" "docker://$reg/$ECR_RESPIN_REPO:$tag"
-      digest="$(skopeo inspect --raw --creds "$creds" "docker://$reg/$ECR_RESPIN_REPO@$v" \
-        | sha256sum | cut -d' ' -f1)"
-      if [ "sha256:$digest" = "$v" ]; then
-        echo "respinned $n $v into $ECR_RESPIN_REPO (digest preserved)"
+      skopeo inspect --raw --creds "$creds" "docker://$reg/$ECR_RESPIN_REPO@$v" > "/tmp/respin-$n.json"
+      digest="$(sha256sum "/tmp/respin-$n.json" | cut -d' ' -f1)"
+      archs="$(jq -r '[.manifests[] | .platform.architecture] | sort | join(",")' "/tmp/respin-$n.json")"
+      rm -f "/tmp/respin-$n.json"
+      if [ "sha256:$digest" = "$v" ] && [ "$archs" = "amd64,arm64" ]; then
+        echo "respinned $n $v into $ECR_RESPIN_REPO (digest preserved, archs $archs)"
       else
-        echo "DIGEST-MISMATCH $n: want $v, respin repo has sha256:$digest"
+        echo "DIGEST-MISMATCH $n: want $v, respin repo has sha256:$digest ($archs)"
       fi
-    done
-Expect: per respin rung (V0, V1), `already published` or `respinned <rung> <digest> ... (digest preserved)`
-Success: both rungs print a line and NO `PIN-MISSING` or `DIGEST-MISMATCH` — a respin is a new reference, NEVER new content: the same digest under a second repository name, copied ECR → ECR so the data planes keep pulling over the NAT instance; the suites reference the respin by digest
+    done <<<"$rungs"
+Expect: per respin rung (V0, V1 and the committed chain's v0/v1; a digest shared with a ladder rung prints `already published`), `already published` or `respinned <rung> <digest> ... (digest preserved, archs amd64,arm64)`
+Success: both rungs print a line and NO `PIN-MISSING` or `DIGEST-MISMATCH` — a respin is a new reference, NEVER new content: the same composed index (digest AND both arch children) under a second repository name, copied ECR → ECR so the data planes keep pulling over the NAT instance; the suites reference the respin by digest
 On failure: stop — report the rung and both digests
 Idempotent: yes (a rung already in the respin repo is skipped)
 CI equivalent: `scripts/aws/registry.sh respin`
@@ -294,7 +319,7 @@ Command:
       [[ "$digest" =~ ^sha256:[0-9a-f]+$ ]] || { echo "DIGEST-MISSING $c: got '${digest:-empty}'"; exit 1; }
       lines+=("$(printf 'IMAGE_%s=%s/%s@%s' "$(echo "$c" | tr 'a-z-' 'A-Z_')" "$reg" "$ECR_PREFIX-$c" "$digest")")
     done
-    for n in V0 V1 V2 V3; do
+    for n in V0 V1 V2; do
       v="$(sed -n "s/^ETCD_IMAGE_${n}_DIGEST=\"\\(sha256:[0-9a-f]*\\)\".*$/\\1/p" scripts/lib.sh)"
       [[ "$v" =~ ^sha256:[0-9a-f]+$ ]] || { echo "PIN-MISSING $n"; exit 1; }
       lines+=("ECR_ETCD_IMAGE_${n}=$reg/$ECR_OPERAND_REPO@$v")
@@ -303,7 +328,7 @@ Command:
     out="$AWS_STATE_DIR/images.env"
     printf '%s\n' "${lines[@]}" > "$out"
     cat "$out"
-Expect: a header comment, `ECR_REGISTRY=<registry>`, one `IMAGE_<COMPONENT>=<registry>/<repo>@sha256:<digest>` line per component, four `ECR_ETCD_IMAGE_V<n>=...@sha256:<digest>` lines, and `ECR_ETCD_RESPIN_REPO=<registry>/<repo>`
+Expect: a header comment, `ECR_REGISTRY=<registry>`, one `IMAGE_<COMPONENT>=<registry>/<repo>@sha256:<digest>` line per component, three `ECR_ETCD_IMAGE_V<n>=...@sha256:<digest>` lines, and `ECR_ETCD_RESPIN_REPO=<registry>/<repo>`
 Success: every image line is a digest reference (`@sha256:`) and every component of `ECR_COMPONENTS` appears — this file is what `mco-launch-eks` reads (by line, never sourced blindly); a missing or tag-only reference fails the deploy layer loudly
 On failure: stop — a `None` digest means that repository has no `$IMAGE_TAG` image; re-run its build step
 Idempotent: yes (rewrites the same file)
@@ -348,9 +373,10 @@ The converged end state, re-queried after the last step (build mode):
   list for every platform of `$IMAGE_PLATFORMS` (a single-arch push
   does not fail cleanly — Auto Mode launches a whole extra node of
   the other architecture to run it).
-- Step 10: the operand repository holds all four ladder digests, each
-  addressable by the pin's own digest (digest equality proven in the
-  step).
+- Step 10: the operand repository holds all three ladder digests as
+  COMPOSED indexes, each addressable by the pin's own digest and listing
+  both the amd64 and arm64 children (digest equality and the arch list
+  proven by the read-back in the step).
 - Step 11: the respin repository holds the V0 and V1 digests, byte
   the same digests as the operand repository.
 - Step 12: `$AWS_STATE_DIR/images.env` exists with a digest
@@ -368,9 +394,11 @@ The converged end state, re-queried after the last step (build mode):
 - **flake** — ECR auth-token expiry mid-run, a throttled push. Retry
   the step once, then stop.
 - **environment blip** — expired AWS credentials (Step 4), missing
-  binfmt (Step 1), uninitialized submodules (Step 2), a rotted
-  operand pin (Step 3 — escalate, never re-pin on your own
-  authority).
+  binfmt (Step 1), uninitialized submodules (Step 2), a missing pull
+  secret (Step 3), a cached ladder pin that no longer equals a live
+  resolution (Step 3 — escalate, never refresh the cache on your own
+  authority). The old rotted-pin class no longer exists: pins derive
+  from immutable payload digests (#71).
 
 ## Blast radius
 
@@ -379,6 +407,7 @@ The converged end state, re-queried after the last step (build mode):
   `$AWS_STATE_DIR/images.env`.
 - Never touches: any repository outside `$ECR_PREFIX-*`, any
   repository tagged for a different fleet (Step 13 skips them by
-  name), the upstream quay repositories (read-only source), and the
+  name), the upstream quay repositories (read-only composition source,
+  authenticated by the private pull-secret file, never copied), and the
   submodule checkouts (read-only build contexts).
 - Teardown (Step 13) runs only in teardown mode.

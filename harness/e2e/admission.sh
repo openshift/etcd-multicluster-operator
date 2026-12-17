@@ -95,7 +95,7 @@ rejected "patching spec.image on $MEMBER is denied (message names spec.image)" \
 rejected "patching spec.image to a different digest is denied (the downgrade class)" \
   "spec.image is immutable" \
   kubectl --context "$DCTX" -n "$(quorum_ns)" patch member "$MEMBER" --type=merge \
-    -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V3\"}}"
+    -p "{\"spec\":{\"image\":\"$ETCD_IMAGE_V1\"}}"
 rejected "patching spec.dataDir on $MEMBER is denied" \
   "spec.dataDir is immutable" \
   kubectl --context "$DCTX" -n "$(quorum_ns)" patch member "$MEMBER" --type=merge \

@@ -24,6 +24,12 @@ if [ ! -f "$SITE_ENV" ]; then
 fi
 # shellcheck disable=SC1090,SC1091 # the binding is site-local and gitignored
 source "$SITE_ENV"
+# params.env derives the operand repo name from scripts/lib.sh (#71): a
+# caller that sourced this file first still gets it.
+if [ -z "${OPERAND_REPO_NAME:-}" ]; then
+  # shellcheck source-path=SCRIPTDIR source=../lib.sh
+  source "$AWS_DIR/../lib.sh"
+fi
 # shellcheck source-path=SCRIPTDIR source=params.env
 source "$AWS_DIR/params.env"
 for _v in AWS_PROFILE AWS_REGION FLEET EKS_ADMIN_CIDRS; do
@@ -124,6 +130,94 @@ is_data_plane() {
     if [ "$c" = "$1" ]; then return 0; fi
   done
   return 1
+}
+
+# member_instance_type <plane> — the EC2 instance type the plane's member
+# NodePool is pinned to (#71 Chunk 5). params.env's MEMBER_INSTANCE_TYPES is
+# a per-plane list aligned with DATA_PLANES (a bash array, or one
+# whitespace-separated string from the environment); UNSET or empty, every
+# plane takes the single MEMBER_INSTANCE_TYPE, so a binding or a leg that
+# flips only the single var keeps working. A list whose length is not
+# ${#DATA_PLANES[@]}, or an entry that is not an instance type, fails
+# closed — a short list must never silently leave a plane on a guess.
+# Callers capture these helpers in $(...), which does not inherit errexit:
+# each helper propagates a failed lookup with an explicit `|| return 1`.
+member_instance_type() {
+  local plane="$1" i t=""
+  local -a list=()
+  is_data_plane "$plane" || fail "member_instance_type: '$plane' is not a data plane (${DATA_PLANES[*]})"
+  read -r -a list <<< "${MEMBER_INSTANCE_TYPES[*]:-}"
+  if [ "${#list[@]}" -eq 0 ]; then
+    t="${MEMBER_INSTANCE_TYPE:-}"
+    [ -n "$t" ] || fail "shape: neither MEMBER_INSTANCE_TYPES nor MEMBER_INSTANCE_TYPE is set"
+  else
+    [ "${#list[@]}" -eq "${#DATA_PLANES[@]}" ] \
+      || fail "shape: MEMBER_INSTANCE_TYPES has ${#list[@]} entr(ies) (${list[*]}) but DATA_PLANES has ${#DATA_PLANES[@]} (${DATA_PLANES[*]}) — one type per data plane, in DATA_PLANES order"
+    for i in "${!DATA_PLANES[@]}"; do
+      if [ "${DATA_PLANES[$i]}" = "$plane" ]; then t="${list[$i]}"; fi
+    done
+  fi
+  [[ "$t" =~ ^[a-z][a-z0-9-]*\.[a-z0-9-]+$ ]] \
+    || fail "shape: member instance type '$t' for $plane is not an EC2 instance type (e.g. i4i.large)"
+  printf '%s\n' "$t"
+}
+
+# member_instance_types_distinct — every DISTINCT member instance type in
+# the effective shape, first-seen order, one per line (preflight checks each
+# one's AZ offerings).
+member_instance_types_distinct() {
+  local dp t
+  local -A seen=()
+  for dp in "${DATA_PLANES[@]}"; do
+    t="$(member_instance_type "$dp")" || return 1
+    if [ -z "${seen[$t]:-}" ]; then seen[$t]=1; printf '%s\n' "$t"; fi
+  done
+}
+
+# member_instance_shape — "dp1=i4i.large dp2=i4i.large …": the effective
+# per-plane shape on one line, for logs and read-backs.
+member_instance_shape() {
+  local dp t out=""
+  for dp in "${DATA_PLANES[@]}"; do
+    t="$(member_instance_type "$dp")" || return 1
+    out+="${out:+ }$dp=$t"
+  done
+  printf '%s\n' "$out"
+}
+
+# render_member_nodepool <plane> — the plane's ONE dynamic eqo-member
+# NodePool on stdout (pure: no cloud call). The instance type is the
+# plane's own (member_instance_type), always on-demand — quorum members are
+# never spot. clusters.sh's apply_member_pool applies exactly this text.
+render_member_nodepool() {
+  local itype
+  itype="$(member_instance_type "$1")" || return 1
+  cat <<YAML
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: $MEMBER_DYNAMIC_POOL
+spec:
+  limits:
+    nodes: $MEMBER_DYNAMIC_MAX_NODES
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 5m
+  template:
+    spec:
+      nodeClassRef:
+        group: eks.amazonaws.com
+        kind: NodeClass
+        name: eqo-member
+      expireAfter: $MEMBER_EXPIRE_AFTER
+      requirements:
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: ["$itype"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand"]
+YAML
 }
 
 # known_vpc_target <name> — a fleet VPC name: a cluster or the VIP VPC

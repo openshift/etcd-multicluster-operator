@@ -36,12 +36,12 @@ Both tiers are symlinked into `.claude/skills/` (`harness/skills-gate.sh` enforc
 | `make gates` | Tier 1, owed on every commit: `test lint api-lint` in BOTH submodules, then superproject `lint meta-test image-gate` |
 | `make verify-plan` | `scripts/select-suites.sh`: the kind suites, witnesses and AWS flag this branch owes |
 | `make lint` | superproject gates (pipelines, paths, portability, zero-state, skills, guard tests) |
-| `make warm-ladder` | pre-pull the update ladder rungs before `e2e-update` |
+| `make update-pairs` → `make respin` → `make warm-ladder` | resolve the update suite's act pairs from the graphs (host-side), publish the respin references for the RESOLVED rungs, pre-pull the rungs; in this order, before `e2e-update` |
 | `make e2e` | the kind suite chain (`e2e-*` targets run singly) |
 | `scripts/sop-control/run.sh <skill>` | headless control run; exit 0 `SOP-DONE`, 2 `SOP-STOP`, 3 no marker |
 | `scripts/sop-control/aws-verify-chain.sh` | Tier 3 AWS chain, once per merge batch; certifies the chain's own exit file |
 
-The devcontainer `eqo-dev` runs the make targets via `podman exec`; its bind mount must be THIS checkout (`TESTING.md`).
+The devcontainer `eqo-dev` runs the make targets via `podman exec`; its bind mount must be THIS checkout (`TESTING.md`). In a fresh worktree, create the gitignored site bindings and run `make verify-plan` host-side (`CONTRIBUTING.md`, "Fresh worktrees").
 
 ## Architectural Invariants (things agents get wrong)
 
@@ -49,7 +49,7 @@ The devcontainer `eqo-dev` runs the make targets via `podman exec`; its bind mou
 - `Member.spec` is immutable after projection (ADR-0037). The version floor is the trailing-edge **measured** etcd version (ADR-0040, ADR-0042), never an image tag.
 - Fleet identity is `(clusterID, namespace, name)` (ADR-0049); derived names obey the 63-character budget (#60).
 - Zero cloud IAM and zero `nodes` RBAC on member planes; member pods set no `securityContext` so OpenShift `restricted-v2` admits them (ADR-0046, ADR-0050).
-- Red Hat / OKD images are pinned by digest only (`harness/image-gate.sh`, ADR-0033).
+- Red Hat images are pinned by digest only (`harness/image-gate.sh`, ADR-0033). The operand is the composed amd64+arm64 index of official OCP-payload etcd digests, resolved by `scripts/operand-pin.sh` (ADR-0053).
 - Shell state does NOT persist across your Bash calls: re-derive values by read-only query; never `source` a binding in a skill step.
 - Site bindings (`scripts/aws/site.env`, `scripts/openshift/site.env`) are gitignored. Never read them, never hardcode their values (region, zone id, account id, fleet, profile) into portable files (`harness/portability-gate.sh`). Shape lives in `params.env`; binding in `site.env`.
 - Generated and vendored files (`zz_generated.*`, `config/crd/bases/*`, `config/rbac/role.yaml`, `PROJECT`, `control-operator/vendor/`) are regenerated, never hand-edited. `scripts/claude-repo-guard.sh` (`.claude/settings.json`) blocks it.

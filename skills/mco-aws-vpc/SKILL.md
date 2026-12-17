@@ -27,7 +27,8 @@ create and do not skip it.
   member, all inside `FLEET_SUMMARY_CIDR`), `VIP_VPC_NAME`,
   `VPC_AZ_COUNT`, `VPC_SUBNET_BITS`, `VPC_ENABLE_SSM_ENDPOINTS`,
   `VPC_ENABLE_ECR_ENDPOINTS`, `BASTION_INSTANCE_TYPE`,
-  `MEMBER_INSTANCE_TYPE`, `EKS_VERSION`, `EKS_CLUSTER_ROLE`,
+  `MEMBER_INSTANCE_TYPE`, `MEMBER_INSTANCE_TYPES` (optional per-plane
+  list; unset = the single type on every plane), `EKS_VERSION`, `EKS_CLUSTER_ROLE`,
   `EKS_NODE_ROLE`, `EKS_ADMIN_CIDRS`.
 - State: none (this layer creates no binding state files).
 
@@ -79,20 +80,22 @@ On failure: stop — the VPC template needs `$VPC_AZ_COUNT` zones
 Idempotent: yes (read-only)
 CI equivalent: `scripts/aws/preflight.sh` region check
 
-### Step 4: prove the member instance type is offered in the first AZs
+### Step 4: prove every member instance type is offered in the first AZs
 Command:
     first_azs="$(aws ec2 describe-availability-zones --profile "$AWS_PROFILE" --region "$AWS_REGION" --query 'AvailabilityZones[].ZoneName' --output json | jq -r "sort | .[0:$VPC_AZ_COUNT] | join(\" \")")"
-    offerings="$(aws ec2 describe-instance-type-offerings --profile "$AWS_PROFILE" --region "$AWS_REGION" --location-type availability-zone --filters "Name=instance-type,Values=$MEMBER_INSTANCE_TYPE" --query 'InstanceTypeOfferings[].Location' --output text | tr '\t' '\n' | sort -u | paste -sd' ' -)"
     echo "first AZs: $first_azs"
-    echo "offerings: $offerings"
-    for az in $first_azs; do
-      case " $offerings " in *" $az "*) echo "ok $az" ;; *) echo "MISSING $az" ;; esac
+    for itype in $(printf '%s\n' ${MEMBER_INSTANCE_TYPES[*]:-$MEMBER_INSTANCE_TYPE} | sort -u); do
+      offerings="$(aws ec2 describe-instance-type-offerings --profile "$AWS_PROFILE" --region "$AWS_REGION" --location-type availability-zone --filters "Name=instance-type,Values=$itype" --query 'InstanceTypeOfferings[].Location' --output text | tr '\t' '\n' | sort -u | paste -sd' ' -)"
+      echo "$itype offerings: $offerings"
+      for az in $first_azs; do
+        case " $offerings " in *" $az "*) echo "ok $itype $az" ;; *) echo "MISSING $itype $az" ;; esac
+      done
     done
-Expect: two header lines, then one `ok <az>` (or `MISSING <az>`) line per AZ
-Success: one `ok` line per AZ of the first `$VPC_AZ_COUNT` and no `MISSING` line — the VPC template picks its subnets by `Fn::GetAZs` order, so the member nodes must be offered exactly there
-On failure: stop — `$MEMBER_INSTANCE_TYPE` is not offered where the fleet's subnets will be
+Expect: the first-AZs header, then per distinct member instance type an offerings line and one `ok <type> <az>` (or `MISSING <type> <az>`) line per AZ
+Success: one `ok` line per AZ of the first `$VPC_AZ_COUNT` for every distinct type — the single `$MEMBER_INSTANCE_TYPE` when `MEMBER_INSTANCE_TYPES` is unset, each entry of the per-plane list otherwise — and no `MISSING` line; the VPC template picks its subnets by `Fn::GetAZs` order, so the member nodes must be offered exactly there
+On failure: stop — the type on the `MISSING` line is not offered where the fleet's subnets will be
 Idempotent: yes (read-only)
-CI equivalent: `scripts/aws/preflight.sh` region check
+CI equivalent: `scripts/aws/preflight.sh` region check (one check per distinct member instance type)
 
 ### Step 5: prove the EKS version is in standard support
 Command:

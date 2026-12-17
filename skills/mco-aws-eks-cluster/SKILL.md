@@ -43,7 +43,16 @@ read-back — a partially created layer cannot pass.
   `EKS_NODE_ROLE`, `EKS_ADMIN_CIDRS`, `FLEET_SUMMARY_CIDR`,
   `CLUSTER_SG_API_PORT`, `NODEPORT_RANGE_START`, `NODEPORT_RANGE_END`,
   `MEMBER_DYNAMIC_POOL`, `MEMBER_DYNAMIC_MAX_NODES`,
-  `MEMBER_INSTANCE_TYPE`, `MEMBER_EXPIRE_AFTER`.
+  `MEMBER_INSTANCE_TYPE`, `MEMBER_INSTANCE_TYPES`, `MEMBER_EXPIRE_AFTER`.
+  Per-plane member type (#71): `MEMBER_INSTANCE_TYPES` is an optional
+  list aligned with `DATA_PLANES` (one type per data plane, same order);
+  unset, every plane takes the single `MEMBER_INSTANCE_TYPE`. The mixed
+  amd64 + Graviton witness (`harness/aws/e2e/mixed-arch.sh`) needs the
+  split — e.g. dp1–dp3 `i4i.large`, dp4 `i8g.large`, all local NVMe — set
+  in the binding or `params.env`; a sequential leg that flips every plane
+  to one type composes with it. Only data-plane member NodePools read it:
+  the bastions stay `BASTION_INSTANCE_TYPE`, the control member runs
+  Auto Mode's built-in pools.
 - State: writes `$AWS_STATE_DIR/eksctl-<c>.yaml` (the rendered config,
   audit trail) and `$AWS_STATE_DIR/kubeconfig` (the fleet contexts;
   also read by every later kubectl step). Consumes the VPC/bastion
@@ -646,7 +655,11 @@ CI equivalent: `scripts/aws/clusters.sh` `node_access_entry`
 
 ### Step 19: apply the member NodeClass and dynamic NodePool
 Command:
-    for c in "${DATA_PLANES[@]}"; do
+    types=(${MEMBER_INSTANCE_TYPES[*]:-})
+    for i in "${!DATA_PLANES[@]}"; do
+      c="${DATA_PLANES[$i]}"
+      itype="${types[$i]:-$MEMBER_INSTANCE_TYPE}"
+      if [ "${#types[@]}" -ne 0 ] && [ "${#types[@]}" -ne "${#DATA_PLANES[@]}" ]; then echo "$c: STOP: MEMBER_INSTANCE_TYPES has ${#types[@]} entries, DATA_PLANES has ${#DATA_PLANES[@]}"; continue; fi
       sg="$(aws eks describe-cluster --profile "$AWS_PROFILE" --region "$AWS_REGION" --name "$FLEET-$c" \
         --query 'cluster.resourcesVpcConfig.clusterSecurityGroupId' --output text)"
       subnet_terms=""
@@ -686,18 +699,18 @@ Command:
           requirements:
             - key: node.kubernetes.io/instance-type
               operator: In
-              values: ["$MEMBER_INSTANCE_TYPE"]
+              values: ["$itype"]
             - key: karpenter.sh/capacity-type
               operator: In
               values: ["on-demand"]
     EOF
-      echo "$c: NodeClass eqo-member + $MEMBER_DYNAMIC_POOL applied"
+      echo "$c: NodeClass eqo-member + $MEMBER_DYNAMIC_POOL ($itype) applied"
     done
-Expect: kubectl's `nodeclass.eks.amazonaws.com/eqo-member created|configured` and `nodepool.karpenter.sh/eqo-member created|configured` per plane, then the applied line
-Success: every plane holds the NodeClass (role `$EKS_NODE_ROLE`, all three private subnets, the cluster SG) and ONE dynamic NodePool — no `spec.replicas`, no zone requirement, limit `$MEMBER_DYNAMIC_MAX_NODES`, `$MEMBER_INSTANCE_TYPE` on-demand — nothing launches yet (no pending pod), which is the intended zero-scale shape; the pool also hosts the plane's operator and Load Balancer Controller pods later. A plane carrying STATIC pools from an earlier fleet shape needs the reshape verb `scripts/aws/clusters.sh member-pools` (it deletes the superseded pools first — a delete this build path never needs)
+Expect: kubectl's `nodeclass.eks.amazonaws.com/eqo-member created|configured` and `nodepool.karpenter.sh/eqo-member created|configured` per plane, then the applied line (naming the plane's instance type)
+Success: every plane holds the NodeClass (role `$EKS_NODE_ROLE`, all three private subnets, the cluster SG) and ONE dynamic NodePool — no `spec.replicas`, no zone requirement, limit `$MEMBER_DYNAMIC_MAX_NODES`, the plane's own member instance type on-demand (its `MEMBER_INSTANCE_TYPES` entry, else `$MEMBER_INSTANCE_TYPE`; no `STOP` line, which means the list length disagrees with `DATA_PLANES`) — nothing launches yet (no pending pod), which is the intended zero-scale shape; the pool also hosts the plane's operator and Load Balancer Controller pods later. A plane carrying STATIC pools from an earlier fleet shape needs the reshape verb `scripts/aws/clusters.sh member-pools` (it deletes the superseded pools first — a delete this build path never needs)
 On failure: stop — report the plane and the kubectl error
 Idempotent: yes (kubectl apply converges)
-CI equivalent: `scripts/aws/clusters.sh` `apply_member_pool`
+CI equivalent: `scripts/aws/clusters.sh` `apply_member_pool` (the NodePool text is `lib.sh` `render_member_nodepool`)
 
 ### Step 20: read back the converged cluster layer
 Command:

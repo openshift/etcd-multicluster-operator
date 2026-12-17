@@ -69,7 +69,7 @@ valid_mode() {
   for word in $mode; do
     case "$word" in
       launch:one|launch:three|operate:one|operate:three|stop:one|stop:three) ;;
-      failover|move|multi|readvertise|samename|pool|update|verify) ;;
+      failover|move|multi|readvertise|samename|pool|update|mixed-arch|verify) ;;
       *) return 1 ;;
     esac
   done

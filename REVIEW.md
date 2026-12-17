@@ -53,7 +53,7 @@ Does it do what the work item's NEEDS says, and keep doing it after a crash?
 - **Control IAM template parity.** Changes to the control operator's AWS calls
   update `control-operator/config/aws/iam` and its rendered-versus-live
   checks (`scripts/aws/iam-render.sh`, `harness/iam-neutrality.sh`).
-- **Images.** Red Hat / OKD images by digest only (`harness/image-gate.sh`).
+- **Images.** Red Hat images by digest only (`harness/image-gate.sh`); the operand is the composed OCP-payload etcd index, never an `origin-etcd` tag or a bare child digest (ADR-0053).
 - **Site neutrality.** No region, zone id, account id, fleet or profile value in
   portable files (`harness/portability-gate.sh`); bindings are never read or
   committed.

@@ -141,6 +141,11 @@ classify() {
           rule_aws; wit perf ;;
         harness/aws/*|scripts/aws/*|scripts/openshift/*|aws/*)
           rule_aws ;;
+        # The act-pair resolver and its committed cache (#71): the kind
+        # update suite AND the AWS update suite consume them, and the ecr
+        # publish target is AWS-touching — the full kind set plus the AWS flag.
+        scripts/operand-pin.sh|scripts/act-pairs.sh|scripts/operand-pairs.cache.env)
+          rule_fallback; AWS=1 ;;
         harness/*/*) rule_fallback ;;
         harness/*.sh) SEEN[gates]=1 ;;
         *) rule_fallback ;;

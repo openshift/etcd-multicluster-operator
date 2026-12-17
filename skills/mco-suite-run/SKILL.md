@@ -106,7 +106,7 @@ Command:
       kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplane "$dp" \
         -o jsonpath="{.status.conditions[?(@.type==\"Ready\")].status}" | sed "s/^/$dp dataplane: /"
     done
-    for v in IMAGE_CONTROL_OPERATOR IMAGE_MEMBER_OPERATOR ECR_ETCD_IMAGE_V3; do
+    for v in IMAGE_CONTROL_OPERATOR IMAGE_MEMBER_OPERATOR ECR_ETCD_IMAGE_V2; do
       val="$(sed -n "s/^$v=//p" "$AWS_STATE_DIR/images.env" 2>/dev/null || true)"
       case "$val" in *@sha256:*) echo "ok $v ${val##*@}" ;; *) echo "MISSING $v" ;; esac
     done
@@ -129,7 +129,7 @@ Command:
       smoke|merge-batch) ;;
       *) for word in $mode; do
            case "$word" in
-             launch:*|operate:*|stop:*|failover|move|multi|readvertise|samename|pool|update|verify) ;;
+             launch:*|operate:*|stop:*|failover|move|multi|readvertise|samename|pool|update|mixed-arch|verify) ;;
              *) echo "MCO_CHAIN_MODE must be smoke, merge-batch, or a suite list (got '$mode')"; exit 1 ;;
            esac
          done ;;

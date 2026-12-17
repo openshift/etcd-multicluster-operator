@@ -30,22 +30,32 @@ source "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/lib.sh"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/aws/lib.sh"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
+source "$(dirname "${BASH_SOURCE[0]}")/../../../scripts/act-pairs.sh"
 set -euo pipefail
 
 KCFG="$AWS_STATE_DIR/kubeconfig"
 [ -f "$KCFG" ] || fail "no fleet kubeconfig at $KCFG"
 # shellcheck source=/dev/null
 source "$AWS_IMAGES_ENV"
-OPERAND="${ECR_ETCD_IMAGE_V3:?run scripts/aws/registry.sh digests}"
-# Version of the operand rung mirrored as ECR_ETCD_IMAGE_V3 (lib.sh ladder).
+# Self-label (#71): the rung refs below are the committed last-resolved
+# CACHE of scripts/lib.sh (what registry.sh mirrored), not a fresh graph
+# resolution, and the run says so. The update suite resolves its act pairs
+# at run start and prints THAT label instead (OPERAND_PINS_LABEL_SKIP=1).
+if [ -z "${OPERAND_PINS_LABEL_SKIP:-}" ]; then
+  log "operand pins: the committed last-resolved CACHE (scripts/lib.sh) — V0 $ETCD_DELIVERED_V0 / V1 $ETCD_DELIVERED_V1 / V2 $ETCD_DELIVERED_V2 — not a fresh graph resolution"
+fi
+OPERAND="${ECR_ETCD_IMAGE_V2:?run scripts/aws/registry.sh digests}"
+# Version of the operand rung mirrored as ECR_ETCD_IMAGE_V2 (lib.sh ladder).
 # These are shared with every script that sources this library; unused here
 # alone.
 # shellcheck disable=SC2034
-OPERAND_VERSION="$ETCD_VERSION_V3"
+OPERAND_VERSION="$ETCD_VERSION_V2"
 # Delivered rung of $OPERAND (#42, ADR-0038): the spec.deliveredVersion
-# every AWS suite declares alongside it (the V3 rung of the lib ladder).
+# every AWS suite declares alongside it (the V2 rung of the lib ladder).
 # shellcheck disable=SC2034
-OPERAND_DELIVERED_VERSION="$ETCD_DELIVERED_V3"
+OPERAND_DELIVERED_VERSION="$ETCD_DELIVERED_V2"
 # The respin repository on AWS (#42, ADR-0038 ND7): re-points the kind
 # ladder's ETCD_RESPIN_REPO at ECR. registry.sh digests records the full
 # reference as ECR_ETCD_RESPIN_REPO; the fallback covers an env file

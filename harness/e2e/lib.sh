@@ -2,6 +2,16 @@
 # Shared helpers for the e2e suites (create/update/destroy). Suites run
 # inside the devcontainer against the kind fleet (ADR-0013).
 source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/lib.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/act-pairs.sh"
+
+# Self-label (#71): every rung ref the suites use is the committed
+# last-resolved CACHE of scripts/lib.sh, not a fresh graph resolution, and
+# the run says so. The update suites resolve their act pairs at run start
+# (act_pairs_load) and print THAT label instead (they set
+# OPERAND_PINS_LABEL_SKIP=1 before sourcing this file).
+if [ -z "${OPERAND_PINS_LABEL_SKIP:-}" ]; then
+  log "operand pins: the committed last-resolved CACHE (scripts/lib.sh) — V0 $ETCD_DELIVERED_V0 / V1 $ETCD_DELIVERED_V1 / V2 $ETCD_DELIVERED_V2 — not a fresh graph resolution"
+fi
 
 # Safety net for callers that forget, not the enforcement mechanism
 # (#1); the meta-test plus the pipeline lint are the guarantee.

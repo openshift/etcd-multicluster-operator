@@ -52,7 +52,7 @@ endef
         clusters-status registry-up images deploy vip-up vip-down vip-status \
         e2e-create e2e-admission e2e-update e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-destroy e2e-multi e2e-pvc \
         e2e-availability e2e-recovery \
-        perf-smoke lint meta-test image-gate gates verify-plan warm-ladder e2e clean
+        perf-smoke lint meta-test image-gate gates verify-plan update-pairs respin warm-ladder e2e clean
 
 dev-build:
 	$(PODMAN) build --build-arg DEV_UID=$(DEV_UID) --build-arg DEV_GID=$(DEV_GID) \
@@ -99,9 +99,37 @@ registry-up: dev-up
 images: dev-up
 	@$(call in-dev) scripts/kind/images.sh all
 
-# Pre-pull the update ladder rungs (V2 on dp3, V3 on every data plane) so the
-# update suite never hits a cold quay.io pull and its CanaryTimedOut budget
-# (#49). Needs clusters-up; does not rebuild anything.
+# Resolve the update suite's ACT PAIRS (#71) on the HOST — the Cincinnati
+# graph, the OpenShift pull secret and qemu live here, not in the
+# devcontainer: `operand-pin.sh pairs` picks the replace / patch /
+# delivered-only pairs from the graph edges, measures etcd on every release,
+# publishes each rung's composed index to the kind registry and writes
+# state/operand-pairs.env (the file the update suite and warm-ladder read,
+# at most OPERAND_PAIRS_MAX_AGE_H old). OPERAND_PIN_OFFLINE=1 resolves from
+# the committed last-resolved CACHE instead — the file and the suite's
+# output then say so; a cache run never passes for a fresh resolution.
+# Needs registry-up (the local registry on the host loopback). Follow with
+# `make respin` (the respin references for the resolved rungs).
+update-pairs:
+	@scripts/operand-pin.sh pairs --publish kind-registry --out state/operand-pairs.env >/dev/null
+
+# Publish the respin references for the RESOLVED pairs
+# (state/operand-pairs.env): the same rung digests under the respin
+# repository the update suite's synthetic acts move onto. Run AFTER
+# `make update-pairs`: `make images` run before it respins the committed
+# cache's rungs, not the resolved ones, and e2e-update fails closed. No pull
+# secret needed (the rungs are already in the registry); in-dev, like the
+# other registry targets.
+respin: dev-up
+	@$(call in-dev) scripts/kind/registry.sh respin
+
+# Pre-pull the update ladder rungs (V1 on dp3, V2 on every data plane) so the
+# update suite never hits a cold registry pull and its CanaryTimedOut budget
+# (#49): the refs are composed-index digests, the amd64 nodes pull the amd64
+# child (#71). Reads the resolved pairs (make update-pairs) when
+# state/operand-pairs.env exists, else the committed cache's rungs. Needs
+# clusters-up and the ladder in the registry (make images); does not
+# rebuild anything.
 warm-ladder: dev-up
 	@$(call in-dev) scripts/kind/images.sh warm-ladder
 
@@ -142,7 +170,7 @@ e2e-consumer: dev-up
 e2e-replace: dev-up
 	@$(call in-dev) harness/e2e/replace.sh
 
-# Update suite (#42, ADR-0038/0039): rolls cluster1 up the origin-etcd
+# Update suite (#42, ADR-0038/0039): rolls cluster1 up the OCP payload etcd
 # ladder through BOTH update mechanics — patch-level moves restart
 # members in place on retained data (member IDs unchanged); minor and
 # major moves replace them join-first ON THEIR OWN PLANES (member IDs
@@ -151,9 +179,12 @@ e2e-replace: dev-up
 # deletion re-selects and evacuates), the conservative-wins witnesses
 # (R1 on a single voter, R3 on three members — every member replaced,
 # never re-classified in place between replacements) and the admission
-# matrix (including dataplanes absent from the served CRD schema). Self-contained (re-creates cluster1 at the ladder's bottom
-# rung, 4.20 / etcd 3.5.26) and needs the respin references `make
-# images` publishes. Runs after e2e-replace: both suites read placement
+# matrix (including dataplanes absent from the served CRD schema). Its
+# replace / patch / delivered-only pairs are RESOLVED from the update graphs
+# (make update-pairs, host-side) and it fails closed without them.
+# Self-contained (re-creates cluster1 at the chain's bottom rung) and needs
+# the respin references `make images` publishes. Runs after e2e-replace:
+# both suites read placement
 # from live status, and this one leaves cluster1 at the ladder top for
 # destroy.sh.
 e2e-update: dev-up

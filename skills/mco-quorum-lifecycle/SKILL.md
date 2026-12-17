@@ -38,7 +38,7 @@ skill.
   skill's).
 - State: `$AWS_STATE_DIR/kubeconfig` (contexts) and
   `$AWS_STATE_DIR/images.env` (the ECR operand digest
-  `ECR_ETCD_IMAGE_V3`, written by `mco-aws-registry`). The quorum
+  `ECR_ETCD_IMAGE_V2`, written by `mco-aws-registry`). The quorum
   namespace and the delivered rung are read from `scripts/lib.sh` where
   a step needs them.
 - The spare plane is `dp4` (the fleet's `DATA_PLANES` minus the
@@ -109,10 +109,10 @@ Command:
       *) echo "MCO_QUORUM_PROFILE must be one or three (got '$profile')"; exit 1 ;;
     esac
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    image="$(sed -n 's/^ECR_ETCD_IMAGE_V3=//p' "$AWS_STATE_DIR/images.env")"
-    delivered="$(sed -n 's/^ETCD_DELIVERED_V3="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
-    [ -n "$image" ] || { echo "no ECR_ETCD_IMAGE_V3 in \$AWS_STATE_DIR/images.env — run mco-aws-registry"; exit 1; }
-    [ -n "$delivered" ] || { echo "no ETCD_DELIVERED_V3 in scripts/lib.sh — SHAPE-DEFECT"; exit 1; }
+    image="$(sed -n 's/^ECR_ETCD_IMAGE_V2=//p' "$AWS_STATE_DIR/images.env")"
+    delivered="$(sed -n 's/^ETCD_DELIVERED_V2="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    [ -n "$image" ] || { echo "no ECR_ETCD_IMAGE_V2 in \$AWS_STATE_DIR/images.env — run mco-aws-registry"; exit 1; }
+    [ -n "$delivered" ] || { echo "no ETCD_DELIVERED_V2 in scripts/lib.sh — SHAPE-DEFECT"; exit 1; }
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" apply -f - <<EOF
     apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
     kind: EtcdCluster
@@ -260,7 +260,7 @@ Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    image="$(sed -n 's/^ECR_ETCD_IMAGE_V3=//p' "$AWS_STATE_DIR/images.env")"
+    image="$(sed -n 's/^ECR_ETCD_IMAGE_V2=//p' "$AWS_STATE_DIR/images.env")"
     cns=eqo-e2e-client
     tmp="$(mktemp -d)"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" \
@@ -467,8 +467,8 @@ CI equivalent: `harness/aws/e2e/move.sh` (`restore_plane`)
 ### Step 14 (OPTIONAL act — multi): prove a second quorum coexists through the same pool
 Command:
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    image="$(sed -n 's/^ECR_ETCD_IMAGE_V3=//p' "$AWS_STATE_DIR/images.env")"
-    delivered="$(sed -n 's/^ETCD_DELIVERED_V3="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
+    image="$(sed -n 's/^ECR_ETCD_IMAGE_V2=//p' "$AWS_STATE_DIR/images.env")"
+    delivered="$(sed -n 's/^ETCD_DELIVERED_V2="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" apply -f - <<EOF
     apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
     kind: EtcdCluster

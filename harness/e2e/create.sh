@@ -96,11 +96,11 @@ while read -r plane member; do
         -o jsonpath='{.spec.ports[?(@.name==\"peer\")].nodePort}')\" = '$MEMBER_PEER_NODEPORT' ]"
   assert "status.endpoints carries $member's assigned client NodePort ($MEMBER_CLIENT_NODEPORT)" \
     bash -c "printf '%s\n' $ENDPOINTS | grep -q ':${MEMBER_CLIENT_NODEPORT}\$'"
-  # Members run the digest-pinned OKD origin-etcd image directly, straight
-  # from the ladder in lib.sh — no local operand build (#16). The template
-  # creates at the ladder's bottom rung V0 (#42, ADR-0038); the update
-  # suite rolls up from here.
-  assert "member pod $member on $plane runs the digest-pinned origin-etcd image" \
+  # Members run the digest-pinned official OCP payload etcd (the composed
+  # index, #71) directly, straight from the ladder in lib.sh — no local
+  # operand build (#16). The template creates at the ladder's V0 rung
+  # (#42, ADR-0038); the update suite rolls up from here.
+  assert "member pod $member on $plane runs the digest-pinned composed operand index" \
     bash -c "[ \"\$(kubectl --context $(kctx $plane) -n $(quorum_ns) get pod $member \
         -o jsonpath='{.spec.containers[?(@.name==\"etcd\")].image}')\" = '$ETCD_IMAGE_V0' ]"
   # The pod-start stamp (#44, ADR-0042 M2): the etcd-version init

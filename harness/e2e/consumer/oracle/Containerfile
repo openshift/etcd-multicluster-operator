@@ -1,13 +1,18 @@
 # The #17 consumer oracle image (ADR-0022): packages the statically
 # linked oracle binary — writes, watch continuity and readiness against
 # the consumer apiserver — onto the same digest-pinned UBI9 base as the
-# VIP image. images.sh builds the binary with the devcontainer's pinned
+# VIP image. images.sh builds the binaries with the devcontainer's pinned
 # Go toolchain before `podman build`, so there is no build stage and no
 # toolchain ships in the image. Built and pushed to the local kind
-# registry by scripts/kind/images.sh (kind-registry:5000/etcd-quorum-oracle:dev).
+# registry by scripts/kind/images.sh (kind-registry:5000/etcd-quorum-oracle:dev),
+# multi-arch with --platform (#71).
 FROM registry.access.redhat.com/ubi9/ubi@sha256:1963e00991088221a3405be7eb315a3dbc0be0f1f7440f0bd537d481cf33c83e
 
-COPY oracle /usr/local/bin/oracle
+# One static binary per platform (oracle-<arch>, cross-compiled by
+# images.sh; CGO_ENABLED=0), so a multi-arch list needs no emulated
+# build step: each platform copies the binary for its TARGETARCH.
+ARG TARGETARCH
+COPY oracle-${TARGETARCH} /usr/local/bin/oracle
 
 # Unprivileged, like the VIP image; the binary writes only its summary
 # file to the -output path it is given.

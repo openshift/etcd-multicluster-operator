@@ -4,6 +4,9 @@
   [ADR-0040](0040-version-handling-consolidated.md) (#42; first by
   [ADR-0038](0038-version-handling-and-update-mechanics.md)):
   `spec.etcdVersion` is optional, the second dimension of the version model
+  — image source (decision 1) superseded in part by
+  [ADR-0053](0053-official-ocp-payload-operand.md) (#71): the operand is the
+  official OCP payload etcd as a composed multi-arch index, not `origin-etcd`
 - **Date:** 2026-11-08
 - **Amends:** [ADR-0018](0018-reject-etcd-version-downgrades-at-admission.md)
 - **Work item:** #16

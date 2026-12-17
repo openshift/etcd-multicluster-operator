@@ -16,12 +16,22 @@
 # PROBE_IMAGE may be overridden in the environment.
 
 # The digest-pinned probe image (same as node-probe.sh): has bash, curl,
-# getent, python3 and socat (nc is absent). The default tracks the operand
-# ladder's TOP RUNG (ETCD_IMAGE_V3 from scripts/lib.sh, sourced by every
-# consumer); the literal fallback only applies without lib.sh and must be
-# kept current — fe4dcc… rotted upstream 2026-11-26 mid-L1 and failed the
-# verify battery's probe pods with ImagePullBackOff.
-PROBE_IMAGE="${PROBE_IMAGE:-${ETCD_IMAGE_V3:-quay.io/openshift/origin-etcd@sha256:3cd40ceb6e0fada9ffafa7a254de5b09f2f8a284e012abea390fdf3d2171c016}}"
+# getent, python3 and socat (nc is absent). The default is the operand
+# ladder's TOP RUNG as published to the fleet's ECR (ECR_ETCD_IMAGE_V2,
+# from the binding's images.env — registry.sh digests writes it): the
+# COMPOSED amd64+arm64 index, so the probe pod starts on an amd64 or a
+# Graviton node alike. The rot that used to fail this battery (a mutable
+# upstream tag drifted: fe4dcc… ImagePullBackOff, 2026-11-26) is gone — the
+# pin is an immutable payload-derived digest; `operand-pin.sh verify-cache`
+# asserts the cached pin still equals a live resolution. There is no
+# literal fallback: the probe fails closed without a digest instead.
+if [ -z "${PROBE_IMAGE:-}" ]; then
+  PROBE_IMAGE="${ECR_ETCD_IMAGE_V2:-}"
+  if [ -z "$PROBE_IMAGE" ] && [ -r "$AWS_IMAGES_ENV" ]; then
+    PROBE_IMAGE="$(sed -n 's/^ECR_ETCD_IMAGE_V2=//p' "$AWS_IMAGES_ENV")"
+  fi
+fi
+[ -n "$PROBE_IMAGE" ] || fail "no probe image: run scripts/aws/registry.sh all (writes ECR_ETCD_IMAGE_V2 to $AWS_IMAGES_ENV) or set PROBE_IMAGE"
 
 # run_pod <cluster> <name> <hostNetwork true|false> <node or ""> <script>
 # Starts a probe pod and waits for Ready; callers exec into it.

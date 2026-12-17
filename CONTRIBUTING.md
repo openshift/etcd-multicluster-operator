@@ -146,6 +146,16 @@ Never commit a binding, never paste its values into portable files
 (`harness/portability-gate.sh` fails the build). Use placeholders such as
 `<region>`, `<profile>`, `<fleet>` in docs and skills.
 
+**Fresh worktrees.** Bindings are gitignored, so a new `git worktree` has none:
+copy or create `scripts/aws/site.env` and `scripts/openshift/site.env` from
+their `.example` files, and set `OCP_PULL_SECRET_FILE` in both (the private
+OpenShift pull secret; default `~/.docker/openshift.json`, never copied into
+the tree). Run `make verify-plan` (suite selection) from a HOST shell: the
+worktree's `.git` is a gitfile pointing outside the tree, which does not
+resolve inside the devcontainer. The publish steps that need the pull secret
+(`make update-pairs`, the ladder) also run host-side. Create the devcontainer
+from the worktree (`make dev-down dev-up`) so its mount is this tree.
+
 ## Catalog of skills
 
 ### Operational skills (`skills/mco-*`)

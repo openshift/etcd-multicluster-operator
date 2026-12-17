@@ -129,20 +129,16 @@ act_rolling_update() {
       target="$ETCD_IMAGE_V2"; target_version="$ETCD_VERSION_V2"
       ;;
     *"$ETCD_IMAGE_V2")
-      target="$ETCD_IMAGE_V3"; target_version="$ETCD_VERSION_V3"
-      ;;
-    *"$ETCD_IMAGE_V3")
-      # The ladder stops at V3 (scripts/lib.sh, #27): 5.1 / etcd 3.6.16
-      # is the top rung — 3.7.0 panics on members whose WAL crosses a
-      # version line, and downgrades are denied at admission
-      # (ADR-0018/0025), so no higher rung exists. Skip, not fail:
-      # mid-chain, update.sh already proved the in-place rolls.
-      log "act A: quorum already at ${ETCD_IMAGE_V3} (ladder top) — rolling update skipped (#27)"
+      # The ladder stops at V2 (scripts/lib.sh, #27, #71): the 5.0 rung
+      # is the top — there is no fourth rung, and downgrades are denied
+      # at admission (ADR-0018/0025), so no higher rung exists. Skip,
+      # not fail: mid-chain, update.sh already proved the in-place rolls.
+      log "act A: quorum already at ${ETCD_IMAGE_V2} (ladder top) — rolling update skipped (#27)"
       findings ""
-      findings "## act A — rolling update: skipped (quorum already at the ladder top ${ETCD_IMAGE_V3}, etcd ${ETCD_VERSION_V3}; #27)"
+      findings "## act A — rolling update: skipped (quorum already at the ladder top ${ETCD_IMAGE_V2}, etcd ${ETCD_VERSION_V2}; #27)"
       return 0
       ;;
-    *) fail "act A: quorum image $current is not on the origin-etcd ladder (scripts/lib.sh)" ;;
+    *) fail "act A: quorum image $current is not on the operand ladder (scripts/lib.sh)" ;;
   esac
   # The from-version is the operator's MEASUREMENT of the current image
   # (#44, ADR-0042): nothing declares the etcd line any more.
