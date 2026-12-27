@@ -92,10 +92,13 @@ check_pair "$ROLES/plane-lbc.policy.json.tpl" \
            "AWS_REGION=$REGION" "ACCOUNT_ID=$ACCOUNT" "RESOURCE_PREFIX=$PREFIX"
 
 # --- the templates with no dd3caa1 baseline must at least render ------------
-# NEW in #45 (the harness-runner role) or owned by the member-operator
-# submodule (the EKS access entry): no neutrality fixture exists, so the
-# gate proves the weaker invariant — every placeholder is in the closed
-# set, every value slot fills, the result is valid JSON.
+# NEW in #45 (the harness-runner role), owned by the member-operator
+# submodule (the EKS access entry), or NEW in #6 (the control operator's
+# backup-lifecycle policy, ADR-0055): no neutrality fixture exists, so
+# the gate proves the weaker invariant — every placeholder is in the
+# closed set, every value slot fills, the result is valid JSON. The #6
+# render also proves site-neutrality mechanically: the bucket and KMS
+# key ARNs arrive as render inputs, never as template literals.
 render_ok() { # render_ok <what> <template> [VAR=value...]
   local what="$1" tpl="$2"; shift 2
   if ! "$RENDER" "$tpl" "$@" >/dev/null; then
@@ -111,6 +114,10 @@ render_ok "harness-runner policy" "$ROLES/harness-runner.policy.json.tpl" \
 render_ok "member access entry" \
   "$ROOT/member-operator/config/aws/access-entry.json.tpl" \
   "CLUSTER_NAME=$PREFIX-dp1" "DATAPLANE_ADMIN_ROLE_ARN=$DP_ADMIN_ROLE"
+render_ok "control-operator backup policy" \
+  "$CONTROL/control-operator-backup.policy.json.tpl" \
+  "BACKUP_BUCKET_ARN=arn:aws:s3:::$PREFIX-backups" \
+  "BACKUP_KMS_KEY_ARN=arn:aws:kms:$REGION:$ACCOUNT:key/1234abcd-12ab-34cd-56ef-1234567890ab"
 
 # --- no IAM heredoc left beside the templates --------------------------------
 heredocs="$(grep -rn -F '<<JSON' "$ROOT/scripts/aws" 2>/dev/null || true)"
