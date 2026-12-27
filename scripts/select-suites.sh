@@ -53,13 +53,13 @@ case "$FORMAT" in markdown|env|targets) ;; *) usage ;; esac
 
 # Kind suites in producer (topological) order: create -> admission ->
 # scale -> readvertise -> consumer -> replace -> update -> destroy, then
-# the standalone suites. e2e-availability and e2e-recovery (ADR-0052) are
-# the self-contained failure-response drills, ordered before the other
-# standalone suites but never part of the fallback set: they are owed by
-# their change classes, not by every unrecognized diff.
+# the standalone suites. e2e-availability and e2e-recovery (ADR-0052) and
+# e2e-backup (#6, ADR-0055) are the self-contained drills, ordered
+# before the other standalone suites but never part of the fallback set:
+# they are owed by their change classes, not by every unrecognized diff.
 ORDER=(e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer
        e2e-replace e2e-update e2e-destroy e2e-availability e2e-recovery
-       e2e-multi e2e-pvc perf-smoke)
+       e2e-backup e2e-multi e2e-pvc perf-smoke)
 FULL_KIND=(e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer
            e2e-replace e2e-update e2e-destroy e2e-pvc)
 WITNESS_ORDER=(L0 W1 W2 readvertise-1voter failover perf)
@@ -101,6 +101,10 @@ kind_suite() {
     # quorums and found their own).
     availability) suites e2e-availability ;;
     recovery)      suites e2e-recovery ;;
+    # The #6 backup/restore drill (ADR-0055): self-contained too — it
+    # sweeps standing quorums, deploys its own S3 mock and founds its own
+    # backup and restored quorums.
+    backup)      suites e2e-backup ;;
     multi)       suites e2e-multi ;;
     pvc)         suites e2e-pvc; wit W1 ;;
     *)           return 1 ;;
@@ -130,6 +134,8 @@ classify() {
           SEEN[gates]=1 ;;
         harness/e2e/consumer/*)
           kind_suite consumer ;;
+        harness/e2e/backup/*)
+          kind_suite backup ;;
         harness/e2e/*.sh)
           name="${p#harness/e2e/}"; name="${name%.sh}"
           kind_suite "$name" || rule_fallback ;;
@@ -180,6 +186,18 @@ classify() {
         case "$p" in
           internal/controller/*failure*|internal/controller/*backoff*|internal/controller/*health*)
             m=1; suites e2e-availability e2e-recovery ;;
+        esac
+        # ADR-0055 backup/restore surface (#6): the S3 client and its IAM
+        # policy template, the backup/restore phases and the upload
+        # subcommand are proven by the backup drill; the S3 client and
+        # the policy template are AWS-touching besides.
+        case "$p" in
+          internal/awsbackup/*|config/aws/iam/*)
+            m=1; suites e2e-backup; AWS=1 ;;
+        esac
+        case "$p" in
+          internal/controller/*backup*|internal/controller/*restore*|cmd/backup_upload*)
+            m=1; suites e2e-backup ;;
         esac
         case "$p" in
           internal/controller/*update*|internal/controller/*version*|internal/controller/*drift*|internal/controller/*inplace*)
