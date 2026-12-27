@@ -51,7 +51,7 @@ endef
 .PHONY: dev-build dev-up dev-exec dev-down verify-env clusters-up clusters-down \
         clusters-status registry-up images deploy vip-up vip-down vip-status \
         e2e-create e2e-admission e2e-update e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-destroy e2e-multi e2e-pvc \
-        e2e-availability e2e-recovery \
+        e2e-availability e2e-recovery e2e-backup \
         perf-smoke lint meta-test image-gate gates verify-plan update-pairs respin warm-ladder e2e clean
 
 dev-build:
@@ -228,6 +228,18 @@ e2e-availability: dev-up
 # survive and new writes succeed. Self-contained.
 e2e-recovery: dev-up
 	@$(call in-dev) harness/e2e/recovery.sh
+
+# Backup/restore suite (#6, ADR-0055, release-blocking): the in-cluster
+# S3 mock plus two acts — scheduled S3 snapshot Jobs on the management
+# cluster with on-demand trigger and retention pruning, then a
+# creation-time s3:// presigned restore onto a brand-new quorum that
+# grows 1 -> 3 to full HA with every sentinel key intact, the
+# --bump-revision floor carried, and zero SigV4 material in pod logs,
+# conditions or events. Self-contained (sweeps standing quorums and
+# founds its own); standalone like e2e-availability/e2e-recovery. Needs
+# the s3mock image `make images` publishes.
+e2e-backup: dev-up
+	@$(call in-dev) harness/e2e/backup.sh
 
 # Throughput smoke (#43, ADR-0044): the shape of harness/aws/perf/
 # throughput.sh at 8 one-member quorums on kind — patched at once, rolled in
