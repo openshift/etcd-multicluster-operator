@@ -8,10 +8,10 @@
 # repository name — ARE published here (#42, ADR-0038 ND7): `all` fills
 # the local registry with everything the update suite references.
 #
-#   images.sh all|operators|vip|oracle|respin|ladder|warm-ladder [--platform P]
+#   images.sh all|operators|vip|oracle|s3mock|respin|ladder|warm-ladder [--platform P]
 #
 # --platform linux/amd64,linux/arm64 builds the FIRST-PARTY images
-# (operators, VIP, oracle) as multi-arch manifest lists and pushes the
+# (operators, VIP, oracle, s3mock) as multi-arch manifest lists and pushes the
 # list whole; each push is read back per arch (index_verify: digest, every
 # platform present and reporting its arch). Without it the build is the
 # host-native single image, as before — the kind host is amd64, and the
@@ -21,7 +21,7 @@ set -euo pipefail
 source "$(dirname "$0")/../lib.sh"
 source "$(dirname "$0")/../act-pairs.sh"
 
-usage() { echo "usage: $0 all|operators|vip|oracle|respin|ladder|warm-ladder [--platform linux/amd64,linux/arm64]" >&2; exit 2; }
+usage() { echo "usage: $0 all|operators|vip|oracle|s3mock|respin|ladder|warm-ladder [--platform linux/amd64,linux/arm64]" >&2; exit 2; }
 [ $# -ge 1 ] || usage
 VERB="$1"; shift
 PLATFORMS="${IMAGE_PLATFORMS:-}" # empty = host-native single-arch (the legacy path)
@@ -132,6 +132,33 @@ build_oracle() {
   log "pushed ${REGISTRY_PULL_HOST}/${image}:dev"
 }
 
+# The #6 S3 mock (ADR-0055): stdlib-only, so it cross-compiles like the
+# oracle — no emulation, one static binary per platform, packaged onto
+# the digest-pinned UBI9 base with no build stage. The backup suite
+# (harness/e2e/backup.sh) deploys it as an unprivileged Deployment on
+# mgmt and fronts it with a NodePort Service.
+build_s3mock() {
+  local dir="$ROOT/harness/e2e/backup/s3mock"
+  local image="etcd-quorum-s3mock" arch
+  local -a arches
+  if [ -n "$PLATFORMS" ]; then
+    read -ra arches <<<"$(platform_arches "$PLATFORMS")"
+  else
+    arches=("$(go env GOARCH)")
+  fi
+  for arch in "${arches[@]}"; do
+    (cd "$dir" && GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -o "s3mock-$arch" .)
+  done
+  if [ -n "$PLATFORMS" ]; then
+    build_multi "$image:dev" "$dir" "$dir/Containerfile"
+    return
+  fi
+  podman build --platform "linux/${arches[0]}" -t "${REGISTRY_PULL_HOST}/${image}:dev" "$dir"
+  podman tag "${REGISTRY_PULL_HOST}/${image}:dev" "${REGISTRY_PUSH_HOST}/${image}:dev"
+  podman push --tls-verify=false "${REGISTRY_PUSH_HOST}/${image}:dev" >/dev/null
+  log "pushed ${REGISTRY_PULL_HOST}/${image}:dev"
+}
+
 # ladder (#71): the three rungs' COMPOSED indexes (amd64 + arm64 children,
 # the release's verbatim payload digests) land in the registry's
 # $OPERAND_REPO_NAME repo under the pinned digests. A rung the registry
@@ -202,10 +229,11 @@ warm_ladder() {
 }
 
 case "$VERB" in
-  all)       build_operators; build_vip; build_oracle; ladder; respin ;;
+  all)       build_operators; build_vip; build_oracle; build_s3mock; ladder; respin ;;
   operators) build_operators ;;
   vip)       build_vip ;;
   oracle)    build_oracle ;;
+  s3mock)    build_s3mock ;;
   respin)    respin ;;
   ladder)    ladder ;;
   warm-ladder) warm_ladder ;;
