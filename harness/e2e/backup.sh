@@ -138,14 +138,14 @@ snapshot_prefix() {
 snapshot_key() { printf '%s' "${1#s3://backups/}"; }
 retained_count() { # <prefix> — objects the mock retains under the prefix
   local n
-  n="$(s3mock_list "$1" | grep -c "<Key>" || true)"
+  n="$(s3mock_list "$1" | (grep -o "<Key>" || true) | wc -l | tr -d '[:space:]')"
   printf '%s' "$n"
 }
-retention_holds() { # <snapshot-url> — retentionCount kept, newest among them
+retention_holds() { # <snapshot-url> — retentionCount=2 kept out of 3, newest among them
   local prefix n
   prefix="$(snapshot_prefix "$1")"
   n="$(retained_count "$prefix")"
-  [ "$n" -ge 1 ] && [ "$n" -le 2 ] || { echo "retention: $n objects under $prefix (want 1..2)" >&2; return 1; }
+  [ "$n" -eq 2 ] || { echo "retention: $n objects under $prefix (want 2)" >&2; return 1; }
   s3mock_list "$prefix" | grep -qF "<Key>$(snapshot_key "$1")</Key>"
 }
 
