@@ -379,17 +379,26 @@ replacement. Per-management-cluster NLBs are viable only if each
 management cluster fronts the quorums its own hosted CPs consume —
 acceptable, but adds fan-out retargeting and endpoint churn on moves.
 
-**Hosted control plane mobility (repoint, not restore):** with external
-quorums, moving a guest across management clusters means creating the new
-HostedCluster on the target with the SAME unmanaged-etcd endpoint and
-clientSecret — the new kube-apiserver starts against live, current data.
-Zero etcd RPO; RTO is control-plane provisioning; nodes reconnect via
-Konnectivity exactly as in today's move flow. The managementType
-immutability is irrelevant (a move creates a new HostedCluster object).
-Hard safety gate: the old and new hosted control planes must never run
-against the same quorum simultaneously — enforced by revoking the old
-hosted CP's client certificate before the new one is issued (see
-ADR-0012).
+**Hosted control plane mobility and inboard onboarding:**
+- **Cross-management-cluster moves (repoint, not restore, ADR-0012):** with
+  external quorums, moving a guest across management clusters means creating
+  the new `HostedCluster` on the target with the SAME unmanaged-etcd endpoint
+  and clientSecret — the new kube-apiserver starts against live, current data.
+  Zero etcd RPO; RTO is control-plane provisioning; nodes reconnect via
+  Konnectivity exactly as in today's move flow. Hard safety gate: the old and
+  new hosted control planes must never run against the same quorum
+  simultaneously — enforced by revoking the old hosted CP's client certificate
+  before the new one is issued (#3, ADR-0012).
+- **Onboarding existing `Managed` ROSA HCP clusters (one-way snapshot cutover,
+  ADR-0054, #75):** moving an existing `HostedCluster` off inboard HyperShift
+  `Managed` etcd uses a write-paused snapshot dump (`pausedUntil` + scaling the
+  three API server deployments to zero), declarative DR restore (#6) onto an
+  outboard `EtcdCluster` that satisfies HyperShift tuning, backup, metrics and
+  PKI parity (#15, #6, #20, #19) and converges to full 3-member HA before
+  customer API servers reactivate, followed by a one-way `Managed → Unmanaged`
+  repoint and gated inboard teardown in `openshift/hypershift`. Live
+  cross-cluster Learner+Takeover from inboard HyperShift etcd and live
+  outboard-to-outboard takeover are out of scope (ADR-0054).
 
 ## 15. Work items
 
@@ -408,6 +417,7 @@ document. Known gaps that shaped the current implementation:
 | Persistent volumes instead of hostPath | #13 |
 | Real-infrastructure validation (EKS, OpenShift) | #2, #7, #9 |
 | Placement heuristics; automatic replacement | #8, #24 |
+| ROSA HCP `Managed → Unmanaged` etcd migration (snapshot cutover, tuning parity, full-HA gate; ADR-0054) | #75 |
 
 ## 16. Implementation history
 
