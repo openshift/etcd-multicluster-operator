@@ -1,6 +1,6 @@
 # ADR-0055: Backup and restore — management-cluster S3/KMS snapshot Jobs, on-demand trigger, SigV4 presigned creation-time restore, restore-then-grow
 
-- **Status:** Proposed (#6)
+- **Status:** Accepted 2026-12-28 (#6) — witnessed by the local 5-cluster kind Tier 1 + Tier 2 sweep (`make gates`, `make fips-check`, `make e2e-backup`, all 12 Tier 2 suites, `perf-smoke`, 0 failures) and AWS EKS `eqo-usw2` (`us-west-2`: real S3 + SSE-KMS CMK + EKS OIDC IRSA `AssumeRoleWithWebIdentity` scheduled/manual backups, exact `retentionCount=2`, SigV4-presigned HTTPS restore + `1->3` HA growth, 0 signature/token leaks, 18/18 PASS)
 - **Date:** 2026-12-27
 - **Work item:** #6 (unblocks the #75 ROSA HCP migration, whose ADR-0054 D5 makes active backup and verified restore a cutover precondition)
 - **Amends:** [ADR-0011](0011-backup-restore-architecture.md) — the execution boundary of backup and restore (its policy-through-the-hub principle stands)
