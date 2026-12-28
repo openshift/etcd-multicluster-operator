@@ -1,0 +1,22 @@
+# The #6 backup/restore S3 mock image (ADR-0055): packages the statically
+# linked s3mock binary — a tiny in-memory path-style S3-compatible object
+# store, stdlib only — onto the same digest-pinned UBI9 base as the VIP
+# and oracle images. images.sh builds the binaries with the
+# devcontainer's pinned Go toolchain before `podman build`, so there is
+# no build stage and no toolchain ships in the image. Built and pushed to
+# the local kind registry by scripts/kind/images.sh
+# (kind-registry:5000/etcd-quorum-s3mock:dev), multi-arch with
+# --platform (#71).
+FROM registry.access.redhat.com/ubi9/ubi@sha256:1963e00991088221a3405be7eb315a3dbc0be0f1f7440f0bd537d481cf33c83e
+
+# One static binary per platform (s3mock-<arch>, cross-compiled by
+# images.sh; CGO_ENABLED=0), so a multi-arch list needs no emulated
+# build step: each platform copies the binary for its TARGETARCH.
+ARG TARGETARCH
+COPY s3mock-${TARGETARCH} /usr/local/bin/s3mock
+
+# Unprivileged, like the VIP and oracle images; the server holds its
+# objects in memory and writes nothing to disk.
+USER 65532
+
+ENTRYPOINT ["/usr/local/bin/s3mock"]

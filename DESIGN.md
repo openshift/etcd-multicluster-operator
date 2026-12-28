@@ -207,13 +207,20 @@ an assumed topology.
   steps. An in-place step is recorded on the `EtcdCluster` before its
   destructive write, so an operator restart mid-step resumes it on the
   member's retained data instead of losing it (ADR-0044, ADR-0050).
-- **Backup/restore (ADR-0011):** policy from the hub, data never through
-  it — each member's backup-restore sidecar snapshots (full + delta,
-  quorum-consistency-checked) directly to object store (S3/AzureBlob,
-  KMS-encrypted); hub receives status only. Restore modes: in-place member
-  restore (fresh PVC seeded from latest snapshot) and quorum-level DR
-  (new quorum seeded from the store). Restore drill is part of
-  qualification.
+- **Backup/restore (ADR-0055, amending ADR-0011):** policy from the hub,
+  data never through it — and execution on the management cluster, not
+  the data planes: the control operator runs per-quorum snapshot Jobs
+  (an operand-image init container takes `etcdctl snapshot save` through
+  the quorum VIP; the operator image uploads to S3 with SSE-KMS, prunes
+  the retention tail, and reports `status.backup` plus a `BackupRecent`
+  condition; on-demand snapshots ride the `backup-trigger` annotation,
+  ADR-0034). Restore is creation-time and immutable (`spec.restore`):
+  the control operator presigns a short-lived SigV4 download URL on the
+  management cluster, the founding member restores it in its gate script
+  (`--bump-revision 1000000000 --mark-compacted`), and the quorum grows
+  `1 -> 3` through learner joins once healthy. Data planes stay
+  cloud-IAM-free end to end (ADR-0046/0050). Restore drill
+  (`make e2e-backup`) is part of qualification.
 - **Certificate rotation:** staged, quorum-preserving, automated; alarms on
   expiry runway.
 - **Quorum loss:** operator detects, reports `QuorumLost` with per-survivor
@@ -413,7 +420,7 @@ document. Known gaps that shaped the current implementation:
 | Member agent gateway replacing direct data-plane API access | #18 |
 | PKI lifecycle: renewed-cert rollout, CA rotation, root of trust | #19 |
 | Multi-tenancy coexistence on a shared data-plane fleet | #5 |
-| Backup/restore (OADP/Velero versus etcd snapshots) | #6 |
+| Backup/restore (management-cluster S3/KMS snapshot Jobs, presigned restore; ADR-0055) | #6 |
 | Persistent volumes instead of hostPath | #13 |
 | Real-infrastructure validation (EKS, OpenShift) | #2, #7, #9 |
 | Placement heuristics; automatic replacement | #8, #24 |
@@ -432,6 +439,7 @@ document. Known gaps that shaped the current implementation:
 | #4, #56 | Stale-data wipe in every member pod (founders too), no cleaner pods, OpenShift SCC/PSA posture; crash-safe in-place replacement (durable intent + retained-claim provenance) | 0050 |
 | #65, #49, #61 | Agent-first repository architecture: context-budgeted `AGENTS.md`, two-tier skills, repo guards, three-tier verification with a mechanical selector and certified Tier-3 chain (hosted CI: #64) | 0051 |
 | #71 | Official OCP release-payload operand: a composed amd64+arm64 index of verbatim per-arch etcd digests (mixed-arch quorums, one digest-pinned ref), an X.Y channel registry with `operand-pin.sh resolve`, graph-resolved update-suite act pairs (test tooling only), the pull secret as a private prerequisite | 0053 |
+| #6 | Backup and restore: management-cluster S3/KMS snapshot Jobs with on-demand trigger and retention pruning, SigV4 presigned creation-time restore with restore-then-grow `1 -> 3` HA bootstrap, the data planes cloud-IAM-free | 0055 |
 
 Multi-tenancy on a shared data plane — pod-network members, API-server
 allocated NodePorts, density-aware placement and one shared VIP fronting
@@ -440,4 +448,4 @@ many quorums — is implemented and proven on the kind fleet (ADR-0030,
 
 Everything else this document describes — real-cloud qualification with
 the new shape, consumer validation with a kube-apiserver, placement,
-backup, observability — is not implemented.
+observability — is not implemented.

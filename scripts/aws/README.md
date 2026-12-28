@@ -57,6 +57,33 @@ The selective rebuild-one-plane runbook is
 | `deploy.sh` | cert-manager, per-plane LBC + IRSA, the `etcd-gp3` StorageClass per plane, operators from ECR, STS data-plane access (`sts.sh`), Dataplane objects (STS auth + the gp3 claim template). The control operator is deployed with `--endpoint-port-range=${ENDPOINT_PORT_RANGE:-2379-2428}`, `--max-concurrent-reconciles=${MAX_CONCURRENT_RECONCILES:-8}`, `--dataplane-qps=50`, `--dataplane-burst=100`, requests 250m/256Mi and no limits (R2 of #36/#37/#43); `lbc.sh` takes an optional `LBC_TGB_CONCURRENCY` for the LBC's TargetGroupBinding workers |
 | `harness/aws/e2e/*.sh` | selective launch / operate / stop checks of an EtcdCluster on the fleet, plus the shared-NLB multi-quorum suite |
 
+## Backup bucket IAM (#6, ADR-0055)
+
+The control operator's backup Jobs upload quorum snapshots to S3 from
+the **management cluster**; the data planes never see an AWS credential.
+The grant is the `backup-lifecycle` inline policy on the control
+operator's mgmt IRSA role (`<fleet>-mgmt-control-operator`), versioned as
+[`control-operator/config/aws/iam/control-operator-backup.policy.json.tpl`](../../control-operator/config/aws/iam/README.md)
+and rendered site-neutrally by `iam-render.sh` with two binding values —
+the bucket ARN and the SSE-KMS key ARN (create both in the binding's
+account/region; the template hardcodes neither):
+
+```console
+$ scripts/aws/iam-render.sh control-operator/config/aws/iam/control-operator-backup.policy.json.tpl \
+    BACKUP_BUCKET_ARN=arn:aws:s3:::<backup-bucket> \
+    BACKUP_KMS_KEY_ARN=<key-arn> > backup-lifecycle.json
+$ aws iam put-role-policy --role-name <fleet>-mgmt-control-operator \
+    --policy-name backup-lifecycle --policy-document file://backup-lifecycle.json
+```
+
+EtcdClusters then reference the bucket per quorum through
+`spec.backup.storage.s3` (bucket, region, optional `kmsKeyARN`);
+credentials come from a Secret holding either a bare IAM role ARN
+(assumed through the `etcd-backup-job` ServiceAccount's projected token)
+or a static AWS credentials file. The kind fleet needs none of this:
+`make e2e-backup` proves the same wire format against the in-cluster S3
+mock.
+
 ## Templates
 
 `cfn/vpc.yaml` and `cfn/bastion.yaml` are vendored unmodified from

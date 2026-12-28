@@ -18,9 +18,11 @@
 # documents keep the template's formatting, so a template converted from
 # a heredoc renders byte-identically to the heredoc it replaced.
 #
-# The closed set: the ten placeholders of the product contract
-# (control-operator/config/aws/iam/README.md) plus the ones the fleet
-# superproject's own templates need — CLUSTER_NAME and
+# The closed set: the placeholders of the product contract
+# (control-operator/config/aws/iam/README.md — including the #6 backup
+# policy's BACKUP_BUCKET_ARN and BACKUP_KMS_KEY_ARN, site-neutral: the
+# bucket and the key are binding values, never literals) plus the ones
+# the fleet superproject's own templates need — CLUSTER_NAME and
 # DATAPLANE_ADMIN_ROLE_ARN (member-operator's EKS access entry),
 # LBC_SERVICE_ACCOUNT_SUBJECT (the plane LBC trust) and
 # ECR_REPOSITORY_PREFIX (the harness-runner policy).
@@ -28,7 +30,7 @@
 CLOSED_SET="AWS_REGION ACCOUNT_ID RESOURCE_PREFIX NLB_NAME OIDC_PROVIDER_ARN \
 OIDC_ISSUER CONTROL_SERVICE_ACCOUNT_SUBJECT LBC_SERVICE_ACCOUNT_SUBJECT \
 CONTROL_ROLE_ARN DATAPLANE_ADMIN_ROLE_ARN DATAPLANE_CLUSTER_ARNS CLUSTER_NAME \
-ECR_REPOSITORY_PREFIX"
+ECR_REPOSITORY_PREFIX BACKUP_BUCKET_ARN BACKUP_KMS_KEY_ARN"
 
 set -euo pipefail
 

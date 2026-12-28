@@ -85,6 +85,19 @@ expect_line "multi.sh is self-contained" 'TIER2_SUITES="e2e-multi"' harness/e2e/
 expect_line "pvc.sh is self-contained" 'TIER2_SUITES="e2e-pvc"' harness/e2e/pvc.sh
 expect_line "availability.sh is self-contained" 'TIER2_SUITES="e2e-availability"' harness/e2e/availability.sh
 expect_line "recovery.sh is self-contained" 'TIER2_SUITES="e2e-recovery"' harness/e2e/recovery.sh
+expect_line "backup.sh is self-contained" 'TIER2_SUITES="e2e-backup"' harness/e2e/backup.sh
+expect_line "the s3mock owes the backup suite" 'TIER2_SUITES="e2e-backup"' harness/e2e/backup/s3mock/main.go
+expect_line "the s3mock Containerfile owes the backup suite" 'TIER2_SUITES="e2e-backup"' harness/e2e/backup/s3mock/Containerfile
+
+# --- backup / restore surface (#6, ADR-0055) ----------------------------------
+expect_line "the S3 client owes the backup suite" 'TIER2_SUITES="e2e-backup"' 'control:internal/awsbackup/uploader.go'
+expect_line "the S3 client is AWS touching" 'AWS_TOUCHING=1' 'control:internal/awsbackup/uploader.go'
+expect_line "the backup phase owes the backup suite" 'TIER2_SUITES="e2e-backup"' 'control:internal/controller/backup.go'
+expect_line "the restore phase owes the backup suite" 'TIER2_SUITES="e2e-backup"' 'control:internal/controller/restore.go'
+expect_line "backup-upload owes the backup suite" 'TIER2_SUITES="e2e-backup"' 'control:cmd/backup_upload.go'
+expect_line "the backup IAM template is AWS touching" 'AWS_TOUCHING=1' 'control:config/aws/iam/control-operator-backup.policy.json.tpl'
+expect_has  "the backup IAM template owes the backup suite" TIER2_SUITES e2e-backup \
+  'control:config/aws/iam/control-operator-backup.policy.json.tpl'
 
 # --- availability / recovery drills (ADR-0052) ---------------------------------
 expect_line "failure response owes both drills" \
@@ -128,7 +141,7 @@ expect_has  "storage witnesses W1" WITNESSES W1 'member:internal/controller/memb
 
 # --- endpoint / IAM / AWS scripts: kind + aws-touching ----------------------------------
 expect_line "IAM policy is AWS touching" 'AWS_TOUCHING=1' 'control:config/aws/iam/policy.json'
-expect_line "IAM policy kind suites" 'TIER2_SUITES="e2e-create e2e-consumer e2e-destroy e2e-multi"' 'control:config/aws/iam/policy.json'
+expect_line "IAM policy kind suites" 'TIER2_SUITES="e2e-create e2e-consumer e2e-destroy e2e-backup e2e-multi"' 'control:config/aws/iam/policy.json'
 expect_line "endpoint tier is AWS touching" 'AWS_TOUCHING=1' 'control:internal/endpoint/nlb.go'
 expect_line "scripts/aws is AWS touching" 'AWS_TOUCHING=1' scripts/aws/deploy.sh
 expect_line "scripts/openshift is AWS touching" 'AWS_TOUCHING=1' scripts/openshift/deploy.sh

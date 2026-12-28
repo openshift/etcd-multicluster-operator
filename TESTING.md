@@ -83,6 +83,7 @@ Put the test at the cheapest layer that can fail for the right reason.
 | CRD CEL rules, admission webhook, controller reconcile against an API server | `envtest` | `make test` in the submodule (`internal/controller`, `internal/webhook`) |
 | Multi-cluster projection, VIP, rolling update, PVC mechanics, node restarts | `kind` suite | `harness/e2e/*.sh`, run as `make e2e-<suite>` |
 | Availability probing, auto-replacement pacing, quorum-loss recovery (ADR-0052) | `kind` drill | `make e2e-availability` / `make e2e-recovery` (self-contained; recovery executes `docs/runbooks/quorum-loss-recovery.md` verbatim) |
+| Backup/restore end to end (S3 snapshot Jobs, on-demand trigger, retention, presigned restore, `1 -> 3` growth, ADR-0055) | `kind` drill | `make e2e-backup` (self-contained; deploys its own S3 mock — `make images` must have published it) |
 | Real EBS, NLB, STS, TGW, Karpenter behaviour | AWS suite | `harness/aws/e2e/*.sh`, driven by `harness/aws/e2e/run.sh` |
 | ROSA HCP behaviour (SCC posture, web identity, mixed fleet) | OpenShift verify | `scripts/openshift/verify.sh` and the `mco-rosa-verify` skill |
 | A harness script's shape (paths, pipelines, portability, zero state) | repo gate | `harness/*-gate.sh`, `harness/lint-pipelines.sh`, with a table test when it parses input |
@@ -127,11 +128,15 @@ registry. Every make target runs inside the devcontainer `eqo-dev` through
    `make clusters-down clusters-up images deploy`, never reuse.
 7. **Order.** Suites are producers for each other (`create` → `admission` →
    `scale` → `readvertise` → `consumer` → `replace` → `update` → `destroy`);
-   `e2e-multi`, `e2e-pvc` and `perf-smoke` are self-contained, as are the two
+   `e2e-multi`, `e2e-pvc` and `perf-smoke` are self-contained, as are the
    availability drills (ADR-0052): `e2e-availability` (#59 probing and
    placement eligibility, #24 SuggestOnly-then-Enabled replacement, #31
    backoff pacing) and `e2e-recovery` (the #21 quorum-loss runbook, executed
-   verbatim — release-blocking). Run an explicit
+   verbatim — release-blocking), and the backup drill (#6, ADR-0055):
+   `e2e-backup` (scheduled S3 snapshots with on-demand trigger and
+   retention pruning, then a creation-time presigned restore that grows
+   `1 -> 3` to full HA; needs the `s3mock` image `make images`
+   publishes). Run an explicit
    subset in that order; `make verify-plan` already does.
 
 ## AWS and OpenShift (ROSA HCP) fleet verification
@@ -141,6 +146,14 @@ fleet, admin CIDRs) says *who and where*; the checked-in `scripts/aws/params.env
 says *what shape*. OpenShift adds `scripts/openshift/site.env`. Portable files
 (docs, skills, `harness/`, `.agents/`) never carry binding values; the
 portability gate enforces it.
+
+**Backup IAM (#6, ADR-0055).** An `EtcdCluster` with `spec.backup` uploads
+snapshots from the management cluster: before exercising that on AWS/ROSA,
+render `control-operator-backup.policy.json.tpl` with the site binding's
+bucket and KMS key ARNs and attach it as the `backup-lifecycle` inline
+policy on the control operator's mgmt IRSA role
+(`scripts/aws/README.md`). The kind fleet needs none of it — `make
+e2e-backup` proves the same wire format against the in-cluster S3 mock.
 
 **Control runs.** `scripts/sop-control/run.sh <skill>` executes one skill
 headlessly under `scripts/sop-control/guard.sh`. The control model is
