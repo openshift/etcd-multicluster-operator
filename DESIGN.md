@@ -207,6 +207,15 @@ an assumed topology.
   steps. An in-place step is recorded on the `EtcdCluster` before its
   destructive write, so an operator restart mid-step resumes it on the
   member's retained data instead of losing it (ADR-0044, ADR-0050).
+  Template drift rolls the same way, one member at a time with the leader
+  last (ADR-0042 M9). The restart is recorded on the `EtcdCluster` before
+  its UID-preconditioned pod delete. No further disruption of any kind
+  starts until the member is proven back: a different Ready pod answering
+  on its own endpoint as the recorded voter (ADR-0056, #68). Nothing
+  releases the record without that proof. A member that never returns
+  therefore holds automatic replacement and membership changes until a
+  human escalates, and the quorum keeps serving on its majority meanwhile
+  (ADR-0056 limitations I1 and C1, covered by the stalled-restart drill in #66).
 - **Backup/restore (ADR-0055, amending ADR-0011):** policy from the hub,
   data never through it — and execution on the management cluster, not
   the data planes: the control operator runs per-quorum snapshot Jobs
@@ -231,6 +240,12 @@ an assumed topology.
   `--force-new-cluster` on the freshest survivor, then re-grow through
   learner joins (ADR-0052, #21; drilled release-blocking by
   `make e2e-recovery`). The system exposes the decision, not the button.
+  While a drift-restart record stands, the floor judges the recorded voting
+  roster. With no roster and no listing, it reads `Unknown` rather than
+  lost. The record blocks re-growth until it is released. The runbook's
+  Step 0a, its Step 4 record checks and its escalation boundary keep the
+  quorum paused or as it is and escalate, rather than clear the record.
+  The `make e2e-recovery` drill does not exercise that branch (ADR-0056).
 
 ## 10. Reference deployment profiles
 
