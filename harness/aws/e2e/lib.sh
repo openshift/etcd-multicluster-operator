@@ -729,6 +729,68 @@ assert_fleet_zero() {
   assert "no pool NLB remains (the operator deleted each with its last listener)" pool_empty
 }
 
+# --- the fail-closed zero state (#15) ---------------------------------------
+# The same zero state, read so that a FAILED read is a FAILED check — never
+# an empty fleet — and with no delete anywhere. Used where the sweep above
+# must not run: the tuning chain's EXIT trap (run.sh's standalone `tuning`
+# mode) and harness/aws/e2e/tuning.sh's own preflight and tail.
+# Stricter than the harness-label form on purpose: tuning refuses beside ANY
+# EtcdCluster, so its zero state counts every EtcdCluster in every
+# namespace. The drains are budgeted with settle (it returns, never exits),
+# and every check is printed, so residue fails visibly and is left as found.
+zero_etcdclusters_strict() {
+  local out
+  out="$(kc mgmt get etcdclusters -A -o name)" || return 1
+  [ -z "$out" ]
+}
+zero_canary_pods_strict() {
+  local dp out
+  for dp in "${DATA_PLANES[@]}"; do
+    out="$(kc "$dp" get pods -A -l etcd-multicluster.managed.openshift.io/canary=etcd-version -o name)" || return 1
+    [ -z "$out" ] || return 1
+  done
+  return 0
+}
+zero_pvcs_strict() { # <plane>
+  local out
+  out="$(kc "$1" get pvc -A -o name)" || return 1
+  [ -z "$out" ]
+}
+zero_pvs_strict() { # <plane>
+  local out
+  out="$(kc "$1" get pv -o name)" || return 1
+  [ -z "$out" ]
+}
+zero_orphan_volumes_strict() {
+  local out
+  out="$(awsx ec2 describe-volumes \
+    --filters "Name=tag:kubernetes.io/created-for/pvc/name,Values=*" \
+    --query 'Volumes[?State==`available`].VolumeId' --output text)" || return 1
+  [ -z "${out//[[:space:]]/}" ]
+}
+zero_pool_nlbs_strict() {
+  local out
+  out="$(awsx elbv2 describe-load-balancers \
+    --query "LoadBalancers[?starts_with(LoadBalancerName, '$FLEET-vip-')].LoadBalancerName" \
+    --output text)" || return 1
+  [ -z "${out//[[:space:]]/}" ]
+}
+assert_fleet_zero_strict() {
+  local dp
+  assert "no EtcdCluster of any label remains on the fleet (the list read succeeded)" zero_etcdclusters_strict
+  assert "no etcd-version canary pod remains on any plane (every read succeeded)" zero_canary_pods_strict
+  for dp in "${DATA_PLANES[@]}"; do
+    settle 120 zero_pvcs_strict "$dp" || true
+    assert "no PVCs remain on $dp (the read succeeded)" zero_pvcs_strict "$dp"
+    settle 300 zero_pvs_strict "$dp" || true
+    assert "no PVs remain on $dp (the read succeeded)" zero_pvs_strict "$dp"
+  done
+  settle 600 zero_orphan_volumes_strict || true
+  assert "no available EBS volume tagged for a member claim (the read succeeded)" zero_orphan_volumes_strict
+  settle 300 zero_pool_nlbs_strict || true
+  assert "no pool NLB remains (the read succeeded)" zero_pool_nlbs_strict
+}
+
 # wait_default_sa <cluster> <namespace> — wait until kube-controller-manager
 # mints ServiceAccount/default in a freshly created namespace, closing the
 # Kubernetes #66689 race where an immediate Pod create fails admission with

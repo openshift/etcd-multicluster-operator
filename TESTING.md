@@ -50,6 +50,9 @@ evidence.
 | `scripts/sop-control/guard-test.sh` | superproject | the control guard, the verdict, chain certification, the repo hook |
 | `.agents/agents/code-chunk/guard-test.sh` | superproject | the coding-chunk guard |
 | `harness/select-suites-test.sh` | superproject | the suite selector's table |
+| `harness/tuning-safety-test.sh` | superproject | the tuning drill's fail-fast preflight, UID-scoped cleanup and owned plane-template patch/rollback, against a stubbed kubectl (#15) |
+| `harness/aws-tuning-safety-test.sh` | superproject | the opt-in EKS tuning suite (`harness/aws/e2e/tuning.sh`), against a stubbed fleet API (#15). Every case runs in a clean `env -i` shell. It counts only after a readiness token written once the preamble and every extracted function have loaded. A refusal passes only with its specific reason (a predicate's clean `REFUSED`, never an error exit). Broken-setup controls must be judged FAIL. Its read-only preflight refusals reach zero writes. Every fixture write carries the owner's UID (or a re-read resourceVersion on status), every delete is UID-preconditioned, and replaced UIDs are caught. Cleanup is bounded and idempotent. Also covered: the maintenance verdict against the actual status shapes (a recovery claim, an action intent and malformed records refuse; the recovered controls settle), the per-voter/serial/retention predicates, drift against the kind drill, the fail-closed zero state (its static checks read a fully captured, failure-checked stream, with large-output and reworded-claim controls), and the chain wiring and the run-alone mode rule |
+| `harness/aws-tuning-chain-test.sh` | superproject | the REAL `harness/aws/e2e/run.sh` chain end to end in a sandbox, with its mode gate, EXIT trap, exit file and exit code. It uses the real `lib.sh` and `chain-modes.sh`, and the real `tuning.sh` for every refusal and early failure, against a stubbed fleet API and fake clock (#15). Proven: a refused tuning run never deletes a pre-existing labelled quorum or a same-name successor; a failed read is never an empty fleet; owned cleanup removes exactly its own fixtures, once each; residue is left as found and fails the chain; and the chain result is truthful. Every mode naming tuning other than `tuning` alone (prefixes such as `update tuning`, composites, flags, arguments) exits 2 before any fleet call, prefix step, log or exit file, beside pre-existing quorums and prefix stand-ins that would run the real sweep if reached. The #39 sweep is unchanged for every non-tuning mode (`update verify`, merge-batch). The green tuning path and every non-tuning suite are STAND-INS: the test proves the runner's modes, trap and exit status, not a live act |
 | `make meta-test` | superproject | the harness's own failure enforcement (ADR-0023) |
 | `make image-gate` | superproject | non-Red-Hat or upstream etcd image references |
 
@@ -84,7 +87,9 @@ Put the test at the cheapest layer that can fail for the right reason.
 | Multi-cluster projection, VIP, rolling update, PVC mechanics, node restarts | `kind` suite | `harness/e2e/*.sh`, run as `make e2e-<suite>` |
 | Availability probing, auto-replacement pacing, quorum-loss recovery (ADR-0052) | `kind` drill | `make e2e-availability` / `make e2e-recovery` (self-contained; recovery executes `docs/runbooks/quorum-loss-recovery.md` verbatim) |
 | Backup/restore end to end (S3 snapshot Jobs, on-demand trigger, retention, presigned restore, `1 -> 3` growth, ADR-0055) | `kind` drill | `make e2e-backup` (self-contained; deploys its own S3 mock — `make images` must have published it) |
+| Workload tuning and hub-coordinated maintenance end to end (baseline admission and live settings, config-only and combined rolls, fail-closed guards — the curve-preference refusal under `fieldValidation=Ignore` proven by a real server dry run — real defragmentation past the fixed thresholds, legacy opt-in/removal on proven PVC-backed claims, restored-`1 -> 3` effective settings, ADR-0057) | `kind` drill | `make e2e-tuning` (self-contained and fail-fast: it refuses a non-empty fleet before any mutation and removes only its own UID-registered fixtures; deploys its own S3 mock fixture, the backup drill's image, for its restore act; budget ~90-120 minutes — the maintenance cadence is fixed and the drill waits it out) |
 | Real EBS, NLB, STS, TGW, Karpenter behaviour | AWS suite | `harness/aws/e2e/*.sh`, driven by `harness/aws/e2e/run.sh` |
+| Workload tuning and maintenance on the EKS fleet's real shape (PVC-backed members on the fleet's own claim template, the NLB endpoint, the ECR rungs; ADR-0057) | AWS suite, opt-in | `harness/aws/e2e/tuning.sh` through the chain mode `tuning`, ALONE (`aws-verify-chain.sh --mode tuning`). It is NOT a merge-batch step; it is owed beside a green merge-batch, as its own chain. Every other mode naming tuning is refused before any live work (`update.sh` and `mixed-arch.sh` run the harness-quorum sweep themselves, so no prefix is safe). Before any write it refuses any standing quorum, and it writes no shared object. Its chain's trap deletes nothing and verifies the zero state read-only. Four acts are named NOT RUN ON EKS. The restore and the full 8Gi shape have their evidence in `make e2e-tuning`. The forced ambiguous defrag is claimed by control-operator envtest (ADR-0057 Tier 1), which this run does not verify. The stalled-roll rollback has no verifiable witness |
 | ROSA HCP behaviour (SCC posture, web identity, mixed fleet) | OpenShift verify | `scripts/openshift/verify.sh` and the `mco-rosa-verify` skill |
 | A harness script's shape (paths, pipelines, portability, zero state) | repo gate | `harness/*-gate.sh`, `harness/lint-pipelines.sh`, with a table test when it parses input |
 
@@ -132,12 +137,18 @@ registry. Every make target runs inside the devcontainer `eqo-dev` through
    availability drills (ADR-0052): `e2e-availability` (#59 probing and
    placement eligibility, #24 SuggestOnly-then-Enabled replacement, #31
    backoff pacing) and `e2e-recovery` (the #21 quorum-loss runbook, executed
-   verbatim — release-blocking), and the backup drill (#6, ADR-0055):
+   verbatim — release-blocking), the backup drill (#6, ADR-0055):
    `e2e-backup` (scheduled S3 snapshots with on-demand trigger and
    retention pruning, then a creation-time presigned restore that grows
    `1 -> 3` to full HA; needs the `s3mock` image `make images`
-   publishes). Run an explicit
-   subset in that order; `make verify-plan` already does.
+   publishes), and the tuning drill (#15, ADR-0057): `e2e-tuning`
+   (baseline settings live, config-only and combined rolls, the
+   fail-closed guards, real defragmentation, legacy opt-in/removal on
+   proven PVC-backed claims, a restored `1 -> 3` quorum's effective
+   settings; needs the `s3mock` image `make images` publishes, and
+   refuses to run beside any standing quorum instead of sweeping it —
+   run it on a clean fleet, after `e2e-destroy` or on its own). Run an
+   explicit subset in that order; `make verify-plan` already does.
 
 ## AWS and OpenShift (ROSA HCP) fleet verification
 

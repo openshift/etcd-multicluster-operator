@@ -51,7 +51,7 @@ endef
 .PHONY: dev-build dev-up dev-exec dev-down verify-env clusters-up clusters-down \
         clusters-status registry-up images deploy vip-up vip-down vip-status \
         e2e-create e2e-admission e2e-update e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-destroy e2e-multi e2e-pvc \
-        e2e-availability e2e-recovery e2e-backup \
+        e2e-availability e2e-recovery e2e-backup e2e-tuning \
         perf-smoke lint meta-test image-gate gates verify-plan update-pairs respin warm-ladder e2e clean
 
 dev-build:
@@ -241,6 +241,30 @@ e2e-recovery: dev-up
 e2e-backup: dev-up
 	@$(call in-dev) harness/e2e/backup.sh
 
+# Tuning drill (#15, ADR-0057): the focused HyperShift-parity drill —
+# fresh baseline admission and live settings (args, requests, priority
+# class, identity hash, quota gauge), a same-image config-only roll and
+# a combined image+config roll under a writer, the fail-closed guards
+# (required curve preferences — including under an explicit
+# fieldValidation=Ignore server dry run — quota reduction, TLS lowering,
+# missing priority class, insufficient bound capacity), real
+# hub-coordinated defragmentation past the fixed thresholds (followers
+# first, leader last, real reclaim), legacy opt-in/durable removal on a
+# seeded-legacy PVC-backed quorum whose proven claims carry the
+# production 8 GiB enrollment, and effective container settings on a
+# restored 1 -> 3 quorum. Self-contained and FAIL-FAST: a read-only
+# preflight refuses to run beside any standing EtcdCluster, any object
+# already carrying one of its fixture names, or any Dataplane carrying a
+# data claim template it did not set — never sweeping a foreign quorum
+# or its data — and removes only the UID-registered fixtures it created
+# (the offline regression battery is harness/tuning-safety-test.sh, run
+# by make lint). Needs the s3mock image `make images` publishes;
+# standalone like e2e-availability/e2e-recovery/e2e-backup. Budget
+# ~90-120 minutes: the maintenance cadence is fixed, the drill waits it
+# out.
+e2e-tuning: dev-up
+	@$(call in-dev) harness/e2e/tuning.sh
+
 # Throughput smoke (#43, ADR-0044): the shape of harness/aws/perf/
 # throughput.sh at 8 one-member quorums on kind — patched at once, rolled in
 # place, member IDs unchanged — so the wave mechanics are proven before the
@@ -259,6 +283,9 @@ lint: dev-up
 	@$(call in-dev) scripts/sop-control/guard-test.sh
 	@$(call in-dev) .agents/agents/code-chunk/guard-test.sh
 	@$(call in-dev) harness/select-suites-test.sh
+	@$(call in-dev) harness/tuning-safety-test.sh
+	@$(call in-dev) bash harness/aws-tuning-safety-test.sh
+	@$(call in-dev) bash harness/aws-tuning-chain-test.sh
 
 meta-test: dev-up
 	@$(call in-dev) harness/meta-test.sh

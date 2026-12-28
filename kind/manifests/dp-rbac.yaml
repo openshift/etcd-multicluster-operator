@@ -38,12 +38,13 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # The two trailing read-only grants serve operational availability probing
-  # (#59, ADR-0052): the control operator reads the member operator
-  # Deployment to detect MemberOperatorUnavailable and lists the webhook
-  # Service's EndpointSlices to detect WebhookUnavailable. They must stay
-  # in sync with the AWS copy in member-operator/config/rbac/
-  # control_role.yaml — harness/meta-test.sh checks the parity.
+  # The read-only grants serve operational availability probing (#59,
+  # ADR-0052) and the #15 pre-flight checks: the member operator
+  # Deployment by name, the webhook Service's EndpointSlices, the
+  # bound data claim a quota change must prove room on, and the
+  # PriorityClass a roll is about to depend on. They must stay in sync
+  # with the AWS copy in member-operator/config/rbac/control_role.yaml
+  # — harness/meta-test.sh checks the parity of the whole rule set.
   - apiGroups: ["apps"]
     resources: ["deployments"]
     resourceNames: ["etcd-multicluster-member-operator-controller-manager"]
@@ -51,6 +52,21 @@ rules:
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["list"]
+  # Bound data capacity for a quota change (#15): the <member>-data
+  # claim the member operator creates in the quorum's namespace, read by
+  # name, get-only. The claim is named after the member, so no
+  # resourceNames allowlist is possible; a hostPath member has no claim
+  # to read at all.
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get"]
+  # Priority-class availability before a disruptive move (#15): the
+  # class the roll is about to give the successor pod, read by name,
+  # get-only. The name is user-configurable (a site class), so no
+  # resourceNames allowlist is possible.
+  - apiGroups: ["scheduling.k8s.io"]
+    resources: ["priorityclasses"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

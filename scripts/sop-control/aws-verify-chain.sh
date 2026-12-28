@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/sop-control/aws-verify-chain.sh
-#   [--mode <merge-batch|smoke|"suite list">]
+#   [--mode <merge-batch|smoke|tuning|"suite list">]
 #   [--start-from <gates|registry|deploy|verify-fleet|e2e>]
 #   [--skip-gates] [--full-sop] [--dry-run]
 #
@@ -47,10 +47,11 @@ STEPS=(gates registry deploy verify-fleet e2e)
 
 usage() {
   cat >&2 <<EOF
-usage: $0 [--mode <merge-batch|smoke|"suite list">]
+usage: $0 [--mode <merge-batch|smoke|tuning|"suite list">]
           [--start-from <gates|registry|deploy|verify-fleet|e2e>]
           [--skip-gates] [--full-sop] [--dry-run]
-  --mode        chain mode (default merge-batch; env MCO_CHAIN_MODE)
+  --mode        chain mode (default merge-batch; env MCO_CHAIN_MODE);
+                tuning (#15) runs alone, never in a suite list
   --start-from  first outer step to run (default gates; env START_FROM)
   --skip-gates  skip 'make gates' (Tier 1 already ran on this commit)
   --full-sop    run registry/deploy as control-model SOPs, not scripts
@@ -59,11 +60,21 @@ EOF
   exit 2
 }
 
-# valid_mode <mode> — smoke | merge-batch | a word list of suites
+# The tuning mode rule (#15), shared with run.sh and mco-suite-run.
+# shellcheck source=../../harness/aws/e2e/chain-modes.sh
+source "$ROOT/harness/aws/e2e/chain-modes.sh"
+
+# valid_mode <mode> — smoke | merge-batch | tuning | a word list of suites.
+# tuning is the opt-in #15 acceptance and runs ALONE: chain_mode_ok is
+# applied FIRST, to every mode, so any other mode naming tuning (`update
+# tuning`, `smoke tuning`, `tuning:<arg>`, ...) is refused with its reason
+# before anything else is validated or run.
 valid_mode() {
   local mode="$1" word
+  # shellcheck disable=SC2086 # a mode is a word list
+  chain_mode_ok $mode || return 1
   case "$mode" in
-    smoke|merge-batch) return 0 ;;
+    smoke|merge-batch|tuning) return 0 ;;
     "") return 1 ;;
   esac
   for word in $mode; do
@@ -251,7 +262,7 @@ main() {
     esac
   done
   valid_mode "$MODE" \
-    || { echo "--mode must be smoke, merge-batch, or a suite list (got '$MODE')" >&2; usage; }
+    || { echo "--mode must be smoke, merge-batch, tuning (alone), or a suite list (got '$MODE')" >&2; usage; }
   step_index "$START_FROM" >/dev/null \
     || { echo "--start-from must be one of: ${STEPS[*]} (got '$START_FROM')" >&2; usage; }
 

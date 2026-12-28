@@ -111,8 +111,16 @@ spec:
   security:
     caRef: ...                  # or operator-managed CA
     clientCertificatePolicy: ...
-  tuning:
-    rttPolicy: Auto             # derive heartbeat/election from probes
+  tuning:                       # #15, ADR-0057: typed policy, no argument bag
+    backendQuota: 8Gi           # omitted fields resolve the production baseline
+    snapshotCount: 10000
+    raftTiming: {...}           # creation-time heartbeat/election pair, ms
+    resources: {...}            # requests (300m/600Mi baseline), optional limits
+    priorityClassName: etcd-multicluster-member
+    logLevel: Normal|Debug
+    tls: {minVersion, cipherSuites}   # bounded; curve preferences always rejected
+    minimumDataVolumeSize: 16Gi # fresh claims take max(template, floor, 2x quota)
+    maintenance: Automatic|Disabled  # hub-coordinated defrag, leader last
   backup:
     storeRef: ...               # S3 / S3-compatible
 ```
@@ -216,6 +224,22 @@ an assumed topology.
   therefore holds automatic replacement and membership changes until a
   human escalates, and the quorum keeps serving on its majority meanwhile
   (ADR-0056 limitations I1 and C1, covered by the stalled-restart drill in #66).
+- **Workload tuning and maintenance (ADR-0057, #15):** a small typed
+  `spec.tuning` policy resolves to an immutable per-Member effective
+  configuration — quota, Raft snapshot count, the creation-time timing
+  pair, requests, a non-preempting priority class, log level and a
+  bounded TLS policy — rendered as canonical flags on every launch.
+  Fresh quorums run the HyperShift production baseline (8 GiB quota,
+  10,000-entry snapshots, 300m/600Mi, TLS 1.2 floor); quorums predating
+  the contract keep their legacy render until a workload field adopts
+  the baseline, durably. Tuning changes roll through member replacement
+  behind fail-closed guards (no quota reduction, no TLS lowering,
+  bound-capacity and priority-class pre-flights, a tuning-flag canary
+  before any disruption). The hub also coordinates leader-last
+  defragmentation of healthy HA quorums past fixed thresholds
+  (10 min / 100 MiB / 45%), serialized with every other disruptive
+  phase; required curve preferences are represented and always
+  rejected, never approximated.
 - **Backup/restore (ADR-0055, amending ADR-0011):** policy from the hub,
   data never through it — and execution on the management cluster, not
   the data planes: the control operator runs per-quorum snapshot Jobs
@@ -275,6 +299,13 @@ an assumed topology.
    member operations; no `force-new-cluster` automation, ever.
 6. **Reuse etcd-druid operand patterns** (wrapper + backup-restore sidecar)
    rather than reinventing member lifecycle; contribute upstream where close.
+7. **Typed tuning policy, measured parity, hub-coordinated maintenance**
+   (ADR-0057, #15): the workload posture is a small typed policy resolved
+   in one place and rendered as canonical flags — never an etcd argument
+   bag — with HyperShift's production values as the frozen baseline, a
+   durable legacy/baseline adoption discriminator, fail-closed roll
+   guards, and the defrag scheduler on the hub, leader last, with fixed
+   thresholds.
 
 ## 12. Risks and mitigations
 
@@ -436,6 +467,7 @@ document. Known gaps that shaped the current implementation:
 | PKI lifecycle: renewed-cert rollout, CA rotation, root of trust | #19 |
 | Multi-tenancy coexistence on a shared data-plane fleet | #5 |
 | Backup/restore (management-cluster S3/KMS snapshot Jobs, presigned restore; ADR-0055) | #6 |
+| HyperShift-parity workload tuning and hub-coordinated maintenance (typed `spec.tuning`, Member effective configuration, leader-last defrag; ADR-0057) | #15 |
 | Persistent volumes instead of hostPath | #13 |
 | Real-infrastructure validation (EKS, OpenShift) | #2, #7, #9 |
 | Placement heuristics; automatic replacement | #8, #24 |
@@ -455,6 +487,7 @@ document. Known gaps that shaped the current implementation:
 | #65, #49, #61 | Agent-first repository architecture: context-budgeted `AGENTS.md`, two-tier skills, repo guards, three-tier verification with a mechanical selector and certified Tier-3 chain (hosted CI: #64) | 0051 |
 | #71 | Official OCP release-payload operand: a composed amd64+arm64 index of verbatim per-arch etcd digests (mixed-arch quorums, one digest-pinned ref), an X.Y channel registry with `operand-pin.sh resolve`, graph-resolved update-suite act pairs (test tooling only), the pull secret as a private prerequisite | 0053 |
 | #6 | Backup and restore: management-cluster S3/KMS snapshot Jobs with on-demand trigger and retention pruning, SigV4 presigned creation-time restore with restore-then-grow `1 -> 3` HA bootstrap, the data planes cloud-IAM-free | 0055 |
+| #15 | HyperShift-parity workload tuning and hub-coordinated maintenance: the typed `spec.tuning` policy and the immutable Member effective configuration with the frozen production baseline, durable adoption, fail-closed roll guards, the tuning-flag canary preflight and the leader-last defrag scheduler; the `e2e-tuning` drill | 0056 (Proposed — the kind witness and Tier-3 chain are the owner's pending step) |
 
 Multi-tenancy on a shared data plane — pod-network members, API-server
 allocated NodePorts, density-aware placement and one shared VIP fronting

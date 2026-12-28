@@ -447,6 +447,34 @@ plan_has "dry-run suite-list mode" 'MCO_CHAIN_MODE="launch:one samename stop:one
   env FAILURE_DOMAIN=clusterZone bash "$CHAIN" --dry-run --mode "launch:one samename stop:one"
 plan_has "DRYRUN=1 and MCO_CHAIN_MODE from the environment" 'mode="smoke"' \
   env DRYRUN=1 MCO_CHAIN_MODE=smoke bash "$CHAIN"
+# #15: the opt-in EKS tuning acceptance runs ALONE (harness/aws/e2e/
+# chain-modes.sh): the single word `tuning` is the whole mode, never part of
+# merge-batch and never beside another word, flag or argument (update.sh
+# and mixed-arch.sh sweep every harness quorum themselves, so no prefix is
+# safe). Every other mode naming tuning exits 2 with the rule before any
+# live work; modes without tuning keep their meaning.
+plan_has "dry-run accepts the opt-in tuning word alone" 'MCO_CHAIN_MODE="tuning"' \
+  bash "$CHAIN" --dry-run --mode tuning
+plan_rc "dry-run rejects tuning with an argument" 2 bash "$CHAIN" --dry-run --mode "tuning:one"
+plan_has "dry-run keeps update verify (no tuning) unchanged" 'MCO_CHAIN_MODE="update verify"' \
+  bash "$CHAIN" --dry-run --mode "update verify"
+chain_refusal_says() { # <label> <reason-ERE> <command...> — exit 2 AND the reason
+  local label="$1" pat="$2" out rc=0
+  shift 2
+  out="$("$@" 2>&1)" || rc=$?
+  if [ "$rc" -eq 2 ] && grep -Eq -- "$pat" <<<"$out"; then
+    pass=$((pass + 1))
+  else
+    fail=$((fail + 1))
+    printf 'guard-test: FAIL chain %s: rc=%s, no match for /%s/ in: %s\n' "$label" "$rc" "$pat" "$out" >&2
+  fi
+}
+for tuning_mode in "update tuning" "mixed-arch tuning" "verify tuning" "verify update tuning" \
+                   "smoke tuning" "merge-batch tuning" "--help tuning" "tuning update" \
+                   "tuning tuning" "launch:one tuning" "tuning one" "tuning:"; do
+  chain_refusal_says "'$tuning_mode' is refused with the run-alone rule" '^chain mode: tuning runs alone' \
+    bash "$CHAIN" --dry-run --mode "$tuning_mode"
+done
 plan_rc "dry-run rejects an unknown mode" 2 bash "$CHAIN" --dry-run --mode bogus
 plan_rc "dry-run rejects a suite needing :one|:three" 2 bash "$CHAIN" --dry-run --mode "launch"
 plan_rc "dry-run rejects an unknown start-from" 2 bash "$CHAIN" --dry-run --start-from nowhere

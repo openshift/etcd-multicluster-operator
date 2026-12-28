@@ -9,7 +9,10 @@ The AWS e2e suites exist to run as ONE chain, stop-on-fail, with the
 lifecycle owned by the runner (#39): its EXIT trap clears every harness
 quorum and asserts the fleet's zero state even when the chain dies
 mid-run, restores the control operator's flags if the pool bracket
-changed them, and writes an exit file the read-back steps parse. This
+changed them, and writes an exit file the read-back steps parse. The one
+exception is the opt-in `tuning` mode (#15), which runs ALONE: its trap
+deletes nothing and only verifies the zero state read-only, so residue is
+left as found and fails the chain (Step 2, Step 5). This
 skill launches that chain, watches it, and reads the verdict — it never
 re-implements a suite's assertions: a suite's own
 `== <suite>: N passed, M failed` line and exit code are its verdict
@@ -55,9 +58,23 @@ references/suites.md come from these.
   `smoke` (launch one → operate one → stop one), or an explicit suite
   list (space-separated, e.g. `launch:one operate:one stop:one`;
   `launch`/`operate`/`stop` need the `:one|:three` argument, the rest
-  take none — see references/suites.md's arg table). `FAILURE_DOMAIN`
-  (default `cluster`) and `TEARDOWN=0` (skip the chain's own teardown —
-  debugging only) pass through the environment to the runner.
+  take none — see references/suites.md's arg table). `tuning` (#15's
+  focused tuning acceptance) is opt-in and runs ALONE: the ONE supported
+  tuning mode is exactly `MCO_CHAIN_MODE=tuning` — never a merge-batch
+  step, never beside another word. It is owed BESIDE a green merge-batch,
+  as its own chain, and it refuses to start beside any standing
+  EtcdCluster (any label, any namespace). Every other mode naming tuning
+  — a prefix or suffix suite (`update tuning`, `mixed-arch tuning`,
+  `verify tuning`, `tuning update`), a composite mode or flag beside it
+  (`smoke tuning`, `merge-batch tuning`, `--help tuning`), tuning twice,
+  `tuning:<arg>` or `tuning <arg>` — is refused before any live work
+  (`harness/aws/e2e/chain-modes.sh`, applied by Step 2, the runner and
+  `aws-verify-chain.sh`), because `update.sh`, `mixed-arch.sh` and other
+  suites sweep every harness quorum as their own clean slate. Run other
+  suites as their own chains. `FAILURE_DOMAIN` (default `cluster`) and
+  `TEARDOWN=0` (skip the chain's own teardown — debugging only; in the
+  tuning mode it skips nothing, because that trap deletes nothing and
+  only verifies) pass through the environment to the runner.
 - **The L4 runner-role switch.** For the final acceptance runs the
   binding's `AWS_PROFILE` becomes the harness-runner profile that
   `scripts/aws/sts.sh runner-up` prints (the stanza goes into
@@ -110,27 +127,33 @@ Command:
       val="$(sed -n "s/^$v=//p" "$AWS_STATE_DIR/images.env" 2>/dev/null || true)"
       case "$val" in *@sha256:*) echo "ok $v ${val##*@}" ;; *) echo "MISSING $v" ;; esac
     done
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      get etcdclusters -A -o json 2>/dev/null \
-      | jq -r '[.items[] | select(.metadata.labels["harness-quorum"] != "true")] | length' \
-      | sed 's/^/foreign EtcdClusters on the fleet: /'
-Expect: the caller ARN, the control operator's ready/image line, one ready/image line per data plane's member operator, one Ready line per data plane, three digest `ok` lines, and the foreign-quorum count
-Success: the caller identity is the expected profile (the runner profile for L4), both operators are ready on the digests `images.env` records (the printed images end in the same digests as the three `ok` lines), every Dataplane is `Ready=True`, and the foreign-quorum count is `0` — the chain validates exactly the images and fleet state read here
-On failure: stop — run `mco-aws-registry` and `mco-launch-eks` first; a non-zero foreign-quorum count means the merge-batch cannot end green (its zero state is fleet-wide) — report the tenant and stop
+    if ec_json="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get etcdclusters -A -o json)"; then
+      printf '%s' "$ec_json" | jq -r '"foreign EtcdClusters on the fleet: \([.items[] | select(.metadata.labels["harness-quorum"] != "true")] | length)", "EtcdClusters of any label on the fleet: \(.items | length)"'
+    else
+      echo "foreign EtcdClusters on the fleet: READ-FAILED"
+      echo "EtcdClusters of any label on the fleet: READ-FAILED"
+    fi
+Expect: the caller ARN, the control operator's ready/image line, one ready/image line per data plane's member operator, one Ready line per data plane, three digest `ok` lines, the foreign-quorum count and the any-label EtcdCluster count (each a number, or `READ-FAILED`)
+Success: the caller identity is the expected profile (the runner profile for L4), both operators are ready on the digests `images.env` records (the printed images end in the same digests as the three `ok` lines), every Dataplane is `Ready=True`, the foreign-quorum count is `0`, and — when `MCO_CHAIN_MODE` is `tuning` — the any-label EtcdCluster count is `0` too (the tuning suite refuses beside any EtcdCluster, and its chain never sweeps one); the chain validates exactly the images and fleet state read here
+On failure: stop — run `mco-aws-registry` and `mco-launch-eks` first; `READ-FAILED` is never `0` (re-run this step once the read succeeds, never proceed on it); a non-zero foreign-quorum count means the merge-batch cannot end green (its zero state is fleet-wide) — report the tenant and stop; for the tuning mode, a non-zero any-label count means the tuning step would refuse — report the standing EtcdClusters (names and namespaces, read-only) and stop: never delete them to make room, never run a creator suite or `fleet.sh park` to clear them
 Idempotent: yes (read-only)
 CI equivalent: `scripts/aws/verify.sh` (its operator rows) + the chain runner's sourced preflight
 
 ### Step 2: launch the chain (ONE step, detached with its own log)
 Command:
     mode="${MCO_CHAIN_MODE:-merge-batch}"
-    # smoke / merge-batch alone, or a space-separated suite list where
-    # EVERY word is a suite (the runner validates arguments again)
+    # The tuning rule FIRST, for every mode, before any live work: a mode
+    # naming tuning must be exactly `tuning` (prints why otherwise).
+    # shellcheck disable=SC2086 # the mode is a word list
+    bash harness/aws/e2e/chain-modes.sh $mode || { echo "MCO_CHAIN_MODE '$mode' is not a supported tuning mode (tuning runs alone)"; exit 1; }
+    # smoke / merge-batch / tuning alone, or a space-separated suite list
+    # where EVERY word is a suite (the runner validates arguments again)
     case "$mode" in
-      smoke|merge-batch) ;;
+      smoke|merge-batch|tuning) ;;
       *) for word in $mode; do
            case "$word" in
              launch:*|operate:*|stop:*|failover|move|multi|readvertise|samename|pool|update|mixed-arch|verify) ;;
-             *) echo "MCO_CHAIN_MODE must be smoke, merge-batch, or a suite list (got '$mode')"; exit 1 ;;
+             *) echo "MCO_CHAIN_MODE must be smoke, merge-batch, tuning (alone), or a suite list (got '$mode')"; exit 1 ;;
            esac
          done ;;
     esac
@@ -147,8 +170,8 @@ Command:
     echo "chain pid $pid mode $mode log ${exit_file%.exit}.log"
     head -2 "${exit_file%.exit}.log"
 Expect: `chain pid <n> mode <mode> log .../chain-<ts>.log`, then the runner's own first lines: `[chain] mode=<mode> steps=<n> log=state/aws/<fleet>.<region>/chain-<ts>.log` and `CHAIN_STEP: 1/<n> <first step>`
-Success: the runner process started with its own log — the chain prints `CHAIN_STEP: <n>/<total> <name>` before each step, `CHAIN_STOPPED_AT: <name> rc=<rc>` on failure, and its EXIT trap clears the harness quorums, asserts the zero state and writes `chain-<ts>.exit` (rc, stopped-at, PASS/FAIL tallies, elapsed, the CHAIN_RESULT line) however it ends; the mode's step list and duration budget are references/suites.md's mode table
-On failure: stop — the runner refused to start (check the printed usage against the arg table: launch/operate/stop need `:one|:three`, the rest take none)
+Success: the runner process started with its own log — the chain prints `CHAIN_STEP: <n>/<total> <name>` before each step, `CHAIN_STOPPED_AT: <name> rc=<rc>` on failure, and its EXIT trap writes `chain-<ts>.exit` (rc, stopped-at, PASS/FAIL tallies, elapsed, the CHAIN_RESULT line) however it ends and exits with that rc. In every mode except `tuning` the trap clears the harness quorums and asserts the zero state (#39); in the `tuning` mode it prints `[chain] teardown: scoped (tuning mode)`, deletes nothing, and verifies the zero state read-only and fail-closed — residue is recorded as `ZERO STATE FAILED — residue left as found` and fails the chain. The mode's step list and duration budget are references/suites.md's mode table
+On failure: stop — the runner (or the tuning rule, which prints `chain mode: tuning runs alone`) refused to start, before any live work: check the printed usage and reason against the arg table (launch/operate/stop need `:one|:three`, the rest take none) and Inputs. A refused mode that combined tuning with other words is re-run as SEPARATE chains, one at a time: the other words as their own mode, and `tuning` alone — only after that chain's Step 4–5 read-back is green and Step 1 shows zero EtcdClusters of any label (never by deleting standing ones)
 Idempotent: no (a second chain on the same fleet races the first — one chain at a time)
 CI equivalent: the chain runner is the CI equivalent; this step is its invocation
 
@@ -190,26 +213,36 @@ CI equivalent: the exit file is the CI artifact
 
 ### Step 5: read back the zero state and the operator's restored flags
 Command:
-    n="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      get etcdclusters -A -l harness-quorum=true -o name 2>/dev/null | grep -c . || true)"
-    echo "harness EtcdClusters left: $n"
-    nlbs="$(aws elbv2 describe-load-balancers --profile "$AWS_PROFILE" --region "$AWS_REGION" \
-      --query "LoadBalancers[?starts_with(LoadBalancerName, '$FLEET-vip-')].LoadBalancerName" --output text 2>/dev/null \
-      | tr '\t' '\n' | grep -cE "^$FLEET-vip-[0-9]+$" || true)"
-    echo "pool NLBs left: $nlbs"
-    vols="$(aws ec2 describe-volumes --profile "$AWS_PROFILE" --region "$AWS_REGION" \
-      --filters "Name=tag:kubernetes.io/created-for/pvc/name,Values=*" \
-      --query 'length(Volumes[?State==`available`])' --output text 2>/dev/null || echo 0)"
-    echo "available member EBS volumes left: $vols"
+    exit_file="$(printf '%s\n' "$AWS_STATE_DIR"/chain-*.exit | sort | tail -1)"
+    grep -E '^\[chain\] teardown' "${exit_file%.exit}.log" || echo "no [chain] teardown line"
+    if ec_json="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get etcdclusters -A -o json)"; then
+      printf '%s' "$ec_json" | jq -r '"harness EtcdClusters left: \([.items[] | select(.metadata.labels["harness-quorum"] == "true")] | length)", "EtcdClusters of any label left: \(.items | length)", (.items[] | "  left: \(.metadata.namespace)/\(.metadata.name) uid=\(.metadata.uid)")'
+    else
+      echo "harness EtcdClusters left: READ-FAILED"
+      echo "EtcdClusters of any label left: READ-FAILED"
+    fi
+    if nlb_out="$(aws elbv2 describe-load-balancers --profile "$AWS_PROFILE" --region "$AWS_REGION" \
+        --query "LoadBalancers[?starts_with(LoadBalancerName, '$FLEET-vip-')].LoadBalancerName" --output text)"; then
+      echo "pool NLBs left: $(printf '%s\n' "$nlb_out" | tr '\t' '\n' | grep -cE "^$FLEET-vip-[0-9]+$" || true)"
+    else
+      echo "pool NLBs left: READ-FAILED"
+    fi
+    if vols="$(aws ec2 describe-volumes --profile "$AWS_PROFILE" --region "$AWS_REGION" \
+        --filters "Name=tag:kubernetes.io/created-for/pvc/name,Values=*" \
+        --query 'length(Volumes[?State==`available`])' --output text)"; then
+      echo "available member EBS volumes left: $vols"
+    else
+      echo "available member EBS volumes left: READ-FAILED"
+    fi
     kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
       -n etcd-multicluster-operator get deployment etcd-multicluster-operator-controller-manager \
       -o jsonpath='{range .spec.template.spec.containers[0].args[*]}{@}{"\n"}{end}' 2>/dev/null \
       | grep -F -- '--endpoint-port-range=' || echo "no --endpoint-port-range flag"
-Expect: four lines: the harness-quorum count, the pool-NLB count, the available-volume count, and the control operator's endpoint-port-range flag
-Success: all three counts are `0` (the chain's EXIT trap already cleared and asserted this — a disagreement between the trap's verdict and these raw queries is a harness-shape defect), and the operator carries the binding's default range (`${ENDPOINT_PORT_RANGE:-2379-2428}` — the pool bracket's narrowed range was restored, by the restore step or the trap)
-On failure: stop — residue with a green chain contradicts the trap's own zero-state assert: report both the trap's `[chain] teardown` lines and these counts; a narrowed port range left behind means the trap's restore failed (re-run `scripts/aws/deploy.sh operators` by hand and report)
+Expect: the trap's `[chain] teardown` lines (`clearing harness quorums` for the #39 sweep, or `scoped (tuning mode)` for the standalone tuning chain), the harness-quorum and any-label EtcdCluster counts (plus one `left:` line per EtcdCluster still standing), the pool-NLB count, the available-volume count — each a number or `READ-FAILED` — and the control operator's endpoint-port-range flag
+Success: every count is `0` — `READ-FAILED` is never `0` — (the chain's EXIT trap already asserted this; a disagreement between the trap's verdict and these raw queries is a harness-shape defect), and the operator carries the binding's default range (`${ENDPOINT_PORT_RANGE:-2379-2428}` — the pool bracket's narrowed range was restored, by the restore step or the trap)
+On failure: stop — a `READ-FAILED` count is unverified, not clean: re-run this step once the read succeeds. If the trap printed `[chain] teardown: scoped` (the tuning mode), residue was LEFT AS FOUND on purpose — it may be a pre-existing or another actor's object the tuning run refused to touch: leave every resource exactly as found, never delete it, never re-run a creator suite, `clear_harness_quorums`, `fleet.sh park` or any teardown skill to clear it, and report the trap's lines plus the `left:` names and UIDs for the owner to decide. Otherwise (the #39 sweep ran), residue with a green chain contradicts the trap's own zero-state assert: report both the trap's `[chain] teardown` lines and these counts; a narrowed port range left behind means the trap's restore failed (re-run `scripts/aws/deploy.sh operators` by hand and report)
 Idempotent: yes (read-only)
-CI equivalent: the chain's `assert_fleet_zero` (its EXIT trap)
+CI equivalent: the chain's EXIT trap — `assert_fleet_zero` after the #39 sweep, or `assert_fleet_zero_strict` (read-only, fail-closed) in the tuning mode
 
 ## Verification
 
@@ -224,6 +257,11 @@ The converged end state, re-queried after the last step:
 - For the #39 acceptance (L4): two merge-batch chains back to back,
   no manual kubectl between runs, both green with the zero state
   holding after each — under the harness-runner profile.
+- For the tuning mode: the log carries `[chain] teardown: scoped
+  (tuning mode)` and `[chain] teardown: the zero state holds`, Step 5
+  reads zero EtcdClusters of ANY label, and the tuning suite's own
+  `NOTE  NOT RUN ON EKS` lines (G, E*, M*, R*) are reported as owed
+  elsewhere — never as passes.
 
 ## Failure taxonomy
 
@@ -242,7 +280,12 @@ references/suites.md's fix-forward section.
 - **flake** — a transient AWS/API error, an allowlist flap, an LBC
   registration lag. The chain stops on it; resume by re-running the
   chain (its creator suites clean the slate) or the explicit suite
-  list from the failed suite onward.
+  list from the failed suite onward. **Exception — the tuning mode:**
+  whatever is left standing was left as found on purpose (it may be a
+  pre-existing or another actor's object). Never resume through a
+  creator suite, a sweep or `fleet.sh park` to clear it — their clean
+  slates delete by name. Report the residue with Step 5's `left:` lines
+  and stop until the owner clears it. Then re-run `tuning` alone.
 - **environment blip** — credentials, egress IP off the endpoint
   allowlist (every context timing out at once), VPN. Report with the
   evidence query; resume from the failed step after the owner re-auths.
@@ -254,6 +297,12 @@ references/suites.md's fix-forward section.
   pool bracket redeploys the control operator with a three-port
   `--endpoint-port-range` and restores it (the EXIT trap restores it
   too, however the chain ends).
+- In the tuning mode (alone, its own chain) the runner deletes nothing.
+  The tuning suite removes only the fixtures it created itself:
+  each is registered from its create response and removed by a
+  UID-preconditioned delete. An object it did not create is never
+  deleted or written, even one with the harness label or a fixture's
+  name. The chain's trap only verifies the zero state, read-only.
 - Never touches: AWS resources outside the operators' own
   reconciliation (the suites never mutate AWS), foreign quorums (a
   foreign tenant hosting members fails the preconditions, not the

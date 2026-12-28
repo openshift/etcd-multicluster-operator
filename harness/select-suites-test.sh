@@ -89,6 +89,17 @@ expect_line "backup.sh is self-contained" 'TIER2_SUITES="e2e-backup"' harness/e2
 expect_line "the s3mock owes the backup suite" 'TIER2_SUITES="e2e-backup"' harness/e2e/backup/s3mock/main.go
 expect_line "the s3mock Containerfile owes the backup suite" 'TIER2_SUITES="e2e-backup"' harness/e2e/backup/s3mock/Containerfile
 
+# --- tuning / maintenance surface (#15, ADR-0057) ------------------------------
+expect_line "tuning.sh is self-contained" 'TIER2_SUITES="e2e-tuning"' harness/e2e/tuning.sh
+expect_has  "the member effectiveconfig package owes the tuning drill" TIER2_SUITES e2e-tuning 'member:pkg/effectiveconfig/effectiveconfig.go'
+expect_has  "the member effective-config API owes the tuning drill" TIER2_SUITES e2e-tuning 'member:api/v1alpha1/effective_config.go'
+expect_has  "the control tuning API owes the tuning drill" TIER2_SUITES e2e-tuning 'control:api/v1alpha1/tuning_types.go'
+expect_has  "the control maintenance API owes the tuning drill" TIER2_SUITES e2e-tuning 'control:api/v1alpha1/maintenance_types.go'
+expect_line "the control tuning resolver owes the tuning drill" 'TIER2_SUITES="e2e-tuning"' 'control:internal/tuning/tuning.go'
+expect_line "the control maintenance phase owes the tuning drill" 'TIER2_SUITES="e2e-tuning"' 'control:internal/controller/maintenance.go'
+expect_line "the control tuning guards owe the update suite beside the drill" 'TIER2_SUITES="e2e-update e2e-tuning"' 'control:internal/controller/tuning.go'
+expect_lacks "the tuning drill is not in the fallback set" TIER2_SUITES e2e-tuning 'control:cmd/main.go'
+
 # --- backup / restore surface (#6, ADR-0055) ----------------------------------
 expect_line "the S3 client owes the backup suite" 'TIER2_SUITES="e2e-backup"' 'control:internal/awsbackup/uploader.go'
 expect_line "the S3 client is AWS touching" 'AWS_TOUCHING=1' 'control:internal/awsbackup/uploader.go'
@@ -109,7 +120,7 @@ expect_line "dataplane/zone selection owes the availability drill" \
 expect_lacks "the drills are not in the fallback set" TIER2_SUITES e2e-recovery 'control:cmd/main.go'
 expect_line "the shared suite lib owes everything" "$FULL" harness/e2e/lib.sh
 expect_line "perf smoke" 'TIER2_SUITES="perf-smoke"' harness/perf/throughput-smoke.sh
-expect_line "gate scripts only" 'TIER2_SUITES=""' harness/lint-pipelines.sh harness/select-suites-test.sh scripts/select-suites.sh
+expect_line "gate scripts only" 'TIER2_SUITES=""' harness/lint-pipelines.sh harness/select-suites-test.sh harness/tuning-safety-test.sh scripts/select-suites.sh
 
 # --- API / webhook ---------------------------------------------------------------
 expect_line "member API" 'TIER2_SUITES="e2e-create e2e-admission e2e-update e2e-destroy"' 'member:api/v1alpha1/member_types.go'

@@ -1,0 +1,1529 @@
+#!/usr/bin/env bash
+# Offline regression tests for the EKS tuning suite's safety machinery and
+# predicates (#15, ADR-0057): harness/aws/e2e/tuning.sh, the opt-in
+# `tuning` chain word. Its sibling harness/aws-tuning-chain-test.sh runs
+# the REAL chain runner end to end; this battery tests the suite's parts.
+#
+# The functions under test are extracted VERBATIM from the shipped suite
+# (the meta-test 4f sed pattern; a one-line function is taken as its one
+# line), so the code that runs live is the code tested. The fleet's `kc`
+# is a stub backed by a FILE store of synthetic JSON objects (the shipped
+# helpers capture write responses in $(...) subshells), with a call log
+# and error injection. The stub:
+#   - REFUSES a name-keyed delete: every delete must be a raw DELETE whose
+#     DeleteOptions carry the object's UID (a mismatch is a Conflict, as
+#     the API server answers);
+#   - refuses a main-resource merge patch whose metadata.uid differs from
+#     the stored object's (metadata.uid is immutable) and DROPS a pinned
+#     uid on a status-subresource patch (the CRD status strategy), where
+#     only a stale metadata.resourceVersion is refused (Conflict);
+#   - hands out FRESH UIDs from every create response, and can REPLACE an
+#     object under the same name (a new UID) to stand in for another actor;
+#   - fails LOUDLY (exit 3, "unsupported ... (stub)") on a verb, output
+#     format or jsonpath it does not model — never a silent empty answer.
+#
+# How a case is judged (no case can pass on a broken setup):
+#   - Every case runs in a fresh `env -i` bash: nothing from the caller's
+#     environment leaks in, and the harness itself passes everything the
+#     preamble needs (FNS included) — no caller ever sets anything.
+#   - The preamble writes a per-run READINESS TOKEN only after `set -euo
+#     pipefail`, the stubs and the extracted functions loaded and every
+#     extracted function is proven defined (declare -F). A case whose token
+#     is missing FAILS, whatever its exit code.
+#   - Output carrying a shell/jq/stub setup error (unbound variable, command
+#     not found, syntax/compile error, unsupported stub call) FAILS the case.
+#   - A refusal case passes only on a non-zero exit AND its SPECIFIC reason:
+#     the shipped function's own refusal text, or — for a pure predicate —
+#     `refuses`, which reports "REFUSED: <fn>" only when the predicate
+#     returned exactly 1 (a clean false), never on 2+ (an error).
+#   - Log/output inspections of a case require that case to have been ready.
+#   - Broken-setup CONTROLS run first through the same verdict: FNS
+#     withheld, an undefined shipped function, an unbound variable, an
+#     undefined predicate, a jq compile error, an unmodelled stub call and
+#     the wrong refusal reason must each be judged FAIL; a correct refusal
+#     and a correct pass must be judged PASS. Any control misjudged fails
+#     the battery.
+#
+# Every refused preflight asserts ZERO destructive calls (no create, patch
+# or delete reached the stub). Also checked: the effective-identity and
+# leader-last helpers are byte-identical to the kind drill's, the chain
+# wiring keeps tuning a standalone mode OUTSIDE merge-batch (whose step
+# count is unchanged) and never a suite-list word, and the run-alone rule
+# (harness/aws/e2e/chain-modes.sh) accepts `tuning` alone and every mode
+# without tuning, and refuses every other mode naming tuning with its
+# reason. Static checks over the shipped files read a FULLY captured,
+# failure-checked stream (never a live pipe into an early-exiting reader),
+# with controls for a large output and a missing or reworded NOTE. Bash
+# only, no clusters, no network; runs inside the devcontainer (make lint).
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SUITE="$ROOT/harness/aws/e2e/tuning.sh"
+KIND_SUITE="$ROOT/harness/e2e/tuning.sh"
+RUNNER="$ROOT/harness/aws/e2e/run.sh"
+AWSLIB="$ROOT/harness/aws/e2e/lib.sh"
+MODES="$ROOT/harness/aws/e2e/chain-modes.sh"
+CHAIN="$ROOT/scripts/sop-control/aws-verify-chain.sh"
+SKILL="$ROOT/skills/mco-suite-run/SKILL.md"
+for f in "$SUITE" "$KIND_SUITE" "$RUNNER" "$AWSLIB" "$MODES" "$CHAIN" "$SKILL" "$ROOT/Makefile"; do
+  [ -f "$f" ] || { printf 'aws-tuning-safety-test: %s missing\n' "$f" >&2; exit 1; }
+done
+
+pass=0; failed=0
+ok()  { pass=$((pass + 1)); }
+bad() { failed=$((failed + 1)); printf 'aws-tuning-safety-test: FAIL %s\n' "$1" >&2; }
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+KLOG="$WORK/calls.log"
+KSTORE="$WORK/store"
+KSEQ="$WORK/kseq"
+FNS="$WORK/fns.sh"
+FN_LIST="$WORK/fn-list"
+KREADY="$WORK/ready"
+OUT_FILE="$WORK/case.out"
+READY_TOKEN="ready-$$-$RANDOM$RANDOM$RANDOM"
+
+# --- extract the shipped functions ---------------------------------------------
+# fn_body <file> <name> — the function's text: its one line when it is a
+# one-liner, else from its header to the first top-level "}". Fails closed
+# when the function is absent.
+fn_body() {
+  local file="$1" fn="$2" line
+  line="$(grep -m1 "^${fn}() {" "$file" || true)"
+  [ -n "$line" ] || return 1
+  if [[ "$line" =~ \;[[:space:]]*\}[[:space:]]*(#.*)?$ ]]; then
+    printf '%s\n' "$line"
+  else
+    sed -n "/^${fn}() {/,/^}/p" "$file"
+  fi
+}
+extract() {
+  local body
+  body="$(fn_body "$SUITE" "$1")" || {
+    printf 'aws-tuning-safety-test: %s() not found in %s\n' "$1" "$SUITE" >&2
+    exit 1
+  }
+  printf '%s\n' "$body" >> "$FNS"
+  printf '%s\n' "$1" >> "$FN_LIST"
+}
+: > "$FNS"
+: > "$FN_LIST"
+for fn in effective_identity leader_last_samples_ok pod_ready_json voters_match_json \
+          quota_all_json thresholds_json reclaimed_ok claim_proven_json template_gi_json \
+          dp_ready_json priority_class_ok_json storage_class_ok_json \
+          maintenance_verdict_json maintenance_settled_json maintenance_ambiguous_json \
+          maintenance_cooling_json last_check_after_json \
+          health_serial_ok same_identity claims_retained merge_uid_json \
+          q_json q_field q_field_empty quorum_gone ns_gone_everywhere \
+          maintenance_settled wait_maintenance_recovered rejected not_on_eks \
+          owned_register raw_delete_target owned_get_name owned_wait_gone owned_delete \
+          owned_patch retire_quorum cleanup \
+          preflight_refuse_standing_quorums preflight_refuse_fixture_collisions \
+          preflight_shared_shape preflight_api_surface preflight_images shared_snapshot; do
+  extract "$fn"
+done
+
+# --- the per-case preamble: globals, stubs, the shipped functions, readiness ----
+PRE="$WORK/preamble.sh"
+cat > "$PRE" <<'PRE_EOF'
+set -euo pipefail
+# The suite's own globals, as the live suite and its sourced libs define them.
+QUORUM_NAMESPACE="etcd-multicluster"
+DATA_PLANES=(dp1 dp2 dp3 dp4)
+CLIENT_DP=dp4
+MAIN=eqo-tuning-main; LEGACY=eqo-tuning-legacy; CAP=eqo-tuning-cap
+TUNING_CLIENT_NS=eqo-tuning-client
+PROBE=eqo-tuning-uid-probe-test
+MEMBER_CLASS=etcd-multicluster-member
+MISSING_CLASS=eqo-tuning-missing-class
+MEMBER_STORAGE_CLASS=etcd-gp3
+MEMBER_COUNT=3
+GATE_BUDGET_S=240
+MAINT_CYCLE_BUDGET_S=900
+TEMPLATE_GI=""
+ETCD_IMAGE_V1_DIGEST="sha256:feedfacev1"
+ETCD_IMAGE_V2_DIGEST="sha256:feedfacev2"
+ETCD_DELIVERED_V1="synthetic-v1"
+ETCD_DELIVERED_V2="synthetic-v2"
+IMG_V1="registry.example/etcd@$ETCD_IMAGE_V1_DIGEST"
+IMG_V2="registry.example/etcd@$ETCD_IMAGE_V2_DIGEST"
+declare -A OWNED=()
+CLEANUP_ERRORS=0
+E2E_PASSES=0; E2E_FAILURES=0; E2E_NOTES=0
+UNRUN=()
+MAINT_PID=""; HEALTH_PID=""; WRITER_ACTIVE=0; TMP=""
+log()  { printf '[tuning] %s\n' "$*" >&2; }
+fail() { printf '[tuning] FAIL: %s\n' "$*" >&2; exit 1; }
+note() { printf 'NOTE  %s\n' "$1"; E2E_NOTES=$((E2E_NOTES + 1)); }
+assert() { # the lib's counting assert
+  local desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    printf 'PASS  %s\n' "$desc"; E2E_PASSES=$((E2E_PASSES + 1))
+  else
+    printf 'FAIL  %s\n' "$desc"; E2E_FAILURES=$((E2E_FAILURES + 1))
+  fi
+}
+# wait_for: ONE try (the live helper retries until a budget; a case that
+# needs the condition sets it up front). The budget is logged.
+wait_for() {
+  local d="$1" t="$2"; shift 2
+  printf 'WAIT %s %s\n' "$t" "$d" >> "$KLOG"
+  if "$@" >/dev/null 2>&1; then return 0; fi
+  fail "timed out after ${t}s waiting for: $d"
+}
+awsx() { printf 'synthetic-token\n'; }
+index_verify() { # <repo> <digest> ... — KINDEX_FAIL names a digest ECR does not serve
+  printf 'INDEX-VERIFY %s@%s\n' "$1" "$2" >> "$KLOG"
+  [ "${KINDEX_FAIL:-}" != "$2" ]
+}
+stop_writer() { printf 'STOP-WRITER %s\n' "$1" >> "$KLOG"; }
+# Not under test here (needs live etcd): the voter check is a switch.
+ready_voters_ok() { [ -z "${KVOTERS_BAD:-}" ]; }
+
+# refuses <cmd...> — the verdict of a predicate expected to say NO: prints
+# "REFUSED: <cmd>" and returns 1 only when it returned exactly 1 (a clean
+# false); "ACCEPTED: <cmd>" (exit 0) or "ERROR rc=<n>: <cmd>" otherwise, so
+# an error (127 command not found, jq's 2/3/5, test's 2) is never a refusal.
+refuses() {
+  local rc=0
+  "$@" || rc=$?
+  case "$rc" in
+    0) printf 'ACCEPTED: %s\n' "$1"; return 0 ;;
+    1) printf 'REFUSED: %s\n' "$1"; return 1 ;;
+    *) printf 'ERROR rc=%s: %s\n' "$rc" "$1"; return "$rc" ;;
+  esac
+}
+# must_refuse <cmd...> — mid-case: the command MUST refuse (exactly rc 1);
+# anything else aborts the case (an unexpected acceptance or an error is
+# never swallowed the way a bare "! cmd" line is under set -e).
+must_refuse() {
+  local rc=0
+  "$@" || rc=$?
+  case "$rc" in
+    1) return 0 ;;
+    0) printf 'MUST-REFUSE VIOLATED: %s was accepted\n' "$1"; exit 1 ;;
+    *) printf 'ERROR rc=%s: %s\n' "$rc" "$1"; exit "$rc" ;;
+  esac
+}
+
+# --- the synthetic API: a FILE-backed JSON object store ------------------------
+# $KSTORE/<cluster>/<kind>/<name>.json, kind lower-case singular. Every kc
+# call is appended to $KLOG as "CALL <cluster> <args>". Error injection:
+#   KERR                  every call fails (an API/RBAC error)
+#   KPATCH_FAIL=<name>    a patch to <name> fails
+#   KDELETE_FAIL=<k/n>    the raw delete of <kind>/<name> fails
+#   $KSTORE/.replace      "<cluster>/<kind>/<name>": just before the NEXT
+#                         patch to it, another actor replaces the object
+#                         (new UID, bumped resourceVersion); consumed once
+#   $KSTORE/.conflict     the NEXT status patch meets a concurrent status
+#                         write (rv bumps, Conflict); consumed once
+KERR=""; KPATCH_FAIL=""; KDELETE_FAIL=""; KINDEX_FAIL=""; KVOTERS_BAD=""
+
+kpath() { printf '%s/%s/%s/%s.json' "$KSTORE" "$1" "$2" "$3"; }
+kset_json() { # <cluster> <kind> <name> <json>
+  mkdir -p "$KSTORE/$1/$2"
+  printf '%s\n' "$4" | jq -c . > "$(kpath "$1" "$2" "$3")"
+}
+kget_json() { cat "$(kpath "$1" "$2" "$3")"; }
+kmod() { # <cluster> <kind> <name> <jq-filter>
+  local p; p="$(kpath "$1" "$2" "$3")"
+  jq -c "$4" "$p" > "$p.tmp" && mv "$p.tmp" "$p"
+}
+kexists() { [ -f "$(kpath "$1" "$2" "$3")" ]; }
+kuid() { jq -r '.metadata.uid // ""' "$(kpath "$1" "$2" "$3")"; }
+knext() { # a FRESH sequence number, file-backed so a $(...)-captured create persists it
+  local n=0
+  if [ -f "$KSEQ" ]; then n="$(cat "$KSEQ" 2>/dev/null)"; fi
+  if [ -z "$n" ]; then n=0; fi
+  n=$((n + 1))
+  printf '%s' "$n" > "$KSEQ"
+  printf '%s' "$n"
+}
+kput() { # <cluster> <kind> <name> <uid> [extra-json] — a synthetic object
+  local extra="${5:-}"
+  if [ -z "$extra" ]; then extra='{}'; fi
+  kset_json "$1" "$2" "$3" "$(jq -nc --arg k "$2" --arg n "$3" --arg u "$4" --argjson x "$extra" \
+    '{kind: $k, metadata: {name: $n, uid: $u, resourceVersion: "1"}} * $x')"
+}
+kreplace() { # <cluster> <kind> <name> — another actor recreated it under the same name
+  local n; n="$(knext)"
+  kmod "$1" "$2" "$3" ".metadata.uid = \"uid-replaced-$n\" | .metadata.resourceVersion = ((.metadata.resourceVersion | tonumber) + 1 | tostring)"
+}
+mkowned() { # <cluster> <kind> <Kind> <name> — create through the stub, register from the response
+  local resp
+  resp="$(printf 'apiVersion: v1\nkind: %s\nmetadata:\n  name: %s\n' "$3" "$4" | kc "$1" create -f - -o json)"
+  owned_register "$2" "$4" "$resp"
+}
+
+# kfleet_ok [template-size] — a ready fleet of the suite's shape
+kfleet_ok() {
+  local size="${1:-8Gi}" dp
+  for dp in "${DATA_PLANES[@]}"; do
+    kput mgmt dataplane "$dp" "dp-uid-$dp" "$(jq -nc --arg s "$size" '{
+      spec: {volumeClaimTemplates: [{name: "data", spec: {accessModes: ["ReadWriteOnce"],
+        storageClassName: "etcd-gp3", resources: {requests: {storage: $s}}}}]},
+      status: {conditions: [{type: "Ready", status: "True"}]}}')"
+    kput "$dp" storageclass etcd-gp3 "sc-uid-$dp" \
+      '{"provisioner":"ebs.csi.example","volumeBindingMode":"WaitForFirstConsumer"}'
+    kput "$dp" priorityclass etcd-multicluster-member "pc-uid-$dp" \
+      '{"value":1000,"preemptionPolicy":"Never","globalDefault":false}'
+    kput "$dp" crd members.etcd-multicluster.managed.openshift.io "crd-m-$dp" \
+      '{"spec":{"versions":[{"name":"v1alpha1","schema":{"openAPIV3Schema":{"properties":{"spec":{"properties":{"effectiveConfig":{"type":"object"}}}}}}}]}}'
+    kput "$dp" deployment etcd-multicluster-member-operator-controller-manager "dep-m-$dp" \
+      '{"spec":{"replicas":1},"status":{"readyReplicas":1}}'
+  done
+  kput mgmt crd etcdclusters.etcd-multicluster.managed.openshift.io crd-ec \
+    '{"spec":{"versions":[{"name":"v1alpha1","schema":{"openAPIV3Schema":{"properties":{"spec":{"properties":{"tuning":{"properties":{"tls":{"properties":{"curvePreferences":{"type":"array"}}}}}}}}}}}]}}'
+  kput mgmt deployment etcd-multicluster-operator-controller-manager dep-c \
+    '{"spec":{"replicas":1},"status":{"readyReplicas":1}}'
+}
+iso_at() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; } # <epoch>
+
+kc() {
+  local cluster="$1"; shift
+  printf 'CALL %s %s\n' "$cluster" "$*" >> "$KLOG"
+  if [ -n "$KERR" ]; then echo "error: $KERR" >&2; return 1; fi
+  local args=("$@") i=0 verb="" fmt="" patch="" raw="" ffile="" ign=0 sub="" all=0
+  local pos=()
+  while [ "$i" -lt "${#args[@]}" ]; do
+    local a="${args[$i]}"
+    case "$a" in
+      -n) i=$((i+2));;
+      -o) fmt="${args[$((i+1))]}"; i=$((i+2));;
+      -p) patch="${args[$((i+1))]}"; i=$((i+2));;
+      -f) ffile="${args[$((i+1))]}"; i=$((i+2));;
+      --raw) raw="${args[$((i+1))]}"; i=$((i+2));;
+      --ignore-not-found) ign=1; i=$((i+1));;
+      --subresource=*) sub="${a#--subresource=}"; i=$((i+1));;
+      -A) all=1; i=$((i+1));;
+      --type=*|--wait=*) i=$((i+1));;
+      get|patch|delete|create) verb="$a"; i=$((i+1));;
+      *) pos+=("$a"); i=$((i+1));;
+    esac
+  done
+  case "$verb" in
+    get)
+      if [ "${pos[0]:-}" = "etcdclusters" ] && [ "$all" = 1 ]; then
+        local f
+        for f in "$KSTORE/mgmt/etcdcluster/"*.json; do
+          [ -f "$f" ] || continue
+          f="${f##*/}"; printf 'etcdcluster/%s\n' "${f%.json}"
+        done
+        return 0
+      fi
+      local kind="${pos[0]:-}" name="${pos[1]:-}"
+      if ! kexists "$cluster" "$kind" "$name"; then
+        if [ "$ign" = 1 ]; then return 0; fi
+        echo "Error from server (NotFound): $kind \"$name\" not found" >&2
+        return 1
+      fi
+      case "$fmt" in
+        json) kget_json "$cluster" "$kind" "$name";;
+        name) printf '%s/%s\n' "$kind" "$name";;
+        jsonpath=*)
+          local jp="${fmt#jsonpath=}"
+          if [[ "$jp" =~ ^\{((\.[A-Za-z0-9_]+)+)\}$ ]]; then
+            jq -r "${BASH_REMATCH[1]} // empty | if type == \"string\" then . else tojson end" "$(kpath "$cluster" "$kind" "$name")"
+          else
+            echo "error: unsupported jsonpath (stub): $jp" >&2; return 3
+          fi;;
+        *) echo "error: unsupported output format (stub): '$fmt'" >&2; return 3;;
+      esac
+      return 0;;
+    patch)
+      local kind="${pos[0]:-}" name="${pos[1]:-}" p cur uid rv p_uid p_rv want
+      if [ -n "$KPATCH_FAIL" ] && [ "$name" = "$KPATCH_FAIL" ]; then
+        echo "error: patch denied (injected)" >&2; return 1
+      fi
+      if ! kexists "$cluster" "$kind" "$name"; then
+        echo "Error from server (NotFound): $kind \"$name\" not found" >&2; return 1
+      fi
+      if [ -f "$KSTORE/.replace" ] && [ "$(cat "$KSTORE/.replace")" = "$cluster/$kind/$name" ]; then
+        rm -f "$KSTORE/.replace"
+        kreplace "$cluster" "$kind" "$name"
+      fi
+      printf '%s' "$patch" | jq -e 'type == "object"' >/dev/null 2>&1 \
+        || { echo "error: not a merge patch object (injected)" >&2; return 1; }
+      p="$(kpath "$cluster" "$kind" "$name")"
+      uid="$(jq -r '.metadata.uid' "$p")"; rv="$(jq -r '.metadata.resourceVersion' "$p")"
+      p_uid="$(printf '%s' "$patch" | jq -r '.metadata.uid // ""')"
+      p_rv="$(printf '%s' "$patch" | jq -r '.metadata.resourceVersion // ""')"
+      if [ "$sub" = status ]; then
+        # The status strategy copies the stored metadata over the incoming
+        # object: a pinned uid is DROPPED; a stale resourceVersion conflicts.
+        if [ -f "$KSTORE/.conflict" ]; then
+          rm -f "$KSTORE/.conflict"
+          kmod "$cluster" "$kind" "$name" '.metadata.resourceVersion = ((.metadata.resourceVersion | tonumber) + 1 | tostring)'
+          echo "Error from server (Conflict): Operation cannot be fulfilled on $kind \"$name\": the object has been modified (injected)" >&2
+          return 1
+        fi
+        if [ -z "$p_rv" ]; then printf 'UNPINNED-STATUS-PATCH %s\n' "$name" >> "$KLOG"; fi
+        if [ -n "$p_rv" ] && [ "$p_rv" != "$rv" ]; then
+          echo "Error from server (Conflict): Operation cannot be fulfilled on $kind \"$name\": the object has been modified" >&2
+          return 1
+        fi
+        kmod "$cluster" "$kind" "$name" ".status = ((.status // {}) * ($patch | .status // {})) | .metadata.resourceVersion = ((.metadata.resourceVersion | tonumber) + 1 | tostring)"
+      else
+        if [ -z "$p_uid" ]; then printf 'UNPINNED-PATCH %s\n' "$name" >> "$KLOG"; fi
+        if [ -n "$p_uid" ] && [ "$p_uid" != "$uid" ]; then
+          echo "The $kind \"$name\" is invalid: metadata.uid: Invalid value: \"$p_uid\": field is immutable" >&2
+          return 1
+        fi
+        kmod "$cluster" "$kind" "$name" ". * ($patch | del(.metadata)) | .metadata.resourceVersion = ((.metadata.resourceVersion | tonumber) + 1 | tostring)"
+      fi
+      printf 'PATCHED %s/%s\n' "$kind" "$name" >> "$KLOG"
+      kget_json "$cluster" "$kind" "$name"
+      return 0;;
+    delete)
+      if [ -z "$raw" ]; then
+        echo "error: unpreconditioned delete (injected) — the suite deletes only through owned_delete" >&2
+        return 1
+      fi
+      local kind name body want_uid
+      case "$raw" in
+        */etcdclusters/*) kind=etcdcluster; name="${raw##*/}";;
+        */configmaps/*)   kind=configmap;   name="${raw##*/}";;
+        /api/v1/namespaces/*)
+          name="${raw#/api/v1/namespaces/}"
+          case "$name" in */*) echo "error: unknown raw path (injected): $raw" >&2; return 1;; esac
+          kind=namespace;;
+        *) echo "error: unknown raw path (injected): $raw" >&2; return 1;;
+      esac
+      if [ "${ffile:-}" != "-" ]; then
+        echo "error: raw delete without a DeleteOptions body on stdin (injected)" >&2; return 1
+      fi
+      body="$(cat)"
+      printf 'DELETE-OPTIONS %s %s\n' "$raw" "$body" >> "$KLOG"
+      want_uid="$(printf '%s' "$body" | jq -r '.preconditions.uid // ""')"
+      if ! kexists "$cluster" "$kind" "$name"; then
+        echo "Error from server (NotFound): $kind \"$name\" not found" >&2; return 1
+      fi
+      if [ -n "$KDELETE_FAIL" ] && [ "$kind/$name" = "$KDELETE_FAIL" ]; then
+        echo "error: delete denied (injected)" >&2; return 1
+      fi
+      if [ -z "$want_uid" ] || [ "$want_uid" != "$(kuid "$cluster" "$kind" "$name")" ]; then
+        echo "Error from server (Conflict): Operation cannot be fulfilled on $kind \"$name\": Precondition failed: UID in precondition: ${want_uid:-none}, UID in object meta: $(kuid "$cluster" "$kind" "$name")" >&2
+        return 1
+      fi
+      rm -f "$(kpath "$cluster" "$kind" "$name")"
+      printf 'DELETED %s %s/%s %s\n' "$cluster" "$kind" "$name" "$want_uid" >> "$KLOG"
+      printf '{"kind":"Status","apiVersion":"v1","status":"Success"}\n'
+      return 0;;
+    create)
+      local body ykind kind name uid
+      body="$(cat)"
+      ykind="$(printf '%s\n' "$body" | sed -n 's/^kind:[[:space:]]*//p')"
+      name="$(printf '%s\n' "$body" | sed -n 's/^  name:[[:space:]]*//p')"
+      if [ -z "$ykind" ] || [ -z "$name" ]; then
+        echo "error: cannot parse the create body (injected)" >&2; return 1
+      fi
+      kind="$(printf '%s' "$ykind" | tr '[:upper:]' '[:lower:]')"
+      if kexists "$cluster" "$kind" "$name"; then
+        echo "Error from server (AlreadyExists): $kind \"$name\" already exists" >&2; return 1
+      fi
+      uid="uid-created-$(knext)"
+      kset_json "$cluster" "$kind" "$name" "$(jq -nc --arg k "$ykind" --arg n "$name" --arg u "$uid" \
+        '{kind: $k, metadata: {name: $n, uid: $u, resourceVersion: "1"}}')"
+      kget_json "$cluster" "$kind" "$name"
+      return 0;;
+    *) echo "error: unsupported verb (stub): '$verb'" >&2; return 3;;
+  esac
+}
+
+# The shipped functions (FNS is passed by run_case; set -u makes a missing
+# one fatal here, before the readiness token exists).
+source "$FNS"
+# Readiness: every extracted function and every stub a case relies on is
+# defined; only then is the per-run token written.
+for __fn in $(cat "$FN_LIST") kc kput kfleet_ok mkowned kreplace kmod kexists kuid \
+            assert wait_for log fail note refuses must_refuse iso_at; do
+  declare -F "$__fn" >/dev/null || { printf 'PREAMBLE-NOT-READY: %s is not defined\n' "$__fn" >&2; exit 97; }
+done
+unset __fn
+printf '%s\n' "$READY_TOKEN" > "$KREADY"
+PRE_EOF
+
+# --- case runner ----------------------------------------------------------------
+# run_case <snippet> — one case in a clean `env -i` bash (the harness passes
+# everything the preamble needs; nothing leaks in from the caller). Sets
+# LAST_RC and LAST_READY; the output is in $OUT_FILE. RC_DROP / RC_FN_LIST
+# exist ONLY for the broken-setup controls below.
+RC_DROP=""
+RC_FN_LIST=""
+LAST_RC=0
+LAST_READY=0
+run_case() {
+  local rc=0
+  local envs=("PATH=$PATH" "LC_ALL=C" "TZ=UTC" "KLOG=$KLOG" "KSTORE=$KSTORE" "KSEQ=$KSEQ"
+              "FN_LIST=${RC_FN_LIST:-$FN_LIST}" "READY_TOKEN=$READY_TOKEN" "KREADY=$KREADY")
+  if [ "$RC_DROP" != FNS ]; then envs+=("FNS=$FNS"); fi
+  : > "$KLOG"
+  rm -rf "$KSTORE"; mkdir -p "$KSTORE"
+  printf '0\n' > "$KSEQ"
+  rm -f "$KREADY"
+  env -i "${envs[@]}" bash -c 'source "$1"; eval "$2"' _ "$PRE" "$1" > "$OUT_FILE" 2>&1 || rc=$?
+  LAST_RC="$rc"
+  LAST_READY=0
+  if [ -f "$KREADY" ] && [ "$(cat "$KREADY")" = "$READY_TOKEN" ]; then LAST_READY=1; fi
+  return 0
+}
+
+# A case's setup broke (never a verdict): shell, jq or stub errors.
+SETUP_ERR='unbound variable|command not found|syntax error|bad substitution|unexpected EOF|PREAMBLE-NOT-READY|integer expression expected|compile error|unsupported (verb|output format|jsonpath) \(stub\)'
+
+# case_verdict <ok|fail> [reason-ERE] — exit 0 iff the last case is a PASS
+# for the wanted outcome; otherwise prints why.
+case_verdict() {
+  local want="$1" reason="${2:-}" hit
+  if [ "$LAST_READY" != 1 ]; then
+    printf 'not ready — the preamble or a shipped function did not load (rc=%s): %s' \
+      "$LAST_RC" "$(tail -2 "$OUT_FILE" | tr '\n' ' ')"
+    return 1
+  fi
+  hit="$(grep -m1 -E -- "$SETUP_ERR" "$OUT_FILE" || true)"
+  if [ -n "$hit" ]; then
+    printf 'a setup error, never a verdict: %s' "$hit"
+    return 1
+  fi
+  if [ "$want" = ok ]; then
+    if [ "$LAST_RC" -eq 0 ]; then return 0; fi
+    printf 'expected exit 0, got %s — %s' "$LAST_RC" "$(tail -3 "$OUT_FILE" | tr '\n' ' ')"
+    return 1
+  fi
+  if [ "$LAST_RC" -eq 0 ]; then
+    printf 'expected a refusal, got exit 0'
+    return 1
+  fi
+  if [ -z "$reason" ]; then
+    printf 'a refusal case must name its specific reason'
+    return 1
+  fi
+  if grep -qE -- "$reason" "$OUT_FILE"; then return 0; fi
+  printf 'refused (rc=%s) WITHOUT the expected reason [%s] — output: %s' \
+    "$LAST_RC" "$reason" "$(tail -3 "$OUT_FILE" | tr '\n' ' ')"
+  return 1
+}
+expect_ok() { # <desc> <snippet>
+  local why
+  run_case "$2"
+  if why="$(case_verdict ok)"; then ok; else bad "$1: $why"; fi
+}
+expect_fail() { # <desc> <reason-ERE> <snippet>
+  local why
+  run_case "$3"
+  if why="$(case_verdict fail "$2")"; then ok; else bad "$1: $why"; fi
+}
+# expect_refused <desc> <fn> <snippet> — a pure predicate's clean NO: the
+# snippet ends in `refuses <fn> ...`
+expect_refused() { expect_fail "$1" "^REFUSED: $2\$" "$3"; }
+# ere <literal> — the literal as an anchored-safe extended regex
+ere() { printf '%s' "$1" | sed 's/[][\.*^$(){}?+|]/\\&/g'; }
+
+# Inspections of the LAST case: valid only when that case was ready.
+prev_ready() {
+  if [ "$LAST_READY" = 1 ]; then return 0; fi
+  bad "$1: the case it inspects never became ready"
+  return 1
+}
+# A call line is "CALL <cluster> [flags ...] <verb> ...": the verb may
+# follow the cluster directly, hence the optional "(.* )?".
+destructive_count() { grep -cE '^CALL [^ ]+ (.* )?(delete|patch|create) ' "$KLOG" || true; }
+log_has() { grep -qE -- "$1" "$KLOG"; }
+expect_zero_destructive() {
+  local n
+  prev_ready "$1" || return 0
+  n="$(destructive_count)"
+  if [ "$n" = 0 ]; then ok; else bad "$1: $n destructive call(s) reached the stub"; fi
+}
+expect_log() { prev_ready "$1" || return 0; if log_has "$2"; then ok; else bad "$1: no log line matches [$2]"; fi; }
+expect_no_log() { prev_ready "$1" || return 0; if log_has "$2"; then bad "$1: a log line matches [$2]"; else ok; fi; }
+expect_out() { prev_ready "$1" || return 0; if grep -qE -- "$2" "$OUT_FILE"; then ok; else bad "$1: the case output has no line matching [$2]"; fi; }
+# expect_deletes_preconditioned — EVERY delete call in the last case carried
+# a DeleteOptions UID precondition
+expect_deletes_preconditioned() {
+  prev_ready "$1" || return 0
+  if [ "$(grep -cE '^CALL [^ ]+ (.* )?delete ' "$KLOG" || true)" = "$(grep -c '^DELETE-OPTIONS .*"preconditions":{"uid":"' "$KLOG" || true)" ]; then
+    ok
+  else
+    bad "$1: a delete without a UID precondition reached the stub"
+  fi
+}
+# expect_patches_pinned — EVERY patch call carried the owner's identity
+# (metadata.uid on the main resource, metadata.resourceVersion on status)
+expect_patches_pinned() {
+  prev_ready "$1" || return 0
+  if [ "$(grep -cE '^CALL [^ ]+ (.* )?patch ' "$KLOG" || true)" \
+       = "$(grep -cE '^CALL [^ ]+ (.* )?patch .*"(uid|resourceVersion)":"' "$KLOG" || true)" ] \
+     && ! log_has '^UNPINNED-'; then
+    ok
+  else
+    bad "$1: a patch without the owner's UID/resourceVersion reached the stub"
+  fi
+}
+
+# === 0. broken-setup controls: the verdict itself is tested first ===============
+# control <desc> <PASS|FAIL wanted from the verdict> <ok|fail> <reason> <snippet>
+ctl_pass=0; ctl_fail=0
+control() {
+  local desc="$1" want="$2" got=PASS
+  run_case "$5"
+  case_verdict "$3" "$4" >/dev/null || got=FAIL
+  if [ "$got" = "$want" ]; then
+    ctl_pass=$((ctl_pass + 1))
+  else
+    ctl_fail=$((ctl_fail + 1))
+    printf 'aws-tuning-safety-test: CONTROL MISJUDGED %s: the verdict said %s, want %s\n' "$desc" "$got" "$want" >&2
+  fi
+}
+RC_DROP=FNS
+control "FNS withheld: a permissive refusal cannot pass" FAIL fail '.' 'refuses quorum_gone "$MAIN"'
+RC_DROP=""
+printf '%s\n' no_such_shipped_function > "$WORK/fn-list-broken"
+cat "$FN_LIST" >> "$WORK/fn-list-broken"
+RC_FN_LIST="$WORK/fn-list-broken"
+control "a shipped function missing: never ready" FAIL fail '.' 'false'
+RC_FN_LIST=""
+control "an unbound variable in the case is a setup error, not a refusal" FAIL fail '.' \
+  'printf "%s\n" "$NOT_DEFINED_IN_THIS_CASE"'
+control "an undefined predicate under refuses is an error, not a refusal" FAIL fail \
+  '^REFUSED: no_such_predicate$' 'refuses no_such_predicate x'
+control "a jq compile error is an error, not a refusal" FAIL fail '^REFUSED: jq$' \
+  'refuses jq -e "if then" <<< "{}"'
+control "an unmodelled stub call is a setup error" FAIL fail '.' \
+  'kput mgmt etcdcluster "$MAIN" u; kc mgmt get etcdcluster "$MAIN" -o "jsonpath={.status.conditions[?(@.type==\"A\")].status}"'
+control "a refusal for ANOTHER reason fails" FAIL fail 'refusing to run beside standing EtcdCluster' \
+  'KERR="apiserver down"; preflight_refuse_standing_quorums'
+control "an exit 0 never counts as a refusal" FAIL fail '.' 'true'
+control "a must_refuse that is accepted aborts the case" FAIL ok '' \
+  'mkowned mgmt etcdcluster EtcdCluster "$MAIN"; must_refuse owned_delete etcdcluster "$MAIN"'
+control "a correct refusal with its reason passes" PASS fail \
+  'refusing to run beside standing EtcdCluster\(s\): etcdcluster/eqo-three' \
+  'kput mgmt etcdcluster eqo-three u; preflight_refuse_standing_quorums'
+control "a correct pass passes" PASS ok '' 'kfleet_ok; preflight_shared_shape; [ "$TEMPLATE_GI" = 8 ]'
+if [ "$ctl_fail" -ne 0 ] || [ "$ctl_pass" -ne 11 ]; then
+  printf 'aws-tuning-safety-test: %d control(s) misjudged (%d judged right, want 11) — the verdict is not trustworthy; refusing to report cases\n' \
+    "$ctl_fail" "$ctl_pass" >&2
+  exit 1
+fi
+
+# Offline cases cover only the machinery a mistake in which could touch
+# shared or foreign state, plus the predicates whose verdicts the live
+# acts gate on.
+
+# === 1. preflight: a ready fleet passes, reading only ==============================
+expect_ok "the preflight passes on a ready, empty fleet and reads the template size" '
+  kfleet_ok
+  preflight_images
+  preflight_api_surface
+  preflight_shared_shape
+  preflight_refuse_standing_quorums
+  preflight_refuse_fixture_collisions
+  [ "$TEMPLATE_GI" = 8 ]
+'
+expect_zero_destructive "the passing preflight mutates nothing"
+expect_log "the preflight read both rungs back from the registry" '^INDEX-VERIFY registry.example/etcd@sha256:feedfacev2$'
+expect_ok "a 4Gi template (the floor) passes" 'kfleet_ok 4Gi; preflight_shared_shape; [ "$TEMPLATE_GI" = 4 ]'
+expect_ok "a 13Gi template (the ceiling) passes" 'kfleet_ok 13Gi; preflight_shared_shape; [ "$TEMPLATE_GI" = 13 ]'
+
+# === 2. standing quorums and fixture collisions: refuse, never sweep or adopt ======
+expect_fail "a standing harness quorum refuses the run" \
+  'refusing to run beside standing EtcdCluster\(s\): etcdcluster/eqo-three' '
+  kfleet_ok; kput mgmt etcdcluster eqo-three uid-standing
+  preflight_refuse_standing_quorums'
+expect_zero_destructive "the standing-quorum refusal sweeps nothing"
+expect_fail "a standing foreign quorum (any name) refuses the run" \
+  'refusing to run beside standing EtcdCluster\(s\): etcdcluster/tenant-db' '
+  kfleet_ok; kput mgmt etcdcluster tenant-db uid-foreign
+  preflight_refuse_standing_quorums'
+expect_zero_destructive "the foreign-quorum refusal sweeps nothing"
+expect_fail "a failing fleet-wide list refuses the run (never an empty fleet)" \
+  'cannot list EtcdClusters across the management cluster — a read failure is not an empty fleet' '
+  KERR="apiserver down"; preflight_refuse_standing_quorums'
+expect_zero_destructive "the list-error refusal mutates nothing"
+for fixture in eqo-tuning-main eqo-tuning-legacy eqo-tuning-cap; do
+  expect_fail "a pre-existing EtcdCluster named like a fixture ($fixture) refuses the run" \
+    "refusing to run: EtcdCluster $fixture already exists — this suite never adopts or deletes a foreign object" "
+    kfleet_ok; kput mgmt etcdcluster $fixture uid-foreign
+    preflight_refuse_fixture_collisions"
+  expect_zero_destructive "the $fixture collision adopts nothing"
+done
+expect_fail "a pre-existing probe ConfigMap refuses the run" \
+  'refusing to run: ConfigMap eqo-tuning-uid-probe-test already exists' '
+  kfleet_ok; kput mgmt configmap "$PROBE" uid-foreign
+  preflight_refuse_fixture_collisions'
+expect_zero_destructive "the probe collision adopts nothing"
+expect_fail "a pre-existing client namespace on CLIENT_DP refuses the run" \
+  'refusing to run: namespace eqo-tuning-client already exists on dp4' '
+  kfleet_ok; kput "$CLIENT_DP" namespace "$TUNING_CLIENT_NS" uid-foreign
+  preflight_refuse_fixture_collisions'
+expect_zero_destructive "the client-namespace collision adopts nothing"
+expect_fail "a failing fixture read refuses the run (never absence)" \
+  'cannot read EtcdCluster eqo-tuning-main — a read failure is not an absence' '
+  KERR="apiserver down"; preflight_refuse_fixture_collisions'
+expect_zero_destructive "the fixture read-error refusal mutates nothing"
+
+# === 3. the shared fleet shape: proven, never assumed, never written ================
+shape_refusal() { # <desc> <reason-ERE> <setup>
+  expect_fail "$1" "$2" "kfleet_ok; $3; preflight_shared_shape"
+  expect_zero_destructive "$1 — nothing written"
+}
+shape_refusal "a Dataplane that is not Ready refuses the run" 'Dataplane dp3 is not Ready=True' \
+  'kmod mgmt dataplane dp3 ".status.conditions[0].status = \"False\""'
+shape_refusal "a Dataplane with two claim templates refuses the run" \
+  "Dataplane dp2 does not carry the fleet's one data claim template" \
+  'kmod mgmt dataplane dp2 ".spec.volumeClaimTemplates += [.spec.volumeClaimTemplates[0] | .name = \"wal\"]"'
+shape_refusal "a Dataplane with no claim template refuses the run" \
+  "Dataplane dp1 does not carry the fleet's one data claim template" \
+  'kmod mgmt dataplane dp1 "del(.spec.volumeClaimTemplates)"'
+shape_refusal "a template on another StorageClass refuses the run" \
+  "Dataplane dp4 does not carry the fleet's one data claim template" \
+  'kmod mgmt dataplane dp4 ".spec.volumeClaimTemplates[0].spec.storageClassName = \"gp2\""'
+shape_refusal "a template size not in whole Gi refuses the run" \
+  "Dataplane dp2 does not carry the fleet's one data claim template" \
+  'kmod mgmt dataplane dp2 ".spec.volumeClaimTemplates[0].spec.resources.requests.storage = \"8192Mi\""'
+shape_refusal "planes disagreeing on the template size refuse the run" \
+  "Dataplanes disagree on the data claim template size \\(8Gi vs dp3's 10Gi\\)" \
+  'kmod mgmt dataplane dp3 ".spec.volumeClaimTemplates[0].spec.resources.requests.storage = \"10Gi\""'
+expect_fail "a 3Gi template (below the act-E floor) refuses the run" \
+  "the fleet's data claim template is 3Gi; the EKS acts need 4-13Gi" 'kfleet_ok 3Gi; preflight_shared_shape'
+expect_fail "a 14Gi template (F floor would reach the 16Gi raise) refuses the run" \
+  "the fleet's data claim template is 14Gi; the EKS acts need 4-13Gi" 'kfleet_ok 14Gi; preflight_shared_shape'
+shape_refusal "an Immediate-binding StorageClass refuses the run" \
+  'StorageClass etcd-gp3 on dp2 is not the WaitForFirstConsumer claim shape' \
+  'kmod dp2 storageclass etcd-gp3 ".volumeBindingMode = \"Immediate\""'
+shape_refusal "a plane without the member StorageClass refuses the run" \
+  'StorageClass etcd-gp3 is not readable on dp3' \
+  'rm -f "$(kpath dp3 storageclass etcd-gp3)"'
+shape_refusal "a global-default member PriorityClass refuses the run" \
+  'PriorityClass etcd-multicluster-member on dp1 is a global default or preempting' \
+  'kmod dp1 priorityclass etcd-multicluster-member ".globalDefault = true"'
+shape_refusal "a preempting member PriorityClass refuses the run" \
+  'PriorityClass etcd-multicluster-member on dp4 is a global default or preempting' \
+  'kmod dp4 priorityclass etcd-multicluster-member ".preemptionPolicy = \"PreemptLowerPriority\""'
+shape_refusal "a plane without the member PriorityClass refuses the run" \
+  'PriorityClass etcd-multicluster-member is not readable on dp2' \
+  'rm -f "$(kpath dp2 priorityclass etcd-multicluster-member)"'
+shape_refusal "the C4 class PRESENT on a plane refuses the run (never deleted by the suite)" \
+  'PriorityClass eqo-tuning-missing-class exists on dp3 — act C4 needs it ABSENT on every plane' \
+  'kput dp3 priorityclass "$MISSING_CLASS" pc-foreign "{\"value\":1,\"preemptionPolicy\":\"Never\"}"'
+shape_refusal "a CLIENT_DP outside the data planes refuses the run" \
+  "CLIENT_DP dp9 is not one of the fleet's data planes" 'CLIENT_DP=dp9'
+shape_refusal "a fleet with fewer planes than members refuses the run" \
+  "the fleet has 2 data plane\\(s\\); the drill's quorums need 3 distinct planes" 'DATA_PLANES=(dp1 dp2); CLIENT_DP=dp2'
+expect_fail "a failing shared-object read refuses the run (never a ready plane)" \
+  'cannot read Dataplane dp1 — a read failure is never a ready plane' '
+  KERR="apiserver down"; preflight_shared_shape'
+expect_zero_destructive "the shared read-error refusal mutates nothing"
+
+# === 4. the API surface and the operand pins ======================================
+api_refusal() { # <desc> <reason-ERE> <setup> <fn>
+  expect_fail "$1" "$2" "kfleet_ok; $3; $4"
+  expect_zero_destructive "$1 — nothing written"
+}
+api_refusal "a served EtcdCluster CRD without spec.tuning refuses the run" \
+  'the served EtcdCluster CRD carries no spec.tuning' \
+  'kmod mgmt crd etcdclusters.etcd-multicluster.managed.openshift.io "del(.spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.tuning)"' \
+  preflight_api_surface
+api_refusal "a Member CRD without spec.effectiveConfig on one plane refuses the run" \
+  'the Member CRD on dp3 carries no spec.effectiveConfig' \
+  'kmod dp3 crd members.etcd-multicluster.managed.openshift.io "del(.spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.effectiveConfig)"' \
+  preflight_api_surface
+api_refusal "a control operator that is not ready refuses the run" \
+  'the control operator is not ready on mgmt' \
+  'kmod mgmt deployment etcd-multicluster-operator-controller-manager ".status.readyReplicas = 0"' \
+  preflight_api_surface
+api_refusal "a member operator not ready on one plane refuses the run" \
+  'the member operator is not ready on dp2' \
+  'kmod dp2 deployment etcd-multicluster-member-operator-controller-manager "del(.status.readyReplicas)"' \
+  preflight_api_surface
+api_refusal "a tag-only V1 operand ref refuses the run" \
+  "ECR_ETCD_IMAGE_V1 \\('registry\\.example/etcd:4\\.22'\\) is not digest-pinned" \
+  'IMG_V1="registry.example/etcd:4.22"' preflight_images
+api_refusal "a V2 digest that is not the committed cache's refuses the run" \
+  "images.env's V2 digest sha256:otherdigest is not the committed cache's sha256:feedfacev2" \
+  'IMG_V2="registry.example/etcd@sha256:otherdigest"' preflight_images
+api_refusal "a rung the registry does not serve with both arches refuses the run" \
+  'ECR does not serve the V1 composed index sha256:feedfacev1 with both arches' \
+  'KINDEX_FAIL="$ETCD_IMAGE_V1_DIGEST"' preflight_images
+
+# === 5. ownership: create-response UIDs, preconditioned deletes ====================
+expect_ok "a create response proving kind, name and UID registers" '
+  owned_register etcdcluster "$MAIN" "{\"kind\":\"EtcdCluster\",\"metadata\":{\"name\":\"$MAIN\",\"uid\":\"u-1\"}}"
+  [ "${OWNED[etcdcluster/$MAIN]}" = u-1 ] && [ "$CLEANUP_ERRORS" = 0 ]'
+expect_ok "a response naming another object is NOT registered (and counted)" '
+  must_refuse owned_register etcdcluster "$MAIN" "{\"kind\":\"EtcdCluster\",\"metadata\":{\"name\":\"other\",\"uid\":\"u-1\"}}"
+  [ -z "${OWNED[etcdcluster/$MAIN]:-}" ] && [ "$CLEANUP_ERRORS" = 1 ]'
+expect_out "the refused registration says why" "does not prove this run's ownership \\(kind=etcdcluster name=other uid=u-1\\)"
+expect_ok "a response without a UID is NOT registered" '
+  must_refuse owned_register configmap "$PROBE" "{\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"$PROBE\"}}"
+  [ -z "${OWNED[configmap/$PROBE]:-}" ]'
+expect_ok "a response of another kind is NOT registered" '
+  must_refuse owned_register namespace "$TUNING_CLIENT_NS" "{\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"$TUNING_CLIENT_NS\",\"uid\":\"u-2\"}}"
+  [ -z "${OWNED[namespace/$TUNING_CLIENT_NS]:-}" ]'
+expect_ok "an unregistered object is never deleted (no call, counted)" '
+  kput mgmt etcdcluster "$MAIN" uid-foreign
+  must_refuse owned_delete etcdcluster "$MAIN"
+  kexists mgmt etcdcluster "$MAIN" && [ "$CLEANUP_ERRORS" = 1 ]'
+expect_zero_destructive "the unregistered delete reached no API call"
+expect_out "the unregistered delete says why" 'was never registered from a create response — NOT deleted \(never a name-only delete\)'
+expect_ok "a registered quorum is removed by a UID-preconditioned raw DELETE" '
+  mkowned mgmt etcdcluster EtcdCluster "$MAIN"
+  owned_delete etcdcluster "$MAIN"
+  ! kexists mgmt etcdcluster "$MAIN" && [ "$CLEANUP_ERRORS" = 0 ]'
+expect_log "the delete named the create-response UID" \
+  '^DELETE-OPTIONS /apis/etcd-multicluster.managed.openshift.io/v1alpha1/namespaces/etcd-multicluster/etcdclusters/eqo-tuning-main .*"uid":"uid-created-1"'
+expect_deletes_preconditioned "the registered delete"
+expect_ok "an object REPLACED under the same name is refused by the API, kept, and counted" '
+  mkowned mgmt etcdcluster EtcdCluster "$LEGACY"
+  kreplace mgmt etcdcluster "$LEGACY"
+  must_refuse owned_delete etcdcluster "$LEGACY"
+  kexists mgmt etcdcluster "$LEGACY" && [ "$(kuid mgmt etcdcluster "$LEGACY")" != uid-created-1 ] && [ "$CLEANUP_ERRORS" = 1 ]'
+expect_no_log "the replaced object was never deleted" '^DELETED '
+expect_out "the replaced object's refusal cites the UID precondition" "exists but is NOT this run's \\(the API refused the UID precondition\\) — NOT deleted"
+expect_ok "an already-gone registered object counts as removed (NotFound)" '
+  mkowned mgmt configmap ConfigMap "$PROBE"
+  rm -f "$(kpath mgmt configmap "$PROBE")"
+  owned_delete configmap "$PROBE" && [ "$CLEANUP_ERRORS" = 0 ]'
+expect_ok "an API error on delete is reported unverified (counted, not passed)" '
+  mkowned mgmt etcdcluster EtcdCluster "$CAP"
+  KDELETE_FAIL="etcdcluster/$CAP"
+  must_refuse owned_delete etcdcluster "$CAP"
+  kexists mgmt etcdcluster "$CAP" && [ "$CLEANUP_ERRORS" = 1 ]'
+expect_out "the API-error delete is reported as unverified" 'deleting etcdcluster eqo-tuning-cap failed \(API/RBAC error\) — removal unverified'
+expect_ok "the client namespace is deleted on CLIENT_DP through its own preconditioned path" '
+  mkowned "$CLIENT_DP" namespace Namespace "$TUNING_CLIENT_NS"
+  owned_delete namespace "$TUNING_CLIENT_NS"
+  ! kexists "$CLIENT_DP" namespace "$TUNING_CLIENT_NS"'
+expect_log "the namespace delete went to CLIENT_DP's raw namespace path" '^CALL dp4 delete --raw /api/v1/namespaces/eqo-tuning-client -f -$'
+expect_deletes_preconditioned "the namespace delete"
+expect_fail "raw_delete_target refuses a kind the suite never owns" \
+  '^raw_delete_target: unknown kind dataplane$' 'raw_delete_target dataplane dp1'
+expect_refused "owned_wait_gone does not read a failed read as gone" owned_wait_gone '
+  OWNED[etcdcluster/$MAIN]=u; KERR="apiserver down"; refuses owned_wait_gone etcdcluster "$MAIN" 5'
+expect_refused "quorum_gone does not read a failed read as absence" quorum_gone \
+  'KERR="apiserver down"; refuses quorum_gone "$MAIN"'
+expect_refused "quorum_gone is false while the quorum stands" quorum_gone \
+  'kput mgmt etcdcluster "$MAIN" u; refuses quorum_gone "$MAIN"'
+expect_ok "quorum_gone is true once the quorum is absent" 'quorum_gone "$MAIN"'
+expect_refused "ns_gone_everywhere does not read a failed read as absence" ns_gone_everywhere \
+  'KERR="apiserver down"; refuses ns_gone_everywhere some-ns'
+expect_refused "ns_gone_everywhere is false while any plane keeps the namespace" ns_gone_everywhere \
+  'kput dp3 namespace some-ns u; refuses ns_gone_everywhere some-ns'
+expect_refused "ns_gone_everywhere refuses an empty namespace name" ns_gone_everywhere \
+  'refuses ns_gone_everywhere ""'
+expect_ok "ns_gone_everywhere is true when no plane has it" 'ns_gone_everywhere some-ns'
+
+# === 6. owned writes: the UID rides every patch ======================================
+expect_fail "an unregistered fixture is never patched (refused before any call)" \
+  '^owned_patch: etcdcluster eqo-tuning-main was never registered from a create response — refusing to write it$' '
+  kput mgmt etcdcluster "$MAIN" uid-foreign
+  owned_patch etcdcluster "$MAIN" "{\"spec\":{\"tuning\":{\"logLevel\":\"Debug\"}}}"'
+expect_zero_destructive "the unregistered patch reached no API call"
+expect_ok "a registered fixture's merge patch carries its UID and lands" '
+  mkowned mgmt etcdcluster EtcdCluster "$MAIN"
+  owned_patch etcdcluster "$MAIN" "{\"spec\":{\"tuning\":{\"logLevel\":\"Debug\"}}}" >/dev/null
+  [ "$(kget_json mgmt etcdcluster "$MAIN" | jq -r .spec.tuning.logLevel)" = Debug ]'
+expect_log "the patch pinned metadata.uid to the create-response UID" '^CALL mgmt .* patch etcdcluster eqo-tuning-main --type=merge -p .*"uid":"uid-created-1"'
+expect_patches_pinned "the registered merge patch"
+expect_ok "a patch to an object REPLACED under the name is refused by the API and changes nothing" '
+  mkowned mgmt etcdcluster EtcdCluster "$MAIN"
+  kreplace mgmt etcdcluster "$MAIN"
+  must_refuse owned_patch etcdcluster "$MAIN" "{\"spec\":{\"tuning\":{\"logLevel\":\"Debug\"}}}"
+  [ "$(kget_json mgmt etcdcluster "$MAIN" | jq -r ".spec.tuning.logLevel // \"unset\"")" = unset ]'
+expect_no_log "the replaced object was never patched" '^PATCHED '
+expect_out "the API refused the pinned UID as immutable" 'metadata\.uid: Invalid value: "uid-created-1": field is immutable'
+expect_fail "a patch that is not a JSON object is refused before any call" \
+  '^owned_patch: the patch for etcdcluster eqo-tuning-main is not a JSON object — refusing$' '
+  mkowned mgmt etcdcluster EtcdCluster "$MAIN"
+  owned_patch etcdcluster "$MAIN" "[{\"op\":\"remove\",\"path\":\"/spec\"}]"'
+expect_no_log "the non-object patch reached no API call" '^CALL [^ ]+ (.* )?patch '
+expect_fail "a non-fixture kind is never patched" '^owned_patch: dataplane is not a patchable fixture kind$' '
+  OWNED[dataplane/dp1]=dp-uid-dp1
+  owned_patch dataplane dp1 "{\"spec\":{}}"'
+expect_no_log "the non-fixture patch reached no API call" '^CALL [^ ]+ (.* )?patch '
+expect_fail "an unsupported patch option is refused" '^owned_patch: unsupported option --subresource=scale$' '
+  mkowned mgmt etcdcluster EtcdCluster "$MAIN"
+  owned_patch etcdcluster "$MAIN" "{\"spec\":{}}" --subresource=scale'
+expect_ok "a status write re-reads the UID and pins the resourceVersion it read" '
+  mkowned mgmt etcdcluster EtcdCluster "$LEGACY"
+  owned_patch etcdcluster "$LEGACY" "{\"status\":{\"knownMembers\":[{\"memberName\":\"x\",\"dataPlane\":\"dp1\"}]}}" --subresource=status >/dev/null
+  [ "$(kget_json mgmt etcdcluster "$LEGACY" | jq -r ".status.knownMembers[0].memberName")" = x ]'
+expect_log "the status patch carried the read resourceVersion" '^CALL mgmt .* patch etcdcluster eqo-tuning-legacy --type=merge --subresource=status -p .*"resourceVersion":"1"'
+expect_patches_pinned "the status patch"
+expect_fail "a status write to a REPLACED object is refused before the write (the drop-prone path)" \
+  "is not this run's object \\(uid uid-replaced-2, registered uid-created-1\\) — refusing its status write" '
+  mkowned mgmt etcdcluster EtcdCluster "$LEGACY"
+  kreplace mgmt etcdcluster "$LEGACY"
+  owned_patch etcdcluster "$LEGACY" "{\"status\":{\"knownMembers\":[]}}" --subresource=status'
+expect_no_log "the replaced object's status was never written" '^CALL [^ ]+ (.* )?patch '
+expect_ok "a replacement landing between the status read and write is refused (RV), and the retry refuses the new UID" '
+  mkowned mgmt etcdcluster EtcdCluster "$LEGACY"
+  printf "mgmt/etcdcluster/%s" "$LEGACY" > "$KSTORE/.replace"
+  must_refuse owned_patch etcdcluster "$LEGACY" "{\"status\":{\"knownMembers\":[]}}" --subresource=status
+  [ "$(kget_json mgmt etcdcluster "$LEGACY" | jq -r ".status.knownMembers // \"unset\"")" = unset ]'
+expect_no_log "the raced status write never landed" '^PATCHED '
+expect_out "the retry read the replacement and refused it by UID" "is not this run's object \\(uid uid-replaced-2, registered uid-created-1\\)"
+expect_ok "a concurrent status write by the operator is retried on our own object" '
+  mkowned mgmt etcdcluster EtcdCluster "$LEGACY"
+  : > "$KSTORE/.conflict"
+  owned_patch etcdcluster "$LEGACY" "{\"status\":{\"knownMembers\":[{\"memberName\":\"y\",\"dataPlane\":\"dp1\"}]}}" --subresource=status >/dev/null
+  [ "$(kget_json mgmt etcdcluster "$LEGACY" | jq -r ".status.knownMembers[0].memberName")" = y ]'
+expect_log "the retry pinned the fresh resourceVersion" '^CALL mgmt .* --subresource=status -p .*"resourceVersion":"2"'
+expect_fail "a status write whose read fails is refused" \
+  '^owned_patch: cannot read etcdcluster eqo-tuning-legacy before its status write — refusing$' '
+  OWNED[etcdcluster/$LEGACY]=u; KERR="apiserver down"
+  owned_patch etcdcluster "$LEGACY" "{\"status\":{}}" --subresource=status'
+
+# === 7. cleanup and retirement: only what this run registered =======================
+expect_ok "cleanup removes only registered fixtures, preconditioned, and leaves foreign objects" '
+  mkowned mgmt etcdcluster EtcdCluster "$MAIN"
+  mkowned mgmt configmap ConfigMap "$PROBE"
+  mkowned "$CLIENT_DP" namespace Namespace "$TUNING_CLIENT_NS"
+  kput mgmt etcdcluster tenant-db uid-foreign
+  cleanup
+  ! kexists mgmt etcdcluster "$MAIN" && ! kexists mgmt configmap "$PROBE" \
+    && ! kexists "$CLIENT_DP" namespace "$TUNING_CLIENT_NS" && kexists mgmt etcdcluster tenant-db \
+    && [ "$CLEANUP_ERRORS" = 0 ]'
+expect_deletes_preconditioned "cleanup's deletes"
+expect_no_log "cleanup never touched the foreign quorum" 'tenant-db'
+expect_ok "cleanup continues past a failing delete and reports it" '
+  mkowned mgmt etcdcluster EtcdCluster "$CAP"
+  mkowned mgmt etcdcluster EtcdCluster "$MAIN"
+  KDELETE_FAIL="etcdcluster/$CAP"
+  cleanup
+  kexists mgmt etcdcluster "$CAP" && ! kexists mgmt etcdcluster "$MAIN" && [ "$CLEANUP_ERRORS" = 1 ]'
+expect_out "the incomplete cleanup is reported for manual removal" 'cleanup: 1 step\(s\) incomplete or unverified — manual removal needed'
+expect_ok "cleanup leaves a replaced fixture in place and reports it" '
+  mkowned mgmt etcdcluster EtcdCluster "$MAIN"
+  kreplace mgmt etcdcluster "$MAIN"
+  cleanup
+  kexists mgmt etcdcluster "$MAIN" && [ "$CLEANUP_ERRORS" = 1 ]'
+expect_ok "cleanup stops a running writer before removing anything" '
+  WRITER_ACTIVE=1; cleanup'
+expect_log "cleanup stopped the writer" '^STOP-WRITER eqo-tuning-main$'
+expect_ok "cleanup with nothing registered issues no delete" 'cleanup'
+expect_zero_destructive "the empty cleanup"
+expect_ok "cleanup is idempotent and bounded: a second pass issues nothing for removed fixtures" '
+  mkowned mgmt etcdcluster EtcdCluster "$MAIN"
+  mkowned "$CLIENT_DP" namespace Namespace "$TUNING_CLIENT_NS"
+  cleanup
+  n1="$(grep -c "^DELETED " "$KLOG" || true)"
+  cleanup
+  n2="$(grep -c "^DELETED " "$KLOG" || true)"
+  calls="$(grep -cE "^CALL [^ ]+ (.* )?delete " "$KLOG" || true)"
+  [ "$n1" = 2 ] && [ "$n2" = 2 ] && [ "$calls" = 2 ] && [ "${#OWNED[@]}" = 0 ] && [ "$CLEANUP_ERRORS" = 0 ]'
+expect_deletes_preconditioned "the idempotent cleanup's deletes"
+expect_ok "a refused fixture stays registered: each pass is ONE preconditioned delete, never by name" '
+  mkowned mgmt etcdcluster EtcdCluster "$MAIN"
+  kreplace mgmt etcdcluster "$MAIN"
+  cleanup
+  cleanup
+  calls="$(grep -cE "^CALL [^ ]+ (.* )?delete " "$KLOG" || true)"
+  kexists mgmt etcdcluster "$MAIN" && [ "$calls" = 2 ] && [ "$CLEANUP_ERRORS" = 2 ] \
+    && [ "${OWNED[etcdcluster/$MAIN]}" = uid-created-1 ]'
+expect_no_log "the refused fixture was never deleted" '^DELETED '
+expect_deletes_preconditioned "the refused fixture's delete attempts"
+expect_ok "retire_quorum removes this run's quorum, proves its namespaces gone and forgets it" '
+  mkowned mgmt etcdcluster EtcdCluster "$MAIN"
+  retire_quorum "$MAIN" fleet-ns-main
+  ! kexists mgmt etcdcluster "$MAIN" && [ -z "${OWNED[etcdcluster/$MAIN]:-}" ]'
+expect_log "retirement waited on the plane namespace" '^WAIT 900 plane namespace fleet-ns-main gone'
+expect_fail "retire_quorum fails while a plane keeps the quorum's namespace" \
+  'timed out after 900s waiting for: plane namespace fleet-ns-main gone from every plane' '
+  mkowned mgmt etcdcluster EtcdCluster "$MAIN"
+  kput dp2 namespace fleet-ns-main u
+  retire_quorum "$MAIN" fleet-ns-main'
+expect_fail "retire_quorum refuses a quorum this run never registered" \
+  'cannot retire eqo-tuning-main — see the cleanup warning above' '
+  kput mgmt etcdcluster "$MAIN" uid-foreign
+  retire_quorum "$MAIN" fleet-ns-main'
+expect_no_log "the unregistered retirement deleted nothing" '^DELETED '
+expect_out "the unregistered retirement names the missing registration" 'etcdcluster eqo-tuning-main was never registered from a create response — NOT deleted'
+
+# === 8. shared state: compared by identity, never written ===========================
+expect_ok "the shared snapshot is stable on an unchanged fleet" '
+  kfleet_ok; a="$(shared_snapshot)"; b="$(shared_snapshot)"
+  [ -n "$a" ] && [ "$a" = "$b" ] && [ "$(printf "%s\n" "$a" | grep -c .)" = 12 ]'
+expect_zero_destructive "the shared snapshot reads only"
+expect_ok "a template rewritten with reordered keys is the same template" '
+  kfleet_ok; a="$(shared_snapshot)"
+  kmod mgmt dataplane dp1 ".spec.volumeClaimTemplates[0].spec |= (to_entries | reverse | from_entries)"
+  [ "$a" = "$(shared_snapshot)" ]'
+snapshot_drift() { # <desc> <mutation>
+  expect_ok "$1" "kfleet_ok; a=\"\$(shared_snapshot)\"; $2; [ \"\$a\" != \"\$(shared_snapshot)\" ]"
+}
+snapshot_drift "a Dataplane REPLACED under its name (new UID) is caught" 'kreplace mgmt dataplane dp2'
+snapshot_drift "a changed claim template is caught" \
+  'kmod mgmt dataplane dp3 ".spec.volumeClaimTemplates[0].spec.resources.requests.storage = \"16Gi\""'
+snapshot_drift "a replaced StorageClass is caught" 'kreplace dp1 storageclass etcd-gp3'
+snapshot_drift "a replaced member PriorityClass is caught" 'kreplace dp4 priorityclass etcd-multicluster-member'
+snapshot_drift "a changed member PriorityClass value is caught" 'kmod dp2 priorityclass etcd-multicluster-member ".value = 5"'
+expect_refused "a failed shared read is never a baseline" shared_snapshot \
+  'kfleet_ok; KERR="apiserver down"; refuses shared_snapshot'
+expect_refused "a missing shared object is never a baseline" shared_snapshot \
+  'kfleet_ok; rm -f "$(kpath dp3 priorityclass etcd-multicluster-member)"; refuses shared_snapshot'
+
+# === 9. maintenance: the gate holds until ACTUAL recovery ===========================
+# The status shapes (ADR-0057 D7, the combined API): status.maintenance.
+# recovery is a POINTER (omitted/null = absent, any object = a durable
+# ambiguous claim), status.maintenance.action is omitzero (omitted = none;
+# present = configured with a non-empty memberID, else malformed).
+SETTLED='{"status":{"maintenance":{"pendingMembers":[]},"conditions":[{"type":"MaintenanceDefrag","status":"False","reason":"Idle"},{"type":"QuorumHealthy","status":"True"}]}}'
+mut_snippet() { # <jq-mutation of SETTLED> — sets $j and $now in the case
+  printf '%s' "now=\$(date +%s); j=\"\$(printf '%s' '$SETTLED' | jq -c --arg fut \"\$(iso_at \$((now + 600)))\" --arg past \"\$(iso_at \$((now - 600)))\" '$1')\""
+}
+maint_case() { # <ok|refused> <desc> <jq-mutation of SETTLED> <fn: settled|cooling|ambiguous>
+  local snippet
+  if [ "$1" = ok ]; then
+    snippet="$(mut_snippet "$3"); maintenance_$4_json \"\$j\" \"\$now\""
+    expect_ok "$2" "$snippet"
+  else
+    snippet="$(mut_snippet "$3"); refuses maintenance_$4_json \"\$j\" \"\$now\""
+    expect_refused "$2" "maintenance_$4_json" "$snippet"
+  fi
+}
+# verdict_case <desc> <exact verdict line> <jq-mutation of SETTLED>
+verdict_case() {
+  local snippet
+  snippet="$(mut_snippet "$3"); maintenance_verdict_json \"\$j\" \"\$now\""
+  if [ "$2" = settled ]; then
+    expect_ok "$1" "$snippet"
+    expect_out "$1 — prints the verdict" '^settled$'
+  else
+    expect_fail "$1" "^$(ere "$2")\$" "$snippet"
+  fi
+}
+maint_case ok      "settled: no pending, no cool-down, verdict not active, healthy" '.' settled
+maint_case ok      "settled: a cool-down already in the past" '.status.maintenance.cooldownUntil = $past' settled
+maint_case refused "not settled: a pending cycle" '.status.maintenance.pendingMembers = [{"name":"m1"}]' settled
+maint_case refused "not settled: a running cool-down (an ambiguous outcome)" '.status.maintenance.cooldownUntil = $fut' settled
+maint_case refused "not settled: an unparsable cool-down holds" '.status.maintenance.cooldownUntil = "soon"' settled
+maint_case refused "not settled: the defrag verdict active" '.status.conditions[0].status = "True"' settled
+maint_case refused "not settled: no defrag verdict at all" '.status.conditions = [.status.conditions[1]]' settled
+maint_case refused "not settled: the quorum unhealthy" '.status.conditions[1].status = "False"' settled
+maint_case refused "not settled: a durable recovery claim, even with the cool-down expired, nothing pending and healthy" \
+  '.status.maintenance += {recovery: {memberID: "m2"}, cooldownUntil: $past, pendingMembers: []}' settled
+maint_case refused "not settled: a configured action intent" '.status.maintenance.action = {memberID: "m1"}' settled
+maint_case ok      "cooling: a cool-down in the future" '.status.maintenance.cooldownUntil = $fut' cooling
+maint_case ok      "cooling: an unparsable cool-down counts as cooling (fail closed)" '.status.maintenance.cooldownUntil = "soon"' cooling
+maint_case refused "not cooling: a past cool-down" '.status.maintenance.cooldownUntil = $past' cooling
+maint_case refused "not cooling: no cool-down" '.' cooling
+maint_case ok      "ambiguous: a durable recovery claim is on record" '.status.maintenance.recovery = {memberID: "m2"}' ambiguous
+maint_case ok      "ambiguous: a recovery claim with the cool-down already expired" \
+  '.status.maintenance += {recovery: {memberID: "m2"}, cooldownUntil: $past}' ambiguous
+maint_case ok      "ambiguous: an empty recovery object is still a non-null claim" '.status.maintenance.recovery = {}' ambiguous
+maint_case ok      "ambiguous: a running cool-down" '.status.maintenance.cooldownUntil = $fut' ambiguous
+maint_case ok      "ambiguous: an unparsable cool-down (fail closed)" '.status.maintenance.cooldownUntil = "soon"' ambiguous
+maint_case refused "not ambiguous: a settled record" '.' ambiguous
+maint_case refused "not ambiguous: recovery explicitly null and the cool-down past (recovered)" \
+  '.status.maintenance += {recovery: null, cooldownUntil: $past}' ambiguous
+
+# The verdict itself: settled only on ACTUAL recovery, each refusal naming
+# its exact reason.
+verdict_case "verdict settled: the clean record" settled '.'
+verdict_case "verdict settled: recovery null is the absent pointer" settled '.status.maintenance.recovery = null'
+verdict_case "verdict settled: recovery and action omitted, cool-down past (the recovered control)" settled \
+  '.status.maintenance += {cooldownUntil: $past, lastCheckTime: $past}'
+verdict_case "verdict settled: a claim CLEARED (recovery null) after its cool-down, Idle, healthy" settled \
+  '.status.maintenance += {recovery: null, cooldownUntil: $past, lastCheckTime: $past, pendingMembers: []}'
+verdict_case "verdict settled: no maintenance record at all (never ran), verdict condition Idle" settled 'del(.status.maintenance)'
+verdict_case "verdict settled: pendingMembers null and cooldownUntil empty" settled \
+  '.status.maintenance += {pendingMembers: null, cooldownUntil: ""}'
+verdict_case "verdict: a durable recovery claim refuses" \
+  'unsettled: durable ambiguous claim (status.maintenance.recovery present)' '.status.maintenance.recovery = {memberID: "m2"}'
+verdict_case "verdict: a recovery claim refuses although the cool-down expired, nothing is pending and the quorum is healthy" \
+  'unsettled: durable ambiguous claim (status.maintenance.recovery present)' \
+  '.status.maintenance += {recovery: {memberID: "m2"}, cooldownUntil: $past, pendingMembers: [], lastCheckTime: $past}'
+verdict_case "verdict: an empty recovery object is still a claim" \
+  'unsettled: durable ambiguous claim (status.maintenance.recovery present)' '.status.maintenance.recovery = {}'
+verdict_case "verdict: a recovery claim outranks an action intent" \
+  'unsettled: durable ambiguous claim (status.maintenance.recovery present)' \
+  '.status.maintenance += {recovery: {memberID: "m2"}, action: {memberID: "m1"}}'
+verdict_case "verdict: a string recovery is malformed" \
+  'unsettled: malformed status.maintenance.recovery' '.status.maintenance.recovery = "m2"'
+verdict_case "verdict: an array recovery is malformed" \
+  'unsettled: malformed status.maintenance.recovery' '.status.maintenance.recovery = ["m2"]'
+verdict_case "verdict: a configured action is an in-flight intent" \
+  'unsettled: in-flight intent (status.maintenance.action configured for m1)' '.status.maintenance.action = {memberID: "m1"}'
+verdict_case "verdict: an empty action object is malformed (present, not configured)" \
+  'unsettled: malformed status.maintenance.action (present but not configured)' '.status.maintenance.action = {}'
+verdict_case "verdict: an action with an empty memberID is malformed" \
+  'unsettled: malformed status.maintenance.action (present but not configured)' '.status.maintenance.action = {memberID: ""}'
+verdict_case "verdict: a null action is malformed (omitzero never writes null)" \
+  'unsettled: malformed status.maintenance.action (present but not configured)' '.status.maintenance.action = null'
+verdict_case "verdict: a non-string memberID is malformed" \
+  'unsettled: malformed status.maintenance.action (present but not configured)' '.status.maintenance.action = {memberID: 7}'
+verdict_case "verdict: a non-object maintenance record is malformed" \
+  'unsettled: malformed status.maintenance (not an object)' '.status.maintenance = "done"'
+verdict_case "verdict: an array maintenance record is malformed" \
+  'unsettled: malformed status.maintenance (not an object)' '.status.maintenance = []'
+verdict_case "verdict: a non-array pendingMembers is malformed" \
+  'unsettled: malformed status.maintenance.pendingMembers' '.status.maintenance.pendingMembers = {"m1": true}'
+verdict_case "verdict: a pending cycle" 'unsettled: pending cycle' '.status.maintenance.pendingMembers = [{"name":"m1"}]'
+verdict_case "verdict: a non-string cooldownUntil is malformed" \
+  'unsettled: malformed status.maintenance.cooldownUntil' '.status.maintenance.cooldownUntil = 5'
+verdict_case "verdict: an unparsable cooldownUntil" \
+  'unsettled: unparsable status.maintenance.cooldownUntil' '.status.maintenance.cooldownUntil = "soon"'
+verdict_case "verdict: a running cool-down" 'unsettled: cool-down running' '.status.maintenance.cooldownUntil = $fut'
+verdict_case "verdict: no MaintenanceDefrag condition" \
+  'unsettled: MaintenanceDefrag condition missing or duplicated' '.status.conditions = [.status.conditions[1]]'
+verdict_case "verdict: a duplicated MaintenanceDefrag condition" \
+  'unsettled: MaintenanceDefrag condition missing or duplicated' '.status.conditions += [.status.conditions[0]]'
+verdict_case "verdict: the defrag verdict active" 'unsettled: MaintenanceDefrag active' '.status.conditions[0].status = "True"'
+verdict_case "verdict: the quorum unhealthy" 'unsettled: quorum not healthy' '.status.conditions[1].status = "False"'
+verdict_case "verdict: no QuorumHealthy condition" 'unsettled: quorum not healthy' '.status.conditions = [.status.conditions[0]]'
+verdict_case "verdict: no status at all" 'unsettled: no readable status' 'del(.status)'
+expect_fail "verdict: unparsable JSON is an unreadable record, never settled" \
+  '^unsettled: unreadable maintenance record$' 'maintenance_verdict_json "{not json" "$(date +%s)"'
+
+expect_ok "the recovery gate opens on a settled, ready quorum" "
+  kput mgmt etcdcluster \"\$MAIN\" u '$SETTLED'
+  wait_maintenance_recovered \"\$MAIN\" test"
+expect_zero_destructive "the recovery gate reads only"
+expect_fail "the recovery gate holds on a running cool-down" \
+  'timed out after [0-9]+s waiting for: \[test\] eqo-tuning-main maintenance settled' "
+  now=\$(date +%s)
+  kput mgmt etcdcluster \"\$MAIN\" u \"\$(printf '%s' '$SETTLED' | jq -c --arg c \"\$(iso_at \$((now + 600)))\" '.status.maintenance.cooldownUntil = \$c')\"
+  wait_maintenance_recovered \"\$MAIN\" test"
+# Read from the cooling case's own log (the next case resets it): the
+# held gate's budget is the cool-down's remainder plus a cycle.
+b="$(sed -n '/^WAIT [0-9]* .*maintenance settled/{s/^WAIT \([0-9]*\) .*/\1/p;q;}' "$KLOG" || true)"
+if [ "$LAST_READY" = 1 ] && [ -n "$b" ] && [ "$b" -ge 1400 ]; then ok; else bad "a cool-down's gate budget does not cover the cool-down plus a cycle (got '${b:-none}')"; fi
+expect_out "the held gate names the cool-down" 'is cooling down after an ambiguous defrag \(unsettled: cool-down running\)'
+expect_fail "the recovery gate holds on a durable recovery claim although the cool-down expired, nothing is pending and the quorum is healthy" \
+  'timed out after 1140s waiting for: \[test\] eqo-tuning-main maintenance settled' "
+  now=\$(date +%s)
+  kput mgmt etcdcluster \"\$MAIN\" u \"\$(printf '%s' '$SETTLED' | jq -c --arg c \"\$(iso_at \$((now - 600)))\" '.status.maintenance += {recovery: {memberID: \"m2\"}, cooldownUntil: \$c}')\"
+  wait_maintenance_recovered \"\$MAIN\" test"
+expect_out "the held gate names the durable claim" 'is not settled \(unsettled: durable ambiguous claim \(status\.maintenance\.recovery present\)\)'
+expect_zero_destructive "the held gate wrote nothing"
+expect_fail "the recovery gate holds on an in-flight action intent" \
+  'timed out after 1140s waiting for: \[test\] eqo-tuning-main maintenance settled' "
+  kput mgmt etcdcluster \"\$MAIN\" u \"\$(printf '%s' '$SETTLED' | jq -c '.status.maintenance.action = {memberID: \"m1\"}')\"
+  wait_maintenance_recovered \"\$MAIN\" test"
+expect_out "the held gate names the intent" 'is not settled \(unsettled: in-flight intent \(status\.maintenance\.action configured for m1\)\)'
+expect_fail "the recovery gate holds on a malformed action" \
+  'timed out after 1140s waiting for: \[test\] eqo-tuning-main maintenance settled' "
+  kput mgmt etcdcluster \"\$MAIN\" u \"\$(printf '%s' '$SETTLED' | jq -c '.status.maintenance.action = {}')\"
+  wait_maintenance_recovered \"\$MAIN\" test"
+expect_out "the held gate names the malformed action" 'malformed status\.maintenance\.action \(present but not configured\)'
+expect_ok "the recovery gate opens once the claim is CLEARED (recovered), and not before" "
+  now=\$(date +%s)
+  kput mgmt etcdcluster \"\$MAIN\" u \"\$(printf '%s' '$SETTLED' | jq -c --arg c \"\$(iso_at \$((now - 600)))\" '.status.maintenance += {recovery: {memberID: \"m2\"}, cooldownUntil: \$c}')\"
+  must_refuse maintenance_settled \"\$MAIN\"
+  kmod mgmt etcdcluster \"\$MAIN\" '.status.maintenance.recovery = null'
+  wait_maintenance_recovered \"\$MAIN\" test"
+expect_fail "the recovery gate holds while a cycle is pending" \
+  'timed out after 1140s waiting for: \[test\] eqo-tuning-main maintenance settled' "
+  kput mgmt etcdcluster \"\$MAIN\" u \"\$(printf '%s' '$SETTLED' | jq -c '.status.maintenance.pendingMembers = [{\"name\":\"m2\"}]')\"
+  wait_maintenance_recovered \"\$MAIN\" test"
+expect_out "the held gate names the pending cycle" 'is not settled \(unsettled: pending cycle\)'
+expect_fail "the recovery gate holds when voters are not ready" \
+  'timed out after 180s waiting for: \[test\] eqo-tuning-main ready voters after maintenance' "
+  kput mgmt etcdcluster \"\$MAIN\" u '$SETTLED'; KVOTERS_BAD=1
+  wait_maintenance_recovered \"\$MAIN\" test"
+expect_fail "the recovery gate never opens on a failed read" \
+  'cannot read eqo-tuning-main — a read failure is never a recovered quorum' '
+  KERR="apiserver down"; wait_maintenance_recovered "$MAIN" test'
+expect_refused "the live settled check never reads a failed read as settled" maintenance_settled \
+  'KERR="apiserver down"; refuses maintenance_settled "$MAIN"'
+expect_ok "lastCheckTime after the fragmentation passes" '
+  now=$(date +%s); last_check_after_json "{\"status\":{\"maintenance\":{\"lastCheckTime\":\"$(iso_at $((now + 5)))\"}}}" "$now"'
+expect_refused "lastCheckTime before the fragmentation fails" last_check_after_json '
+  now=$(date +%s); refuses last_check_after_json "{\"status\":{\"maintenance\":{\"lastCheckTime\":\"$(iso_at $((now - 5)))\"}}}" "$now"'
+expect_refused "no lastCheckTime fails" last_check_after_json 'refuses last_check_after_json "{}" "$(date +%s)"'
+expect_ok "leader-last samples pass when the leader is always last" '
+  f="$KSTORE/samples"; printf "m3;m1,m2,m3\nm3;m2,m3\nm3;m3\n" > "$f"; leader_last_samples_ok "$f"'
+expect_refused "a sample with the leader ahead of a follower fails" leader_last_samples_ok '
+  f="$KSTORE/samples"; printf "m3;m1,m2,m3\nm3;m3,m1\n" > "$f"; refuses leader_last_samples_ok "$f"'
+expect_refused "no usable sample (vacuous) fails" leader_last_samples_ok '
+  f="$KSTORE/samples"; printf "unknown;m1,m2\nm3;m3\n" > "$f"; refuses leader_last_samples_ok "$f"'
+
+# === 10. per-voter, serial, retention and gauge predicates ===========================
+expect_ok "a Running, Ready, live pod is ready" \
+  'pod_ready_json "{\"status\":{\"phase\":\"Running\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}]},\"metadata\":{}}"'
+expect_refused "a pod not Ready is not ready" pod_ready_json \
+  'refuses pod_ready_json "{\"status\":{\"phase\":\"Running\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\"}]},\"metadata\":{}}"'
+expect_refused "a terminating pod is not ready" pod_ready_json \
+  'refuses pod_ready_json "{\"status\":{\"phase\":\"Running\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}]},\"metadata\":{\"deletionTimestamp\":\"x\"}}"'
+expect_refused "a Pending pod is not ready" pod_ready_json 'refuses pod_ready_json "{\"status\":{\"phase\":\"Pending\"},\"metadata\":{}}"'
+ML='{"members":[{"name":"a","isLearner":false},{"name":"b"},{"name":"c"}]}'
+expect_ok "etcd lists exactly the ready members as voters" "voters_match_json '$ML' \"\$(printf 'c\nb\na\n')\""
+expect_refused "a learner is not a voter" voters_match_json \
+  "refuses voters_match_json '{\"members\":[{\"name\":\"a\"},{\"name\":\"b\"},{\"name\":\"c\",\"isLearner\":true}]}' \"\$(printf 'a\nb\nc\n')\""
+expect_refused "an extra etcd member fails the match" voters_match_json "refuses voters_match_json '$ML' \"\$(printf 'a\nb\n')\""
+expect_refused "a missing etcd member fails the match" voters_match_json "refuses voters_match_json '$ML' \"\$(printf 'a\nb\nc\nd\n')\""
+expect_refused "no ready members never matches" voters_match_json "refuses voters_match_json '{\"members\":[]}' ''"
+expect_ok "the quota on every endpoint" 'quota_all_json "[{\"Status\":{\"quota\":8589934592}},{\"Status\":{\"quota\":8589934592}}]" 8589934592'
+expect_refused "one endpoint on another quota fails" quota_all_json \
+  'refuses quota_all_json "[{\"Status\":{\"quota\":8589934592}},{\"Status\":{\"quota\":2147483648}}]" 8589934592'
+expect_refused "no endpoints never pass the gauge" quota_all_json 'refuses quota_all_json "[]" 8589934592'
+expect_ok "every voter past both thresholds" 'thresholds_json "[{\"Status\":{\"dbSize\":157286400,\"dbSizeInUse\":1048576}}]"'
+expect_ok "exactly 45.00% at 100 MiB passes (rounded to .01)" 'thresholds_json "[{\"Status\":{\"dbSize\":209715200,\"dbSizeInUse\":115343360}}]"'
+expect_refused "below 100 MiB on disk fails" thresholds_json 'refuses thresholds_json "[{\"Status\":{\"dbSize\":103809024,\"dbSizeInUse\":1048576}}]"'
+expect_refused "44.99% fragmented fails" thresholds_json 'refuses thresholds_json "[{\"Status\":{\"dbSize\":200000000,\"dbSizeInUse\":110020000}}]"'
+expect_refused "no endpoints never pass the thresholds" thresholds_json 'refuses thresholds_json "[]"'
+expect_ok "every dbSize halved is reclaimed" 'reclaimed_ok "100 200 300" "40 90 140"'
+expect_refused "one dbSize not halved is not reclaimed" reclaimed_ok 'refuses reclaimed_ok "100 200 300" "40 90 150"'
+expect_refused "a lost endpoint is not reclaimed" reclaimed_ok 'refuses reclaimed_ok "100 200 300" "40 90"'
+expect_refused "no sizes are not reclaimed" reclaimed_ok 'refuses reclaimed_ok "" ""'
+CLAIM='{"status":{"phase":"Bound","capacity":{"storage":"16Gi"}},"spec":{"storageClassName":"etcd-gp3"},"metadata":{"ownerReferences":[{"kind":"Member","name":"m1","controller":true}]}}'
+expect_ok "a Bound claim of the class, size and member is proven" "claim_proven_json '$CLAIM' etcd-gp3 16Gi m1"
+expect_refused "a Pending claim is not proven" claim_proven_json \
+  "refuses claim_proven_json \"\$(printf '%s' '$CLAIM' | jq -c '.status.phase = \"Pending\"')\" etcd-gp3 16Gi m1"
+expect_refused "a claim on another class is not proven" claim_proven_json "refuses claim_proven_json '$CLAIM' gp2 16Gi m1"
+expect_refused "a claim of another ACTUAL capacity is not proven" claim_proven_json "refuses claim_proven_json '$CLAIM' etcd-gp3 8Gi m1"
+expect_refused "a claim controlled by another member is not proven" claim_proven_json "refuses claim_proven_json '$CLAIM' etcd-gp3 16Gi m2"
+expect_refused "an owner reference that is not the controller is not proven" claim_proven_json \
+  "refuses claim_proven_json \"\$(printf '%s' '$CLAIM' | jq -c '.metadata.ownerReferences[0].controller = false')\" etcd-gp3 16Gi m1"
+expect_ok "a serial roll (never more than one unhealthy voter) passes" '
+  f="$KSTORE/health"; printf "S 1 0 3\nS 2 1 3\nS 3 ERR\nS 4 1 3\nS 5 0 3\nS 6 0 3\n" > "$f"; health_serial_ok "$f" 5'
+expect_refused "two voters unhealthy at once fails the serial witness" health_serial_ok '
+  f="$KSTORE/health"; printf "S 1 0 3\nS 2 2 3\nS 3 0 3\nS 4 0 3\nS 5 0 3\n" > "$f"; refuses health_serial_ok "$f" 5'
+expect_refused "too few readable samples never pass (unreadable is not healthy)" health_serial_ok '
+  f="$KSTORE/health"; printf "S 1 ERR\nS 2 ERR\nS 3 0 3\nS 4 ERR\n" > "$f"; refuses health_serial_ok "$f" 5'
+expect_ok "identical complete identity snapshots are unchanged" \
+  'same_identity "$(printf "a u1 p1\nb u2 p2\nc u3 p3\n")" "$(printf "a u1 p1\nb u2 p2\nc u3 p3\n")"'
+expect_refused "a restarted pod (new pod UID) is a change" same_identity \
+  'refuses same_identity "$(printf "a u1 p1\nb u2 p2\nc u3 p3\n")" "$(printf "a u1 p1\nb u2 p9\nc u3 p3\n")"'
+expect_refused "a snapshot with a failed read (empty field) is never unchanged" same_identity \
+  'refuses same_identity "$(printf "a u1 p1\nb u2\nc u3 p3\n")" "$(printf "a u1 p1\nb u2\nc u3 p3\n")"'
+expect_refused "a snapshot short of members is never unchanged" same_identity \
+  'refuses same_identity "$(printf "a u1 p1\nb u2 p2\n")" "$(printf "a u1 p1\nb u2 p2\n")"'
+B3="$(printf 'a c1 Bound 8Gi a\nb c2 Bound 8Gi b\nc c3 Bound 8Gi c')"
+expect_ok "the same claims, Bound and member-controlled, are retained" "claims_retained '$B3' '$B3'"
+expect_refused "a replaced claim (new PVC UID) is not retained" claims_retained \
+  "refuses claims_retained '$B3' \"\$(printf '%s' '$B3' | sed 's/ c2 / c9 /')\""
+expect_refused "a claim no longer Bound is not retained" claims_retained \
+  "refuses claims_retained '$B3' \"\$(printf '%s' '$B3' | sed 's/c2 Bound/c2 Lost/')\""
+expect_refused "a claim controlled by another member is not retained" claims_retained \
+  "refuses claims_retained '$B3' \"\$(printf '%s' '$B3' | sed 's/^b c2 Bound 8Gi b$/b c2 Bound 8Gi z/')\""
+expect_refused "an unreadable claim is not retained" claims_retained \
+  "refuses claims_retained '$B3' \"\$(printf '%s' '$B3' | sed 's/^c c3 Bound 8Gi c$/c - - - -/')\""
+expect_refused "an empty before-snapshot never proves retention" claims_retained "refuses claims_retained '' '$B3'"
+expect_ok "merge_uid_json pins the UID and keeps the patch" '
+  out="$(merge_uid_json "{\"spec\":{\"a\":1},\"metadata\":{\"annotations\":{\"k\":null}}}" u-9)"
+  [ "$(printf "%s" "$out" | jq -r ".metadata.uid")" = u-9 ] && [ "$(printf "%s" "$out" | jq -r ".spec.a")" = 1 ] \
+    && [ "$(printf "%s" "$out" | jq -c ".metadata.annotations")" = "{\"k\":null}" ]'
+expect_fail "merge_uid_json refuses a non-object patch" 'a merge patch must be a JSON object' 'merge_uid_json "[1]" u-9'
+expect_ok "template_gi_json reads the whole-Gi size" \
+  '[ "$(template_gi_json "{\"spec\":{\"volumeClaimTemplates\":[{\"name\":\"data\",\"spec\":{\"storageClassName\":\"etcd-gp3\",\"resources\":{\"requests\":{\"storage\":\"12Gi\"}}}}]}}" etcd-gp3)" = 12 ]'
+expect_ok "q_field_empty is true for an absent field on a readable quorum" '
+  kput mgmt etcdcluster "$MAIN" u; q_field_empty "$MAIN" "{.spec.tuning}"'
+expect_refused "q_field_empty is false for a stored field" q_field_empty '
+  kput mgmt etcdcluster "$MAIN" u "{\"spec\":{\"tuning\":{\"logLevel\":\"Debug\"}}}"; refuses q_field_empty "$MAIN" "{.spec.tuning}"'
+expect_refused "q_field_empty never reads a failed read as empty" q_field_empty \
+  'KERR="apiserver down"; refuses q_field_empty "$MAIN" "{.spec.tuning}"'
+
+# === 11. a missing act is a NOTE, a refusal is checked, never a pass ================
+expect_ok "an act not run on EKS is a NOTE line and never a PASS" '
+  out="$(not_on_eks "G (restore)" "needs S3"; printf "passes=%s unrun=%s\n" "$E2E_PASSES" "${#UNRUN[@]}")"
+  grep -q "^NOTE  NOT RUN ON EKS — G (restore): needs S3$" <<<"$out" \
+    && grep -q "^passes=0 unrun=1$" <<<"$out"'
+expect_ok "rejected counts a refusal naming the reason as a PASS" '
+  rejected "r" "curvePreferences" sh -c "echo spec.tuning.tls.curvePreferences: Forbidden >&2; exit 1" >/dev/null
+  [ "$E2E_PASSES" = 1 ] && [ "$E2E_FAILURES" = 0 ]'
+expect_ok "rejected counts an ACCEPTED write as a FAIL" '
+  rejected "r" "curvePreferences" true >/dev/null
+  [ "$E2E_PASSES" = 0 ] && [ "$E2E_FAILURES" = 1 ]'
+expect_ok "rejected counts a refusal for another reason as a FAIL" '
+  rejected "r" "curvePreferences" sh -c "echo connection refused >&2; exit 1" >/dev/null
+  [ "$E2E_PASSES" = 0 ] && [ "$E2E_FAILURES" = 1 ]'
+
+# === 12. drift against the kind drill ===============================================
+for fn in effective_identity leader_last_samples_ok; do
+  a="$(fn_body "$SUITE" "$fn" || true)"
+  b="$(fn_body "$KIND_SUITE" "$fn" || true)"
+  if [ -n "$a" ] && [ "$a" = "$b" ]; then ok; else bad "$fn() drifted from the kind drill (harness/e2e/tuning.sh)"; fi
+done
+expect_ok "the baseline identity is the documented 16-hex digest of the canonical baseline" '
+  id="$(effective_identity 8589934592 10000 100 1000 300 629145600 etcd-multicluster-member Normal VersionTLS12 -)"
+  [[ "$id" =~ ^[0-9a-f]{16}$ ]] \
+    && [ "$id" != "$(effective_identity 8589934592 10000 100 1000 300 629145600 etcd-multicluster-member Debug VersionTLS12 -)" ]'
+
+# === 13. the suite's own shape: no shared writes, owned-only deletes, trap order ====
+# logical_code <file> — LOGICAL code lines: comment lines dropped,
+# backslash continuations joined (a command split over lines is judged
+# whole).
+logical_code() {
+  awk '/^[[:space:]]*#/ && buf == "" { next }
+       { if (sub(/\\$/, "")) { buf = buf $0; next }; print buf $0; buf = "" }' "$1"
+}
+# capture_logical <file> — the file's logical code, FULLY captured, with the
+# formatter's own status checked: exit 2 when the formatter failed or
+# produced nothing (never an empty "clean" stream). Every static check below
+# reads such a capture through a here-string, never a live pipe: under
+# pipefail an early-exiting reader (grep -q) can SIGPIPE the producer and
+# turn a real match into a false FAIL, and a masked producer failure (the
+# old `producer | grep -c || true`) can turn an empty stream into a false
+# PASS.
+capture_logical() {
+  local code
+  code="$(logical_code "$1")" || return 2
+  [ -n "$code" ] || return 2
+  printf '%s\n' "$code"
+}
+SUITE_LOGICAL="$(capture_logical "$SUITE")" || {
+  printf 'aws-tuning-safety-test: cannot format %s into logical code — no static check can be judged\n' "$SUITE" >&2
+  exit 1
+}
+n="$(grep -cE '(^|[^a-z_])(kctx|kubectl --context "?kind-)' <<<"$SUITE_LOGICAL" || true)"
+if [ "$n" = 0 ]; then ok; else bad "the EKS suite references a kind context ($n line(s)) — it would repoint the kind setup"; fi
+n="$(grep -E '\bkc\b[^#]*[[:space:]]delete[[:space:]]' <<<"$SUITE_LOGICAL" | grep -vc 'delete --raw' || true)"
+if [ "$n" = 0 ]; then ok; else bad "the EKS suite issues $n delete(s) that are not UID-preconditioned raw DELETEs"; fi
+n="$(grep -E '\bkc\b[^#]*[[:space:]](apply|replace|edit|annotate|label|scale|set)[[:space:]]' <<<"$SUITE_LOGICAL" | grep -vc 'replace --raw.*dryRun=All' || true)"
+if [ "$n" = 0 ]; then ok; else bad "the EKS suite issues $n unowned write verb(s) (apply/replace/edit/annotate/label/scale/set)"; fi
+n="$(grep -E '\bkc\b[^#]*[[:space:]]patch[[:space:]]' <<<"$SUITE_LOGICAL" | grep -vcE 'merge_uid_json|"\$patch"|resourceVersion' || true)"
+if [ "$n" = 0 ]; then ok; else bad "the EKS suite issues $n patch(es) without the owner's UID/resourceVersion"; fi
+n="$(grep -cE '\b(patch|create|delete)[[:space:]]+(dataplane|storageclass|priorityclass|crd|deployment)\b' <<<"$SUITE_LOGICAL" || true)"
+if [ "$n" = 0 ]; then ok; else bad "the EKS suite writes a shared object kind ($n line(s))"; fi
+n="$(grep -cE '(^|[^a-z_])(clear_harness_quorums|teardown_cluster|recreate_client_ns|wipe_data_dir|assert_fleet_zero)([^a-z_]|$)' <<<"$SUITE_LOGICAL" || true)"
+if [ "$n" = 0 ]; then ok; else bad "the EKS suite calls a sweeping/wiping helper or the masked zero state ($n line(s)) — it must use only its owned cleanup and assert_fleet_zero_strict"; fi
+n="$(grep -cE '(^|[^a-z_])assert_fleet_zero_strict([^a-z_]|$)' <<<"$SUITE_LOGICAL" || true)"
+if [ "$n" -ge 2 ]; then ok; else bad "the EKS suite does not verify the fail-closed zero state in its preflight AND tail (found $n call(s))"; fi
+# line_of <ERE> <file> — the first matching line's number (grep stops by
+# itself at the first match; no early-exiting reader downstream).
+line_of() { grep -m1 -nE "$1" "$2" | cut -d: -f1 || true; }
+t="$(line_of '^trap cleanup EXIT$' "$SUITE")"
+first_create="$(line_of '^[A-Z_]+="\$\(kc [^ ]+ .*create -f -' "$SUITE")"
+order_ok=1
+for marker in '^preflight_images$' '^preflight_api_surface$' '^preflight_shared_shape$' \
+              '^preflight_refuse_standing_quorums$' '^preflight_refuse_fixture_collisions$' \
+              '^assert_fleet_zero_strict$' '^SHARED_BEFORE='; do
+  m="$(line_of "$marker" "$SUITE")"
+  if [ -z "$m" ] || [ -z "$t" ] || [ "$m" -ge "$t" ]; then order_ok=0; fi
+done
+if [ -n "$first_create" ] && [ -n "$t" ] && [ "$first_create" -gt "$t" ] && [ "$order_ok" = 1 ]; then
+  ok
+else
+  bad "the suite's order is not preflight -> zero state -> shared snapshot -> trap -> first create (trap=${t:-none} first create=${first_create:-none})"
+fi
+n="$(grep -cE '^not_on_eks "(G|E\*|M\*|R\*) ' "$SUITE" || true)"
+if [ "$n" = 4 ]; then ok; else bad "the suite does not name the four NOT-RUN-ON-EKS acts (G, E*, M*, R*) as NOTEs (found $n)"; fi
+# The M* NOTE must carry its envtest-vs-live qualification (the evidence is
+# claimed in control-operator envtest, not verifiable from this checkout).
+# mstar_qualified <file> — 0 iff the qualified M* NOTE is there; 1 when it
+# is missing or reworded without the qualification; 2 when the formatter
+# failed or produced nothing. The capture is read whole (here-string), so an
+# early-exiting grep -q can never SIGPIPE the producer.
+MSTAR_QUALIFIED='^not_on_eks "M\* .*claimed there, not verifiable from this checkout'
+mstar_qualified() {
+  local code
+  code="$(capture_logical "$1")" || return 2
+  if grep -qE -- "$MSTAR_QUALIFIED" <<<"$code"; then return 0; fi
+  return 1
+}
+mstar_rc() { local rc=0; mstar_qualified "$1" || rc=$?; printf '%s' "$rc"; }
+rc="$(mstar_rc "$SUITE")"
+if [ "$rc" = 0 ]; then
+  ok
+else
+  bad "the M* NOTE does not say the envtest evidence is claimed, not verified here (matcher rc=$rc: 1 = missing or reworded, 2 = the formatter failed)"
+fi
+# The matcher's own controls (synthetic files; the real suite is untouched):
+#   - a LARGE downstream output (the qualified NOTE first, then megabytes of
+#     code — far past a pipe buffer, where a live `producer | grep -q` would
+#     stop reading early) still matches;
+#   - the NOTE reworded to claim live verification, or missing (with the
+#     qualification only on ANOTHER act's NOTE), never matches;
+#   - a formatter failure (an unreadable or empty file) is rc 2, never a
+#     match and never a clean "missing".
+MSTAR_DIR="$WORK/mstar"
+mkdir -p "$MSTAR_DIR"
+{
+  printf 'not_on_eks "M* (forced ambiguity)" \\\n'
+  printf '  "needs fault injection (claimed there, not verifiable from this checkout)"\n'
+  awk 'BEGIN { for (i = 1; i <= 60000; i++) printf "printf \"%%s\\n\" \"filler line %d of a large downstream output\"\n", i }'
+} > "$MSTAR_DIR/large.sh"
+printf '%s\n' 'not_on_eks "M* (forced ambiguity)" "verified live on EKS by this run"' > "$MSTAR_DIR/claims-live.sh"
+printf '%s\n' 'not_on_eks "G (restore)" "needs S3 (claimed there, not verifiable from this checkout)"' \
+  'not_on_eks "E* (8Gi shape)" "needs a re-stamped template"' > "$MSTAR_DIR/missing.sh"
+: > "$MSTAR_DIR/empty.sh"
+mstar_control() { # <desc> <file> <want-rc>
+  local got
+  got="$(mstar_rc "$2" 2>/dev/null)" # the unreadable control's awk error is expected
+  if [ "$got" = "$3" ]; then ok; else bad "M* matcher control: $1: rc=$got, want $3"; fi
+}
+mstar_control "a large downstream output with the qualified NOTE first matches" "$MSTAR_DIR/large.sh" 0
+mstar_control "the NOTE reworded to claim live verification never matches" "$MSTAR_DIR/claims-live.sh" 1
+mstar_control "a missing M* NOTE (qualification on another act) never matches" "$MSTAR_DIR/missing.sh" 1
+mstar_control "an unreadable file is a formatter failure, never a verdict" "$MSTAR_DIR/no-such-file.sh" 2
+mstar_control "an empty file is a formatter failure, never a verdict" "$MSTAR_DIR/empty.sh" 2
+
+# The fail-closed zero state in lib.sh: reads only, a failed read is a failure.
+STRICT="$(for fn in zero_etcdclusters_strict zero_canary_pods_strict zero_pvcs_strict zero_pvs_strict \
+                    zero_orphan_volumes_strict zero_pool_nlbs_strict assert_fleet_zero_strict; do
+            fn_body "$AWSLIB" "$fn" || printf 'MISSING %s\n' "$fn"
+          done)"
+if ! grep -q '^MISSING ' <<<"$STRICT"; then ok; else bad "lib.sh lacks a fail-closed zero-state helper: $(grep '^MISSING ' <<<"$STRICT" | tr '\n' ' ')"; fi
+STRICT_LOGICAL="$(awk '{ if (sub(/\\$/, "")) { buf = buf $0; next }; print buf $0; buf = "" }' <<<"$STRICT")" \
+  && [ -n "$STRICT_LOGICAL" ] || {
+  printf 'aws-tuning-safety-test: cannot join the fail-closed zero-state helpers into logical code\n' >&2
+  exit 1
+}
+n="$(grep -cE '[[:space:]](delete|patch|apply|create)[[:space:]]|clear_harness_quorums|2>/dev/null' <<<"$STRICT_LOGICAL" || true)"
+if [ "$n" = 0 ]; then ok; else bad "the fail-closed zero state deletes, writes or masks a read ($n line(s))"; fi
+# The only tolerated "|| true" is a settle's drain budget (the assert after
+# it re-reads and counts); a read never swallows its failure.
+n="$(grep -E '\|\| true' <<<"$STRICT_LOGICAL" | grep -vcE '^[[:space:]]+settle [0-9]+ zero_[a-z_]+_strict( "\$dp")? \|\| true$' || true)"
+if [ "$n" = 0 ]; then ok; else bad "the fail-closed zero state swallows a read failure ($n line(s) with || true outside a settle)"; fi
+n="$(grep -cE '^[[:space:]]+out="\$\(' <<<"$STRICT_LOGICAL" || true)"
+m="$(grep -cE '^[[:space:]]+out="\$\(.*\)" \|\| return 1$' <<<"$STRICT_LOGICAL" || true)"
+if [ "$n" = 6 ] && [ "$m" = 6 ]; then ok; else bad "a fail-closed zero-state read does not return 1 on a failed read ($n capture(s), $m guarded; want 6/6)"; fi
+
+# === 14. chain wiring: tuning runs alone, merge-batch unchanged =====================
+# Every check reads a fully captured, failure-checked stream (here-strings).
+RUNNER_CODE="$(capture_logical "$RUNNER")" || {
+  printf 'aws-tuning-safety-test: cannot format %s into logical code — no wiring check can be judged\n' "$RUNNER" >&2
+  exit 1
+}
+if grep -qE '^    failover\|move\|multi\|readvertise\|samename\|update\|mixed-arch\|verify\)$' "$RUNNER"; then
+  ok; else bad "run.sh add_explicit does not carry the suite-list words WITHOUT tuning (tuning must never be a list word)"; fi
+TUNING_BRANCH="$(awk '/^  tuning\)$/ {on = 1; next} on && /^  [^ ]/ {exit} on' "$RUNNER")"
+if [ -n "$TUNING_BRANCH" ] \
+   && grep -qxE '    \[ \$# -eq 1 \] \|\| usage' <<<"$TUNING_BRANCH" \
+   && grep -qxE '    BROAD_TEARDOWN=0' <<<"$TUNING_BRANCH" \
+   && grep -qxE '    add_step tuning s_tuning ;;' <<<"$TUNING_BRANCH"; then
+  ok
+else
+  bad "run.sh has no standalone 'tuning)' mode that scopes the teardown and adds the one tuning step"
+fi
+if grep -qE '^s_tuning\(\)[[:space:]]+\{ bash "\$E2E_DIR/tuning\.sh"; \}$' "$RUNNER"; then
+  ok; else bad "run.sh's s_tuning does not run harness/aws/e2e/tuning.sh"; fi
+MB="$(awk '/^  merge-batch\)$/ {on = 1; next} on && /^  [^ ]/ {exit} on' "$RUNNER")"
+n="$(grep -cE '^    add_step ' <<<"$MB" || true)"
+if [ "$n" = 18 ]; then ok; else bad "merge-batch carries $n unconditional steps (want the unchanged 18)"; fi
+n="$(grep -cE '^    if .*add_step ' <<<"$MB" || true)"
+if [ "$n" = 1 ]; then ok; else bad "merge-batch carries $n conditional steps (want the unchanged 1: mixed-arch)"; fi
+if grep -q tuning <<<"$MB"; then bad "merge-batch names tuning (it must stay opt-in)"; else ok; fi
+n="$(grep -cE 'BROAD_TEARDOWN=0' <<<"$RUNNER_CODE" || true)"
+m="$(grep -cE 'BROAD_TEARDOWN=1' <<<"$RUNNER_CODE" || true)"
+if [ "$n" = 1 ] && [ "$m" = 1 ]; then ok; else bad "BROAD_TEARDOWN is set outside the tuning mode / its one initialisation (=0: $n, =1: $m)"; fi
+SCOPED="$(awk '/^  if \[ "\$\{BROAD_TEARDOWN:-1\}" = 0 \]; then$/ {on = 1; next}
+              on && /^  elif \[ "\$\{TEARDOWN:-1\}" = 1 \]; then$/ {exit} on' "$RUNNER")"
+SCOPED_CODE="$(grep -vE '^[[:space:]]*#' <<<"$SCOPED" || true)"
+if [ -n "$SCOPED" ] && grep -q 'assert_fleet_zero_strict' <<<"$SCOPED_CODE" \
+   && ! grep -qE 'clear_harness_quorums|[[:space:]]delete[[:space:]]|assert_fleet_zero([^_]|$)|kubectl|(^|[^a-z_])kc ' <<<"$SCOPED_CODE"; then
+  ok
+else
+  bad "run.sh's EXIT trap has no scoped (tuning) branch ahead of the TEARDOWN branch, or that branch sweeps/deletes"
+fi
+# The order that makes a refusal free of side effects: the rule is applied,
+# unconditionally at top level, before lib.sh (reads the fleet), the log and
+# exit file, and the trap; the tuning mode scopes the teardown before the
+# trap exists.
+o_set="$(line_of '^set -euo pipefail$' "$RUNNER")"
+o_src="$(line_of '^source "\$\(dirname "\$0"\)/chain-modes\.sh"$' "$RUNNER")"
+o_gate="$(line_of '^chain_mode_ok "\$@" \|\| \{$' "$RUNNER")"
+o_lib="$(line_of '^source "\$\(dirname "\$0"\)/lib\.sh"$' "$RUNNER")"
+o_log="$(line_of '^LOG=' "$RUNNER")"
+o_tee="$(line_of '^exec > >\(tee' "$RUNNER")"
+o_scope="$(line_of '^    BROAD_TEARDOWN=0$' "$RUNNER")"
+o_trap="$(line_of '^trap on_exit EXIT$' "$RUNNER")"
+if [ -n "$o_set" ] && [ -n "$o_src" ] && [ -n "$o_gate" ] && [ -n "$o_lib" ] && [ -n "$o_log" ] \
+   && [ -n "$o_tee" ] && [ -n "$o_scope" ] && [ -n "$o_trap" ] \
+   && [ "$o_set" -lt "$o_src" ] && [ "$o_src" -lt "$o_gate" ] && [ "$o_gate" -lt "$o_lib" ] \
+   && [ "$o_lib" -lt "$o_log" ] && [ "$o_log" -lt "$o_tee" ] && [ "$o_scope" -lt "$o_trap" ]; then
+  ok
+else
+  bad "run.sh's order is not set -> chain-modes -> unconditional chain_mode_ok -> lib.sh -> log -> tee, with the tuning scope before the trap (set=$o_set src=$o_src gate=$o_gate lib=$o_lib log=$o_log tee=$o_tee scope=$o_scope trap=$o_trap)"
+fi
+n="$(grep -cE 'chain_mode_ok' <<<"$RUNNER_CODE" || true)"
+if [ "$n" = 1 ] && [ -n "$o_lib" ] && ! grep -qE '^case "\$\{1:-\}" in$' <<<"$(sed -n "1,${o_lib}p" "$RUNNER")"; then
+  ok; else bad "run.sh applies the tuning rule conditionally ($n call(s), or a mode case ahead of lib.sh could bypass it)"; fi
+
+# The mode rule itself (chain-modes.sh, executed as Step 2 runs it): a mode
+# without tuning passes untouched; `tuning` alone passes; every other mode
+# naming tuning is refused with exit 1 and the reason naming the exact mode.
+modes_accepts() { # <desc> <words...>
+  local desc="$1" out rc=0; shift
+  out="$(env -i PATH="$PATH" bash "$MODES" "$@" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ] && [ -z "$out" ]; then ok; else bad "chain-modes: $desc: rc=$rc out=$out"; fi
+}
+modes_refuses() { # <desc> <words...>
+  local desc="$1" out rc=0 want; shift
+  want="^chain mode: tuning runs alone .*\\(got: $(ere "$*")\\)"
+  out="$(env -i PATH="$PATH" bash "$MODES" "$@" 2>&1)" || rc=$?
+  if [ "$rc" -eq 1 ] && grep -qE -- "$want" <<<"$out" && ! grep -qE -- "$SETUP_ERR" <<<"$out"; then
+    ok
+  else
+    bad "chain-modes: $desc: rc=$rc (want 1 and [$want]) out=$out"
+  fi
+}
+modes_accepts "tuning alone" tuning
+modes_accepts "no words (left to the runner's usage)"
+modes_accepts "smoke (no tuning) is untouched" smoke
+modes_accepts "merge-batch (no tuning) is untouched" merge-batch
+modes_accepts "update verify (no tuning) is untouched" update verify
+modes_accepts "a list without tuning is untouched" launch:one operate:one stop:one
+modes_refuses "update before tuning (update.sh sweeps)" update tuning
+modes_refuses "mixed-arch before tuning (mixed-arch.sh sweeps)" mixed-arch tuning
+modes_refuses "verify before tuning" verify tuning
+modes_refuses "a longer prefix" verify update tuning
+modes_refuses "a quorum-leaving prefix" launch:one tuning
+modes_refuses "the pool prefix" pool tuning
+modes_refuses "a step after tuning" tuning update
+modes_refuses "tuning in the middle" update tuning verify
+modes_refuses "smoke beside tuning" smoke tuning
+modes_refuses "merge-batch beside tuning" merge-batch tuning
+modes_refuses "a help flag beside tuning" --help tuning
+modes_refuses "a flag after tuning" tuning --help
+modes_refuses "tuning twice" tuning tuning
+modes_refuses "tuning with an argument" tuning:one
+modes_refuses "tuning with an empty argument" tuning:
+modes_refuses "tuning with a separate argument word" tuning one
+# The same rule through aws-verify-chain's valid_mode (sourced; readiness
+# proven by a marker printed only after the source succeeded).
+vm() { # <mode> — prints VM-READY after a successful source, then VM-RC=<valid_mode's rc>
+  ( source "$CHAIN" || exit 97
+    printf 'VM-READY\n'
+    rc=0
+    valid_mode "$1" || rc=$?
+    printf 'VM-RC=%s\n' "$rc" ) 2>&1
+}
+vm_accepts() {
+  local out; out="$(vm "$1")"
+  if grep -qx VM-READY <<<"$out" && grep -qx 'VM-RC=0' <<<"$out"; then ok; else bad "aws-verify-chain valid_mode refuses '$1': $out"; fi
+}
+vm_refuses() { # <mode> [reason-ERE]
+  local out; out="$(vm "$1")"
+  if grep -qx VM-READY <<<"$out" && grep -qx 'VM-RC=1' <<<"$out" \
+     && { [ -z "${2:-}" ] || grep -qE -- "$2" <<<"$out"; }; then
+    ok
+  else
+    bad "aws-verify-chain valid_mode does not refuse '$1'${2:+ with [$2]}: $out"
+  fi
+}
+vm_accepts tuning
+vm_accepts merge-batch
+vm_accepts smoke
+vm_accepts "update verify"
+for tm in "update tuning" "mixed-arch tuning" "verify tuning" "smoke tuning" "merge-batch tuning" \
+          "--help tuning" "tuning update" "tuning tuning" "tuning:one" "launch:one tuning"; do
+  vm_refuses "$tm" '^chain mode: tuning runs alone'
+done
+# mco-suite-run Step 2: the rule first, for every mode, before the mode's
+# own validation and the launch; tuning only as the whole mode.
+s_rule="$(line_of 'bash harness/aws/e2e/chain-modes\.sh \$mode' "$SKILL")"
+s_case="$(line_of '^    case "\$mode" in$' "$SKILL")"
+s_launch="$(line_of 'nohup harness/aws/e2e/run\.sh \$mode' "$SKILL")"
+if [ -n "$s_rule" ] && [ -n "$s_case" ] && [ -n "$s_launch" ] \
+   && [ "$s_rule" -lt "$s_case" ] && [ "$s_case" -lt "$s_launch" ]; then
+  ok; else bad "mco-suite-run Step 2 does not apply the tuning rule before its mode validation and launch (rule=$s_rule case=$s_case launch=$s_launch)"; fi
+if grep -qE '^      smoke\|merge-batch\|tuning\) ;;$' "$SKILL" && grep -qE '\|mixed-arch\|verify\) ;;$' "$SKILL" \
+   && ! grep -qE '\|mixed-arch\|tuning\|verify\) ;;' "$SKILL"; then
+  ok; else bad "mco-suite-run Step 2 does not accept tuning as the whole mode only (never a suite-list word)"; fi
+if grep -qE '^[[:space:]]+@\$\(call in-dev\) bash harness/aws-tuning-safety-test\.sh$' "$ROOT/Makefile"; then
+  ok; else bad "make lint does not run this battery"; fi
+if grep -qE '^[[:space:]]+@\$\(call in-dev\) bash harness/aws-tuning-chain-test\.sh$' "$ROOT/Makefile" \
+   && [ -f "$ROOT/harness/aws-tuning-chain-test.sh" ]; then
+  ok; else bad "make lint does not run the outer-chain battery (harness/aws-tuning-chain-test.sh)"; fi
+
+total=$((pass + failed))
+if [ "$total" -lt 340 ]; then
+  printf 'aws-tuning-safety-test: only %d cases ran — the battery lost cases\n' "$total" >&2
+  exit 1
+fi
+printf 'aws-tuning-safety-test: %d/%d cases pass (%d broken-setup controls judged right)\n' "$pass" "$total" "$ctl_pass"
+[ "$failed" -eq 0 ] || exit 1
