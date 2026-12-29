@@ -286,6 +286,7 @@ lint: dev-up
 	@$(call in-dev) harness/tuning-safety-test.sh
 	@$(call in-dev) bash harness/aws-tuning-safety-test.sh
 	@$(call in-dev) bash harness/aws-tuning-chain-test.sh
+	@$(call in-dev) bash harness/update-canary-wait-test.sh
 
 meta-test: dev-up
 	@$(call in-dev) harness/meta-test.sh
