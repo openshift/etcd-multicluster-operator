@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
-# E2E suite: create — apply an EtcdCluster from scratch and assert a
-# healthy 3-member mTLS quorum forms across the data planes (M4 gate).
+# E2E suite: create — create an EtcdCluster from scratch and assert a
+# healthy 3-member mTLS quorum forms across the data planes (M4 gate),
+# then wait, bounded, for the creation canary's verdict on it (#15).
 # Witness W2 (#4, ADR-0050) then proves founder data hygiene: every member
 # pod runs the member-scoped wipe-stale-data init container, no cleaner pod
 # exists, and a founder recreated on stale hostPath data wipes it.
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
+# The creation-canary observer shared with the update suites (#15).
+source "$(dirname "$0")/../canary-verdict.sh"
 
 MGMT="$(kctx mgmt)"
 # The rendered quorum CR (deploy.sh templates the mgmt node IP into
 # spec.endpoint; the checked-in sample cannot carry a dynamic address).
 RENDERED="$ROOT/state/cluster1.yaml"
 [ -f "$RENDERED" ] || fail "quorum template not rendered — run 'make deploy' first"
+# One canary verdict's budget: the update suite's existing value (the
+# operator's 180 s canary deadline, updateGateTimeout, plus a pass). The
+# creation-canary gate reads it.
+CANARY_VERDICT_BUDGET=240
 
 # Start from a clean slate (also exercises the destroy path).
 if kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAME" >/dev/null 2>&1; then
@@ -32,8 +39,61 @@ if kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$QUORUM_NAM
   fi
 fi
 
-log "applying EtcdCluster $QUORUM_NAME"
-kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply -f "$RENDERED" >/dev/null
+# --- the creation-canary gate (#15) -------------------------------------------
+# The creation canary is asynchronous and report-only (OD-5): the quorum
+# goes healthy while ImageVerified is still absent or Unknown/Measuring and
+# measuredImage is unset (a kind run sampled exactly that with one read
+# after the readiness wait). The gate waits — bounded by
+# CANARY_VERDICT_BUDGET — for the verdict on the object THIS run created
+# (UID and generation from the create response), decides on one coherent
+# object read (canary-verdict.sh), and asserts on that same read. Anything
+# but a converging pending — a refusal, a timeout, a failed read, a
+# replaced or mutated object, a stale verdict or a wrong measurement —
+# stops the suite. Pod stamps are asserted separately and never stand in
+# for the measurement.
+
+# create_read <timeout-s> — the one EtcdCluster read the gate decides on,
+# on the management cluster, its GET bounded by the observer's remaining
+# budget. Refuses (no request at all) without a positive whole-second
+# bound: kubectl reads --request-timeout=0 as "no timeout".
+create_read() {
+  case "${1:-}" in ""|0*|*[!0-9]*) return 2 ;; esac
+  kubectl --context "$MGMT" --request-timeout="${1}s" -n "$QUORUM_NAMESPACE" \
+    get etcdcluster "$QUORUM_NAME" -o json
+}
+
+# create_canary_gate — wait for the creation canary's verdict, assert both
+# halves of the measurement on the gate's final read, fail closed. assert()
+# only counts a FAIL row, so the gate keeps each assertion's own result: a
+# failure of either one stops the suite even when the wait said verified.
+create_canary_gate() {
+  local verified=1 v_ok=1 m_ok=1
+  canary_wait_verified "[create]" "$CANARY_VERDICT_BUDGET" "$CREATE_UID" "$CREATE_GEN" \
+    "$ETCD_IMAGE_V0" "$ETCD_VERSION_V0" create_read || verified=0
+  canary_json_verified "$CANARY_WAIT_JSON" "$CREATE_UID" "$CREATE_GEN" || v_ok=0
+  canary_json_measured "$CANARY_WAIT_JSON" "$ETCD_IMAGE_V0" "$ETCD_VERSION_V0" || m_ok=0
+  assert "ImageVerified=True/Verified at creation (the canary measured the 4.20 digest)" \
+    test "$v_ok" -eq 1
+  assert "measuredImage records the 4.20 digest at etcd $ETCD_VERSION_V0" \
+    test "$m_ok" -eq 1
+  if [ "$verified" -ne 1 ] || [ "$v_ok" -ne 1 ] || [ "$m_ok" -ne 1 ]; then
+    dump_artifacts || true
+    fail "[create] creation canary not verified (wait=$verified ImageVerified-assertion=$v_ok measuredImage-assertion=$m_ok): $CANARY_WAIT_DIAG — stopping before the remaining create assertions"
+  fi
+  log "ready: [create] creation canary $CANARY_WAIT_DIAG"
+}
+
+log "creating EtcdCluster $QUORUM_NAME"
+# create, not apply: the clean slate above leaves no $QUORUM_NAME, and the
+# response is the object's identity — the UID and generation the canary
+# gate must see again.
+CREATED="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" create -f "$RENDERED" \
+  -o jsonpath='{.metadata.uid} {.metadata.generation}')"
+read -r CREATE_UID CREATE_GEN _ <<< "$CREATED"
+if [ -z "${CREATE_UID:-}" ] || [ -z "${CREATE_GEN:-}" ]; then
+  fail "the create response for $QUORUM_NAME carried no UID/generation (got '$CREATED')"
+fi
+log "created $QUORUM_NAME uid=$CREATE_UID generation=$CREATE_GEN"
 
 wait_for "QuorumHealthy=True" 300 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
@@ -114,16 +174,10 @@ while read -r plane member; do
         -o jsonpath='{.status.memberStatuses[?(@.name==\"$member\")].serverVersion}')\" = '$ETCD_VERSION_V0' ]"
 done <<< "$PLACEMENT"
 # The canary measured spec.image at creation (#44, OD-5: report only,
-# creation is never held up) and no declaration exists anywhere: the
-# measurement is the etcd line.
-assert "ImageVerified=True/Verified at creation (the canary measured the 4.20 digest)" \
-  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-      -o jsonpath='{.status.conditions[?(@.type==\"ImageVerified\")].status}/{.status.conditions[?(@.type==\"ImageVerified\")].reason}')\" = True/Verified ]"
-assert "measuredImage records the 4.20 digest at etcd $ETCD_VERSION_V0" \
-  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-      -o jsonpath='{.status.measuredImage.image}')\" = '$ETCD_IMAGE_V0' ] &&
-  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
-      -o jsonpath='{.status.measuredImage.etcdVersion}')\" = '$ETCD_VERSION_V0' ]"
+# creation is never held up — so the SUITE waits for it, bounded, before
+# asserting) and no declaration exists anywhere: the measurement is the
+# etcd line.
+create_canary_gate
 assert "no spec.etcdVersion is set on the live object (the declared line is retired, #44)" \
   bash -c "[ -z \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $QUORUM_NAME \
       -o jsonpath='{.spec.etcdVersion}')\" ]"

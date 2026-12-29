@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
-# Offline regression tests for the update suites' creation-canary gate
-# (#15): harness/canary-verdict.sh and the bottom_read/bottom_canary_gate
-# pair in BOTH harness/e2e/update.sh (kind) and harness/aws/e2e/update.sh
-# (EKS).
+# Offline regression tests for the creation-canary gates (#15):
+# harness/canary-verdict.sh, the bottom_read/bottom_canary_gate pair in
+# BOTH harness/e2e/update.sh (kind) and harness/aws/e2e/update.sh (EKS),
+# and the create path of harness/e2e/create.sh (kind; the EKS chain has no
+# create suite — its quorums are created and gated by aws/e2e/update.sh).
+#
+# The create path is driven as shipped: whatever create.sh runs between
+# its per-member loop and its spec.etcdVersion assertion (today the
+# create_canary_gate call), with any create_read/create_canary_gate
+# definitions it ships. The stub also answers the three jsonpath reads the
+# former one-shot assertions made, so the same cases replayed against that
+# code show the race: Measuring-then-Verified fails its ImageVerified row
+# on the Measuring sample, and a stale verdict passes.
 #
 # The gate functions are extracted VERBATIM from the shipped suites (the
 # tuning-safety-test technique), so the code that runs live is the code
@@ -33,7 +42,8 @@ HELPER="$ROOT/harness/canary-verdict.sh"
 KIND_SUITE="$ROOT/harness/e2e/update.sh"
 AWS_SUITE="$ROOT/harness/aws/e2e/update.sh"
 AWS_LIB="$ROOT/harness/aws/e2e/lib.sh"
-for f in "$HELPER" "$KIND_SUITE" "$AWS_SUITE" "$AWS_LIB"; do
+CREATE_SUITE="$ROOT/harness/e2e/create.sh"
+for f in "$HELPER" "$KIND_SUITE" "$AWS_SUITE" "$AWS_LIB" "$CREATE_SUITE"; do
   [ -f "$f" ] || { printf 'update-canary-wait-test: %s missing\n' "$f" >&2; exit 1; }
 done
 command -v jq >/dev/null 2>&1 || { printf 'update-canary-wait-test: jq is required\n' >&2; exit 1; }
@@ -123,6 +133,25 @@ for fn in bottom_read bottom_canary_gate; do
   extract "$KIND_SUITE" "$fn" "$WORK/fns-kind.sh"
   extract "$AWS_SUITE" "$fn" "$WORK/fns-aws.sh"
 done
+# The create path: the gate functions when create.sh ships them (a missing
+# one is a FAIL in the static wiring below, not an abort, so the same cases
+# also replay against a create.sh without a gate), and the section create.sh
+# runs where it asserts the measurement — from the line after its first
+# `done <<< "$PLACEMENT"` up to its spec.etcdVersion assertion. The section
+# must exist and must reach ImageVerified, or the test stops.
+: > "$WORK/fns-create.sh"
+for fn in create_read create_canary_gate; do
+  if grep -q "^$fn() {" "$CREATE_SUITE"; then
+    sed -n "/^$fn() {/,/^}/p" "$CREATE_SUITE" >> "$WORK/fns-create.sh"
+  fi
+done
+awk 'f && /^assert "no spec\.etcdVersion is set/ { exit }
+     f { print }
+     /^done <<< "\$PLACEMENT"$/ { f = 1 }' "$CREATE_SUITE" > "$WORK/section-create.sh"
+if ! grep -qE 'create_canary_gate|ImageVerified' "$WORK/section-create.sh"; then
+  printf 'update-canary-wait-test: the creation-canary section not found in %s\n' "$CREATE_SUITE" >&2
+  exit 1
+fi
 
 # --- the per-driver preamble: stubs, fake clock, suite globals ---------------------
 cat > "$WORK/stubs.sh" <<'STUBS'
@@ -209,12 +238,62 @@ START=1000 # the fake clock's start; the deadline is START + the case's budget
   printf 'CANARY_VERDICT_BUDGET=%s\nBOTTOM_UID=%q\nBOTTOM_GEN=1\n' "$BUDGET" "$UID_OK"
   printf 'IMG_V0=%q\nETCD_VERSION_V0=%q\n' "$IMG_A" "$VER"
 } > "$WORK/globals-aws.sh"
+{
+  printf 'MGMT=kind-mgmt\nQUORUM_NAMESPACE=etcd-multicluster\nQUORUM_NAME=fixture\n'
+  printf 'CANARY_VERDICT_BUDGET=%s\nCREATE_UID=%q\nCREATE_GEN=1\n' "$BUDGET" "$UID_OK"
+  printf 'ETCD_IMAGE_V0=%q\nETCD_VERSION_V0=%q\n' "$IMG_A" "$VER"
+} > "$WORK/globals-create.sh"
+
+# The create path's kubectl: the same scripted sequence, plus the three
+# jsonpath reads create.sh's former one-shot assertions made (each one read
+# of the sequence, served even unbounded so the race stays observable, but
+# logged UNBOUNDED). Exported, because those assertions read in `bash -c`.
+cat > "$WORK/stubs-create.sh" <<'STUBS'
+_fake_jsonpath() {
+  local t="$1" jp="$2" q n count f
+  case "$t" in [1-9]*s) ;; *) printf 'UNBOUNDED get\n' >> "$CUR/calls" ;; esac
+  case "$jp" in
+    '{.status.conditions[?(@.type=="ImageVerified")].status}/{.status.conditions[?(@.type=="ImageVerified")].reason}')
+      q='([.status.conditions[]? | select(.type == "ImageVerified")][0] // {}) | "\(.status // "")/\(.reason // "")"' ;;
+    '{.status.measuredImage.image}') q='.status.measuredImage.image // ""' ;;
+    '{.status.measuredImage.etcdVersion}') q='.status.measuredImage.etcdVersion // ""' ;;
+    *) return 99 ;;
+  esac
+  n=$(( $(cat "$CUR/reads") + 1 ))
+  printf '%s\n' "$n" > "$CUR/reads"
+  count="$(cat "$CUR/count")"
+  [ "$n" -le "$count" ] || n="$count"
+  f="$CUR/seq/$n"
+  case "$(cat "$f")" in
+    @ERR) printf 'Unable to connect to the server: i/o timeout\n' >&2; return 1 ;;
+    @NOTFOUND) printf 'Error from server (NotFound): etcdclusters "fixture" not found\n' >&2; return 1 ;;
+  esac
+  jq -r "$q" "$f"
+}
+kubectl() {
+  printf 'kubectl %s\n' "$*" >> "$CUR/calls"
+  local a t="" jp=""
+  for a in "$@"; do
+    case "$a" in
+      --request-timeout=*) t="${a#--request-timeout=}" ;;
+      jsonpath=*) jp="${a#jsonpath=}" ;;
+    esac
+  done
+  case " $* " in
+    *" get etcdcluster "*" -o json "*) _fake_get "$t" ;;
+    *" get etcdcluster "*" -o jsonpath="*) _fake_jsonpath "$t" "$jp" ;;
+    *) return 99 ;;
+  esac
+}
+export CUR
+export -f kubectl _fake_get _fake_jsonpath
+STUBS
 
 # want_get <suite> <timeout-s> — the live GET's exact argv as the stub logs
 # it: the management cluster, bounded by <timeout-s>.
 want_get() {
   case "$1" in
-    kind) printf 'kubectl --context kind-mgmt --request-timeout=%ss -n etcd-multicluster get etcdcluster fixture -o json' "$2" ;;
+    kind|create) printf 'kubectl --context kind-mgmt --request-timeout=%ss -n etcd-multicluster get etcdcluster fixture -o json' "$2" ;;
     aws)  printf 'kubectl --kubeconfig /nonexistent/fixture-kubeconfig --context fixturefleet-mgmt --request-timeout=%ss -n etcd-multicluster get etcdcluster eqo-update -o json' "$2" ;;
   esac
 }
@@ -596,6 +675,181 @@ DRV
     bash -c 'grep -qx CONTROL-DONE <<< "$1" && [ "$(cat "$2")" = "$3" ]' _ "$OUT" "$CUR/calls" "$(want_get "$S" 7)"
 done
 
+# --- the create path (harness/e2e/create.sh) -------------------------------------------
+# run_create [budget] — the shipped create section (with the gate functions
+# it ships), then a stand-in for the suite's remaining assertions, then the
+# checks every gate run owes. The two assertion rows keep create.sh's own
+# text, unchanged by the gate.
+run_create() {
+  CASE_BUDGET="${1:-$BUDGET}"
+  {
+    printf 'set -euo pipefail\nCUR=%q\nTMPDIR=%q\n' "$CUR" "$CUR"
+    printf 'source %q\n' "$HELPER"
+    cat "$WORK/stubs.sh" "$WORK/stubs-create.sh" "$WORK/globals-create.sh" "$WORK/fns-create.sh"
+    printf 'CANARY_VERDICT_BUDGET=%q\n%s\n' "$CASE_BUDGET" "$INJECT"
+    cat "$WORK/section-create.sh"
+    printf 'echo ADVANCED-PAST-CANARY\n'
+  } > "$CUR/driver.sh"
+  OUT="$(bash "$CUR/driver.sh" 2>&1)"
+  RC=$?
+  check "[create] $CASE: every read is bounded by exactly the whole seconds left, all positive" bounded
+  check "[create] $CASE: every call is the live GET to the management cluster" live_gets
+  check "[create] $CASE: every pause is 1-2 s and capped by the time left" sleeps_capped
+  check "[create] $CASE: read-only" read_only
+  check "[create] $CASE: no repository host in the output" nonsecret
+}
+# crows <PASS|FAIL> — create.sh's two creation-canary assertion rows, by
+# their unchanged text.
+crows() {
+  grep -cE "^$1  (ImageVerified=True/Verified at creation \(the canary measured the 4\.20 digest\)|measuredImage records the 4\.20 digest at etcd $VER)$" <<< "$OUT" || true
+}
+cpassed() { # the create path went on with both assertions PASS and none FAIL
+  [ "$RC" -eq 0 ] && grep -q '^ADVANCED-PAST-CANARY$' <<< "$OUT" && [ "$(crows PASS)/$(crows FAIL)" = 2/0 ]
+}
+cstopped() { # cstopped <diag-substring> — stopped closed, with the diagnostic and both assertion rows
+  [ "$RC" -ne 0 ] && ! grep -q 'ADVANCED-PAST-CANARY' <<< "$OUT" &&
+    grep -qF 'stopping before the remaining create assertions' <<< "$OUT" &&
+    grep -qF -- "$1" <<< "$OUT" &&
+    [ $(( $(crows PASS) + $(crows FAIL) )) -eq 2 ] && grep -q '^DUMP' "$CUR/calls"
+}
+
+# Measuring then Verified — the e2e-create failure shape: the quorum is
+# healthy while the canary still measures. The path must wait it out and
+# pass. A one-shot read samples the Measuring object and FAILs its
+# ImageVerified row (red on the former create.sh).
+new_case create measuring-then-verified
+add "$ABSENT"; add "$MEASURING"; add "$MEASURING_MATCHED"; add "$VERIFIED"
+run_create
+check "[create] Measuring then Verified passes: both assertions PASS, the suite goes on (got $(crows PASS)/$(crows FAIL), rc $RC)" cpassed
+check "[create] Measuring then Verified took exactly 4 reads (got $(reads))" test "$(reads)" = 4
+check "[create] Measuring then Verified: each GET bounded by the time left (20, 18, 16, 14 s)" \
+  timeouts_are "1000 20" "1002 18" "1004 16" "1006 14"
+
+new_case create measuring-then-verified-quick
+add "$MEASURING"; add "$VERIFIED"
+run_create
+check "[create] one Measuring read then Verified passes (got $(crows PASS)/$(crows FAIL), rc $RC)" cpassed
+check "[create] ...after exactly 2 reads (got $(reads))" test "$(reads)" = 2
+
+# Control: a verdict already standing at the first read passes after one read.
+new_case create immediate-success
+add "$VERIFIED"
+run_create
+check "[create] control: an already-verified quorum passes (got $(crows PASS)/$(crows FAIL), rc $RC)" cpassed
+check "[create] control: one read (got $(reads))" test "$(reads)" = 1
+
+# Measuring forever: never passes, the bound holds, the diagnostic names it.
+new_case create measuring-forever
+add "$ABSENT"; add "$MEASURING"
+run_create
+check "[create] Measuring forever does NOT pass: it times out" cstopped "timed out after ${BUDGET}s"
+check "[create] Measuring forever names the pending state" grep -qF 'ImageVerified=Unknown/Measuring' <<< "$OUT"
+check "[create] Measuring forever honours the bound (10 reads, got $(reads))" test "$(reads)" = 10
+check "[create] Measuring forever: both assertions FAIL" test "$(crows FAIL)" = 2
+
+# Verified at an older generation, with the matching measurement on the
+# same object: stale, never a pass (a one-shot read accepts it).
+new_case create verified-older-generation
+add "$(obj "$UID_OK" 1 "$IMG_A" True/Verified/0 "$IMG_A" "$VER")"
+run_create
+check "[create] Verified at an older generation does NOT pass" cstopped "stale: the verdict is not for the current generation"
+check "[create] the stale diagnostic names both generations" \
+  bash -c 'grep -qF "observedGeneration=0" <<< "$1" && grep -qF "want uid=$2 generation=1" <<< "$1"' _ "$OUT" "$UID_OK"
+
+new_case create measuring-older-generation
+add "$STALE_UNKNOWN"; add "$VERIFIED"
+run_create
+check "[create] Unknown at an older generation does NOT pass (Verified queued behind it)" cstopped "ImageVerified=Unknown is for another generation"
+check "[create] ...and stops at once (1 read, got $(reads))" test "$(reads)" = 1
+
+# Refusal after pending: stops at once, reason named.
+new_case create refused
+add "$MEASURING"; add "$(obj "$UID_OK" 1 "$IMG_A" False/CanaryTimedOut/1 - -)"
+run_create
+check "[create] ImageVerified=False does NOT pass" cstopped "refused: the canary refused the image"
+check "[create] the refusal names its reason" grep -qF 'ImageVerified=False/CanaryTimedOut' <<< "$OUT"
+check "[create] the refusal stops at the read that saw it (2, got $(reads))" test "$(reads)" = 2
+
+# Read errors: terminal at once, never retried into a pass, API text not echoed.
+new_case create read-error
+add "@ERR"; add "$VERIFIED"
+run_create
+check "[create] a failed read does NOT pass (Verified queued behind it)" cstopped "unreadable: the status read failed (exit 1) at read 1"
+check "[create] a failed read is not retried (1 read, got $(reads))" test "$(reads)" = 1
+check "[create] the read-error diagnostic does not echo the API error text" \
+  bash -c '! grep -qF "i/o timeout" <<< "$1"' _ "$(grep 'stopping before' <<< "$OUT" || true)"
+
+new_case create read-error-after-measuring
+add "$MEASURING"; add "@ERR"; add "$VERIFIED"
+run_create
+check "[create] a failed read after Measuring does NOT pass" cstopped "unreadable: the status read failed (exit 1) at read 2"
+
+new_case create not-found
+add "$MEASURING"; add "@NOTFOUND"
+run_create
+check "[create] a vanished quorum (NotFound) does NOT pass" cstopped "replaced: the fixture is gone (NotFound) at read 2"
+
+# Identity and measurement: another UID, a moved generation, another version.
+new_case create replaced
+add "$(obj "$UID_OTHER" 1 "$IMG_A" True/Verified/1 "$IMG_A" "$VER")"
+run_create
+check "[create] another object under the name does NOT pass" cstopped "replaced: the object is not the fixture created by this run"
+
+new_case create mutated
+add "$(obj "$UID_OK" 2 "$IMG_A" True/Verified/2 "$IMG_A" "$VER")"
+run_create
+check "[create] a quorum whose generation moved does NOT pass" cstopped "mutated: the spec moved since CREATE"
+
+new_case create wrong-version
+add "$(obj "$UID_OK" 1 "$IMG_A" True/Verified/1 "$IMG_A" "$VER_OTHER")"
+run_create
+check "[create] True/Verified at another etcd version does NOT pass" cstopped "another etcd version"
+
+# A Verified completing AT the deadline is discarded.
+new_case create verified-at-deadline
+add_slow 20 honour "$VERIFIED"
+run_create
+check "[create] a Verified read completing AT the deadline does NOT pass" cstopped "not before the deadline"
+
+# A failed substantive assertion stops the path whatever the wait said.
+new_case create assertion-verified-fails
+add "$VERIFIED"
+INJECT='canary_json_verified() { return 1; }'
+run_create
+check "[create] a failed ImageVerified assertion on a verified wait does NOT pass" cstopped "wait=1 ImageVerified-assertion=0 measuredImage-assertion=1"
+check "[create] ...and its row is the one FAIL (got $(crows PASS)/$(crows FAIL))" test "$(crows PASS)/$(crows FAIL)" = 1/1
+
+new_case create assertion-measured-fails
+add "$VERIFIED"
+INJECT='canary_json_measured() { return 1; }'
+run_create
+check "[create] a failed measuredImage assertion on a verified wait does NOT pass" cstopped "wait=1 ImageVerified-assertion=1 measuredImage-assertion=0"
+check "[create] ...and its row is the one FAIL (got $(crows PASS)/$(crows FAIL))" test "$(crows PASS)/$(crows FAIL)" = 1/1
+
+# The live adapter: no request without a positive whole-second bound; with
+# one, exactly the bounded GET to the management cluster.
+new_case create adapter-bound
+add "$VERIFIED"
+{
+  printf 'set -euo pipefail\nCUR=%q\nTMPDIR=%q\n' "$CUR" "$CUR"
+  printf 'source %q\n' "$HELPER"
+  cat "$WORK/stubs.sh" "$WORK/stubs-create.sh" "$WORK/globals-create.sh" "$WORK/fns-create.sh"
+  cat <<'DRV'
+for a in "" 0 00 05 -3 1.5 abc 3s; do
+  if create_read "$a" >/dev/null 2>&1; then printf 'READ-ISSUED [%s]\n' "$a"; fi
+done
+if create_read >/dev/null 2>&1; then printf 'READ-ISSUED [no argument]\n'; fi
+[ ! -s "$CUR/calls" ] && echo REFUSALS-MADE-NO-CALL
+create_read 7 >/dev/null
+echo CONTROL-DONE
+DRV
+} > "$CUR/driver.sh"
+OUT="$(bash "$CUR/driver.sh" 2>&1)"
+check "[create] the live adapter refuses no/zero/negative/fractional/suffixed bounds without a call" \
+  bash -c 'grep -qx REFUSALS-MADE-NO-CALL <<< "$1" && ! grep -q READ-ISSUED <<< "$1"' _ "$OUT"
+check "[create] control: the live adapter given 7 s sends exactly the bounded GET to the management cluster" \
+  bash -c 'grep -qx CONTROL-DONE <<< "$1" && [ "$(cat "$2")" = "$3" ]' _ "$OUT" "$CUR/calls" "$(want_get create 7)"
+
 # --- the helper on its own ------------------------------------------------------------
 # helper_wait <budget> — canary_wait_verified straight, with a minimal
 # bounded reader (the timeout is the reader's trailing argument).
@@ -696,6 +950,34 @@ for pair in "kind:$KIND_SUITE:../canary-verdict.sh:240:act_in_place A1 " \
   check "[$S] the gate reads only the EtcdCluster (no Member/pod stamp substitutes)" \
     bash -c '! grep -qE "get (member|pod)|etcdVersion\}|serverVersion" "$1"' _ "$WORK/fns-$S.sh"
 done
+F="$CREATE_SUITE"; CREATE_REL=../canary-verdict.sh
+check "[create] create.sh sources the shared helper" \
+  grep -qxF "source \"\$(dirname \"\$0\")/$CREATE_REL\"" "$F"
+check "[create] create.sh defines the bounded reader and the gate (create_read, create_canary_gate)" \
+  bash -c 'grep -q "^create_read() {" "$1" && grep -q "^create_canary_gate() {" "$1"' _ "$F"
+check "[create] the canary budget is the kind update suite's existing one (240), not a new value" \
+  bash -c 'grep -qx "CANARY_VERDICT_BUDGET=240" "$1" &&
+           [ "$(grep -x "CANARY_VERDICT_BUDGET=[0-9]*" "$1")" = "$(grep -x "CANARY_VERDICT_BUDGET=[0-9]*" "$2")" ]' _ "$F" "$KIND_SUITE"
+check "[create] the quorum is CREATEd and its UID/generation captured from the response" \
+  bash -c 'grep -q "^CREATED=\"\$(kubectl .* create -f \"\$RENDERED\" \\\\$" "$1" &&
+           grep -qF -- "-o jsonpath='"'"'{.metadata.uid} {.metadata.generation}'"'"'" "$1" &&
+           grep -q "^read -r CREATE_UID CREATE_GEN _ <<< \"\$CREATED\"$" "$1"' _ "$F"
+check "[create] the gate runs exactly once at top level" test "$(count_of "$F" '^create_canary_gate$')" = 1
+created="$(line_of "$F" '^CREATED=')"
+healthy="$(line_of "$F" '^wait_for "QuorumHealthy=True" ')"
+gate="$(line_of "$F" '^create_canary_gate$')"
+next_assert="$(line_of "$F" '^assert "no spec\.etcdVersion is set')"
+check "[create] the gate runs after CREATE and the readiness wait, before the remaining assertions (create $created < healthy $healthy < gate $gate < next $next_assert)" \
+  bash -c '[ -n "$1" ] && [ -n "$2" ] && [ -n "$3" ] && [ -n "$4" ] &&
+           [ "$1" -lt "$2" ] && [ "$2" -lt "$3" ] && [ "$3" -lt "$4" ]' \
+  _ "$created" "$healthy" "$gate" "$next_assert"
+check "[create] both assertions keep their text, once each" \
+  bash -c '[ "$(grep -cF "assert \"ImageVerified=True/Verified at creation (the canary measured the 4.20 digest)\"" "$1")" = 1 ] &&
+           [ "$(grep -cF "assert \"measuredImage records the 4.20 digest at etcd \$ETCD_VERSION_V0\"" "$1")" = 1 ]' _ "$F"
+check "[create] the one-shot ImageVerified/measuredImage samples are gone" \
+  bash -c '[ "$(grep -cE "= True/Verified \\]|jsonpath='"'"'\\{\\.status\\.measuredImage" "$1")" = 0 ]' _ "$F"
+check "[create] the gate reads only the EtcdCluster (no Member/pod stamp substitutes)" \
+  bash -c '! grep -qE "get (member|pod)|etcdVersion\}|serverVersion" "$1"' _ "$WORK/fns-create.sh"
 check "[helper] the observer never consults pod stamps or memberStatuses" \
   bash -c '! grep -v "^[[:space:]]*#" "$1" | grep -qE "memberStatuses|serverVersion|get (member|pod)"' _ "$HELPER"
 check "[helper] the observer runs no kubectl of its own (the suite passes its reader)" \
