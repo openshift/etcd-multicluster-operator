@@ -787,6 +787,27 @@ assert_serial() { # <label> — the roll restarted voters one at a time
   assert "[$label] serial restart: never more than one unhealthy voter (max $max over $valid readable sample(s))" \
     health_serial_ok "$HEALTH_LOG" 5
 }
+# Act D's DefragStarted events, THIS quorum object's (the kind drill's
+# design): a rerun founds a quorum under the same name, and the API server
+# keeps events for an hour, so a by-name count also counts an earlier run's
+# event and loses one when it expires. Every count is scoped to the
+# object's UID, read once and fail-closed.
+quorum_uid() { # <quorum> — the live object's UID; fails (prints nothing) on a failed
+  # read, an empty UID, or a UID other than the one this run's create
+  # response registered (owned_register): never another object's UID.
+  local uid
+  uid="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$1" -o jsonpath='{.metadata.uid}' 2>/dev/null)" || return 1
+  [ -n "$uid" ] && [ "$uid" = "${OWNED[etcdcluster/$1]:-}" ] || return 1
+  printf '%s\n' "$uid"
+}
+defrag_started_count() { # <quorum-uid> — DefragStarted events on THAT object ($MAIN by name
+  # and by UID); a failed read, or no UID, fails — never "0 events"
+  local out
+  [ -n "${1:-}" ] || return 1
+  out="$(kc mgmt -n "$QUORUM_NAMESPACE" get events \
+    --field-selector "involvedObject.uid=$1,involvedObject.name=$MAIN,reason=DefragStarted" -o name 2>/dev/null)" || return 1
+  grep -c . <<< "$out" || true
+}
 MAINT_PID=""
 MAINT_WATCH_PID=""
 MAINT_FIFO_DIR=""
@@ -1561,7 +1582,12 @@ all_reclaimed() { local after; after="$(db_sizes)" || return 1; reclaimed_ok "$1
 wait_for "act D: every voter past BOTH thresholds (>=100MiB on disk, >=45% fragmented)" 300 all_past_thresholds
 D_BEFORE_SIZES="$(db_sizes)" || fail "act D: cannot read the pre-cycle dbSizes"
 D_T0="$(date +%s)"
-D_EVENTS_BEFORE="$(kc mgmt -n "$QUORUM_NAMESPACE" get events --field-selector "involvedObject.name=$MAIN,reason=DefragStarted" -o name 2>/dev/null | grep -c . || true)"
+# The recorded DefragStarted counts are THIS object's (its UID, read once):
+# an earlier same-name quorum's event is never among them. An unreadable
+# count is recorded as such, never as 0.
+D_MAIN_UID="$(quorum_uid "$MAIN")" \
+  || fail "act D: cannot read the UID of $MAIN (or it is not the object this run created) — its DefragStarted events cannot be told from an earlier same-name quorum's"
+D_EVENTS_BEFORE="$(defrag_started_count "$D_MAIN_UID")" || D_EVENTS_BEFORE=unreadable
 log "act D: every voter fragmented (dbSize: ${D_BEFORE_SIZES// /,}); waiting out the fixed 10-minute check cadence"
 # The reclaim is the proof a defragmentation ran (only a defrag shrinks
 # the backend file; this suite never issues one): no event count gates it
@@ -1594,7 +1620,8 @@ assert "act D: every sentinel survived the defragmentation" sentinels_intact "$M
 etcdc "$MAIN" put tuning-post-defrag "post-$$" >/dev/null
 assert "act D: a brand-new write lands after the cycle" \
   test "$(etcdc "$MAIN" get tuning-post-defrag --print-value-only 2>/dev/null | tr -d '\r' || true)" = "post-$$"
-note "[act D] DefragStarted events visible for $MAIN: before=$D_EVENTS_BEFORE after=$(kc mgmt -n "$QUORUM_NAMESPACE" get events --field-selector "involvedObject.name=$MAIN,reason=DefragStarted" -o name 2>/dev/null | grep -c . || true) (recorded, not gated: the EKS event channel drops repeats)"
+D_EVENTS_AFTER="$(defrag_started_count "$D_MAIN_UID")" || D_EVENTS_AFTER=unreadable
+note "[act D] DefragStarted events visible for $MAIN: before=$D_EVENTS_BEFORE after=$D_EVENTS_AFTER (recorded, not gated: the EKS event channel drops repeats)"
 
 # ============================================================================
 # Act D2: the next update after maintenance — gated on actual recovery.

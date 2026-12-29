@@ -70,7 +70,11 @@
 # ambiguous outcome) of a watch stream recorded in order, a dropped watch
 # recording nothing and failing the assertion, a held one stopped and reaped
 # (by maint_watch_stop and by cleanup), the leader held only when the same
-# voter leads in the same Raft term. Bash only, no clusters, no network;
+# voter leads in the same Raft term. Act D's recorded DefragStarted counts
+# are driven as shipped against a time-stepped event store (kevents): only
+# this quorum object's events (by UID) count, a failed count is recorded as
+# unreadable, and an unreadable or foreign UID fails the act. Bash only, no
+# clusters, no network;
 # runs inside the devcontainer (make lint).
 set -uo pipefail
 
@@ -314,13 +318,14 @@ kc() {
   local cluster="$1"; shift
   printf 'CALL %s %s\n' "$cluster" "$*" >> "$KLOG"
   if [ -n "$KERR" ]; then echo "error: $KERR" >&2; return 1; fi
-  local args=("$@") i=0 verb="" fmt="" patch="" raw="" ffile="" ign=0 sub="" all=0
+  local args=("$@") i=0 verb="" fmt="" patch="" raw="" ffile="" ign=0 sub="" all=0 sel=""
   local pos=()
   while [ "$i" -lt "${#args[@]}" ]; do
     local a="${args[$i]}"
     case "$a" in
       -n) i=$((i+2));;
       -o) fmt="${args[$((i+1))]}"; i=$((i+2));;
+      --field-selector) sel="${args[$((i+1))]}"; i=$((i+2));;
       -p) patch="${args[$((i+1))]}"; i=$((i+2));;
       -f) ffile="${args[$((i+1))]}"; i=$((i+2));;
       --raw) raw="${args[$((i+1))]}"; i=$((i+2));;
@@ -334,6 +339,10 @@ kc() {
   done
   case "$verb" in
     get)
+      if [ "${pos[0]:-}" = events ] && [ "${#pos[@]}" = 1 ]; then
+        kevents "$fmt" "$sel"
+        return $?
+      fi
       if [ "${pos[0]:-}" = "etcdclusters" ] && [ "$all" = 1 ]; then
         local f
         for f in "$KSTORE/mgmt/etcdcluster/"*.json; do
@@ -470,6 +479,46 @@ kc() {
     *) echo "error: unsupported verb (stub): '$verb'" >&2; return 3;;
   esac
 }
+# kevents <fmt> <field-selector> — `get events --field-selector <sel> -o name`
+# as the API answers it, from a TIME-STEPPED store: the Nth list reads
+# $KSTORE/.events.<N> (the last phase repeats), so a case lays out what each
+# successive read sees (an event expiring, a new one arriving). Lines are
+# "<event> <involvedObject.name> <involvedObject.uid> <reason>"; a phase
+# holding ERR fails that read; no phase files means no events. -o name
+# prints event/<event>; an empty answer is "No resources found" on STDERR,
+# exit 0. Any other output format, or a field other than
+# involvedObject.name, involvedObject.uid or reason, fails loudly.
+kevents() {
+  local fmt="$1" sel="$2" n=0 f ev iname iuid reason t match hits=0 terms=()
+  if [ "$fmt" != name ] || [ -z "$sel" ]; then
+    echo "error: unsupported output format (stub): events -o '$fmt' --field-selector '$sel'" >&2; return 3
+  fi
+  if [ -f "$KSTORE/.evphase" ]; then n="$(cat "$KSTORE/.evphase")"; fi
+  printf '%s\n' "$((n + 1))" > "$KSTORE/.evphase"
+  while [ ! -e "$KSTORE/.events.$n" ] && [ "$n" -gt 0 ]; do n=$((n - 1)); done
+  f="$KSTORE/.events.$n"
+  if [ -e "$f" ] && [ "$(cat "$f")" = ERR ]; then
+    echo "Error from server (InternalError): the events list failed (injected)" >&2; return 1
+  fi
+  IFS=, read -ra terms <<< "$sel"
+  if [ -e "$f" ]; then
+    while read -r ev iname iuid reason; do
+      [ -n "$ev" ] || continue
+      match=1
+      for t in "${terms[@]}"; do
+        case "$t" in
+          involvedObject.name=*) [ "${t#*=}" = "$iname" ] || match=0;;
+          involvedObject.uid=*) [ "${t#*=}" = "$iuid" ] || match=0;;
+          reason=*) [ "${t#*=}" = "$reason" ] || match=0;;
+          *) echo "error: unsupported output format (stub): field selector $t" >&2; return 3;;
+        esac
+      done
+      if [ "$match" = 1 ]; then printf 'event/%s\n' "$ev"; hits=$((hits + 1)); fi
+    done < "$f"
+  fi
+  if [ "$hits" = 0 ]; then echo "No resources found in $QUORUM_NAMESPACE namespace." >&2; fi
+  return 0
+}
 kres() { # <kind> — the resource as kubectl's human output names it
   case "$1" in
     dataplane|etcdcluster|member) printf '%s.etcd-multicluster.managed.openshift.io' "$1";;
@@ -502,7 +551,7 @@ kubectl() {
 source "$FNS"
 # Readiness: every extracted function and every stub a case relies on is
 # defined; only then is the per-run token written.
-for __fn in $(cat "$FN_LIST") kc kubectl kres kput kfleet_ok mkowned kreplace kmod kexists kuid \
+for __fn in $(cat "$FN_LIST") kc kevents kubectl kres kput kfleet_ok mkowned kreplace kmod kexists kuid \
             assert wait_for log fail note refuses must_refuse same_bytes iso_at; do
   declare -F "$__fn" >/dev/null || { printf 'PREAMBLE-NOT-READY: %s is not defined\n' "$__fn" >&2; exit 97; }
 done
@@ -2072,6 +2121,82 @@ else bad "act D: maint_watch_start watches the quorum object with kc's own argv 
 if grep -qE 'maint_sampler_|leader_name' <<< "$SUITE_LOGICAL"; then
   bad "act D: the polling sampler (maint_sampler_* with a leader_name read per sample) is gone"
 else ok; fi
+
+# === 17. act D's DefragStarted counts: THIS quorum object's, by UID =============
+# A rerun founds the quorum under the same name, and the API server keeps
+# events for an hour: a by-name count also counts an earlier run's event,
+# and loses it when it expires (the kind drill's live failure: before=1,
+# then 1 again). The suite's recorded counts are driven as shipped — every
+# line from the UID read (or the count before the cycle) to the note, each
+# with its continuation lines — against the stub's time-stepped event store
+# (kevents): the read before the cycle sees phase 0, the read after it phase
+# 1. The helpers are extracted softly: one the suite does not ship fails its
+# cases as a setup error (command not found), never as a verdict.
+EFNS="$WORK/events-fns.sh"
+: > "$EFNS"
+for fn in quorum_uid defrag_started_count; do
+  body="$(fn_body "$SUITE" "$fn" || true)"
+  if [ -n "$body" ]; then printf '%s\n' "$body" >> "$EFNS"; fi
+done
+awk '/^(D_MAIN_UID|D_EVENTS_BEFORE|D_EVENTS_AFTER)=|^note "\[act D\] DefragStarted events visible / { f = 1 }
+     f { print; if (!/\\$/) f = 0 }' "$SUITE" > "$WORK/events-block.sh"
+if ! grep -q '^D_EVENTS_BEFORE=' "$WORK/events-block.sh" ||
+   ! grep -qF 'note "[act D] DefragStarted events visible for $MAIN: before=$D_EVENTS_BEFORE after=' "$WORK/events-block.sh"; then
+  printf 'aws-tuning-safety-test: the act D DefragStarted counts and their note not found in %s\n' "$SUITE" >&2
+  exit 1
+fi
+# The cases source this file ($KSTORE's directory is $WORK): the softly
+# extracted helpers, and where the shipped lines are.
+printf 'source %q\nEV_BLOCK=%q\n' "$EFNS" "$WORK/events-block.sh" > "$WORK/events-env.sh"
+EV_NOTE_TAIL='(recorded, not gated: the EKS event channel drops repeats)'
+
+expect_ok "control: the events stub answers a by-name list with every same-name object's event, one phase per read, and honours a UID selector" '
+  printf "ev-old %s uid-old-run DefragStarted\n" "$MAIN" > "$KSTORE/.events.0"
+  printf "ev-new %s uid-this-run DefragStarted\nev-x other-quorum uid-x DefragStarted\n" "$MAIN" > "$KSTORE/.events.1"
+  sel="involvedObject.name=$MAIN,reason=DefragStarted"
+  a="$(kc mgmt -n "$QUORUM_NAMESPACE" get events --field-selector "$sel" -o name)"
+  b="$(kc mgmt -n "$QUORUM_NAMESPACE" get events --field-selector "$sel" -o name)"
+  c="$(kc mgmt -n "$QUORUM_NAMESPACE" get events --field-selector "involvedObject.uid=uid-old-run,$sel" -o name 2>/dev/null)"
+  [ "$a" = event/ev-old ] && [ "$b" = event/ev-new ] && [ -z "$c" ]'
+expect_ok "act D: the recorded DefragStarted counts are THIS object's — an earlier same-name quorum's event that expires during the cycle is never counted (before=0 after=1, never 1 and 1)" "
+  source \"\${KSTORE%/*}/events-env.sh\"
+  kput mgmt etcdcluster \"\$MAIN\" uid-this-run; OWNED[etcdcluster/\$MAIN]=uid-this-run
+  printf 'ev-old %s uid-old-run DefragStarted\n' \"\$MAIN\" > \"\$KSTORE/.events.0\"
+  printf 'ev-new %s uid-this-run DefragStarted\n' \"\$MAIN\" > \"\$KSTORE/.events.1\"
+  source \"\$EV_BLOCK\" > \"\$KSTORE/note\"
+  [ \"\$(cat \"\$KSTORE/note\")\" = \"NOTE  [act D] DefragStarted events visible for \$MAIN: before=0 after=1 $EV_NOTE_TAIL\" ]"
+expect_ok "act D: an earlier same-name quorum's event still listed is never counted (before=0 after=1, never 1 and 2)" "
+  source \"\${KSTORE%/*}/events-env.sh\"
+  kput mgmt etcdcluster \"\$MAIN\" uid-this-run; OWNED[etcdcluster/\$MAIN]=uid-this-run
+  printf 'ev-old %s uid-old-run DefragStarted\n' \"\$MAIN\" > \"\$KSTORE/.events.0\"
+  printf 'ev-old %s uid-old-run DefragStarted\nev-new %s uid-this-run DefragStarted\n' \"\$MAIN\" \"\$MAIN\" > \"\$KSTORE/.events.1\"
+  source \"\$EV_BLOCK\" > \"\$KSTORE/note\"
+  [ \"\$(cat \"\$KSTORE/note\")\" = \"NOTE  [act D] DefragStarted events visible for \$MAIN: before=0 after=1 $EV_NOTE_TAIL\" ]"
+expect_ok "act D: a failed DefragStarted read is recorded as unreadable, never as 0" "
+  source \"\${KSTORE%/*}/events-env.sh\"
+  kput mgmt etcdcluster \"\$MAIN\" uid-this-run; OWNED[etcdcluster/\$MAIN]=uid-this-run
+  printf 'ERR\n' > \"\$KSTORE/.events.0\"
+  printf 'ev-new %s uid-this-run DefragStarted\n' \"\$MAIN\" > \"\$KSTORE/.events.1\"
+  source \"\$EV_BLOCK\" > \"\$KSTORE/note\"
+  [ \"\$(cat \"\$KSTORE/note\")\" = \"NOTE  [act D] DefragStarted events visible for \$MAIN: before=unreadable after=1 $EV_NOTE_TAIL\" ]"
+expect_fail "act D: an unreadable quorum UID fails the act, never a by-name count" \
+  'FAIL: act D: cannot read the UID of eqo-tuning-main' '
+  source "${KSTORE%/*}/events-env.sh"
+  OWNED[etcdcluster/$MAIN]=uid-this-run
+  printf "ev-new %s uid-this-run DefragStarted\n" "$MAIN" > "$KSTORE/.events.1"
+  source "$EV_BLOCK"'
+expect_no_log "act D: ...and no event was listed without the object's UID" ' get events '
+expect_fail "act D: a live UID other than the one this run's create response registered fails the act" \
+  'FAIL: act D: cannot read the UID of eqo-tuning-main' '
+  source "${KSTORE%/*}/events-env.sh"
+  kput mgmt etcdcluster "$MAIN" uid-foreign-object; OWNED[etcdcluster/$MAIN]=uid-this-run
+  printf "ev-new %s uid-foreign-object DefragStarted\n" "$MAIN" > "$KSTORE/.events.1"
+  source "$EV_BLOCK"'
+# Static: every events read in the suite (any act, logical lines) is scoped
+# to the object's UID.
+ev_lines="$(grep -E '(^|[^a-z_])get events( |$)' <<< "$SUITE_LOGICAL" || true)"
+if [ -n "$ev_lines" ] && ! grep -vq 'involvedObject\.uid=' <<< "$ev_lines"; then ok
+else bad "every events read in the EKS suite is scoped to the object's UID (by-name only: $(grep -vc 'involvedObject\.uid=' <<< "$ev_lines" || true) of $(grep -c . <<< "$ev_lines" || true))"; fi
 
 total=$((pass + failed))
 if [ "$total" -lt 340 ]; then

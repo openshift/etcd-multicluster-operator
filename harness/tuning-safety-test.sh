@@ -20,7 +20,11 @@
 # `get --watch -o json` stream shape records every pending-list write in
 # order, a dropped watch records nothing and fails the assertion, a held one
 # is stopped and reaped (by maint_watch_stop and by cleanup), and the leader
-# held only when the same voter leads in the same Raft term. And the
+# held only when the same voter leads in the same Raft term. Act D's
+# DefragStarted wait is driven as shipped against a time-stepped event
+# store: an earlier same-name quorum's event (another UID) is never
+# counted, its expiry never masks this object's new event, and an
+# unreadable UID or count fails the act. And the
 # absence reads of acts E-G (no claims, no volumes, no applied
 # configuration, no flag, no capacity refusal, identity unchanged) never
 # read a failed read as the absence they assert.
@@ -1580,6 +1584,181 @@ if [ -z "$e_code" ]; then
 elif grep -qE '\[ -z \\"\\\$\(kubectl|! kubectl|test "\$[A-Z4]+_SNAP" = ' <<< "$e_code"; then
   bad "acts E-G still carry an inline absence read (a failed read passes as absence): $(grep -nE '\[ -z \\"\\\$\(kubectl|! kubectl|test "\$[A-Z4]+_SNAP" = ' <<< "$e_code" | head -n 3 | tr '\n' ' ' || true)"
 else ok; fi
+
+# === 14. act D's DefragStarted wait: THIS quorum object's events, by UID ========
+# A rerun founds the quorum under the same name, and the API server keeps
+# events for an hour. The live failure: the previous run's DefragStarted
+# event was still listed by name when the count before the cycle was read
+# (before=1); it expired as the new cycle's own arrived, so a by-name count
+# stayed at 1 and "more than before" never came. The shipped block — from
+# its UID read (or the count before it) through the whole "defragmented a
+# voter" wait — is driven with the suite's own helpers and budget against
+# an executable kubectl stub on PATH (the wait's predicate may run in a
+# child shell). The stub's event store is time-stepped: each events list
+# reads the next phase (the last one repeats), each line "<event>
+# <involvedObject.name> <involvedObject.uid> <reason>", ERR failing that
+# read, and it honours the field selector as the API server does (a field it
+# does not model fails loudly). The driver's wait_for tries the predicate
+# four times back to back; a miss fails exactly as lib.sh's does.
+EVD="$WORK/events"
+mkdir -p "$EVD/bin"
+awk '/^D_(MAIN_UID|EVENTS_BEFORE)=/ { f = 1 }
+     /^wait_for "act D: every voter reclaimed/ { exit }
+     f { print }' "$SUITE" > "$EVD/block.sh"
+if ! grep -qF 'wait_for "act D: the check cycle defragmented a voter (a NEW DefragStarted event, $MAIN)"' "$EVD/block.sh" ||
+   ! grep -q '^D_EVENTS_BEFORE=' "$EVD/block.sh"; then
+  printf 'tuning-safety-test: act D from its DefragStarted count through its wait not found in %s\n' "$SUITE" >&2
+  exit 1
+fi
+grep -E '^MAINT_CHECK_BUDGET_S=' "$SUITE" > "$EVD/budget.sh" || true
+# Extracted softly: a helper the suite does not ship is simply absent, and a
+# block that calls it fails its own cases (command not found under set -e).
+: > "$EVD/fns.sh"
+for fn in quorum_uid defrag_started_count defrag_started_since; do
+  if grep -q "^${fn}() {" "$SUITE"; then sed -n "/^${fn}() {/,/^}/p" "$SUITE" >> "$EVD/fns.sh"; fi
+done
+cat > "$EVD/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+# The act D events stub: the quorum's uid read and the events list, nothing
+# else. One log line per call in $EV_LOG.
+printf 'CALL %s\n' "$*" >> "$EV_LOG"
+fmt="" sel="" pos=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --context|-n) shift 2;;
+    -o) fmt="$2"; shift 2;;
+    --field-selector) sel="$2"; shift 2;;
+    -*) printf 'error: unsupported flag (stub): %s\n' "$1" >&2; exit 3;;
+    *) pos+=("$1"); shift;;
+  esac
+done
+case "${pos[0]:-} ${pos[1]:-}" in
+  "get etcdcluster")
+    if [ "${#pos[@]}" != 3 ] || [ "$fmt" != 'jsonpath={.metadata.uid}' ]; then
+      printf 'error: unsupported read (stub): %s\n' "${pos[*]} -o $fmt" >&2; exit 3
+    fi
+    if [ -z "$EV_OBJ_UID" ] || [ "${pos[2]}" != tuning-main ]; then
+      printf 'Error from server (NotFound): etcdclusters.etcd-multicluster.managed.openshift.io "%s" not found\n' "${pos[2]}" >&2
+      exit 1
+    fi
+    printf '%s' "$EV_OBJ_UID"
+    exit 0;;
+  "get events")
+    if [ "${#pos[@]}" != 2 ] || [ "$fmt" != name ] || [ -z "$sel" ]; then
+      printf 'error: unsupported events read (stub): -o %s --field-selector %s\n' "$fmt" "$sel" >&2; exit 3
+    fi
+    n="$(cat "$EV_DIR/phase")"
+    printf '%s\n' "$((n + 1))" > "$EV_DIR/phase"
+    while [ ! -e "$EV_DIR/events.$n" ] && [ "$n" -gt 0 ]; do n=$((n - 1)); done
+    f="$EV_DIR/events.$n"
+    if [ "$(cat "$f")" = ERR ]; then
+      echo 'Error from server (InternalError): the events list failed (injected)' >&2; exit 1
+    fi
+    IFS=, read -ra terms <<< "$sel"
+    hits=0
+    while read -r ev iname iuid reason; do
+      [ -n "$ev" ] || continue
+      match=1
+      for t in "${terms[@]}"; do
+        case "$t" in
+          involvedObject.name=*) [ "${t#*=}" = "$iname" ] || match=0;;
+          involvedObject.uid=*) [ "${t#*=}" = "$iuid" ] || match=0;;
+          reason=*) [ "${t#*=}" = "$reason" ] || match=0;;
+          *) printf 'error: unsupported field selector (stub): %s\n' "$t" >&2; exit 3;;
+        esac
+      done
+      if [ "$match" = 1 ]; then printf 'event/%s\n' "$ev"; hits=$((hits + 1)); fi
+    done < "$f"
+    if [ "$hits" = 0 ]; then echo 'No resources found in etcd-multicluster namespace.' >&2; fi
+    exit 0;;
+esac
+printf 'error: unsupported verb (stub): kubectl %s\n' "$*" >&2
+exit 3
+STUB
+chmod +x "$EVD/bin/kubectl"
+cat > "$EVD/wait_for.sh" <<'WF'
+wait_for() {
+  local d="$1" t="$2" try; shift 2
+  printf 'WAIT %s %s\n' "$t" "$d" >> "$EV_LOG"
+  for try in 1 2 3 4; do
+    if "$@" >/dev/null 2>&1; then printf 'WAIT-MET %s\n' "$try" >> "$EV_LOG"; return 0; fi
+  done
+  fail "timed out after ${t}s waiting for: $d"
+}
+WF
+EV_RC=0; EV_OUT=""; EV_LOG=""
+# run_events <tag> <live-uid|""> <phase>... — act D's shipped events block;
+# this run's create response registered uid-this-run for tuning-main, the
+# live object answers <live-uid> ("" = not found), and the Nth events list
+# sees <phase N> (printf %b: "\n"-separated event lines, "" none, ERR).
+run_events() {
+  local tag="$1" live="$2" i=0 d ph
+  shift 2
+  d="$EVD/$tag"
+  mkdir -p "$d"
+  EV_LOG="$d/calls.log"
+  : > "$EV_LOG"
+  printf '0\n' > "$d/phase"
+  for ph in "$@"; do printf '%b' "$ph" > "$d/events.$i"; i=$((i + 1)); done
+  {
+    printf 'set -euo pipefail\n'
+    printf 'export EV_LOG=%q EV_DIR=%q EV_OBJ_UID=%q\n' "$EV_LOG" "$d" "$live"
+    printf 'PATH=%q:"$PATH"\n' "$EVD/bin"
+    printf 'log() { printf "[tuning] %%s\\n" "$*" >&2; }\n'
+    printf 'fail() { printf "[tuning] FAIL: %%s\\n" "$*" >&2; exit 1; }\n'
+    printf 'MGMT=kind-mgmt\nQUORUM_NAMESPACE=etcd-multicluster\nMAIN=tuning-main\n'
+    printf 'declare -A OWNED=([etcdcluster/tuning-main]=uid-this-run)\n'
+    printf 'D_BEFORE_SIZES="184799232 182693888 179552256"\n'
+    cat "$EVD/budget.sh" "$EVD/fns.sh" "$EVD/wait_for.sh" "$EVD/block.sh"
+    printf 'echo ACT-D-DEFRAG-SEEN\n'
+  } > "$d/driver.sh"
+  EV_RC=0
+  EV_OUT="$(bash "$d/driver.sh" 2>&1)" || EV_RC=$?
+}
+ev_check() { # ev_check <desc> <command...>
+  local desc="$1"; shift
+  if "$@"; then ok; else bad "$desc (rc $EV_RC; $(tail -n1 <<< "$EV_OUT" || true))"; fi
+}
+EV_OLD='ev-old tuning-main uid-old-run DefragStarted\n'
+EV_NEW='ev-new tuning-main uid-this-run DefragStarted\n'
+EV_SEL='--field-selector involvedObject.uid=uid-this-run,involvedObject.name=tuning-main,reason=DefragStarted -o name'
+
+run_events stale-expires uid-this-run "$EV_OLD" "" "$EV_NEW"
+ev_check "act D: the DefragStarted wait passes when an earlier same-name quorum's event expires mid-wait as this object's own arrives (a by-name count stays at 1, never more than before)" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx ACT-D-DEFRAG-SEEN <<< "$2" && grep -q "^WAIT-MET " "$3"' _ "$EV_RC" "$EV_OUT" "$EV_LOG"
+ev_check "act D: the DefragStarted wait keeps its text and its 1500 s budget" \
+  grep -qxF 'WAIT 1500 act D: the check cycle defragmented a voter (a NEW DefragStarted event, tuning-main)' "$EV_LOG"
+ev_check "act D: every DefragStarted read is scoped to the object's UID (and its name, reason DefragStarted)" \
+  bash -c 'n="$(grep -c " get events " "$1" || true)"; [ "$n" -ge 2 ] && [ "$(grep -cF -- " get events $2" "$1" || true)" = "$n" ]' _ "$EV_LOG" "$EV_SEL"
+
+run_events stale-stays uid-this-run "$EV_OLD" "${EV_OLD}${EV_NEW}"
+ev_check "control: with an earlier same-name quorum's event still listed, this object's new event still meets the wait" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx ACT-D-DEFRAG-SEEN <<< "$2"' _ "$EV_RC" "$EV_OUT"
+
+run_events stale-only uid-this-run "" "$EV_OLD"
+ev_check "act D: an earlier same-name quorum's event alone never meets the wait (it times out)" \
+  bash -c '[ "$1" -ne 0 ] && ! grep -qx ACT-D-DEFRAG-SEEN <<< "$2" && grep -qF "timed out after 1500s waiting for: act D: the check cycle defragmented a voter" <<< "$2"' _ "$EV_RC" "$EV_OUT"
+
+run_events before-unreadable uid-this-run ERR "$EV_OLD"
+ev_check "act D: a failed DefragStarted read before the cycle fails the act — never a count of 0 that a stale event then exceeds" \
+  bash -c '[ "$1" -ne 0 ] && ! grep -qx ACT-D-DEFRAG-SEEN <<< "$2" && ! grep -q "^WAIT " "$3"' _ "$EV_RC" "$EV_OUT" "$EV_LOG"
+
+run_events uid-unreadable "" "" "$EV_NEW"
+ev_check "act D: an unreadable quorum UID fails the act before any event is counted (never a by-name count)" \
+  bash -c '[ "$1" -ne 0 ] && ! grep -qx ACT-D-DEFRAG-SEEN <<< "$2" && ! grep -q "^WAIT " "$3" && ! grep -q " get events " "$3" && grep -qF "act D: cannot read the UID of tuning-main" <<< "$2"' \
+  _ "$EV_RC" "$EV_OUT" "$EV_LOG"
+
+run_events uid-foreign uid-foreign-object "" 'ev-new tuning-main uid-foreign-object DefragStarted\n'
+ev_check "act D: a live UID other than the one this run's create response registered fails the act before any event is counted" \
+  bash -c '[ "$1" -ne 0 ] && ! grep -qx ACT-D-DEFRAG-SEEN <<< "$2" && ! grep -q "^WAIT " "$3" && ! grep -q " get events " "$3"' _ "$EV_RC" "$EV_OUT" "$EV_LOG"
+
+# Static: the suite lists events in ONE place, defrag_started_count, scoped
+# to the object's UID; no by-name-only events read is left in any act.
+ev_get="$(grep -c 'get events' "$SUITE" || true)"
+ev_name="$(grep -c 'involvedObject\.name=' "$SUITE" || true)"
+ev_scoped="$(grep -cF -- '--field-selector "involvedObject.uid=$1,involvedObject.name=$MAIN,reason=DefragStarted"' "$SUITE" || true)"
+if [ "$ev_get" = 1 ] && [ "$ev_name" = 1 ] && [ "$ev_scoped" = 1 ]; then ok
+else bad "the kind suite reads events only through defrag_started_count, scoped to the object's UID (get events: $ev_get, involvedObject.name selectors: $ev_name, UID-scoped: $ev_scoped)"; fi
 
 total=$((pass + failed))
 if [ "$total" -lt 40 ]; then

@@ -59,7 +59,9 @@
 #      and compacted until every voter is past BOTH fixed thresholds
 #      (>=100 MiB on disk, >=45% fragmentation, rounded to .01), then
 #      the hub-coordinated defrag cycle (Automatic by default on a
-#      baseline quorum) is observed through its own events and a watch
+#      baseline quorum) is observed through its own events (scoped to the
+#      quorum object's UID, so an earlier same-name run's events never
+#      count) and a watch
 #      on status.maintenance that records every pending-list write in
 #      order: followers first, the Raft leader last (judged against the
 #      leader read before the cycle, which must still lead in the same
@@ -439,9 +441,34 @@ leader_last_samples_ok() {
 leader_held() {
   [ -n "${1%% *}" ] && [ "${1#* }" != "$1" ] && [ -n "${1#* }" ] && [ "$1" = "$2" ]
 }
-defrag_started_count() { # DefragStarted events on $MAIN so far (scoped: reruns overlap the event TTL)
-  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get events \
-    --field-selector "involvedObject.name=$MAIN,reason=DefragStarted" -o name 2>/dev/null | grep -c . || true
+# --- act D's DefragStarted events: THIS quorum object's, by UID -----------------
+# A rerun founds a quorum under the same name, and the API server keeps
+# events for an hour: an earlier run's DefragStarted event is still listed
+# by name when act D starts, and its expiry mid-wait cancels the new one in
+# a by-name count (before=1, then 1 again: never "more"). Every count is
+# therefore scoped to the object's UID, read once and fail-closed.
+quorum_uid() { # <quorum> — the live object's UID; fails (prints nothing) on a failed
+  # read, an empty UID, or a UID other than the one this run's create
+  # response registered (owned_register): never another object's UID.
+  local uid
+  uid="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$1" \
+    -o jsonpath='{.metadata.uid}' 2>/dev/null)" || return 1
+  [ -n "$uid" ] && [ "$uid" = "${OWNED[etcdcluster/$1]:-}" ] || return 1
+  printf '%s\n' "$uid"
+}
+defrag_started_count() { # <quorum-uid> — DefragStarted events on THAT object ($MAIN by name
+  # and by UID); a failed read, or no UID, fails — never "0 events"
+  local out
+  [ -n "${1:-}" ] || return 1
+  out="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get events \
+    --field-selector "involvedObject.uid=$1,involvedObject.name=$MAIN,reason=DefragStarted" -o name 2>/dev/null)" || return 1
+  grep -c . <<< "$out" || true
+}
+defrag_started_since() { # <quorum-uid> <before> — that object has MORE DefragStarted
+  # events than <before>; a failed read is never a new event
+  local n
+  n="$(defrag_started_count "$1")" || return 1
+  [ "$n" -gt "$2" ]
 }
 
 # --- the act D quorum watch ------------------------------------------------------
@@ -1355,12 +1382,17 @@ etcd_client "$MAIN_CERT" "$(main_eps)" put "$COMPACT_COMMIT_KEY" "compacted-$FRA
 wait_for "act D: every voter past BOTH thresholds (>=100MiB on disk, >=45% fragmented)" 300 \
   all_past_thresholds "$MAIN_CERT" "$(main_eps)"
 D_BEFORE_SIZES="$(db_sizes "$MAIN_CERT" "$(main_eps)" | paste -sd' ' -)"
-D_EVENTS_BEFORE="$(defrag_started_count)"
+# The cycle's DefragStarted events are counted on THIS object only (its
+# UID, read once): an earlier same-name quorum's event can neither be
+# counted nor, by expiring mid-wait, cancel the new one.
+D_MAIN_UID="$(quorum_uid "$MAIN")" \
+  || fail "act D: cannot read the UID of $MAIN (or it is not the object this run created) — its DefragStarted events cannot be told from an earlier same-name quorum's"
+D_EVENTS_BEFORE="$(defrag_started_count "$D_MAIN_UID")" \
+  || fail "act D: cannot read the DefragStarted events of $MAIN"
 log "act D: every voter fragmented (dbSize: $(echo "$D_BEFORE_SIZES" | tr ' ' ',')); waiting out the fixed 10-minute check cadence"
 
 wait_for "act D: the check cycle defragmented a voter (a NEW DefragStarted event, $MAIN)" \
-  "$MAINT_CHECK_BUDGET_S" bash -c "
-  [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get events --field-selector involvedObject.name=$MAIN,reason=DefragStarted -o name 2>/dev/null | grep -c . || true)\" -gt '$D_EVENTS_BEFORE' ]"
+  "$MAINT_CHECK_BUDGET_S" defrag_started_since "$D_MAIN_UID" "$D_EVENTS_BEFORE"
 wait_for "act D: every voter reclaimed (each dbSize halved against its pre-cycle value)" \
   "$MAINT_CYCLE_BUDGET_S" all_reclaimed "$MAIN_CERT" "$(main_eps)" "$D_BEFORE_SIZES"
 wait_for "act D: the cycle closed clean (MaintenanceDefrag=False/Idle, no cool-down)" 300 bash -c "
