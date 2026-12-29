@@ -59,10 +59,13 @@
 #      and compacted until every voter is past BOTH fixed thresholds
 #      (>=100 MiB on disk, >=45% fragmentation, rounded to .01), then
 #      the hub-coordinated defrag cycle (Automatic by default on a
-#      baseline quorum) is observed through its own events and
-#      status.maintenance: followers first, the Raft leader last, one
-#      voter per pass, and real reclaim on every endpoint afterwards
-#      with every key intact and the quorum healthy.
+#      baseline quorum) is observed through its own events and a watch
+#      on status.maintenance that records every pending-list write in
+#      order: followers first, the Raft leader last (judged against the
+#      leader read before the cycle, which must still lead in the same
+#      Raft term after it), one voter per pass, and real reclaim on
+#      every endpoint afterwards with every key intact and the quorum
+#      healthy.
 #   E  Legacy opt-in and durable removal: a quorum created paused and
 #      pre-seeded with durable projection proof is stamped Legacy on its
 #      first pass (the conservative branch), bootstraps PVC-BACKED on
@@ -237,8 +240,13 @@ pod_args() { # <plane> <planeNs> <member> — the etcd container's args
 pod_has_arg() { # <plane> <planeNs> <member> <substring>
   pod_args "$1" "$2" "$3" | grep -qF -- "$4"
 }
-pod_lacks_arg() { # <plane> <planeNs> <member> <substring>
-  ! pod_args "$1" "$2" "$3" | grep -qF -- "$4"
+pod_lacks_arg() { # <plane> <planeNs> <member> <substring> — the args must be READABLE:
+  # a failed read (or a pod without an etcd container) never lacks anything
+  local args
+  args="$(kubectl --context "$(kctx "$1")" -n "$2" get pod "$3" \
+    -o jsonpath='{.spec.containers[?(@.name=="etcd")].args}' 2>/dev/null)" || return 1
+  [ -n "$args" ] || return 1
+  ! grep -qF -- "$4" <<< "$args"
 }
 member_hash_is() { # <plane> <planeNs> <member> <identity>
   [ "$(kubectl --context "$(kctx "$1")" -n "$2" get member "$3" -o jsonpath='{.status.appliedConfigHash}' 2>/dev/null || true)" = "$4" ]
@@ -283,6 +291,53 @@ member_claim_proven() {
     and .spec.storageClassName == $class
     and .status.capacity.storage == $size
     and any(.metadata.ownerReferences[]?; .kind == "Member" and .name == $member and .controller == true)' >/dev/null
+}
+
+# --- absence reads: a failed read is never an absence ---------------------------
+# Every "nothing there" check captures kubectl's output and its exit status
+# on its own. An inline `[ -z "$(kubectl ...)" ]` or `! kubectl ... | grep -q`
+# reads an API, RBAC or connection error (empty stdout) as the very absence
+# it asserts.
+q_field_empty() { # <quorum> <jsonpath> — EMPTY on a readable object
+  local v
+  v="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$1" -o jsonpath="$2" 2>/dev/null)" || return 1
+  [ -z "$v" ]
+}
+member_field_empty() { # <plane> <planeNs> <member> <jsonpath> — EMPTY on a readable Member
+  local v
+  v="$(kubectl --context "$(kctx "$1")" -n "$2" get member "$3" -o jsonpath="$4" 2>/dev/null)" || return 1
+  [ -z "$v" ]
+}
+updating_reason_none_of() { # <quorum> <reason>... — the Updating reason is READABLE and none of them
+  local v r
+  v="$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$1" \
+    -o jsonpath='{.status.conditions[?(@.type=="Updating")].reason}' 2>/dev/null)" || return 1
+  shift
+  for r in "$@"; do
+    [ "$v" != "$r" ] || return 1
+  done
+}
+no_claims_in() { # <plane> <planeNs> — the plane lists no claim in the namespace
+  local out
+  out="$(kubectl --context "$(kctx "$1")" get pvc -A --no-headers 2>/dev/null)" || return 1
+  ! grep -q -- "^$2 " <<< "$out"
+}
+no_claims_on() { # <plane> — the plane lists no claim in any namespace
+  local out
+  out="$(kubectl --context "$(kctx "$1")" get pvc -A --no-headers 2>/dev/null)" || return 1
+  [ -z "$out" ]
+}
+no_volumes_on() { # <plane> — the plane lists no persistent volume
+  local out
+  out="$(kubectl --context "$(kctx "$1")" get pv --no-headers 2>/dev/null)" || return 1
+  [ -z "$out" ]
+}
+# same_identity <before> <after> — both member_uids snapshots complete
+# (MEMBER_COUNT lines of "<member> <member-uid> <pod-uid>") and identical: a
+# failed read leaves a field (or the whole snapshot) empty and can never pass
+# as "unchanged". Byte-identical to the EKS suite's (the EKS battery checks).
+same_identity() {
+  [ "$1" = "$2" ] && awk -v want="$MEMBER_COUNT" 'NF != 3 { bad = 1 } END { exit (bad || NR != want) }' <<< "$1"
 }
 
 # The two pure predicates below are byte-identical to the EKS suite's
@@ -352,13 +407,16 @@ all_reclaimed() { # <certdir> <endpoints> <before-csv> — every dbSize halved a
   paste -d' ' <(printf '%s\n' $3) <(db_sizes "$1" "$2") \
     | awk '{ if (NF != 2 || $2 * 2 >= $1) exit 1 }'
 }
-leader_name() { # <certdir> <endpoints> — the Raft leader's member name
-  local status leader_ep
-  status="$(etcd_client "$1" "$2" endpoint status --cluster -w json 2>/dev/null || true)"
-  leader_ep="$(printf '%s' "$status" | jq -r '[.[] | select(.Status.leader == .Status.header.member_id)][0].Endpoint' 2>/dev/null || true)"
-  [ -n "$leader_ep" ] || return 1
-  etcd_client "$1" "$2" member list -w json 2>/dev/null \
-    | jq -r --arg ep "$leader_ep" '.members[] | select(.clientURLs | index($ep) != null) | .name'
+leader_term() { # <certdir> <endpoints> — "<leader member name> <raft term>", both from ONE status read
+  local status leader_ep term name
+  status="$(etcd_client "$1" "$2" endpoint status --cluster -w json 2>/dev/null)" || return 1
+  leader_ep="$(printf '%s' "$status" | jq -r '[.[] | select(.Status.leader == .Status.header.member_id)][0].Endpoint // empty' 2>/dev/null || true)"
+  term="$(printf '%s' "$status" | jq -r '[.[] | select(.Status.leader == .Status.header.member_id)][0].Status.raftTerm // empty' 2>/dev/null || true)"
+  [ -n "$leader_ep" ] && [ -n "$term" ] || return 1
+  name="$(etcd_client "$1" "$2" member list -w json 2>/dev/null \
+    | jq -r --arg ep "$leader_ep" '.members[] | select(.clientURLs | index($ep) != null) | .name' 2>/dev/null || true)"
+  [ -n "$name" ] || return 1
+  printf '%s %s\n' "$name" "$term"
 }
 # leader_last_samples_ok <file> — every recorded "<leader>;<pending csv>"
 # sample with the leader present and >=2 pending voters has the leader
@@ -373,9 +431,86 @@ leader_last_samples_ok() {
       if (found != n) { bad = 1 } else { ok = 1 } }
     END { if (bad || !ok) exit 1 }' "$1"
 }
+# leader_held <before> <after> — both leader_term reads succeeded and are
+# identical: the same voter led in the same Raft term at both reads, so no
+# election ran in between (any leadership change, a flap back included,
+# advances the term) and that voter led at every pending-list write the
+# watch recorded in between. The kind and EKS bodies are byte-identical.
+leader_held() {
+  [ -n "${1%% *}" ] && [ "${1#* }" != "$1" ] && [ -n "${1#* }" ] && [ "$1" = "$2" ]
+}
 defrag_started_count() { # DefragStarted events on $MAIN so far (scoped: reruns overlap the event TTL)
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get events \
     --field-selector "involvedObject.name=$MAIN,reason=DefragStarted" -o name 2>/dev/null | grep -c . || true
+}
+
+# --- the act D quorum watch ------------------------------------------------------
+# The cycle persists the pending list (every voter past the thresholds,
+# followers first and the leader last) in its own status write at its start,
+# and again, one voter shorter, before each defragmentation. A whole cycle
+# can finish inside a second, far inside any poll interval, and the API
+# events cannot carry the order (repeats aggregate into the first object), so
+# act D WATCHES the quorum object: kubectl's `get --watch -o json` prints the
+# object once and then once per change, in resourceVersion order.
+#
+# maint_watch_reader <samples-file> <leader> — the watch's consumer: reads
+# the JSON stream on stdin (pretty-printed objects back to back; a watch
+# event's .object is unwrapped) and appends "<leader>;<pending csv>" for
+# every object whose status.maintenance.pendingMembers is non-empty, in
+# arrival order. It ends at EOF (the watch stopped, or its connection
+# dropped); a truncated last object ends the stream without a sample, never
+# with a guessed one.
+maint_watch_reader() {
+  local obj pend
+  { jq --unbuffered -c 'if type == "object" and (.object | type) == "object" then .object else . end' 2>/dev/null || true; } \
+    | while IFS= read -r obj; do
+        pend="$(printf '%s' "$obj" | jq -r '[.status.maintenance.pendingMembers[]?.name] | join(",")' 2>/dev/null || true)"
+        if [ -n "$pend" ]; then
+          printf '%s;%s\n' "$2" "$pend" >> "$1"
+        fi
+      done
+}
+# maint_watch_start <leader> — kubectl's watch on $MAIN writes into a FIFO
+# that maint_watch_reader drains into $MAINT_SAMPLES. This shell opens the
+# FIFO read-write first (on Linux that never blocks), so neither background
+# open waits on the other; each child and then this shell close that
+# descriptor, leaving the watch the FIFO's only writer: the reader sees EOF
+# the moment the watch exits. Both PIDs are recorded — the watch's is
+# kubectl's own — for maint_watch_stop and cleanup.
+maint_watch_start() {
+  local hold
+  MAINT_FIFO_DIR="$(mktemp -d /tmp/quorum-tuning-watch-XXXXXX)"
+  mkfifo "$MAINT_FIFO_DIR/watch"
+  exec {hold}<>"$MAINT_FIFO_DIR/watch"
+  maint_watch_reader "$MAINT_SAMPLES" "$1" < "$MAINT_FIFO_DIR/watch" {hold}>&- &
+  MAINT_PID=$!
+  kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$MAIN" --watch -o json \
+    > "$MAINT_FIFO_DIR/watch" 2>/dev/null {hold}>&- &
+  MAINT_WATCH_PID=$!
+  exec {hold}>&-
+}
+# maint_watch_stop — stop the watch and reap it, then reap the reader once
+# it has drained what the watch already wrote (EOF), and remove the FIFO.
+# Safe to call twice and from cleanup. A watch that had already ended (its
+# connection dropped, or the server closed it) is reported: the samples stop
+# where it did, and the leader-last assertion judges only what was seen —
+# none at all is a FAIL.
+maint_watch_stop() {
+  if [ -n "${MAINT_WATCH_PID:-}" ]; then
+    if ! kill "$MAINT_WATCH_PID" 2>/dev/null; then
+      log "act D: the quorum watch had already ended before it was stopped (connection dropped or closed by the server) — later status writes were not observed"
+    fi
+    wait "$MAINT_WATCH_PID" 2>/dev/null || true
+    MAINT_WATCH_PID=""
+  fi
+  if [ -n "${MAINT_PID:-}" ]; then
+    wait "$MAINT_PID" 2>/dev/null || true
+    MAINT_PID=""
+  fi
+  if [ -n "${MAINT_FIFO_DIR:-}" ]; then
+    rm -rf "$MAINT_FIFO_DIR"
+    MAINT_FIFO_DIR=""
+  fi
 }
 
 # --- the writer (acts B and C) ------------------------------------------------
@@ -563,16 +698,18 @@ plane_cur() { # <plane-read-output> — the complete template list half ("" when
   fi
 }
 plane_write() { # <dp> <rv> <add|replace|remove> [value-json] — one RV-tested JSON
-  # patch to the template field only; prints the write response (the
-  # post-write object). The test op names the rv from the caller's single
-  # read: the API applies the patch only if the object still carries it.
+  # patch to the template field only; prints the write response, the
+  # post-write object as JSON (-o json: without it kubectl prints only its
+  # human "<resource>/<name> patched" line, which carries no template to
+  # compare). The test op names the rv from the caller's single read: the
+  # API applies the patch only if the object still carries it.
   local ops
   if [ "$3" = remove ]; then
     ops="$(printf '[{"op":"test","path":"/metadata/resourceVersion","value":"%s"},{"op":"remove","path":"/spec/volumeClaimTemplates"}]' "$2")"
   else
     ops="$(printf '[{"op":"test","path":"/metadata/resourceVersion","value":"%s"},{"op":"%s","path":"/spec/volumeClaimTemplates","value":%s}]' "$2" "$3" "$4")"
   fi
-  kubectl --context "$MGMT" patch dataplane "$1" --type=json -p "$ops"
+  kubectl --context "$MGMT" patch dataplane "$1" --type=json -p "$ops" -o json
 }
 plane_response_tpl() { # <write-response-json> — the canonical template list in a write
   # response ("" when absent); a non-JSON response yields "" (the caller
@@ -792,9 +929,14 @@ RESULTS=""
 MAINT_SAMPLES=""
 WRITER_PID=""
 MAINT_PID=""
+MAINT_WATCH_PID=""
+MAINT_FIFO_DIR=""
 cleanup() {
   if [ -n "${WRITER_PID:-}" ]; then kill -TERM "$WRITER_PID" 2>/dev/null || true; wait "$WRITER_PID" 2>/dev/null || true; fi
+  # The act D watch first (its exit is the reader's EOF), then the reader.
+  if [ -n "${MAINT_WATCH_PID:-}" ]; then kill "$MAINT_WATCH_PID" 2>/dev/null || true; wait "$MAINT_WATCH_PID" 2>/dev/null || true; fi
   if [ -n "${MAINT_PID:-}" ]; then kill "$MAINT_PID" 2>/dev/null || true; wait "$MAINT_PID" 2>/dev/null || true; fi
+  if [ -n "${MAINT_FIFO_DIR:-}" ]; then rm -rf "$MAINT_FIFO_DIR" 2>/dev/null || true; fi
   rm -f "${RESULTS:-}" "${MAINT_SAMPLES:-}" 2>/dev/null || true
   # Only what this run registered — sorted for a deterministic order, each
   # step fail-closed (`|| true` keeps the loop going; owned_delete counts
@@ -1175,6 +1317,20 @@ assert "acts B+C: no lost writes (counter '$FINAL_COUNTER' >= last acknowledged 
 # ============================================================================
 # Act D: maintenance for real — thresholds, leader-last order, health, reclaim.
 # ============================================================================
+# The leader-last proof watches the quorum object for the whole act. The
+# watch starts here, before the first fragmentation write — long before any
+# voter can pass the thresholds, so no cycle can begin before it is
+# established — and records every status write that carries a pending list,
+# in order (maint_watch_reader). The leader is read ONCE here, with its Raft
+# term, and again once the cycle has closed: every sample is judged against
+# this leader, and the act fails unless the same voter led in the same term
+# at both reads (leader_held). A per-sample read would lag the very write it
+# judges; an unchanged term proves no election ran in between, so this
+# leader led at every recorded write.
+D_LEADER_BEFORE="$(leader_term "$MAIN_CERT" "$(main_eps)")" || D_LEADER_BEFORE=""
+MAINT_SAMPLES="$(mktemp /tmp/quorum-tuning-maint-XXXXXX)"
+: > "$MAINT_SAMPLES"
+maint_watch_start "${D_LEADER_BEFORE%% *}"
 log "act D: writing $FRAG_COUNT x 1MiB fragmentation keys, then deleting and compacting them"
 # Each value is streamed on stdin (`etcdctl put KEY` with no value reads it
 # there), as the EKS suite does: Linux caps ONE argv string at
@@ -1202,34 +1358,21 @@ D_BEFORE_SIZES="$(db_sizes "$MAIN_CERT" "$(main_eps)" | paste -sd' ' -)"
 D_EVENTS_BEFORE="$(defrag_started_count)"
 log "act D: every voter fragmented (dbSize: $(echo "$D_BEFORE_SIZES" | tr ' ' ',')); waiting out the fixed 10-minute check cadence"
 
-# Sample status.maintenance while the cycle runs: pendingMembers order
-# (followers first, leader last) is only visible mid-cycle.
-MAINT_SAMPLES="$(mktemp /tmp/quorum-tuning-maint-XXXXXX)"
-: > "$MAINT_SAMPLES"
-(
-  while :; do
-    pend="$(q_field "$MAIN" '{.status.maintenance.pendingMembers[*].name}')"
-    if [ -n "$pend" ]; then
-      leader="$(leader_name "$MAIN_CERT" "$(main_eps)" 2>/dev/null || true)"
-      printf '%s;%s\n' "${leader:-unknown}" "$(printf '%s\n' $pend | paste -sd, -)" >> "$MAINT_SAMPLES"
-    fi
-    sleep 5
-  done
-) &
-MAINT_PID=$!
-
 wait_for "act D: the check cycle defragmented a voter (a NEW DefragStarted event, $MAIN)" \
   "$MAINT_CHECK_BUDGET_S" bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get events --field-selector involvedObject.name=$MAIN,reason=DefragStarted -o name 2>/dev/null | grep -c . || true)\" -gt '$D_EVENTS_BEFORE' ]"
 wait_for "act D: every voter reclaimed (each dbSize halved against its pre-cycle value)" \
   "$MAINT_CYCLE_BUDGET_S" all_reclaimed "$MAIN_CERT" "$(main_eps)" "$D_BEFORE_SIZES"
-kill "$MAINT_PID" 2>/dev/null || true
-wait "$MAINT_PID" 2>/dev/null || true
-MAINT_PID=""
 wait_for "act D: the cycle closed clean (MaintenanceDefrag=False/Idle, no cool-down)" 300 bash -c "
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $MAIN \
       -o jsonpath='{.status.conditions[?(@.type==\"MaintenanceDefrag\")].status}/{.status.conditions[?(@.type==\"MaintenanceDefrag\")].reason}')\" = False/Idle ]"
+# The cycle is over: every pending-list write it made is in the watch's
+# stream. Stop the watch, drain the reader, then read the leader again.
+maint_watch_stop
+D_LEADER_AFTER="$(leader_term "$MAIN_CERT" "$(main_eps)")" || D_LEADER_AFTER=""
 
+assert "act D: the Raft leader held through the cycle (the same voter in the same term before and after it: ${D_LEADER_BEFORE:-unreadable} -> ${D_LEADER_AFTER:-unreadable})" \
+  leader_held "$D_LEADER_BEFORE" "$D_LEADER_AFTER"
 assert "act D: the pending list was observed with the Raft leader LAST (followers first)" \
   leader_last_samples_ok "$MAINT_SAMPLES"
 log "act D: recorded pending-voter samples: $(grep -c . "$MAINT_SAMPLES" || true)"
@@ -1302,16 +1445,13 @@ wait_for "act E: 3 voters on $LEGACY" 180 voters_ok "$LEGACY_CERT" "$(legacy_eps
 assert_placement "act E (legacy bootstrap)" "$QUORUM_NAMESPACE" "$LEGACY"
 
 assert "act E: the legacy quorum carries no applied configuration" \
-  bash -c "[ -z \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $LEGACY \
-      -o jsonpath='{.status.tuning.appliedConfig.backendQuota}')\" ]"
+  q_field_empty "$LEGACY" '{.status.tuning.appliedConfig.backendQuota}'
 assert "act E: maintenance is off for the unadopted legacy quorum (no MaintenanceDefrag condition)" \
-  bash -c "[ -z \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $LEGACY \
-      -o jsonpath='{.status.conditions[?(@.type==\"MaintenanceDefrag\")]}')\" ]"
+  q_field_empty "$LEGACY" '{.status.conditions[?(@.type=="MaintenanceDefrag")]}'
 while read -r plane member; do
   [ -n "$member" ] || continue
   assert "act E: legacy member $member carries NO effective configuration" \
-    bash -c "[ -z \"\$(kubectl --context $(kctx "$plane") -n $LEGACY_NS get member $member \
-        -o jsonpath='{.spec.effectiveConfig}')\" ]"
+    member_field_empty "$plane" "$LEGACY_NS" "$member" '{.spec.effectiveConfig}'
   assert "act E: legacy member $member renders no tuning flags (byte-for-byte legacy)" \
     pod_lacks_arg "$plane" "$LEGACY_NS" "$member" "--quota-backend-bytes"
   assert "act E: legacy member $member renders no snapshot-count flag" \
@@ -1335,8 +1475,7 @@ while read -r plane member; do
     pod_lacks_arg "$plane" "$LEGACY_NS" "$member" "--quota-backend-bytes"
 done < <(placement_members "$QUORUM_NAMESPACE" "$LEGACY")
 assert "act E2: no applied configuration appeared (the members keep the legacy render)" \
-  bash -c "[ -z \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $LEGACY \
-      -o jsonpath='{.status.tuning.appliedConfig.backendQuota}')\" ]"
+  q_field_empty "$LEGACY" '{.status.tuning.appliedConfig.backendQuota}'
 assert "act E2: the legacy 2Gi gauge still stands" quota_gauge_ok "$LEGACY_CERT" "$(legacy_eps)" 2147483648
 
 # E3: explicit workload opt-in — the roll to the resolved baseline. The
@@ -1351,10 +1490,7 @@ wait_for "act E3: appliedConfig.backendQuota is 8Gi after the roll" 900 bash -c 
   [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $LEGACY \
       -o jsonpath='{.status.tuning.appliedConfig.backendQuota}')\" = 8Gi ]"
 assert "act E3: the raise was never refused for capacity (no InsufficientCapacity/CapacityUnverified block)" \
-  bash -c "[ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $LEGACY \
-      -o jsonpath='{.status.conditions[?(@.type==\"Updating\")].reason}')\" != InsufficientCapacity ] &&
-    [ \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdcluster $LEGACY \
-      -o jsonpath='{.status.conditions[?(@.type==\"Updating\")].reason}')\" != CapacityUnverified ]"
+  updating_reason_none_of "$LEGACY" InsufficientCapacity CapacityUnverified
 wait_for "act E3: $LEGACY healthy after the adoption roll" 300 q_healthy "$LEGACY"
 assert "act E3: the adoption stamp never flips (still Legacy)" \
   test "$(q_field "$LEGACY" '{.status.tuning.adoption}')" = Legacy
@@ -1378,7 +1514,7 @@ kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" patch etcdcluster "$LEGACY" --t
 # A bounded stability window: several reconcile cadences with nothing due.
 sleep 90
 assert "act E4: no roll followed the removal (member and pod identity stable)" \
-  test "$E4_SNAP" = "$(member_uids "$LEGACY" "$LEGACY_NS")"
+  same_identity "$E4_SNAP" "$(member_uids "$LEGACY" "$LEGACY_NS")"
 assert "act E4: the applied configuration is intact (the durable proof of enrollment)" \
   test "$(q_field "$LEGACY" '{.status.tuning.appliedConfig.backendQuota}')" = 8Gi
 assert "act E4: the 8Gi gauge still stands (never reverted to the legacy render)" \
@@ -1438,7 +1574,7 @@ wait_for "act F: the raise is refused on bound capacity (Updating=False/Insuffic
       -o jsonpath='{.status.conditions[?(@.type==\"Updating\")].status}/{.status.conditions[?(@.type==\"Updating\")].reason}')\" \
     = False/InsufficientCapacity ]"
 assert "act F: no member was disturbed by the refused raise (identity stable)" \
-  test "$F_SNAP" = "$(member_uids "$CAP" "$CAP_NS")"
+  same_identity "$F_SNAP" "$(member_uids "$CAP" "$CAP_NS")"
 assert "act F: the live members keep the 1Gi gauge" quota_gauge_ok "$CAP_CERT" "$(cap_eps)" 1073741824
 assert "act F: $CAP stays healthy behind the refusal" q_healthy "$CAP"
 
@@ -1446,8 +1582,7 @@ log "act F: removing $CAP and the Dataplane templates"
 owned_delete etcdcluster "$CAP" --wait=false
 wait_for "act F: $CAP removed" 180 quorum_gone "$CAP"
 for dp in "${DATA_PLANES[@]}"; do
-  wait_for "act F: $CAP claims gone on $dp" "$CLEANUP_BUDGET_S" bash -c "
-    ! kubectl --context $(kctx "$dp") get pvc -A --no-headers 2>/dev/null | grep -q '^$CAP_NS '"
+  wait_for "act F: $CAP claims gone on $dp" "$CLEANUP_BUDGET_S" no_claims_in "$dp" "$CAP_NS"
 done
 wait_for "act F: $CAP namespace gone from every plane" "$CLEANUP_BUDGET_S" ns_gone_everywhere "$CAP_NS"
 clean_member_data "$CAP_NS"
@@ -1578,10 +1713,8 @@ owned_delete deployment "$S3MOCK_NAME"
 owned_delete service "$S3MOCK_NAME"
 owned_delete secret "$CRED_SECRET"
 for dp in "${DATA_PLANES[@]}"; do
-  assert "teardown: no PVCs remain on $dp" \
-    bash -c "! kubectl --context $(kctx "$dp") get pvc -A --no-headers 2>/dev/null | grep -q ."
-  assert "teardown: no PVs remain on $dp" \
-    bash -c "! kubectl --context $(kctx "$dp") get pv --no-headers 2>/dev/null | grep -q ."
+  assert "teardown: no PVCs remain on $dp" no_claims_on "$dp"
+  assert "teardown: no PVs remain on $dp" no_volumes_on "$dp"
   assert "teardown: Dataplane $dp Ready" dp_status_is "$dp" Ready True
   assert "teardown: Dataplane $dp Available" dp_status_is "$dp" Available True
 done

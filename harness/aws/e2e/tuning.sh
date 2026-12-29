@@ -54,9 +54,12 @@
 #       roll (see R* below).
 #   D   Maintenance for real: 150 x 1 MiB keys written, deleted and
 #       compacted until every voter is past BOTH fixed thresholds; the
-#       hub-coordinated cycle is observed through status.maintenance
-#       (followers first, the Raft leader last) and real reclaim on every
-#       endpoint; the cycle must close clean. An ambiguous outcome — a
+#       hub-coordinated cycle is observed through a watch on
+#       status.maintenance that records every pending-list write in order
+#       (followers first, the Raft leader last — judged against the leader
+#       read before the cycle, which must still lead in the same Raft term
+#       after it) and real reclaim on every endpoint; the cycle must close
+#       clean. An ambiguous outcome — a
 #       running cool-down OR a durable ambiguous claim
 #       (status.maintenance.recovery present) — is a FAIL, and this suite
 #       then holds every further disruptive act on the quorum until ACTUAL
@@ -251,6 +254,14 @@ leader_last_samples_ok() {
       if (found != n) { bad = 1 } else { ok = 1 } }
     END { if (bad || !ok) exit 1 }' "$1"
 }
+# leader_held <before> <after> — VERBATIM from the kind drill: both
+# leader_term reads succeeded and are identical: the same voter led in the
+# same Raft term at both reads, so no election ran in between (any
+# leadership change, a flap back included, advances the term) and that
+# voter led at every pending-list write the watch recorded in between.
+leader_held() {
+  [ -n "${1%% *}" ] && [ "${1#* }" != "$1" ] && [ -n "${1#* }" ] && [ "$1" = "$2" ]
+}
 
 # --- pure predicates over API/etcd JSON (offline-tested) ---------------------
 # Every one fails closed: unreadable or unexpected input is never a pass.
@@ -434,8 +445,12 @@ q_field_empty() { # <quorum> <jsonpath> — EMPTY on a readable object (a failed
 updating_is() { # <quorum> <status/reason>
   q_field_is "$1" '{.status.conditions[?(@.type=="Updating")].status}/{.status.conditions[?(@.type=="Updating")].reason}' "$2"
 }
-updating_reason_not() { # <quorum> <reason>
-  [ "$(q_field "$1" '{.status.conditions[?(@.type=="Updating")].reason}')" != "$2" ]
+updating_reason_not() { # <quorum> <reason> — the Updating reason is READABLE and not <reason>
+  # (a failed read is never "not refused")
+  local v
+  v="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$1" \
+    -o jsonpath='{.status.conditions[?(@.type=="Updating")].reason}' 2>/dev/null)" || return 1
+  [ "$v" != "$2" ]
 }
 placement_members_q() { # <quorum> — "<plane> <member>" per settled member
   kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$1" \
@@ -773,38 +788,91 @@ assert_serial() { # <label> — the roll restarted voters one at a time
     health_serial_ok "$HEALTH_LOG" 5
 }
 MAINT_PID=""
-leader_name() { # <quorum> — the Raft leader's member name
-  local status leader_ep ml
+MAINT_WATCH_PID=""
+MAINT_FIFO_DIR=""
+leader_term() { # <quorum> — "<leader member name> <raft term>", both from ONE status read
+  local status leader_ep term ml name
   status="$(etcdc "$1" endpoint status --cluster -w json 2>/dev/null)" || return 1
   leader_ep="$(printf '%s' "$status" | jq -r '[.[] | select(.Status.leader == .Status.header.member_id)][0].Endpoint // empty' 2>/dev/null || true)"
-  [ -n "$leader_ep" ] || return 1
+  term="$(printf '%s' "$status" | jq -r '[.[] | select(.Status.leader == .Status.header.member_id)][0].Status.raftTerm // empty' 2>/dev/null || true)"
+  [ -n "$leader_ep" ] && [ -n "$term" ] || return 1
   ml="$(etcdc "$1" member list -w json 2>/dev/null)" || return 1
-  printf '%s' "$ml" | jq -r --arg ep "$leader_ep" '.members[] | select(.clientURLs | index($ep) != null) | .name'
+  name="$(printf '%s' "$ml" | jq -r --arg ep "$leader_ep" '.members[] | select(.clientURLs | index($ep) != null) | .name' 2>/dev/null || true)"
+  [ -n "$name" ] || return 1
+  printf '%s %s\n' "$name" "$term"
 }
-maint_sampler_start() { # <quorum> <pending-log> <cooldown-log> — pending order (leader last) and any cool-down
-  (
-    while :; do
-      j="$(q_json "$1" 2>/dev/null || true)"
-      if [ -n "$j" ]; then
-        if maintenance_ambiguous_json "$j" "$(date +%s)"; then
-          printf 'C;%s\n' "$(maintenance_verdict_json "$j" "$(date +%s)" || true)" >> "$3"
+# The act D quorum watch (the kind drill's design). The cycle persists the
+# pending list (every voter past the thresholds, followers first and the
+# leader last) in its own status write at its start, and again, one voter
+# shorter, before each defragmentation. A whole cycle can finish inside a
+# second, far inside any poll interval, and the API events cannot carry the
+# order (the EKS event channel drops repeats), so act D WATCHES the quorum
+# object: kubectl's `get --watch -o json` prints the object once and then
+# once per change, in resourceVersion order.
+#
+# maint_watch_reader <pending-log> <cooldown-log> <leader> — the watch's
+# consumer: reads the JSON stream on stdin (pretty-printed objects back to
+# back; a watch event's .object is unwrapped). For every object it appends
+# "<leader>;<pending csv>" to <pending-log> when
+# status.maintenance.pendingMembers is non-empty, and "C;<verdict>" to
+# <cooldown-log> when an ambiguous outcome is on record, in arrival order.
+# It ends at EOF (the watch stopped, or its connection dropped); a truncated
+# last object ends the stream without a record, never with a guessed one.
+maint_watch_reader() {
+  local obj pend
+  { jq --unbuffered -c 'if type == "object" and (.object | type) == "object" then .object else . end' 2>/dev/null || true; } \
+    | while IFS= read -r obj; do
+        if maintenance_ambiguous_json "$obj" "$(date +%s)"; then
+          printf 'C;%s\n' "$(maintenance_verdict_json "$obj" "$(date +%s)" || true)" >> "$2"
         fi
-        pend="$(printf '%s' "$j" | jq -r '[.status.maintenance.pendingMembers[]?.name] | join(",")' 2>/dev/null || true)"
+        pend="$(printf '%s' "$obj" | jq -r '[.status.maintenance.pendingMembers[]?.name] | join(",")' 2>/dev/null || true)"
         if [ -n "$pend" ]; then
-          leader="$(leader_name "$1" 2>/dev/null || true)"
-          printf '%s;%s\n' "${leader:-unknown}" "$pend" >> "$2"
+          printf '%s;%s\n' "$3" "$pend" >> "$1"
         fi
-      fi
-      sleep 5
-    done
-  ) &
-  MAINT_PID=$!
+      done
 }
-maint_sampler_stop() {
+# maint_watch_start <quorum> <leader> <pending-log> <cooldown-log> —
+# kubectl's watch on <quorum> writes into a FIFO (under $TMP) that
+# maint_watch_reader drains. This shell opens the FIFO read-write first (on
+# Linux that never blocks), so neither background open waits on the other;
+# each child and then this shell close that descriptor, leaving the watch
+# the FIFO's only writer: the reader sees EOF the moment the watch exits.
+# The watch is kc's own argv (lib.sh) with kubectl called directly, so the
+# recorded PID is kubectl's: kc is a function, and `kc ... &` would record a
+# subshell whose kill orphans the watch.
+maint_watch_start() {
+  local hold
+  MAINT_FIFO_DIR="$(mktemp -d "$TMP/maint-watch-XXXXXX")"
+  mkfifo "$MAINT_FIFO_DIR/watch"
+  exec {hold}<>"$MAINT_FIFO_DIR/watch"
+  maint_watch_reader "$3" "$4" "$2" < "$MAINT_FIFO_DIR/watch" {hold}>&- &
+  MAINT_PID=$!
+  kubectl --kubeconfig "$KCFG" --context "$FLEET-mgmt" -n "$QUORUM_NAMESPACE" get etcdcluster "$1" --watch -o json \
+    > "$MAINT_FIFO_DIR/watch" 2>/dev/null {hold}>&- &
+  MAINT_WATCH_PID=$!
+  exec {hold}>&-
+}
+# maint_watch_stop — stop the watch and reap it, then reap the reader once
+# it has drained what the watch already wrote (EOF), and remove the FIFO.
+# Safe to call twice and from cleanup. A watch that had already ended (its
+# connection dropped, or the server closed it) is reported: the records stop
+# where it did, and the leader-last assertion judges only what was seen —
+# none at all is a FAIL.
+maint_watch_stop() {
+  if [ -n "${MAINT_WATCH_PID:-}" ]; then
+    if ! kill "$MAINT_WATCH_PID" 2>/dev/null; then
+      log "act D: the quorum watch had already ended before it was stopped (connection dropped or closed by the server) — later status writes were not observed"
+    fi
+    wait "$MAINT_WATCH_PID" 2>/dev/null || true
+    MAINT_WATCH_PID=""
+  fi
   if [ -n "${MAINT_PID:-}" ]; then
-    kill "$MAINT_PID" 2>/dev/null || true
     wait "$MAINT_PID" 2>/dev/null || true
     MAINT_PID=""
+  fi
+  if [ -n "${MAINT_FIFO_DIR:-}" ]; then
+    rm -rf "$MAINT_FIFO_DIR"
+    MAINT_FIFO_DIR=""
   fi
 }
 maintenance_settled() { # <quorum>
@@ -1031,7 +1099,8 @@ retire_quorum() {
 TMP=""
 cleanup() {
   local key pid
-  for pid in "${MAINT_PID:-}" "${HEALTH_PID:-}"; do
+  # The act D watch first (its exit is the reader's EOF), then the reader.
+  for pid in "${MAINT_WATCH_PID:-}" "${MAINT_PID:-}" "${HEALTH_PID:-}"; do
     if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   done
   if [ "${WRITER_ACTIVE:-0}" = 1 ]; then stop_writer "$MAIN" || true; fi
@@ -1454,6 +1523,22 @@ assert "acts B+C: no lost writes (counter '$FINAL_COUNTER' >= last acknowledged 
 # Act D: maintenance for real — thresholds, leader-last order, reclaim, a
 # clean close; an ambiguous outcome holds everything until recovery.
 # ============================================================================
+# The leader-last proof watches the quorum object for the whole act. The
+# watch starts here, before the first fragmentation write — long before any
+# voter can pass the thresholds, so no cycle can begin before it is
+# established — and records every status write that carries a pending list
+# (and any ambiguous outcome), in order (maint_watch_reader). The leader is
+# read ONCE here, with its Raft term, and again once the verdict is in:
+# every sample is judged against this leader, and the act fails unless the
+# same voter led in the same term at both reads (leader_held). A per-sample
+# read would lag the very write it judges; an unchanged term proves no
+# election ran in between, so this leader led at every recorded write.
+D_LEADER_BEFORE="$(leader_term "$MAIN")" || D_LEADER_BEFORE=""
+D_PENDING_LOG="$TMP/maint-pending"
+D_COOL_LOG="$TMP/maint-cooldown"
+: > "$D_PENDING_LOG"
+: > "$D_COOL_LOG"
+maint_watch_start "$MAIN" "${D_LEADER_BEFORE%% *}" "$D_PENDING_LOG" "$D_COOL_LOG"
 log "act D: writing $FRAG_COUNT x 1MiB fragmentation keys, then deleting and compacting them"
 for i in $(seq 1 "$FRAG_COUNT"); do
   head -c "$FRAG_BYTES" /dev/zero | tr '\0' x | etcdc_stdin "$MAIN" put "${FRAG_PREFIX}$i" >/dev/null
@@ -1478,20 +1563,18 @@ D_BEFORE_SIZES="$(db_sizes)" || fail "act D: cannot read the pre-cycle dbSizes"
 D_T0="$(date +%s)"
 D_EVENTS_BEFORE="$(kc mgmt -n "$QUORUM_NAMESPACE" get events --field-selector "involvedObject.name=$MAIN,reason=DefragStarted" -o name 2>/dev/null | grep -c . || true)"
 log "act D: every voter fragmented (dbSize: ${D_BEFORE_SIZES// /,}); waiting out the fixed 10-minute check cadence"
-D_PENDING_LOG="$TMP/maint-pending"
-D_COOL_LOG="$TMP/maint-cooldown"
-: > "$D_PENDING_LOG"
-: > "$D_COOL_LOG"
-maint_sampler_start "$MAIN" "$D_PENDING_LOG" "$D_COOL_LOG"
 # The reclaim is the proof a defragmentation ran (only a defrag shrinks
 # the backend file; this suite never issues one): no event count gates it
 # (the EKS event channel drops repeated events, update.sh T1).
 wait_for "act D: every voter reclaimed (each dbSize halved against its pre-cycle value)" \
   "$((MAINT_CHECK_BUDGET_S + MAINT_CYCLE_BUDGET_S))" all_reclaimed "$D_BEFORE_SIZES"
-# Keep sampling until the verdict settles (or a cool-down is recorded).
+# Keep watching until the verdict settles (or a cool-down is recorded).
 wait_for "act D: the cycle's verdict reported (MaintenanceDefrag not active, or a cool-down)" 300 \
   maint_verdict_reported "$MAIN" "$D_COOL_LOG"
-maint_sampler_stop
+# The cycle is over: every write it made is in the watch's stream. Stop the
+# watch, drain the reader, then read the leader again.
+maint_watch_stop
+D_LEADER_AFTER="$(leader_term "$MAIN")" || D_LEADER_AFTER=""
 assert "act D: no ambiguous defrag outcome (no cool-down and no durable recovery claim sampled during the cycle)" test ! -s "$D_COOL_LOG"
 if [ -s "$D_COOL_LOG" ]; then
   log "act D: AMBIGUOUS defrag outcome — $(tail -1 "$D_COOL_LOG"); no further disruptive act on $MAIN until actual recovery"
@@ -1499,6 +1582,8 @@ fi
 wait_maintenance_recovered "$MAIN" "act D"
 assert "act D: the cycle closed clean (MaintenanceDefrag=False/Idle)" \
   q_field_is "$MAIN" '{.status.conditions[?(@.type=="MaintenanceDefrag")].status}/{.status.conditions[?(@.type=="MaintenanceDefrag")].reason}' False/Idle
+assert "act D: the Raft leader held through the cycle (the same voter in the same term before and after it: ${D_LEADER_BEFORE:-unreadable} -> ${D_LEADER_AFTER:-unreadable})" \
+  leader_held "$D_LEADER_BEFORE" "$D_LEADER_AFTER"
 assert "act D: the pending list was observed with the Raft leader LAST (followers first)" \
   leader_last_samples_ok "$D_PENDING_LOG"
 log "act D: recorded pending-voter samples: $(grep -c . "$D_PENDING_LOG" || true)"

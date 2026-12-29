@@ -19,8 +19,13 @@
 #     only a stale metadata.resourceVersion is refused (Conflict);
 #   - hands out FRESH UIDs from every create response, and can REPLACE an
 #     object under the same name (a new UID) to stand in for another actor;
+#   - prints a write's post-write object only for -o json, as kubectl does
+#     (otherwise its human "<resource>/<name> patched|created" line);
 #   - fails LOUDLY (exit 3, "unsupported ... (stub)") on a verb, output
 #     format or jsonpath it does not model — never a silent empty answer.
+# A `kubectl` stub stands in for the one direct call (act D's quorum watch,
+# kc's own argv): it prints a synthetic `get --watch -o json` stream, can
+# drop the connection, or hold it open.
 #
 # How a case is judged (no case can pass on a broken setup):
 #   - Every case runs in a fresh `env -i` bash: nothing from the caller's
@@ -60,8 +65,13 @@
 # driven as shipped through its threshold wait against a stub etcdctl that
 # models the backend (etcd 3.6.16: dbSizeInUse keeps a compaction's freed
 # pages until a later write commits): one small write of its own must land
-# after the compaction and before the threshold read. Bash only, no
-# clusters, no network; runs inside the devcontainer (make lint).
+# after the compaction and before the threshold read. Act D's leader-last
+# proof is driven through its watch: every pending-list write (and every
+# ambiguous outcome) of a watch stream recorded in order, a dropped watch
+# recording nothing and failing the assertion, a held one stopped and reaped
+# (by maint_watch_stop and by cleanup), the leader held only when the same
+# voter leads in the same Raft term. Bash only, no clusters, no network;
+# runs inside the devcontainer (make lint).
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -159,7 +169,8 @@ declare -A OWNED=()
 CLEANUP_ERRORS=0
 E2E_PASSES=0; E2E_FAILURES=0; E2E_NOTES=0
 UNRUN=()
-MAINT_PID=""; HEALTH_PID=""; WRITER_ACTIVE=0; TMP=""
+MAINT_PID=""; HEALTH_PID=""; WRITER_ACTIVE=0; TMP=""; MAINT_WATCH_PID=""; MAINT_FIFO_DIR=""
+KCFG=/synthetic/kubeconfig; FLEET=eqo-synthetic
 log()  { printf '[tuning] %s\n' "$*" >&2; }
 fail() { printf '[tuning] FAIL: %s\n' "$*" >&2; exit 1; }
 note() { printf 'NOTE  %s\n' "$1"; E2E_NOTES=$((E2E_NOTES + 1)); }
@@ -212,6 +223,17 @@ must_refuse() {
     0) printf 'MUST-REFUSE VIOLATED: %s was accepted\n' "$1"; exit 1 ;;
     *) printf 'ERROR rc=%s: %s\n' "$rc" "$1"; exit "$rc" ;;
   esac
+}
+# same_bytes <a> <b> — cmp -s without diffutils (the dev image ships
+# neither cmp nor diff): coreutils od dumps every byte as hex (-v: no run
+# folding), so a NUL, a trailing newline or a length difference all differ.
+# 0 when both files hold the same bytes, 1 when they differ, 2 when either
+# is unreadable (two unreadable files are never "the same").
+same_bytes() {
+  local a b
+  a="$(od -An -v -tx1 -- "$1")" || return 2
+  b="$(od -An -v -tx1 -- "$2")" || return 2
+  [ "$a" = "$b" ]
 }
 
 # --- the synthetic API: a FILE-backed JSON object store ------------------------
@@ -381,7 +403,13 @@ kc() {
         kmod "$cluster" "$kind" "$name" ". * ($patch | del(.metadata)) | .metadata.resourceVersion = ((.metadata.resourceVersion | tonumber) + 1 | tostring)"
       fi
       printf 'PATCHED %s/%s\n' "$kind" "$name" >> "$KLOG"
-      kget_json "$cluster" "$kind" "$name"
+      # kubectl prints the post-write object only when asked (-o json);
+      # otherwise its human line, which carries no object at all.
+      case "$fmt" in
+        "") printf '%s/%s patched\n' "$(kres "$kind")" "$name";;
+        json) kget_json "$cluster" "$kind" "$name";;
+        *) echo "error: unsupported output format (stub): '$fmt'" >&2; return 3;;
+      esac
       return 0;;
     delete)
       if [ -z "$raw" ]; then
@@ -433,10 +461,40 @@ kc() {
       uid="uid-created-$(knext)"
       kset_json "$cluster" "$kind" "$name" "$(jq -nc --arg k "$ykind" --arg n "$name" --arg u "$uid" \
         '{kind: $k, metadata: {name: $n, uid: $u, resourceVersion: "1"}}')"
-      kget_json "$cluster" "$kind" "$name"
+      case "$fmt" in
+        json) kget_json "$cluster" "$kind" "$name";;
+        "") printf '%s/%s created\n' "$(kres "$kind")" "$name";;
+        *) echo "error: unsupported output format (stub): '$fmt'" >&2; return 3;;
+      esac
       return 0;;
     *) echo "error: unsupported verb (stub): '$verb'" >&2; return 3;;
   esac
+}
+kres() { # <kind> — the resource as kubectl's human output names it
+  case "$1" in
+    dataplane|etcdcluster|member) printf '%s.etcd-multicluster.managed.openshift.io' "$1";;
+    deployment) printf 'deployment.apps';;
+    *) printf '%s' "$1";;
+  esac
+}
+# kubectl: the suite's ONE direct call, act D's quorum watch (kc's own argv,
+# so the recorded PID is kubectl's). `get etcdcluster <name> --watch -o json`
+# prints $KWATCH_STREAM (the object, then one object per change);
+# KWATCH_ERR drops the connection with an error first; KWATCH_HOLD keeps it
+# open afterwards (the process becomes a sleep, so a kill of the watch PID
+# ends it). Anything else fails loudly.
+KWATCH_STREAM=""; KWATCH_ERR=""; KWATCH_HOLD=""
+kubectl() {
+  printf 'KUBECTL %s\n' "$*" >> "$KLOG"
+  case " $* " in
+    *" get etcdcluster "*" --watch -o json "*) ;;
+    *) echo "error: unsupported verb (stub): kubectl $*" >&2; return 3;;
+  esac
+  if [ -n "$KERR" ]; then echo "error: $KERR" >&2; return 1; fi
+  if [ -n "$KWATCH_ERR" ]; then echo "error: $KWATCH_ERR" >&2; return 1; fi
+  if [ -n "$KWATCH_STREAM" ]; then cat "$KWATCH_STREAM"; fi
+  if [ -n "$KWATCH_HOLD" ]; then exec sleep 30; fi
+  return 0
 }
 
 # The shipped functions (FNS is passed by run_case; set -u makes a missing
@@ -444,8 +502,8 @@ kc() {
 source "$FNS"
 # Readiness: every extracted function and every stub a case relies on is
 # defined; only then is the per-run token written.
-for __fn in $(cat "$FN_LIST") kc kput kfleet_ok mkowned kreplace kmod kexists kuid \
-            assert wait_for log fail note refuses must_refuse iso_at; do
+for __fn in $(cat "$FN_LIST") kc kubectl kres kput kfleet_ok mkowned kreplace kmod kexists kuid \
+            assert wait_for log fail note refuses must_refuse same_bytes iso_at; do
   declare -F "$__fn" >/dev/null || { printf 'PREAMBLE-NOT-READY: %s is not defined\n' "$__fn" >&2; exit 97; }
 done
 unset __fn
@@ -1282,7 +1340,7 @@ expect_ok "rejected counts a refusal for another reason as a FAIL" '
 # The live-shape predicates too: the kind drill once read a PriorityClass
 # with `.globalDefault == false` (false on the API's omitted key) while
 # this suite read it with `// false` — one shared text, judged here.
-for fn in effective_identity leader_last_samples_ok quota_all_json priority_class_ok_json; do
+for fn in effective_identity leader_last_samples_ok leader_held same_identity quota_all_json priority_class_ok_json; do
   a="$(fn_body "$SUITE" "$fn" || true)"
   b="$(fn_body "$KIND_SUITE" "$fn" || true)"
   if [ -n "$a" ] && [ "$a" = "$b" ]; then ok; else bad "$fn() drifted from the kind drill (harness/e2e/tuning.sh)"; fi
@@ -1804,6 +1862,216 @@ if [ -n "$ad_key" ] && [ -n "$AD_PREFIX" ] && [ "${ad_key#"$AD_PREFIX"}" = "$ad_
    && [ -n "$l_compact" ] && [ -n "$l_commit" ] && [ -n "$l_wait" ] && [ -n "$l_before" ] \
    && [ "$l_compact" -lt "$l_commit" ] && [ "$l_commit" -lt "$l_wait" ] && [ "$l_wait" -lt "$l_before" ]; then ok
 else bad "act D: COMPACT_COMMIT_KEY (${ad_key:-unset}) is its own key, written through etcdc after the compaction and before the threshold wait and the pre-cycle dbSize read (compact=${l_compact:-none} commit=${l_commit:-none} wait=${l_wait:-none} before=${l_before:-none})"; fi
+
+# === 16. act D's leader-last proof: the quorum watch ============================
+# The operator persists the pending list (followers first, the leader last)
+# in its own status write at the cycle's start and before each voter's
+# defrag; a whole cycle can finish inside a second, so a 5 s poller can
+# record no sample at all. The proof is a watch on the quorum object:
+# kubectl's `get --watch -o json` prints the object and then one object per
+# change, pretty-printed back to back. The watch functions are extracted
+# softly into their own file: one the suite does not ship fails its cases
+# as a setup error (command not found), never as a verdict.
+WFNS="$WORK/watch-fns.sh"
+: > "$WFNS"
+for fn in leader_term leader_held maint_watch_reader maint_watch_start maint_watch_stop updating_reason_not; do
+  body="$(fn_body "$SUITE" "$fn" || true)"
+  if [ -n "$body" ]; then printf '%s\n' "$body" >> "$WFNS"; fi
+done
+W_DIR="$WORK/watch"
+mkdir -p "$W_DIR"
+# wobj <pending-csv|""> [action-member] — one EtcdCluster as kubectl's watch
+# prints it (pretty JSON, 4-space indent)
+wobj() {
+  jq -n --indent 4 --arg p "$1" --arg a "${2:-}" '{
+    apiVersion: "etcd-multicluster.managed.openshift.io/v1alpha1", kind: "EtcdCluster",
+    metadata: {name: "eqo-tuning-main", namespace: "etcd-multicluster"},
+    status: {maintenance: (
+      (if $p == "" then {} else {pendingMembers: ($p | split(",") | map({memberID: "abc", name: .}))} end)
+      + (if $a == "" then {} else {action: {memberID: "abc", name: $a}} end))}}'
+}
+# The cycle as the controller writes it (leader m3), then a truncated object.
+{
+  wobj ""
+  wobj "m1,m2,m3"
+  wobj "m2,m3" m1
+  wobj "m2,m3"
+  wobj "m3" m2
+  wobj "m3"
+  wobj ""
+  printf '{\n    "apiVersion": "etcd-multicluster.managed.openshift.io/v1alpha1",\n    "kind": "EtcdCluster",\n'
+} > "$W_DIR/cycle.json"
+printf 'm3;m1,m2,m3\nm3;m2,m3\nm3;m2,m3\nm3;m3\nm3;m3\n' > "$W_DIR/cycle.want"
+{ wobj "m3,m1,m2"; wobj "m1,m2"; } > "$W_DIR/misordered.json"
+printf '{"type":"MODIFIED","object":%s}\n' "$(wobj "m1,m2,m3" | jq -c .)" > "$W_DIR/event.json"
+: > "$W_DIR/empty.json"
+# An ambiguous outcome on record: a running cool-down, then a durable claim.
+jq -n --indent 4 --arg c "$(date -u -d "@$(( $(date +%s) + 86400 ))" +%Y-%m-%dT%H:%M:%SZ)" \
+  '{kind: "EtcdCluster", status: {maintenance: {cooldownUntil: $c}}}' > "$W_DIR/ambiguous.json"
+jq -n --indent 4 '{kind: "EtcdCluster", status: {maintenance: {recovery: {memberID: "abc"}}}}' >> "$W_DIR/ambiguous.json"
+printf 'C;unsettled: cool-down running\nC;unsettled: durable ambiguous claim (status.maintenance.recovery present)\n' > "$W_DIR/ambiguous.want"
+W_KES="$(es36 8589934592 8589934592 8589934592)"
+W_KML='{"members":[{"name":"m1","clientURLs":["https://10.0.0.1:2379"]},{"name":"m2","clientURLs":["https://10.0.0.2:2379"]},{"name":"m3","clientURLs":["https://10.0.0.3:2379"]}]}'
+# The cases source this file ($KSTORE's directory is $WORK): the paths and
+# fixtures, then the softly extracted functions.
+printf 'W_DIR=%q\nW_KES=%q\nW_KML=%q\nsource %q\n' "$W_DIR" "$W_KES" "$W_KML" "$WFNS" > "$WORK/watch-env.sh"
+
+expect_ok "control: a patch without -o answers kubectl's human line, never the object" '
+  kput mgmt etcdcluster "$MAIN" u
+  out="$(kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$MAIN" --type=merge -p "{\"spec\":{}}")"
+  [ "$out" = "etcdcluster.etcd-multicluster.managed.openshift.io/eqo-tuning-main patched" ]'
+expect_ok "act D: the watch reader records every pending-list write of a pretty-printed watch stream, in order (a truncated tail adds nothing), and no ambiguous outcome" '
+  source "${KSTORE%/*}/watch-env.sh"
+  p="$KSTORE/pending"; c="$KSTORE/cool"; : > "$p"; : > "$c"
+  maint_watch_reader "$p" "$c" m3 < "$W_DIR/cycle.json"
+  same_bytes "$p" "$W_DIR/cycle.want" || exit 3
+  [ ! -s "$c" ] || exit 4
+  leader_last_samples_ok "$p"'
+expect_ok "act D: the reader records every ambiguous outcome on record (a running cool-down, a durable claim) as C;<verdict>, in order" '
+  source "${KSTORE%/*}/watch-env.sh"
+  p="$KSTORE/pending"; c="$KSTORE/cool"; : > "$p"; : > "$c"
+  maint_watch_reader "$p" "$c" m3 < "$W_DIR/ambiguous.json"
+  same_bytes "$c" "$W_DIR/ambiguous.want" || exit 3
+  [ ! -s "$p" ] || exit 4'
+expect_ok "act D: the reader unwraps a watch event object" '
+  source "${KSTORE%/*}/watch-env.sh"
+  p="$KSTORE/pending"; c="$KSTORE/cool"; : > "$p"; : > "$c"
+  maint_watch_reader "$p" "$c" m3 < "$W_DIR/event.json"
+  [ "$(cat "$p")" = "m3;m1,m2,m3" ]'
+expect_refused "act D: an empty watch stream (a dropped watch) records nothing, and the leader-last assertion FAILS" leader_last_samples_ok '
+  source "${KSTORE%/*}/watch-env.sh"
+  p="$KSTORE/pending"; c="$KSTORE/cool"; : > "$p"; : > "$c"
+  maint_watch_reader "$p" "$c" m3 < "$W_DIR/empty.json"
+  [ ! -s "$p" ] || exit 3
+  refuses leader_last_samples_ok "$p"'
+expect_refused "act D: a cycle that put the leader first is caught through the watch" leader_last_samples_ok '
+  source "${KSTORE%/*}/watch-env.sh"
+  p="$KSTORE/pending"; c="$KSTORE/cool"; : > "$p"; : > "$c"
+  maint_watch_reader "$p" "$c" m3 < "$W_DIR/misordered.json"
+  refuses leader_last_samples_ok "$p"'
+expect_refused "act D: an unreadable leader (empty) never passes the leader-last assertion" leader_last_samples_ok '
+  source "${KSTORE%/*}/watch-env.sh"
+  p="$KSTORE/pending"; c="$KSTORE/cool"; : > "$p"; : > "$c"
+  maint_watch_reader "$p" "$c" "" < "$W_DIR/cycle.json"
+  refuses leader_last_samples_ok "$p"'
+expect_ok "act D: leader_held passes the same voter in the same Raft term" '
+  source "${KSTORE%/*}/watch-env.sh"; leader_held "m3 7" "m3 7"'
+expect_refused "act D: leader_held fails a re-election of the same voter (a new term: an election ran)" leader_held '
+  source "${KSTORE%/*}/watch-env.sh"; refuses leader_held "m3 7" "m3 8"'
+expect_refused "act D: leader_held fails a leadership change" leader_held '
+  source "${KSTORE%/*}/watch-env.sh"; refuses leader_held "m3 7" "m1 8"'
+expect_refused "act D: leader_held fails an unreadable leader at either read" leader_held '
+  source "${KSTORE%/*}/watch-env.sh"; must_refuse leader_held "" ""; refuses leader_held "m3 7" ""'
+expect_refused "act D: leader_held fails a read without a term" leader_held '
+  source "${KSTORE%/*}/watch-env.sh"; refuses leader_held "m3" "m3"'
+expect_ok "act D: leader_term reads the leader's member name and its Raft term from one status read" '
+  source "${KSTORE%/*}/watch-env.sh"
+  etcdc() { case "$*" in *"endpoint status"*) printf "%s" "$W_KES";; *"member list"*) printf "%s" "$W_KML";; *) return 1;; esac; }
+  [ "$(leader_term "$MAIN")" = "m1 2" ]'
+expect_refused "act D: leader_term fails a failed read (never a leader)" leader_term '
+  source "${KSTORE%/*}/watch-env.sh"
+  etcdc() { return 1; }
+  refuses leader_term "$MAIN"'
+expect_refused "act D: leader_term fails when no endpoint reports itself the leader" leader_term '
+  source "${KSTORE%/*}/watch-env.sh"
+  etcdc() { case "$*" in *"endpoint status"*) printf "%s" "$W_KES" | jq -c "map(.Status.leader = 9)";; *"member list"*) printf "%s" "$W_KML";; *) return 1;; esac; }
+  refuses leader_term "$MAIN"'
+expect_ok "act D: a watch whose connection drops is reaped by maint_watch_stop, every write it saw recorded in order, the FIFO removed" '
+  source "${KSTORE%/*}/watch-env.sh"
+  TMP="$KSTORE/tmp"; mkdir -p "$TMP"
+  p="$KSTORE/pending"; c="$KSTORE/cool"; : > "$p"; : > "$c"
+  KWATCH_STREAM="$W_DIR/cycle.json"
+  maint_watch_start "$MAIN" m3 "$p" "$c"
+  d="$MAINT_FIFO_DIR"; pw="$MAINT_WATCH_PID"; pr="$MAINT_PID"
+  [ -p "$d/watch" ] || exit 3
+  wait "$pw" || true
+  maint_watch_stop 2> "$KSTORE/err"
+  [ -z "$MAINT_WATCH_PID$MAINT_PID$MAINT_FIFO_DIR" ] || exit 4
+  [ ! -e "$d" ] || exit 5
+  if kill -0 "$pr" 2>/dev/null; then exit 6; fi
+  same_bytes "$p" "$W_DIR/cycle.want" || exit 7
+  grep -q "the quorum watch had already ended" "$KSTORE/err" || exit 8
+  leader_last_samples_ok "$p"'
+expect_log "the watch is kc's own argv: kubectl get --watch -o json on the quorum object" \
+  '^KUBECTL --kubeconfig /synthetic/kubeconfig --context eqo-synthetic-mgmt -n etcd-multicluster get etcdcluster eqo-tuning-main --watch -o json$'
+expect_refused "act D: a watch that fails before printing anything records nothing; it is reaped and the leader-last assertion FAILS" leader_last_samples_ok '
+  source "${KSTORE%/*}/watch-env.sh"
+  TMP="$KSTORE/tmp"; mkdir -p "$TMP"
+  p="$KSTORE/pending"; c="$KSTORE/cool"; : > "$p"; : > "$c"
+  KWATCH_ERR="connection refused"
+  maint_watch_start "$MAIN" m3 "$p" "$c"
+  wait "$MAINT_WATCH_PID" || true
+  maint_watch_stop 2>/dev/null
+  [ -z "$MAINT_WATCH_PID$MAINT_PID$MAINT_FIFO_DIR" ] || exit 3
+  [ ! -s "$p" ] || exit 4
+  refuses leader_last_samples_ok "$p"'
+expect_ok "act D: a watch still open is stopped and reaped by maint_watch_stop, without holding the act" '
+  source "${KSTORE%/*}/watch-env.sh"
+  TMP="$KSTORE/tmp"; mkdir -p "$TMP"
+  p="$KSTORE/pending"; c="$KSTORE/cool"; : > "$p"; : > "$c"
+  KWATCH_STREAM="$W_DIR/cycle.json"; KWATCH_HOLD=1
+  maint_watch_start "$MAIN" m3 "$p" "$c"
+  pw="$MAINT_WATCH_PID"; pr="$MAINT_PID"; d="$MAINT_FIFO_DIR"; t0=$SECONDS
+  maint_watch_stop
+  [ $((SECONDS - t0)) -lt 15 ] || exit 3
+  if kill -0 "$pw" 2>/dev/null; then exit 4; fi
+  if kill -0 "$pr" 2>/dev/null; then exit 5; fi
+  [ ! -e "$d" ] || exit 6'
+expect_ok "act D: cleanup (the EXIT trap) stops and reaps a watch still open, and its reader, and removes the FIFO" '
+  source "${KSTORE%/*}/watch-env.sh"
+  TMP="$KSTORE/tmp"; mkdir -p "$TMP"
+  p="$KSTORE/pending"; c="$KSTORE/cool"; : > "$p"; : > "$c"
+  KWATCH_HOLD=1
+  maint_watch_start "$MAIN" m3 "$p" "$c"
+  pw="$MAINT_WATCH_PID"; pr="$MAINT_PID"; d="$MAINT_FIFO_DIR"; t0=$SECONDS
+  cleanup
+  [ $((SECONDS - t0)) -lt 15 ] || exit 3
+  if kill -0 "$pw" 2>/dev/null; then exit 4; fi
+  if kill -0 "$pr" 2>/dev/null; then exit 5; fi
+  [ ! -e "$d" ] || exit 6'
+expect_refused "act E3/E5: updating_reason_not never reads a failed read as not refused" updating_reason_not '
+  source "${KSTORE%/*}/watch-env.sh"
+  KERR="apiserver down"
+  refuses updating_reason_not "$MAIN" InsufficientCapacity'
+expect_ok "act E3/E5: updating_reason_not passes a readable other reason" '
+  source "${KSTORE%/*}/watch-env.sh"
+  kc() { printf "%s" RollingOut; }
+  updating_reason_not "$MAIN" InsufficientCapacity'
+expect_refused "act E3/E5: updating_reason_not refuses the readable reason itself" updating_reason_not '
+  source "${KSTORE%/*}/watch-env.sh"
+  kc() { printf "%s" InsufficientCapacity; }
+  refuses updating_reason_not "$MAIN" InsufficientCapacity'
+# Static: the wiring, over fully captured streams. The leader and the watch
+# come before the first fragmentation write (so before any voter can pass
+# the thresholds), the watch stops only once the verdict is in, the leader
+# is read again after it, and the held check precedes the unchanged
+# leader-last assertion.
+w_lb="$(line_of '^D_LEADER_BEFORE="\$\(leader_term "\$MAIN"\)"' "$SUITE")"
+w_start="$(line_of '^maint_watch_start "\$MAIN" ' "$SUITE")"
+w_writes="$(line_of '^log "act D: writing ' "$SUITE")"
+w_thr="$(line_of '^wait_for "act D: every voter past BOTH thresholds' "$SUITE")"
+w_verdict="$(line_of "^wait_for \"act D: the cycle's verdict reported" "$SUITE")"
+w_stop="$(line_of '^maint_watch_stop$' "$SUITE")"
+w_la="$(line_of '^D_LEADER_AFTER="\$\(leader_term "\$MAIN"\)"' "$SUITE")"
+w_held="$(line_of '^  leader_held "\$D_LEADER_BEFORE" "\$D_LEADER_AFTER"$' "$SUITE")"
+w_last="$(line_of '^assert "act D: the pending list was observed with the Raft leader LAST \(followers first\)" \\$' "$SUITE")"
+w_order=1
+for w_pair in "$w_lb $w_start" "$w_start $w_writes" "$w_writes $w_thr" "$w_thr $w_verdict" \
+              "$w_verdict $w_stop" "$w_stop $w_la" "$w_la $w_held" "$w_held $w_last"; do
+  set -- $w_pair
+  if [ "$#" != 2 ] || [ "$1" -ge "$2" ]; then w_order=0; fi
+done
+set --
+if [ "$w_order" = 1 ]; then ok
+else bad "act D: leader read -> watch start -> fragmentation writes -> threshold wait -> verdict reported -> watch stop -> leader re-read -> leader held -> leader last (lines: ${w_lb:-none} ${w_start:-none} ${w_writes:-none} ${w_thr:-none} ${w_verdict:-none} ${w_stop:-none} ${w_la:-none} ${w_held:-none} ${w_last:-none})"; fi
+w_body="$(fn_body "$SUITE" maint_watch_start || true)"
+w_kc="$(fn_body "$AWSLIB" kc || true)"
+if grep -qF 'kubectl --kubeconfig "$KCFG" --context "$FLEET-mgmt" -n "$QUORUM_NAMESPACE" get etcdcluster "$1" --watch -o json' <<< "$w_body" \
+   && [ "$w_kc" = 'kc() { local c="$1"; shift; kubectl --kubeconfig "$KCFG" --context "$FLEET-$c" "$@"; }' ]; then ok
+else bad "act D: maint_watch_start watches the quorum object with kc's own argv (kubectl --kubeconfig \"\$KCFG\" --context \"\$FLEET-mgmt\" ... get --watch -o json), and lib.sh's kc still has that argv"; fi
+if grep -qE 'maint_sampler_|leader_name' <<< "$SUITE_LOGICAL"; then
+  bad "act D: the polling sampler (maint_sampler_* with a leader_name read per sample) is gone"
+else ok; fi
 
 total=$((pass + failed))
 if [ "$total" -lt 340 ]; then
