@@ -8,7 +8,10 @@
 # and the 3.5 client's field-absent shape, and the PriorityClass shape
 # check fed the API's omitted globalDefault. Neither was extracted before,
 # so the battery never saw the gauge read a key etcd does not emit, nor
-# the class check reject the API's omitted false.
+# the class check reject the API's omitted false. And act D's fragmentation
+# writes, driven as shipped through lib.sh's real etcd_client against a
+# stub etcdctl that refuses any argv string past MAX_ARG_STRLEN: each 1 MiB
+# value must be streamed on stdin, never passed as an argument (E2BIG).
 #
 # The functions under test are extracted VERBATIM from the shipped suite
 # (the meta-test 4f sed pattern), so the code that runs live is the code
@@ -842,6 +845,143 @@ expect_ok "the class check fails a failed read (never a present class)" '
   KERR="apiserver down"
   clean_false member_class_shape_ok dp1 etcd-multicluster-member
 '
+
+# === 11. act D's fragmentation writes: no argv string past MAX_ARG_STRLEN =======
+# Linux caps ONE argv string at MAX_ARG_STRLEN (32 pages = 131072 bytes,
+# the terminating NUL included), whatever ARG_MAX says: a 1 MiB value
+# passed as `etcdctl put KEY VALUE` fails the exec with E2BIG (exit 126)
+# before etcdctl runs. Act D's write block is driven as shipped — from its
+# `log "act D: writing` line through its loop's `done` — with the suite's
+# own FRAG_* values and lib.sh's REAL etcd_client, against a stub etcdctl
+# on PATH. The stub refuses any argv string of 131072 bytes or more (the
+# kernel would not even start it), records whether each value arrived on
+# stdin or as an argument, its byte count and whether it is all x, and can
+# fail one put WITHOUT reading its stdin, so head and tr die of SIGPIPE
+# upstream while etcdctl's own status must still decide the pipeline.
+LIB="$ROOT/harness/e2e/lib.sh"
+AWS_TUNING="$ROOT/harness/aws/e2e/tuning.sh"
+ACTD="$WORK/actd"
+mkdir -p "$ACTD/bin"
+if ! grep -q '^etcd_client() {' "$LIB"; then
+  printf 'tuning-safety-test: etcd_client() not found in %s\n' "$LIB" >&2
+  exit 1
+fi
+sed -n '/^etcd_client() {/,/^}/p' "$LIB" > "$ACTD/etcd_client.sh"
+awk '/^log "act D: writing / { f = 1 } f { print } f && /^done$/ { exit }' "$SUITE" > "$ACTD/block.sh"
+if ! grep -qF 'for i in $(seq 1 "$FRAG_COUNT"); do' "$ACTD/block.sh" ||
+   ! grep -qF 'put "${FRAG_PREFIX}$i"' "$ACTD/block.sh"; then
+  printf 'tuning-safety-test: the act D fragmentation write loop not found in %s\n' "$SUITE" >&2
+  exit 1
+fi
+grep -E '^FRAG_(PREFIX|COUNT|BYTES)=' "$SUITE" > "$ACTD/frag.sh" || true
+FRAG_COUNT_WANT="$(sed -n 's/^FRAG_COUNT=//p' "$ACTD/frag.sh")"
+FRAG_BYTES_WANT="$(sed -n 's/^FRAG_BYTES=//p' "$ACTD/frag.sh")"
+FRAG_PREFIX_WANT="$(sed -n 's/^FRAG_PREFIX="\(.*\)"$/\1/p' "$ACTD/frag.sh")"
+cat > "$ACTD/bin/etcdctl" <<'STUB'
+#!/usr/bin/env bash
+# The stub etcdctl: one log line per call in $ACTD_LOG.
+export LC_ALL=C
+max=0
+for a in "$@"; do [ "${#a}" -le "$max" ] || max="${#a}"; done
+if [ "$max" -ge 131072 ]; then
+  printf 'E2BIG %s\n' "$max" >> "$ACTD_LOG"
+  printf 'etcdctl: Argument list too long\n' >&2
+  exit 126
+fi
+flags=(); pos=()
+for a in "$@"; do
+  case "$a" in --*) flags+=("$a") ;; *) pos+=("$a") ;; esac
+done
+case "${pos[0]:-}" in
+  put)
+    n=$(( $(grep -c '^PUT ' "$ACTD_LOG" || true) + 1 ))
+    if [ -n "${ACTD_FAIL_AT:-}" ] && [ "$n" -eq "$ACTD_FAIL_AT" ]; then
+      printf 'FAILED-PUT %s\n' "${pos[1]:-}" >> "$ACTD_LOG"
+      printf 'Error: context deadline exceeded (injected)\n' >&2
+      exit 7
+    fi
+    if [ "${#pos[@]}" -gt 2 ]; then
+      printf 'PUT %s ARGV %s - api=%s flags=%s\n' "${pos[1]:-}" "${#pos[2]}" "${ETCDCTL_API:-}" "${flags[*]}" >> "$ACTD_LOG"
+    else
+      tmp="$(mktemp "$ACTD_DIR/value-XXXXXX")"
+      cat > "$tmp"
+      bytes=$(( $(wc -c < "$tmp") ))
+      nonx=$(( $(tr -d x < "$tmp" | wc -c) ))
+      rm -f "$tmp"
+      printf 'PUT %s STDIN %s %s api=%s flags=%s\n' "${pos[1]:-}" "$bytes" "$nonx" "${ETCDCTL_API:-}" "${flags[*]}" >> "$ACTD_LOG"
+    fi ;;
+  *) printf 'CALL %s\n' "${pos[*]}" >> "$ACTD_LOG" ;;
+esac
+STUB
+chmod +x "$ACTD/bin/etcdctl"
+
+ACTD_RC=0; ACTD_OUT=""; ACTD_LOG=""
+# run_actd [fail-at] — act D's shipped write block under the suite's own
+# shell options, lib.sh's etcd_client and the stub; [fail-at] fails that
+# put (exit 7, stdin unread).
+run_actd() {
+  ACTD_LOG="$ACTD/calls-${1:-none}.log"
+  : > "$ACTD_LOG"
+  {
+    printf 'set -euo pipefail\n'
+    printf 'export ACTD_LOG=%q ACTD_DIR=%q ACTD_FAIL_AT=%q\n' "$ACTD_LOG" "$ACTD" "${1:-}"
+    printf 'PATH=%q:"$PATH"\n' "$ACTD/bin"
+    printf 'log() { printf "[tuning] %%s\\n" "$*" >&2; }\n'
+    printf 'fail() { printf "[tuning] FAIL: %%s\\n" "$*" >&2; exit 1; }\n'
+    cat "$ACTD/etcd_client.sh" "$ACTD/frag.sh"
+    printf 'MAIN_CERT=/certs\nmain_eps() { printf "https://10.0.0.1:2379 https://10.0.0.2:2379"; }\n'
+    cat "$ACTD/block.sh"
+    printf 'echo ACT-D-WRITES-DONE\n'
+  } > "$ACTD/driver-${1:-none}.sh"
+  ACTD_RC=0
+  ACTD_OUT="$(bash "$ACTD/driver-${1:-none}.sh" 2>&1)" || ACTD_RC=$?
+}
+actd_check() { # actd_check <desc> <command...>
+  local desc="$1"; shift
+  if "$@"; then ok; else bad "$desc (rc $ACTD_RC; $(tail -n1 <<< "$ACTD_OUT" || true))"; fi
+}
+puts_count() { grep -c "^PUT ${1:-}" "$ACTD_LOG" || true; }
+actd_keys_in_order() { # PUT keys are FRAG_PREFIX1..FRAG_PREFIX<count>, in order
+  local want got
+  want="$(for i in $(seq 1 "$FRAG_COUNT_WANT"); do printf '%s%s\n' "$FRAG_PREFIX_WANT" "$i"; done)"
+  got="$(sed -n 's/^PUT \([^ ]*\) .*/\1/p' "$ACTD_LOG")"
+  [ -n "$got" ] && [ "$got" = "$want" ]
+}
+
+run_actd
+actd_check "act D: all $FRAG_COUNT_WANT fragmentation puts reach etcdctl and the act goes on (the 1 MiB argv value fails the exec with E2BIG)" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx ACT-D-WRITES-DONE <<< "$2" && [ "$3" = "$4" ]' \
+  _ "$ACTD_RC" "$ACTD_OUT" "$(puts_count)" "$FRAG_COUNT_WANT"
+actd_check "act D: every value arrives on stdin with exactly $FRAG_BYTES_WANT bytes, all x" \
+  bash -c '[ "$(grep -c "^PUT [^ ]* STDIN $2 0 " "$1" || true)" = "$3" ] && ! grep -q "^PUT [^ ]* ARGV " "$1"' \
+  _ "$ACTD_LOG" "$FRAG_BYTES_WANT" "$FRAG_COUNT_WANT"
+actd_check "act D: no argv string reaches MAX_ARG_STRLEN (131072 bytes) — no E2BIG" \
+  bash -c '! grep -q "^E2BIG" "$1" && ! grep -q "Argument list too long" <<< "$2" && grep -q "^PUT " "$1"' \
+  _ "$ACTD_LOG" "$ACTD_OUT"
+actd_check "act D: the keys are ${FRAG_PREFIX_WANT}1..${FRAG_PREFIX_WANT}$FRAG_COUNT_WANT, in order" actd_keys_in_order
+actd_check "act D: every put goes through lib.sh's etcd_client (ETCDCTL_API=3, --command-timeout=5s, client mTLS, both endpoints)" \
+  bash -c '[ "$(grep -cF -- "api=3 flags=--command-timeout=5s --cacert=/certs/ca.crt --cert=/certs/tls.crt --key=/certs/tls.key --endpoints=https://10.0.0.1:2379,https://10.0.0.2:2379" "$1" || true)" = "$2" ]' \
+  _ "$ACTD_LOG" "$FRAG_COUNT_WANT"
+
+run_actd 3
+actd_check "act D: a put that fails without reading its stdin stops the act with etcdctl's exit 7 (pipefail: not head's or tr's SIGPIPE)" \
+  bash -c '[ "$1" -eq 7 ] && ! grep -q ACT-D-WRITES-DONE <<< "$2"' _ "$ACTD_RC" "$ACTD_OUT"
+actd_check "act D: ...at that put: 2 puts recorded, the 3rd failed, no 4th attempted" \
+  bash -c '[ "$(grep -c "^PUT " "$1" || true)" = 2 ] && [ "$(grep -c "^FAILED-PUT " "$1" || true)" = 1 ] &&
+           grep -qx "FAILED-PUT ${2}3" "$1"' _ "$ACTD_LOG" "$FRAG_PREFIX_WANT"
+
+# Static: the shipped shape, and the same rule across every e2e suite.
+if grep -qE 'put "\$\{FRAG_PREFIX\}\$i" +"' "$ACTD/block.sh"; then
+  bad "act D: its put passes no value argument (the value is streamed on stdin)"
+else ok; fi
+if grep -nE '^[[:space:]]*(local[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*="?\$\(head -c' \
+     "$ROOT"/harness/e2e/*.sh "$ROOT"/harness/aws/e2e/*.sh >/dev/null 2>&1; then
+  bad "no kind or EKS suite captures a head -c generated value into a variable (an argv-bound value)"
+else ok; fi
+if [ "$FRAG_COUNT_WANT" = 150 ] && [ "$FRAG_BYTES_WANT" = 1048576 ] && [ "$FRAG_PREFIX_WANT" = tuning-frag- ]; then ok
+else bad "act D: FRAG_COUNT=150, FRAG_BYTES=1048576, FRAG_PREFIX=tuning-frag- unchanged (got $FRAG_COUNT_WANT/$FRAG_BYTES_WANT/$FRAG_PREFIX_WANT)"; fi
+if grep -qF 'head -c "$FRAG_BYTES" /dev/zero | tr '"'"'\0'"'"' x | etcdc_stdin "$MAIN" put "${FRAG_PREFIX}$i" >/dev/null' "$AWS_TUNING"; then ok
+else bad "control: the EKS act D streams each value on stdin through etcdc_stdin"; fi
 
 total=$((pass + failed))
 if [ "$total" -lt 40 ]; then

@@ -1173,9 +1173,13 @@ assert "acts B+C: no lost writes (counter '$FINAL_COUNTER' >= last acknowledged 
 # Act D: maintenance for real — thresholds, leader-last order, health, reclaim.
 # ============================================================================
 log "act D: writing $FRAG_COUNT x 1MiB fragmentation keys, then deleting and compacting them"
-FRAG_VAL="$(head -c $FRAG_BYTES /dev/zero | tr '\0' x)"
+# Each value is streamed on stdin (`etcdctl put KEY` with no value reads it
+# there), as the EKS suite does: Linux caps ONE argv string at
+# MAX_ARG_STRLEN (128 KiB), so a 1 MiB value argument fails the exec with
+# E2BIG. Under pipefail the pipeline's status is etcdctl's whenever etcdctl
+# fails (the rightmost non-zero), so a failed put still stops the suite.
 for i in $(seq 1 "$FRAG_COUNT"); do
-  etcd_client "$MAIN_CERT" "$(main_eps)" put "${FRAG_PREFIX}$i" "$FRAG_VAL" >/dev/null
+  head -c "$FRAG_BYTES" /dev/zero | tr '\0' x | etcd_client "$MAIN_CERT" "$(main_eps)" put "${FRAG_PREFIX}$i" >/dev/null
 done
 etcd_client "$MAIN_CERT" "$(main_eps)" del --prefix "$FRAG_PREFIX" >/dev/null
 FRAG_REV="$(etcd_client "$MAIN_CERT" "$(main_eps)" endpoint status --cluster -w json \
