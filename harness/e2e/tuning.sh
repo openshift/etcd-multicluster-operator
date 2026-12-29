@@ -130,6 +130,9 @@ CAP_TEMPLATE_SIZE="4Gi"
 FRAG_PREFIX="tuning-frag-"
 FRAG_COUNT=150
 FRAG_BYTES=1048576
+# Act D's one small write after the compaction, under its own key: not a
+# sentinel, not under FRAG_PREFIX, not the post-cycle write's key.
+COMPACT_COMMIT_KEY="tuning-compact-commit"
 # The maintenance cadence is fixed at ten minutes: the wait budget
 # covers one full interval plus the cycle's own serial passes.
 MAINT_CHECK_BUDGET_S=1500
@@ -1186,6 +1189,13 @@ FRAG_REV="$(etcd_client "$MAIN_CERT" "$(main_eps)" endpoint status --cluster -w 
   | jq -r '.[0].Status.header.revision')"
 [ -n "$FRAG_REV" ] || fail "act D: could not read the quorum's current revision for compaction"
 etcd_client "$MAIN_CERT" "$(main_eps)" compact "$FRAG_REV" >/dev/null
+# The compaction frees its pages, but dbSizeInUse counts them free only once
+# the backend commits a LATER write transaction: on this otherwise idle
+# quorum (the act B/C writer is stopped) it would stay at the pre-compaction
+# size and the >=45% threshold would never be met. One small write under
+# its own key commits that transaction on every voter; a failed write stops
+# the suite (set -e).
+etcd_client "$MAIN_CERT" "$(main_eps)" put "$COMPACT_COMMIT_KEY" "compacted-$FRAG_REV" >/dev/null
 wait_for "act D: every voter past BOTH thresholds (>=100MiB on disk, >=45% fragmented)" 300 \
   all_past_thresholds "$MAIN_CERT" "$(main_eps)"
 D_BEFORE_SIZES="$(db_sizes "$MAIN_CERT" "$(main_eps)" | paste -sd' ' -)"

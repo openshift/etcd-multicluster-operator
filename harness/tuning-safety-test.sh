@@ -12,6 +12,10 @@
 # writes, driven as shipped through lib.sh's real etcd_client against a
 # stub etcdctl that refuses any argv string past MAX_ARG_STRLEN: each 1 MiB
 # value must be streamed on stdin, never passed as an argument (E2BIG).
+# The same block is then driven through its threshold wait against the
+# stub's backend model (etcd 3.6.16: dbSizeInUse keeps a compaction's freed
+# pages until a later write commits): one small write of its own must land
+# after the compaction and before the threshold read.
 #
 # The functions under test are extracted VERBATIM from the shipped suite
 # (the meta-test 4f sed pattern), so the code that runs live is the code
@@ -873,13 +877,19 @@ if ! grep -qF 'for i in $(seq 1 "$FRAG_COUNT"); do' "$ACTD/block.sh" ||
   printf 'tuning-safety-test: the act D fragmentation write loop not found in %s\n' "$SUITE" >&2
   exit 1
 fi
-grep -E '^FRAG_(PREFIX|COUNT|BYTES)=' "$SUITE" > "$ACTD/frag.sh" || true
+grep -E '^(FRAG_(PREFIX|COUNT|BYTES)|COMPACT_COMMIT_KEY)=' "$SUITE" > "$ACTD/frag.sh" || true
 FRAG_COUNT_WANT="$(sed -n 's/^FRAG_COUNT=//p' "$ACTD/frag.sh")"
 FRAG_BYTES_WANT="$(sed -n 's/^FRAG_BYTES=//p' "$ACTD/frag.sh")"
 FRAG_PREFIX_WANT="$(sed -n 's/^FRAG_PREFIX="\(.*\)"$/\1/p' "$ACTD/frag.sh")"
 cat > "$ACTD/bin/etcdctl" <<'STUB'
 #!/usr/bin/env bash
-# The stub etcdctl: one log line per call in $ACTD_LOG.
+# The stub etcdctl: one log line per call in $ACTD_LOG, and a backend model
+# in $ACTD_STATE ("<revision> <dbSize> <dbSizeInUse> <live> <deleted>
+# <pending>") after the etcd 3.6.16 probe: a value of a page or more grows
+# the file and the bytes in use; a delete moves the live bytes to deleted;
+# a compaction moves the deleted bytes to PENDING — freed, but still counted
+# in use — and only a LATER write transaction (a put or a delete) releases
+# them from dbSizeInUse. dbSize never shrinks (only a defragmentation does).
 export LC_ALL=C
 max=0
 for a in "$@"; do [ "${#a}" -le "$max" ] || max="${#a}"; done
@@ -892,6 +902,9 @@ flags=(); pos=()
 for a in "$@"; do
   case "$a" in --*) flags+=("$a") ;; *) pos+=("$a") ;; esac
 done
+read -r rev size inuse live deleted pending < "$ACTD_STATE"
+save() { printf '%s %s %s %s %s %s\n' "$rev" "$size" "$inuse" "$live" "$deleted" "$pending" > "$ACTD_STATE"; }
+commit() { inuse=$((inuse - pending)); pending=0; } # a write transaction releases the pending pages
 case "${pos[0]:-}" in
   put)
     n=$(( $(grep -c '^PUT ' "$ACTD_LOG" || true) + 1 ))
@@ -901,19 +914,46 @@ case "${pos[0]:-}" in
       exit 7
     fi
     if [ "${#pos[@]}" -gt 2 ]; then
-      printf 'PUT %s ARGV %s - api=%s flags=%s\n' "${pos[1]:-}" "${#pos[2]}" "${ETCDCTL_API:-}" "${flags[*]}" >> "$ACTD_LOG"
+      v="${#pos[2]}"
+      printf 'PUT %s ARGV %s - api=%s flags=%s\n' "${pos[1]:-}" "$v" "${ETCDCTL_API:-}" "${flags[*]}" >> "$ACTD_LOG"
     else
       tmp="$(mktemp "$ACTD_DIR/value-XXXXXX")"
       cat > "$tmp"
       bytes=$(( $(wc -c < "$tmp") ))
       nonx=$(( $(tr -d x < "$tmp" | wc -c) ))
       rm -f "$tmp"
+      v="$bytes"
       printf 'PUT %s STDIN %s %s api=%s flags=%s\n' "${pos[1]:-}" "$bytes" "$nonx" "${ETCDCTL_API:-}" "${flags[*]}" >> "$ACTD_LOG"
-    fi ;;
+    fi
+    rev=$((rev + 1))
+    commit
+    if [ "$v" -ge 4096 ]; then
+      size=$((size + v + 4096)); inuse=$((inuse + v + 4096)); live=$((live + v + 4096))
+    fi
+    save ;;
+  del)
+    printf 'DEL %s flags=%s\n' "${pos[1]:-}" "${flags[*]}" >> "$ACTD_LOG"
+    rev=$((rev + 1))
+    commit
+    deleted=$((deleted + live)); live=0
+    save ;;
+  compact)
+    printf 'COMPACT %s current=%s\n' "${pos[1]:-}" "$rev" >> "$ACTD_LOG"
+    pending=$((pending + deleted)); deleted=0
+    save
+    printf 'compacted revision %s\n' "${pos[1]:-}" ;;
+  endpoint)
+    printf 'STATUS revision=%s dbSize=%s dbSizeInUse=%s\n' "$rev" "$size" "$inuse" >> "$ACTD_LOG"
+    out=""
+    for i in 1 2 3; do
+      out+="${out:+,}{\"Endpoint\":\"https://10.0.0.$i:2379\",\"Status\":{\"header\":{\"member_id\":$i,\"revision\":$rev},\"version\":\"3.6.16\",\"dbSize\":$size,\"leader\":1,\"dbSizeInUse\":$inuse}}"
+    done
+    printf '[%s]\n' "$out" ;;
   *) printf 'CALL %s\n' "${pos[*]}" >> "$ACTD_LOG" ;;
 esac
 STUB
 chmod +x "$ACTD/bin/etcdctl"
+ACTD_STATE0="1 28672 24576 0 0 0" # the probe's fresh single-member backend
 
 ACTD_RC=0; ACTD_OUT=""; ACTD_LOG=""
 # run_actd [fail-at] — act D's shipped write block under the suite's own
@@ -922,9 +962,10 @@ ACTD_RC=0; ACTD_OUT=""; ACTD_LOG=""
 run_actd() {
   ACTD_LOG="$ACTD/calls-${1:-none}.log"
   : > "$ACTD_LOG"
+  printf '%s\n' "$ACTD_STATE0" > "$ACTD/state-${1:-none}"
   {
     printf 'set -euo pipefail\n'
-    printf 'export ACTD_LOG=%q ACTD_DIR=%q ACTD_FAIL_AT=%q\n' "$ACTD_LOG" "$ACTD" "${1:-}"
+    printf 'export ACTD_LOG=%q ACTD_DIR=%q ACTD_FAIL_AT=%q ACTD_STATE=%q\n' "$ACTD_LOG" "$ACTD" "${1:-}" "$ACTD/state-${1:-none}"
     printf 'PATH=%q:"$PATH"\n' "$ACTD/bin"
     printf 'log() { printf "[tuning] %%s\\n" "$*" >&2; }\n'
     printf 'fail() { printf "[tuning] FAIL: %%s\\n" "$*" >&2; exit 1; }\n'
@@ -982,6 +1023,140 @@ if [ "$FRAG_COUNT_WANT" = 150 ] && [ "$FRAG_BYTES_WANT" = 1048576 ] && [ "$FRAG_
 else bad "act D: FRAG_COUNT=150, FRAG_BYTES=1048576, FRAG_PREFIX=tuning-frag- unchanged (got $FRAG_COUNT_WANT/$FRAG_BYTES_WANT/$FRAG_PREFIX_WANT)"; fi
 if grep -qF 'head -c "$FRAG_BYTES" /dev/zero | tr '"'"'\0'"'"' x | etcdc_stdin "$MAIN" put "${FRAG_PREFIX}$i" >/dev/null' "$AWS_TUNING"; then ok
 else bad "control: the EKS act D streams each value on stdin through etcdc_stdin"; fi
+
+# --- act D through the threshold wait: the compaction must be committed --------
+# etcd 3.6.16 (the probe): after `compact`, dbSizeInUse still counts the
+# freed pages until the backend commits a LATER write transaction; on an
+# idle quorum it never does, so the >=45% threshold is never met. The
+# shipped block is driven from its `log "act D: writing` line through the
+# whole threshold `wait_for` statement, against the stub's backend model,
+# with the suite's own all_past_thresholds. The driver's wait_for logs its
+# budget and text and tries the predicate three times back to back (the
+# model changes only on a write, so a longer poll cannot change the
+# answer); a miss fails exactly as lib.sh's does.
+awk '/^log "act D: writing / { f = 1 }
+     f { print }
+     f && /^wait_for "act D: every voter past BOTH thresholds/ { w = 1 }
+     w && !/\\$/ { exit }' "$SUITE" > "$ACTD/blockd.sh"
+if ! grep -qF 'compact "$FRAG_REV"' "$ACTD/blockd.sh" || ! grep -qF 'all_past_thresholds' "$ACTD/blockd.sh"; then
+  printf 'tuning-safety-test: act D through its threshold wait not found in %s\n' "$SUITE" >&2
+  exit 1
+fi
+if ! grep -q '^all_past_thresholds() {' "$SUITE"; then
+  printf 'tuning-safety-test: all_past_thresholds() not found in %s\n' "$SUITE" >&2
+  exit 1
+fi
+sed -n '/^all_past_thresholds() {/,/^}/p' "$SUITE" > "$ACTD/thresholds.sh"
+cat > "$ACTD/wait_for.sh" <<'WF'
+wait_for() {
+  local d="$1" t="$2" try; shift 2
+  printf 'WAIT %s %s\n' "$t" "$d" >> "$ACTD_LOG"
+  for try in 1 2 3; do
+    if "$@" >/dev/null 2>&1; then printf 'WAIT-MET %s\n' "$try" >> "$ACTD_LOG"; return 0; fi
+  done
+  fail "timed out after ${t}s waiting for: $d"
+}
+WF
+# run_actd_thresholds [fail-at] — act D's shipped block through the threshold
+# wait; [fail-at] fails that put (exit 7).
+run_actd_thresholds() {
+  local tag="thr-${1:-none}"
+  ACTD_LOG="$ACTD/calls-$tag.log"
+  : > "$ACTD_LOG"
+  printf '%s\n' "$ACTD_STATE0" > "$ACTD/state-$tag"
+  {
+    printf 'set -euo pipefail\n'
+    printf 'export ACTD_LOG=%q ACTD_DIR=%q ACTD_FAIL_AT=%q ACTD_STATE=%q\n' "$ACTD_LOG" "$ACTD" "${1:-}" "$ACTD/state-$tag"
+    printf 'PATH=%q:"$PATH"\n' "$ACTD/bin"
+    printf 'log() { printf "[tuning] %%s\\n" "$*" >&2; }\n'
+    printf 'fail() { printf "[tuning] FAIL: %%s\\n" "$*" >&2; exit 1; }\n'
+    cat "$ACTD/etcd_client.sh" "$ACTD/frag.sh" "$ACTD/thresholds.sh" "$ACTD/wait_for.sh"
+    printf 'MAIN_CERT=/certs\nmain_eps() { printf "https://10.0.0.1:2379 https://10.0.0.2:2379"; }\n'
+    cat "$ACTD/blockd.sh"
+    printf 'echo ACT-D-THRESHOLDS-MET\n'
+  } > "$ACTD/driver-$tag.sh"
+  ACTD_RC=0
+  ACTD_OUT="$(bash "$ACTD/driver-$tag.sh" 2>&1)" || ACTD_RC=$?
+}
+# marker_ok <log> <frag-prefix> — between the compaction and the next status
+# read (the threshold predicate's) exactly ONE put, small, under a key of its
+# own: not under the fragmentation prefix, not a sentinel, not the post-cycle
+# write's key, not the writer's counter.
+marker_ok() {
+  awk -v fp="$2" '
+    /^COMPACT / { c = NR; next }
+    c && !s && /^PUT / { n++; key = $2; size = $4 + 0 }
+    c && !s && /^STATUS / { s = NR }
+    END {
+      if (!c || !s || n != 1) exit 1
+      if (index(key, fp) == 1 || key ~ /^tuning-sentinel-/ || key == "tuning-post-defrag" || key == "counter") exit 1
+      if (size >= 4096) exit 1
+    }' "$1"
+}
+# quiet_until_compact <log> <frag-prefix> — after the last fragmentation put,
+# nothing is written but the one delete until the compaction, and the
+# compaction names the revision current when it ran.
+quiet_until_compact() {
+  awk -v fp="$2" '
+    /^PUT / && index($2, fp) == 1 { last = NR; between = 0; dels = 0; next }
+    last && !c && /^PUT / { between++ }
+    last && !c && /^DEL / { dels++ }
+    last && !c && /^COMPACT / { c = NR; rev = $2; cur = $3 }
+    END { exit (!last || !c || between != 0 || dels != 1 || cur != "current=" rev) }' "$1"
+}
+# actd_model_ok — the stub's backend reproduces the probe: after a compaction
+# dbSizeInUse is unchanged across reads until a later write frees it, and
+# dbSize never moves.
+actd_model_ok() {
+  local st="$ACTD/state-model" lg="$ACTD/calls-model.log" rev a b c
+  printf '%s\n' "$ACTD_STATE0" > "$st"
+  : > "$lg"
+  mstub() { ACTD_LOG="$lg" ACTD_STATE="$st" ACTD_DIR="$ACTD" ACTD_FAIL_AT="" "$ACTD/bin/etcdctl" "$@"; }
+  mread() { mstub endpoint status --cluster -w json | jq -r '.[0].Status | "\(.dbSize) \(.dbSizeInUse)"'; }
+  head -c 8192 /dev/zero | tr '\0' x | mstub put model-1 >/dev/null || return 1
+  mstub del --prefix model- >/dev/null || return 1
+  rev="$(mstub endpoint status --cluster -w json | jq -r '.[0].Status.header.revision')" || return 1
+  mstub compact "$rev" >/dev/null || return 1
+  a="$(mread)" || return 1
+  b="$(mread)" || return 1
+  mstub put model-commit small >/dev/null || return 1
+  c="$(mread)" || return 1
+  [ "$a" = "$b" ] && [ "${a%% *}" = "${c%% *}" ] && [ "${a#* }" -gt 24576 ] && [ "${c#* }" = 24576 ]
+}
+ln_of() { grep -m1 -nE -- "$1" "$2" | cut -d: -f1 || true; }
+
+run_actd_thresholds
+actd_check "act D: the threshold wait is met after the compaction (on an idle backend dbSizeInUse keeps the freed pages until a later write commits)" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx ACT-D-THRESHOLDS-MET <<< "$2" && grep -q "^WAIT-MET " "$3"' _ "$ACTD_RC" "$ACTD_OUT" "$ACTD_LOG"
+actd_check "act D: exactly one small write lands after the compaction and before the threshold read, under its own key (not under FRAG_PREFIX, not a sentinel, not the post-cycle key)" \
+  marker_ok "$ACTD_LOG" "$FRAG_PREFIX_WANT"
+actd_check "act D: nothing is written between the last fragmentation put and the compaction (only the delete and the revision read), and it compacts the current revision" \
+  quiet_until_compact "$ACTD_LOG" "$FRAG_PREFIX_WANT"
+actd_check "act D: the threshold wait keeps its 300 s budget and its text" \
+  grep -qxF 'WAIT 300 act D: every voter past BOTH thresholds (>=100MiB on disk, >=45% fragmented)' "$ACTD_LOG"
+if grep -qF '[ "$size" -ge $((100 * 1024 * 1024)) ] || return 1' "$ACTD/thresholds.sh" &&
+   grep -qF '(s - u) / s * 100 < 45)' "$ACTD/thresholds.sh"; then ok
+else bad "act D: all_past_thresholds keeps >=100 MiB on disk and >=45% fragmented"; fi
+
+run_actd_thresholds $((FRAG_COUNT_WANT + 1))
+actd_check "act D: a failed compaction-commit write stops the act with etcdctl's exit 7, before the threshold wait" \
+  bash -c '[ "$1" -eq 7 ] && grep -q "^FAILED-PUT " "$2" && ! grep -q "^FAILED-PUT $3" "$2" && ! grep -q "^WAIT " "$2"' \
+  _ "$ACTD_RC" "$ACTD_LOG" "$FRAG_PREFIX_WANT"
+
+if actd_model_ok; then ok
+else bad "control: the stub's backend keeps dbSizeInUse after a compaction until a later write, then frees it (the etcd 3.6.16 probe)"; fi
+
+commit_key="$(sed -n 's/^COMPACT_COMMIT_KEY="\(.*\)"$/\1/p' "$ACTD/frag.sh")"
+l_compact="$(ln_of '^etcd_client "\$MAIN_CERT" "\$\(main_eps\)" compact "\$FRAG_REV"' "$SUITE")"
+l_commit="$(ln_of '^etcd_client "\$MAIN_CERT" "\$\(main_eps\)" put "\$COMPACT_COMMIT_KEY" ' "$SUITE")"
+l_wait="$(ln_of '^wait_for "act D: every voter past BOTH thresholds' "$SUITE")"
+l_before="$(ln_of '^D_BEFORE_SIZES=' "$SUITE")"
+if [ -n "$commit_key" ] && [ "${commit_key#"$FRAG_PREFIX_WANT"}" = "$commit_key" ] \
+   && [ "${commit_key#tuning-sentinel-}" = "$commit_key" ] \
+   && [ "$commit_key" != tuning-post-defrag ] && [ "$commit_key" != counter ] \
+   && [ -n "$l_compact" ] && [ -n "$l_commit" ] && [ -n "$l_wait" ] && [ -n "$l_before" ] \
+   && [ "$l_compact" -lt "$l_commit" ] && [ "$l_commit" -lt "$l_wait" ] && [ "$l_wait" -lt "$l_before" ]; then ok
+else bad "act D: COMPACT_COMMIT_KEY (${commit_key:-unset}) is its own key, written through etcd_client after the compaction and before the threshold wait and the pre-cycle dbSize read (compact=${l_compact:-none} commit=${l_commit:-none} wait=${l_wait:-none} before=${l_before:-none})"; fi
 
 total=$((pass + failed))
 if [ "$total" -lt 40 ]; then

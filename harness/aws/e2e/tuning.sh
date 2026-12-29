@@ -214,6 +214,9 @@ IMG_V2="${ECR_ETCD_IMAGE_V2:-}"
 FRAG_PREFIX="tuning-frag-"
 FRAG_COUNT=150
 FRAG_BYTES=1048576
+# Act D's one small write after the compaction, under its own key: not a
+# sentinel, not under FRAG_PREFIX, not the post-cycle write's key.
+COMPACT_COMMIT_KEY="tuning-compact-commit"
 # The maintenance cadence is fixed at ten minutes (ADR-0057 D7): the wait
 # budget covers one interval plus the cycle's serial passes.
 MAINT_CHECK_BUDGET_S=1500
@@ -1460,6 +1463,13 @@ FRAG_STATUS="$(etcdc "$MAIN" endpoint status --cluster -w json)"
 FRAG_REV="$(printf '%s' "$FRAG_STATUS" | jq -r '.[0].Status.header.revision // empty')"
 [ -n "$FRAG_REV" ] || fail "act D: could not read the quorum's current revision for compaction"
 etcdc "$MAIN" compact "$FRAG_REV" >/dev/null
+# The compaction frees its pages, but dbSizeInUse counts them free only once
+# the backend commits a LATER write transaction: on this otherwise idle
+# quorum (the act B/C writer is stopped) it would stay at the pre-compaction
+# size and the >=45% threshold would never be met. One small write under
+# its own key commits that transaction on every voter; a failed write stops
+# the suite (set -e).
+etcdc "$MAIN" put "$COMPACT_COMMIT_KEY" "compacted-$FRAG_REV" >/dev/null
 all_past_thresholds() { local j; j="$(etcdc "$MAIN" endpoint status --cluster -w json 2>/dev/null)" || return 1; thresholds_json "$j"; }
 db_sizes() { local j; j="$(etcdc "$MAIN" endpoint status --cluster -w json 2>/dev/null)" || return 1; printf '%s' "$j" | jq -r '[.[] | .Status.dbSize] | sort | map(tostring) | join(" ")'; }
 all_reclaimed() { local after; after="$(db_sizes)" || return 1; reclaimed_ok "$1" "$after"; }
