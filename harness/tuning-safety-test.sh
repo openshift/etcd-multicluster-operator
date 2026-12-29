@@ -27,7 +27,14 @@
 # unreadable UID or count fails the act. And the
 # absence reads of acts E-G (no claims, no volumes, no applied
 # configuration, no flag, no capacity refusal, identity unchanged) never
-# read a failed read as the absence they assert.
+# read a failed read as the absence they assert. Act D's measurements are
+# driven from the writes through the reclaim wait wherever the cadence tick
+# lands (at the compaction-commit write, just after the threshold poll):
+# every baseline is read before the quorum can turn eligible, every voter
+# is named by member ID (zero rows, a lost or duplicated voter and a voter
+# the cycle skipped all fail), the watch must be proven established and
+# still running when the cycle closes, and the leader is joined to the
+# member list by ID.
 #
 # The functions under test are extracted VERBATIM from the shipped suite
 # (the meta-test 4f sed pattern), so the code that runs live is the code
@@ -100,6 +107,7 @@ MAIN="tuning-main"; LEGACY="tuning-legacy"; CAP="tuning-cap"; RESTORED="tuning-r
 S3MOCK_NAME="tuning-s3mock"; CRED_SECRET="tuning-backup-creds"
 STORAGE_CLASS="standard"
 RESULTS=""; MAINT_SAMPLES=""; WRITER_PID=""; MAINT_PID=""; MAINT_WATCH_PID=""; MAINT_FIFO_DIR=""
+MAINT_WATCH_STATE=""
 MEMBER_COUNT=3
 declare -A OWNED=()
 declare -A DP_SET=()
@@ -472,7 +480,12 @@ PRE_EOF
 # run_case <snippet> — one case in an isolated shell with the preamble
 # applied. $KLOG and $KSTATE are reset per case; the file-backed store is
 # what lets a subshell-captured write response persist to the assertions.
+# Every case-private side file and directory lives at "$KSTATE.<suffix>"
+# (samples, err, live, live.eof, the wd FIFO directory, kset's tmp) and is
+# removed here first, so no case can inherit another's watch markers or
+# leftovers, whatever order the cases run in or wherever one aborts.
 run_case() {
+  rm -rf -- "$KSTATE".*
   : > "$KLOG"
   : > "$KSTATE"
   printf '0\n' > "$KSEQ"
@@ -1022,6 +1035,19 @@ cat > "$ACTD/bin/etcdctl" <<'STUB'
 # a compaction moves the deleted bytes to PENDING — freed, but still counted
 # in use — and only a LATER write transaction (a put or a delete) releases
 # them from dbSizeInUse. dbSize never shrinks (only a defragmentation does).
+# The hub's defrag cycle is modelled when $ACTD_CYCLE names WHEN its
+# cadence tick lands — it runs only while the backend is eligible (>=100
+# MiB on disk, >=45% of it free), once, and records one DefragStarted event
+# in $ACTD_STATE.events:
+#   commit           in the compaction-commit write itself (the tick lands
+#                    the moment the quorum turns eligible)
+#   after-threshold  right after the first status read that saw the
+#                    backend eligible (the tick lands just after the
+#                    threshold poll)
+#   cadence          at the second events poll that finds it eligible
+# A defragmented voter reports dbSize == dbSizeInUse. $ACTD_SCALE ("<f1>
+# <f2> <f3>") scales each voter's sizes, $ACTD_SKIP names a voter the cycle
+# never defragments, and $ACTD_ROWS how many voters answer the status read.
 export LC_ALL=C
 max=0
 for a in "$@"; do [ "${#a}" -le "$max" ] || max="${#a}"; done
@@ -1037,8 +1063,22 @@ done
 read -r rev size inuse live deleted pending < "$ACTD_STATE"
 save() { printf '%s %s %s %s %s %s\n' "$rev" "$size" "$inuse" "$live" "$deleted" "$pending" > "$ACTD_STATE"; }
 commit() { inuse=$((inuse - pending)); pending=0; } # a write transaction releases the pending pages
+defragged=0
+if [ -e "$ACTD_STATE.cycle" ]; then defragged=1; fi
+eligible() { [ "$defragged" = 0 ] && [ "$size" -ge 104857600 ] && [ $(( (size - inuse) * 100 )) -ge $(( 45 * size )) ]; }
+cycle() { : > "$ACTD_STATE.cycle"; defragged=1; printf 'ev\n' >> "$ACTD_STATE.events"; printf 'CYCLE %s\n' "$1" >> "$ACTD_LOG"; }
 case "${pos[0]:-}" in
+  __tick)
+    # the events poll (the executable kubectl stub's): the cadence tick
+    if [ "${ACTD_CYCLE:-}" = cadence ] && eligible; then
+      t=1
+      if [ -e "$ACTD_STATE.ticks" ]; then t=$(( $(cat "$ACTD_STATE.ticks") + 1 )); fi
+      printf '%s\n' "$t" > "$ACTD_STATE.ticks"
+      if [ "$t" -ge 2 ]; then cycle cadence; fi
+    fi
+    if [ -e "$ACTD_STATE.events" ]; then grep -c . "$ACTD_STATE.events" || true; else echo 0; fi ;;
   put)
+    was_pending="$pending"
     n=$(( $(grep -c '^PUT ' "$ACTD_LOG" || true) + 1 ))
     if [ -n "${ACTD_FAIL_AT:-}" ] && [ "$n" -eq "$ACTD_FAIL_AT" ]; then
       printf 'FAILED-PUT %s\n' "${pos[1]:-}" >> "$ACTD_LOG"
@@ -1062,7 +1102,8 @@ case "${pos[0]:-}" in
     if [ "$v" -ge 4096 ]; then
       size=$((size + v + 4096)); inuse=$((inuse + v + 4096)); live=$((live + v + 4096))
     fi
-    save ;;
+    save
+    if [ "${ACTD_CYCLE:-}" = commit ] && [ "$was_pending" -gt 0 ] && eligible; then cycle commit; fi ;;
   del)
     printf 'DEL %s flags=%s\n' "${pos[1]:-}" "${flags[*]}" >> "$ACTD_LOG"
     rev=$((rev + 1))
@@ -1077,10 +1118,14 @@ case "${pos[0]:-}" in
   endpoint)
     printf 'STATUS revision=%s dbSize=%s dbSizeInUse=%s\n' "$rev" "$size" "$inuse" >> "$ACTD_LOG"
     out=""
-    for i in 1 2 3; do
-      out+="${out:+,}{\"Endpoint\":\"https://10.0.0.$i:2379\",\"Status\":{\"header\":{\"member_id\":$i,\"revision\":$rev},\"version\":\"3.6.16\",\"dbSize\":$size,\"leader\":1,\"dbSizeInUse\":$inuse}}"
+    read -ra scale <<< "${ACTD_SCALE:-1 1 1}"
+    for i in $(seq 1 "${ACTD_ROWS:-3}"); do
+      f="${scale[$((i - 1))]:-1}"
+      if [ "$defragged" = 1 ] && [ "$i" != "${ACTD_SKIP:-0}" ]; then ds=$((inuse * f)); else ds=$((size * f)); fi
+      out+="${out:+,}{\"Endpoint\":\"https://10.0.0.$i:2379\",\"Status\":{\"header\":{\"member_id\":$i,\"revision\":$rev},\"version\":\"3.6.16\",\"dbSize\":$ds,\"leader\":1,\"dbSizeInUse\":$((inuse * f))}}"
     done
-    printf '[%s]\n' "$out" ;;
+    printf '[%s]\n' "$out"
+    if [ "${ACTD_CYCLE:-}" = after-threshold ] && eligible; then cycle after-threshold; fi ;;
   *) printf 'CALL %s\n' "${pos[*]}" >> "$ACTD_LOG" ;;
 esac
 STUB
@@ -1179,6 +1224,14 @@ if ! grep -q '^all_past_thresholds() {' "$SUITE"; then
   exit 1
 fi
 sed -n '/^all_past_thresholds() {/,/^}/p' "$SUITE" > "$ACTD/thresholds.sh"
+# The per-voter readers the block (and all_past_thresholds) may call, and
+# the UID-scoped event helpers, softly: a helper the suite does not ship is
+# absent, and a block that calls it fails its own cases.
+: > "$ACTD/voters.sh"
+for fn in voter_rows_json voter_sizes_json voters_reclaimed_ok voter_sizes all_reclaimed \
+          all_past_thresholds_or_reclaimed db_sizes quorum_uid defrag_started_count defrag_started_since; do
+  if grep -q "^${fn}() {" "$SUITE"; then sed -n "/^${fn}() {/,/^}/p" "$SUITE" >> "$ACTD/voters.sh"; fi
+done
 cat > "$ACTD/wait_for.sh" <<'WF'
 wait_for() {
   local d="$1" t="$2" try; shift 2
@@ -1202,7 +1255,8 @@ run_actd_thresholds() {
     printf 'PATH=%q:"$PATH"\n' "$ACTD/bin"
     printf 'log() { printf "[tuning] %%s\\n" "$*" >&2; }\n'
     printf 'fail() { printf "[tuning] FAIL: %%s\\n" "$*" >&2; exit 1; }\n'
-    cat "$ACTD/etcd_client.sh" "$ACTD/frag.sh" "$ACTD/thresholds.sh" "$ACTD/wait_for.sh"
+    printf 'MEMBER_COUNT=3\n'
+    cat "$ACTD/etcd_client.sh" "$ACTD/frag.sh" "$ACTD/thresholds.sh" "$ACTD/voters.sh" "$ACTD/wait_for.sh"
     printf 'MAIN_CERT=/certs\nmain_eps() { printf "https://10.0.0.1:2379 https://10.0.0.2:2379"; }\n'
     cat "$ACTD/blockd.sh"
     printf 'echo ACT-D-THRESHOLDS-MET\n'
@@ -1283,12 +1337,18 @@ l_compact="$(ln_of '^etcd_client "\$MAIN_CERT" "\$\(main_eps\)" compact "\$FRAG_
 l_commit="$(ln_of '^etcd_client "\$MAIN_CERT" "\$\(main_eps\)" put "\$COMPACT_COMMIT_KEY" ' "$SUITE")"
 l_wait="$(ln_of '^wait_for "act D: every voter past BOTH thresholds' "$SUITE")"
 l_before="$(ln_of '^D_BEFORE_SIZES=' "$SUITE")"
+l_del="$(ln_of '^etcd_client "\$MAIN_CERT" "\$\(main_eps\)" del --prefix "\$FRAG_PREFIX"' "$SUITE")"
+# The fragmented dbSize baseline is read after the delete and BEFORE the
+# compaction (no voter can be eligible yet, so no cycle can have shrunk
+# one): read after the threshold wait, a cycle the tick landed at the
+# commit write made it a post-reclaim value.
 if [ -n "$commit_key" ] && [ "${commit_key#"$FRAG_PREFIX_WANT"}" = "$commit_key" ] \
    && [ "${commit_key#tuning-sentinel-}" = "$commit_key" ] \
    && [ "$commit_key" != tuning-post-defrag ] && [ "$commit_key" != counter ] \
-   && [ -n "$l_compact" ] && [ -n "$l_commit" ] && [ -n "$l_wait" ] && [ -n "$l_before" ] \
-   && [ "$l_compact" -lt "$l_commit" ] && [ "$l_commit" -lt "$l_wait" ] && [ "$l_wait" -lt "$l_before" ]; then ok
-else bad "act D: COMPACT_COMMIT_KEY (${commit_key:-unset}) is its own key, written through etcd_client after the compaction and before the threshold wait and the pre-cycle dbSize read (compact=${l_compact:-none} commit=${l_commit:-none} wait=${l_wait:-none} before=${l_before:-none})"; fi
+   && [ -n "$l_del" ] && [ -n "$l_compact" ] && [ -n "$l_commit" ] && [ -n "$l_wait" ] && [ -n "$l_before" ] \
+   && [ "$l_del" -lt "$l_before" ] && [ "$l_before" -lt "$l_compact" ] \
+   && [ "$l_compact" -lt "$l_commit" ] && [ "$l_commit" -lt "$l_wait" ]; then ok
+else bad "act D: COMPACT_COMMIT_KEY (${commit_key:-unset}) is its own key, written through etcd_client after the compaction and before the threshold wait; the fragmented dbSize baseline is read after the delete and before the compaction (del=${l_del:-none} before=${l_before:-none} compact=${l_compact:-none} commit=${l_commit:-none} wait=${l_wait:-none})"; fi
 
 # === 12. act D's leader-last proof: the quorum watch ============================
 # The operator persists the pending list (followers first, the leader last)
@@ -1304,7 +1364,10 @@ WFNS="$WORK/watch-fns.sh"
 : > "$WFNS"
 for fn in leader_term leader_held leader_last_samples_ok maint_watch_reader maint_watch_start \
           maint_watch_stop pod_args pod_lacks_arg q_field_empty member_field_empty \
-          updating_reason_none_of no_claims_in no_claims_on no_volumes_on same_identity; do
+          updating_reason_none_of no_claims_in no_claims_on no_volumes_on same_identity \
+          voter_rows_json voter_sizes_json voters_reclaimed_ok voter_sizes all_past_thresholds \
+          all_reclaimed all_past_thresholds_or_reclaimed leader_term_json \
+          maint_watch_live leader_last_trace_ok; do
   if grep -q "^${fn}() {" "$SUITE"; then sed -n "/^${fn}() {/,/^}/p" "$SUITE" >> "$WFNS"; fi
 done
 W_DIR="$WORK/watch"
@@ -1339,7 +1402,9 @@ printf 'm3;m1,m2,m3\nm3;m2,m3\nm3;m2,m3\nm3;m3\nm3;m3\n' > "$W_DIR/cycle.want"
 printf '{"type":"MODIFIED","object":%s}\n' "$(wobj "m1,m2,m3" | jq -c .)" > "$W_DIR/event.json"
 : > "$W_DIR/empty.json"
 W_KES="$(es36 8589934592 8589934592 8589934592)"
-W_KML='{"members":[{"name":"tuning-main-dp1","clientURLs":["https://10.0.0.1:2379"]},{"name":"tuning-main-dp2","clientURLs":["https://10.0.0.2:2379"]},{"name":"tuning-main-dp3","clientURLs":["https://10.0.0.3:2379"]}]}'
+# etcdctl's member list carries each member's ID (the status rows'
+# header.member_id) beside its name and URLs.
+W_KML='{"members":[{"ID":1,"name":"tuning-main-dp1","clientURLs":["https://10.0.0.1:2379"]},{"ID":2,"name":"tuning-main-dp2","clientURLs":["https://10.0.0.2:2379"]},{"ID":3,"name":"tuning-main-dp3","clientURLs":["https://10.0.0.3:2379"]}]}'
 # The cases source this file ($KSTATE's directory is $WORK): the paths and
 # fixtures, then the softly extracted functions.
 printf 'W_DIR=%q\nW_KES=%q\nW_KML=%q\nsource %q\n' "$W_DIR" "$W_KES" "$W_KML" "$WFNS" > "$WORK/watch-env.sh"
@@ -1602,9 +1667,12 @@ else ok; fi
 # four times back to back; a miss fails exactly as lib.sh's does.
 EVD="$WORK/events"
 mkdir -p "$EVD/bin"
-awk '/^D_(MAIN_UID|EVENTS_BEFORE)=/ { f = 1 }
-     /^wait_for "act D: every voter reclaimed/ { exit }
-     f { print }' "$SUITE" > "$EVD/block.sh"
+# The three statements, in the suite's order, each with its continuation
+# lines: the UID read, the count before the cycle and the wait (the act
+# reads its baselines at its start, long before the wait; what runs in
+# between is driven in section 15).
+awk '/^D_(MAIN_UID|EVENTS_BEFORE)=/ || /^wait_for "act D: the check cycle defragmented a voter/ { f = 1 }
+     f { print; if (!/\\$/) f = 0 }' "$SUITE" > "$EVD/block.sh"
 if ! grep -qF 'wait_for "act D: the check cycle defragmented a voter (a NEW DefragStarted event, $MAIN)"' "$EVD/block.sh" ||
    ! grep -q '^D_EVENTS_BEFORE=' "$EVD/block.sh"; then
   printf 'tuning-safety-test: act D from its DefragStarted count through its wait not found in %s\n' "$SUITE" >&2
@@ -1691,10 +1759,13 @@ EV_RC=0; EV_OUT=""; EV_LOG=""
 # this run's create response registered uid-this-run for tuning-main, the
 # live object answers <live-uid> ("" = not found), and the Nth events list
 # sees <phase N> (printf %b: "\n"-separated event lines, "" none, ERR).
+# The tag's directory is recreated empty, so a run never reads another's
+# events.N or phase.
 run_events() {
   local tag="$1" live="$2" i=0 d ph
   shift 2
   d="$EVD/$tag"
+  rm -rf -- "$d"
   mkdir -p "$d"
   EV_LOG="$d/calls.log"
   : > "$EV_LOG"
@@ -1759,6 +1830,290 @@ ev_name="$(grep -c 'involvedObject\.name=' "$SUITE" || true)"
 ev_scoped="$(grep -cF -- '--field-selector "involvedObject.uid=$1,involvedObject.name=$MAIN,reason=DefragStarted"' "$SUITE" || true)"
 if [ "$ev_get" = 1 ] && [ "$ev_name" = 1 ] && [ "$ev_scoped" = 1 ]; then ok
 else bad "the kind suite reads events only through defrag_started_count, scoped to the object's UID (get events: $ev_get, involvedObject.name selectors: $ev_name, UID-scoped: $ev_scoped)"; fi
+
+# === 15. act D's measurements (the Astra review) ================================
+# --- act D through the reclaim wait, wherever the cadence tick lands ----------
+# The cadence tick can land anywhere: at the compaction-commit write (the
+# quorum turns eligible and a cycle can finish before the first threshold
+# poll), or just after the threshold poll (before the baselines the act
+# compared against were read). The act's own UID and DefragStarted reads
+# (wherever the suite reads them), then its block from the fragmentation
+# writes through the whole reclaim wait, are driven with the suite's own
+# helpers and budgets against the stub's backend model and an executable
+# kubectl stub whose events poll is the cadence tick.
+CYC="$WORK/actd-cycle"
+mkdir -p "$CYC/bin"
+awk '/^D_(MAIN_UID|EVENTS_BEFORE)=/ { f = 1 } f { print; if (!/\\$/) f = 0 }' "$SUITE" > "$CYC/prelude.sh"
+awk '/^log "act D: writing / { f = 1 }
+     f { print }
+     f && /^wait_for "act D: every voter reclaimed/ { w = 1 }
+     w && !/\\$/ { exit }' "$SUITE" > "$CYC/block.sh"
+if ! grep -q '^D_MAIN_UID=' "$CYC/prelude.sh" || ! grep -q '^D_EVENTS_BEFORE=' "$CYC/prelude.sh" ||
+   ! grep -qF 'compact "$FRAG_REV"' "$CYC/block.sh" || ! grep -q '^D_BEFORE_SIZES=' "$CYC/block.sh" ||
+   ! grep -qF 'wait_for "act D: every voter reclaimed' "$CYC/block.sh"; then
+  printf 'tuning-safety-test: act D from its writes through its reclaim wait not found in %s\n' "$SUITE" >&2
+  exit 1
+fi
+grep -E '^MAINT_(CHECK|CYCLE)_BUDGET_S=' "$SUITE" > "$CYC/budget.sh" || true
+cat > "$CYC/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+# The act D cycle stub: the quorum's uid read and the DefragStarted events
+# poll (the cadence tick of the etcdctl stub's model), nothing else.
+printf 'KCALL %s\n' "$*" >> "$ACTD_LOG"
+case " $* " in
+  *" get etcdcluster tuning-main -o jsonpath={.metadata.uid} "*) printf 'uid-this-run'; exit 0;;
+  *" get events "*" -o name "*)
+    n="$(etcdctl __tick)" || exit 1
+    i=0
+    while [ "$i" -lt "$n" ]; do printf 'event/ev-%s\n' "$i"; i=$((i + 1)); done
+    exit 0;;
+esac
+printf 'error: unsupported (stub): kubectl %s\n' "$*" >&2
+exit 3
+STUB
+chmod +x "$CYC/bin/kubectl"
+# run_actd_cycle <tag> <commit|after-threshold|cadence> [scale] [skip] [rows]
+run_actd_cycle() {
+  local tag="cyc-$1"
+  ACTD_LOG="$ACTD/calls-$tag.log"
+  : > "$ACTD_LOG"
+  rm -f "$ACTD/state-$tag.cycle" "$ACTD/state-$tag.events" "$ACTD/state-$tag.ticks"
+  printf '%s\n' "$ACTD_STATE0" > "$ACTD/state-$tag"
+  {
+    printf 'set -euo pipefail\n'
+    printf 'export ACTD_LOG=%q ACTD_DIR=%q ACTD_FAIL_AT="" ACTD_STATE=%q ACTD_CYCLE=%q ACTD_SCALE=%q ACTD_SKIP=%q ACTD_ROWS=%q\n' \
+      "$ACTD_LOG" "$ACTD" "$ACTD/state-$tag" "$2" "${3:-1 1 1}" "${4:-0}" "${5:-3}"
+    printf 'PATH=%q:%q:"$PATH"\n' "$CYC/bin" "$ACTD/bin"
+    printf 'log() { printf "[tuning] %%s\\n" "$*" >&2; }\n'
+    printf 'fail() { printf "[tuning] FAIL: %%s\\n" "$*" >&2; exit 1; }\n'
+    printf 'MEMBER_COUNT=3\nMGMT=kind-mgmt\nQUORUM_NAMESPACE=etcd-multicluster\nMAIN=tuning-main\n'
+    printf 'declare -A OWNED=([etcdcluster/tuning-main]=uid-this-run)\n'
+    cat "$ACTD/etcd_client.sh" "$ACTD/frag.sh" "$CYC/budget.sh" "$ACTD/thresholds.sh" "$ACTD/voters.sh" "$ACTD/wait_for.sh"
+    printf 'MAIN_CERT=/certs\nmain_eps() { printf "https://10.0.0.1:2379 https://10.0.0.2:2379"; }\n'
+    cat "$CYC/prelude.sh" "$CYC/block.sh"
+    printf 'echo ACT-D-RECLAIMED\n'
+  } > "$ACTD/driver-$tag.sh"
+  ACTD_RC=0
+  ACTD_OUT="$(bash "$ACTD/driver-$tag.sh" 2>&1)" || ACTD_RC=$?
+}
+
+run_actd_cycle cadence cadence
+actd_check "control: a cycle the cadence tick lands after the threshold wait is seen and every voter reclaimed" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx ACT-D-RECLAIMED <<< "$2" && grep -q "^CYCLE cadence" "$3"' _ "$ACTD_RC" "$ACTD_OUT" "$ACTD_LOG"
+run_actd_cycle commit commit
+actd_check "act D: a cycle the tick lands AT the compaction-commit write (finished before the first threshold poll) still meets the threshold wait, the DefragStarted wait and the reclaim wait — never a 300 s timeout" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx ACT-D-RECLAIMED <<< "$2" && grep -q "^CYCLE commit" "$3"' _ "$ACTD_RC" "$ACTD_OUT" "$ACTD_LOG"
+actd_check "act D: ...and the threshold wait keeps its 300 s budget and its text" \
+  grep -qxF 'WAIT 300 act D: every voter past BOTH thresholds (>=100MiB on disk, >=45% fragmented)' "$ACTD_LOG"
+run_actd_cycle after-threshold after-threshold
+actd_check "act D: a cycle the tick lands right after the threshold poll is counted as NEW (its event is never absorbed into the baseline) and reclaim is judged against the fragmented sizes (never post-reclaim ones)" \
+  bash -c '[ "$1" -eq 0 ] && grep -qx ACT-D-RECLAIMED <<< "$2" && grep -q "^CYCLE after-threshold" "$3"' _ "$ACTD_RC" "$ACTD_OUT" "$ACTD_LOG"
+run_actd_cycle skew cadence "3 1 1" 2
+actd_check "act D: a voter the cycle never defragmented fails the reclaim wait, even when the sorted sizes pair up as halved (voter 1 was three times larger)" \
+  bash -c '[ "$1" -ne 0 ] && ! grep -qx ACT-D-RECLAIMED <<< "$2" && grep -qF "timed out after 900s waiting for: act D: every voter reclaimed" <<< "$2"' _ "$ACTD_RC" "$ACTD_OUT"
+run_actd_cycle lost-voter cadence "1 1 1" 0 2
+actd_check "act D: a status read answering for 2 of the 3 voters fails the act at the fragmented baseline, before the compaction — never \"every voter\"" \
+  bash -c '[ "$1" -ne 0 ] && ! grep -qx ACT-D-RECLAIMED <<< "$2" && ! grep -q "^COMPACT " "$3"' _ "$ACTD_RC" "$ACTD_OUT" "$ACTD_LOG"
+# Static: every baseline is read before anything can make the quorum
+# eligible — the UID and the DefragStarted count at the act's start, the
+# leader and the established watch before the first fragmentation write.
+b_uid="$(ln_of '^D_MAIN_UID="\$\(quorum_uid ' "$SUITE")"
+b_ev="$(ln_of '^D_EVENTS_BEFORE="\$\(defrag_started_count ' "$SUITE")"
+b_lb="$(ln_of '^D_LEADER_BEFORE="\$\(leader_term ' "$SUITE")"
+b_start="$(ln_of '^maint_watch_start ' "$SUITE")"
+b_live="$(ln_of '^wait_for "act D: the quorum watch is established \(its first object observed\)" 180 maint_watch_live$' "$SUITE")"
+b_writes="$(ln_of '^log "act D: writing ' "$SUITE")"
+b_order=1
+for b_pair in "$b_uid $b_ev" "$b_ev $b_lb" "$b_lb $b_start" "$b_start $b_live" "$b_live $b_writes"; do
+  set -- $b_pair
+  if [ "$#" != 2 ] || [ "$1" -ge "$2" ]; then b_order=0; fi
+done
+set --
+if [ "$b_order" = 1 ]; then ok
+else bad "act D: UID read -> DefragStarted count -> leader read -> watch start -> watch established (180 s) -> fragmentation writes (lines: ${b_uid:-none} ${b_ev:-none} ${b_lb:-none} ${b_start:-none} ${b_live:-none} ${b_writes:-none})"; fi
+
+# --- act D's per-voter reads: exactly the expected voters, by member ID -----------
+# esv <id:dbSize:dbSizeInUse>... — `endpoint status -w json` rows keyed by
+# member ID; a "-" dbSizeInUse omits the field.
+esv() {
+  local t out="" id s u inuse
+  for t in "$@"; do
+    IFS=: read -r id s u <<< "$t"
+    inuse=""
+    if [ "$u" != - ]; then inuse=",\"dbSizeInUse\":$u"; fi
+    out+="${out:+,}{\"Endpoint\":\"https://10.0.0.$id:2379\",\"Status\":{\"header\":{\"member_id\":$id,\"revision\":9},\"version\":\"3.6.16\",\"dbSize\":$s,\"leader\":1,\"raftTerm\":2$inuse}}"
+  done
+  printf '[%s]' "$out"
+}
+expect_ok "control: all_past_thresholds passes three identified voters past both thresholds" "
+  source \"\${KSTATE%/*}/watch-env.sh\"
+  KES='$(esv 1:180000000:50000000 2:181000000:50000000 3:182000000:50000000)'
+  all_past_thresholds /certs ep1,ep2,ep3
+"
+expect_ok "act D: all_past_thresholds fails ZERO rows (never \"every voter\")" '
+  source "${KSTATE%/*}/watch-env.sh"
+  KES="[]"
+  clean_false all_past_thresholds /certs ep1,ep2,ep3
+'
+expect_ok "act D: all_past_thresholds fails 2 of the 3 voters" "
+  source \"\${KSTATE%/*}/watch-env.sh\"
+  KES='$(esv 1:180000000:50000000 2:181000000:50000000)'
+  clean_false all_past_thresholds /certs ep1,ep2,ep3
+"
+expect_ok "act D: all_past_thresholds fails three rows from two voters (a duplicated member ID)" "
+  source \"\${KSTATE%/*}/watch-env.sh\"
+  KES='$(esv 1:180000000:50000000 1:180000000:50000000 2:181000000:50000000)'
+  clean_false all_past_thresholds /certs ep1,ep2,ep3
+"
+expect_ok "act D: all_past_thresholds fails a failed status read (never zero rows that pass)" '
+  source "${KSTATE%/*}/watch-env.sh"
+  KERR="etcd unreachable"
+  clean_false all_past_thresholds /certs ep1,ep2,ep3
+'
+expect_ok "control: all_past_thresholds fails a voter without dbSizeInUse, and a voter under 45% fragmented" "
+  source \"\${KSTATE%/*}/watch-env.sh\"
+  KES='$(esv 1:180000000:- 2:181000000:50000000 3:182000000:50000000)'
+  clean_false all_past_thresholds /certs ep1,ep2,ep3
+  KES='$(esv 1:180000000:50000000 2:181000000:150000000 3:182000000:50000000)'
+  clean_false all_past_thresholds /certs ep1,ep2,ep3
+"
+expect_ok "act D: voter_sizes_json keys every size by member ID, sorted by ID whatever the row order" "
+  source \"\${KSTATE%/*}/watch-env.sh\"
+  [ \"\$(voter_sizes_json '$(esv 3:300:1 1:100:1 2:200:1)' 3)\" = '1=100 2=200 3=300' ]
+"
+expect_ok "act D: voters_reclaimed_ok passes every voter halved against its OWN before" '
+  source "${KSTATE%/*}/watch-env.sh"
+  voters_reclaimed_ok "1=180 2=170 3=160" "1=80 2=80 3=70" 3
+'
+expect_ok "act D: voters_reclaimed_ok fails a voter never reclaimed though the sorted sizes pair up as halved" '
+  source "${KSTATE%/*}/watch-env.sh"
+  clean_false voters_reclaimed_ok "1=300 2=100 3=100" "1=10 2=100 3=10" 3
+  clean_false voters_reclaimed_ok "1=180 2=170 3=160" "1=80 2=90 3=70" 3
+'
+expect_ok "act D: voters_reclaimed_ok fails a lost, swapped-in, duplicated or unreadable voter, and an empty read" '
+  source "${KSTATE%/*}/watch-env.sh"
+  clean_false voters_reclaimed_ok "1=180 2=170 3=160" "1=80 2=80" 3
+  clean_false voters_reclaimed_ok "1=180 2=170 3=160" "1=80 2=80 4=70" 3
+  clean_false voters_reclaimed_ok "1=180 2=170 3=160" "1=80 1=80 2=70" 3
+  clean_false voters_reclaimed_ok "1=180 2=170 3=160" "1=80 2=null 3=70" 3
+  clean_false voters_reclaimed_ok "1=180 2=170" "1=80 2=80" 3
+  clean_false voters_reclaimed_ok "" "" 3
+'
+if grep -qF 'act D: real reclaim — every endpoint'"'"'s dbSize halved (was: ' "$SUITE"; then ok
+else bad "act D: the real-reclaim assertion keeps its text"; fi
+
+# --- act D's watch: proven established, and still running when the cycle closed --
+expect_ok "act D: the watch reader marks the watch established at its first object and its end at EOF (the samples unchanged)" '
+  source "${KSTATE%/*}/watch-env.sh"
+  f="$KSTATE.samples"; : > "$f"; m="$KSTATE.live"
+  maint_watch_reader "$f" m3 "$m" < "$W_DIR/cycle.json"
+  [ -e "$m" ] || exit 3
+  [ -e "$m.eof" ] || exit 4
+  same_bytes "$f" "$W_DIR/cycle.want"
+'
+expect_ok "act D: a watch that never printed an object is never marked established" '
+  source "${KSTATE%/*}/watch-env.sh"
+  f="$KSTATE.samples"; : > "$f"; m="$KSTATE.live"
+  maint_watch_reader "$f" m3 "$m" < "$W_DIR/empty.json"
+  [ ! -e "$m" ] || exit 3
+  [ -e "$m.eof" ]
+'
+expect_ok "act D: maint_watch_live is true only once the reader has marked the watch established" '
+  source "${KSTATE%/*}/watch-env.sh"
+  MAINT_FIFO_DIR="$KSTATE.wd"; mkdir -p "$MAINT_FIFO_DIR"
+  clean_false maint_watch_live
+  : > "$MAINT_FIFO_DIR/live"
+  maint_watch_live || exit 3
+  MAINT_FIFO_DIR=""
+  clean_false maint_watch_live
+'
+expect_ok "act D: a watch established and still running when stopped is complete, and its leader-last samples pass" '
+  source "${KSTATE%/*}/watch-env.sh"
+  MAINT_SAMPLES="$KSTATE.samples"; cp "$W_DIR/cycle.want" "$MAINT_SAMPLES"
+  MAINT_FIFO_DIR="$KSTATE.wd"; mkdir -p "$MAINT_FIFO_DIR"; : > "$MAINT_FIFO_DIR/live"
+  sleep 30 & MAINT_WATCH_PID=$!; pw=$MAINT_WATCH_PID
+  maint_watch_stop 2> "$KSTATE.err"
+  [ "$MAINT_WATCH_STATE" = complete ] || exit 3
+  if kill -0 "$pw" 2>/dev/null; then exit 4; fi
+  if grep -q "already ended" "$KSTATE.err"; then exit 5; fi
+  leader_last_trace_ok "$MAINT_SAMPLES"
+'
+expect_ok "act D: a watch that ended before it was stopped (the reader saw EOF) FAILS the leader-last assertion, however complete its samples" '
+  source "${KSTATE%/*}/watch-env.sh"
+  MAINT_SAMPLES="$KSTATE.samples"; cp "$W_DIR/cycle.want" "$MAINT_SAMPLES"
+  MAINT_FIFO_DIR="$KSTATE.wd"; mkdir -p "$MAINT_FIFO_DIR"; : > "$MAINT_FIFO_DIR/live"; : > "$MAINT_FIFO_DIR/live.eof"
+  sleep 30 & MAINT_WATCH_PID=$!
+  maint_watch_stop 2> "$KSTATE.err"
+  [ "$MAINT_WATCH_STATE" = incomplete ] || exit 3
+  grep -q "the quorum watch had already ended before it was stopped" "$KSTATE.err" || exit 4
+  leader_last_samples_ok "$MAINT_SAMPLES" || exit 5
+  clean_false leader_last_trace_ok "$MAINT_SAMPLES"
+'
+expect_ok "act D: a watch whose process was already gone when stopped FAILS the leader-last assertion, even with one leader-last sample" '
+  source "${KSTATE%/*}/watch-env.sh"
+  MAINT_SAMPLES="$KSTATE.samples"; printf "m3;m1,m3\n" > "$MAINT_SAMPLES"
+  MAINT_FIFO_DIR="$KSTATE.wd"; mkdir -p "$MAINT_FIFO_DIR"; : > "$MAINT_FIFO_DIR/live"
+  true & pw=$!; wait "$pw"; MAINT_WATCH_PID=$pw
+  maint_watch_stop 2>/dev/null
+  [ "$MAINT_WATCH_STATE" = incomplete ] || exit 3
+  clean_false leader_last_trace_ok "$MAINT_SAMPLES"
+'
+expect_ok "act D: a watch never established (no first object) FAILS the leader-last assertion" '
+  source "${KSTATE%/*}/watch-env.sh"
+  MAINT_SAMPLES="$KSTATE.samples"; cp "$W_DIR/cycle.want" "$MAINT_SAMPLES"
+  MAINT_FIFO_DIR="$KSTATE.wd"; mkdir -p "$MAINT_FIFO_DIR"
+  sleep 30 & MAINT_WATCH_PID=$!
+  maint_watch_stop 2>/dev/null
+  [ "$MAINT_WATCH_STATE" = incomplete ] || exit 3
+  clean_false leader_last_trace_ok "$MAINT_SAMPLES"
+'
+expect_ok "act D: maint_watch_stop records the watch's exit status and its stderr in the evidence log" '
+  source "${KSTATE%/*}/watch-env.sh"
+  MAINT_SAMPLES="$KSTATE.samples"; : > "$MAINT_SAMPLES"
+  MAINT_FIFO_DIR="$KSTATE.wd"; mkdir -p "$MAINT_FIFO_DIR"; : > "$MAINT_FIFO_DIR/live"
+  printf "error: unable to decode an event from the watch stream (injected)\n" > "$MAINT_FIFO_DIR/watch.err"
+  sleep 30 & MAINT_WATCH_PID=$!
+  maint_watch_stop 2> "$KSTATE.err"
+  grep -q "the quorum watch exited with status [0-9]" "$KSTATE.err" || exit 3
+  grep -q "unable to decode an event from the watch stream" "$KSTATE.err"
+'
+expect_ok "act D: maint_watch_start keeps the watch's stderr (a watch that fails is logged, never silenced)" '
+  source "${KSTATE%/*}/watch-env.sh"
+  MAINT_SAMPLES="$KSTATE.samples"; : > "$MAINT_SAMPLES"
+  KWATCH_ERR="connection refused (injected)"
+  maint_watch_start m3
+  wait "$MAINT_WATCH_PID" || true
+  grep -q "connection refused (injected)" "$MAINT_FIFO_DIR/watch.err" || exit 3
+  maint_watch_stop 2> "$KSTATE.err"
+  grep -q "connection refused (injected)" "$KSTATE.err" || exit 4
+  [ "$MAINT_WATCH_STATE" = incomplete ]
+'
+l_trace="$(ln_of '^assert "act D: the pending list was observed with the Raft leader LAST \(followers first\)" \\$' "$SUITE")"
+if [ -n "$l_trace" ] && [ "$(sed -n "$((l_trace + 1))p" "$SUITE")" = '  leader_last_trace_ok "$MAINT_SAMPLES"' ]; then ok
+else bad "act D: the unchanged leader-last assertion judges leader_last_trace_ok (the watch complete AND the leader last)"; fi
+
+# --- act D's leader: joined to the member list by member ID ------------------------
+expect_ok "act D: leader_term joins the leader by member ID even when the member list's URLs differ textually from the status Endpoint" '
+  source "${KSTATE%/*}/watch-env.sh"
+  KES="$W_KES"
+  KML="{\"members\":[{\"ID\":1,\"name\":\"tuning-main-dp1\",\"clientURLs\":[\"https://tuning-main-dp1.example.invalid:2379/\"]},{\"ID\":2,\"name\":\"tuning-main-dp2\",\"clientURLs\":[\"https://tuning-main-dp2.example.invalid:2379/\"]},{\"ID\":3,\"name\":\"tuning-main-dp3\",\"clientURLs\":[\"https://tuning-main-dp3.example.invalid:2379/\"]}]}"
+  [ "$(leader_term /certs ep1,ep2,ep3)" = "tuning-main-dp1 2" ]
+'
+expect_ok "act D: leader_term fails two endpoints each reporting itself the leader (never the first one's word)" '
+  source "${KSTATE%/*}/watch-env.sh"
+  KES="$(printf "%s" "$W_KES" | jq -c ".[1].Status.leader = 2")"; KML="$W_KML"
+  clean_false leader_term /certs ep1,ep2,ep3
+'
+expect_ok "act D: leader_term fails a leader whose member ID the member list does not name (a URL match is never enough)" '
+  source "${KSTATE%/*}/watch-env.sh"
+  KES="$W_KES"; KML="$(printf "%s" "$W_KML" | jq -c ".members |= map(.ID += 3)")"
+  clean_false leader_term /certs ep1,ep2,ep3
+'
+expect_ok "control: leader_term fails an unreadable member list" '
+  source "${KSTATE%/*}/watch-env.sh"
+  KES="$W_KES"; KML="Error: context deadline exceeded"
+  clean_false leader_term /certs ep1,ep2,ep3
+'
 
 total=$((pass + failed))
 if [ "$total" -lt 40 ]; then
