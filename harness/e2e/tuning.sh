@@ -282,15 +282,35 @@ member_claim_proven() {
     and any(.metadata.ownerReferences[]?; .kind == "Member" and .name == $member and .controller == true)' >/dev/null
 }
 
+# The two pure predicates below are byte-identical to the EKS suite's
+# (harness/aws/e2e/tuning.sh); harness/aws-tuning-safety-test.sh fails on
+# any drift, so the kind and EKS drills judge the same live shapes the
+# same way.
+#
+# quota_all_json reads etcd's own field: `etcdctl endpoint status -w json`
+# reports the backend quota as Status.dbSizeQuota (etcd 3.6). A 3.5
+# etcdctl omits the field entirely, even against a 3.6 server, so an
+# absent or non-numeric value is never a pass — it means the client
+# cannot report the quota, never that the quota is right.
+quota_all_json() { # <endpoint-status-json> <want-bytes> — the live quota (Status.dbSizeQuota) on every endpoint
+  printf '%s' "$1" | jq -e --argjson want "$2" \
+    'length > 0 and all(.[]; (.Status.dbSizeQuota | type) == "number" and .Status.dbSizeQuota == $want)' >/dev/null
+}
+priority_class_ok_json() { # <priorityclass-json> — non-global-default, PreemptNever (ADR-0057 D8)
+  printf '%s' "$1" | jq -e '((.globalDefault // false) == false) and .preemptionPolicy == "Never"' >/dev/null
+}
+
 # quota_gauge_ok <certdir> <endpoints> <want-bytes> — the LIVE quota on
 # every endpoint (etcdctl endpoint status --cluster, the assertion truth
-# the #15 evidence used).
+# the #15 evidence used). It needs the devcontainer's etcdctl to be a 3.6
+# release (.devcontainer/Containerfile ETCDCTL_VERSION, the release the
+# top rung measures): an older client drops Status.dbSizeQuota and the
+# gauge fails closed.
 quota_gauge_ok() {
   local got
   got="$(etcd_client "$1" "$2" endpoint status --cluster -w json 2>/dev/null || true)"
   [ -n "$got" ] || return 1
-  printf '%s' "$got" | jq -e --argjson want "$3" \
-    'length > 0 and ([.[] | .Status.quota] | all(. == $want))' >/dev/null
+  quota_all_json "$got" "$3"
 }
 voters_ok() { # <certdir> <endpoints> <want> — <want> voters, no learners
   local members
@@ -301,10 +321,13 @@ voters_ok() { # <certdir> <endpoints> <want> — <want> voters, no learners
 }
 
 # The class the baseline names exists on every plane, non-preempting and
-# not a global default (the member manifests install it, #15).
+# not a global default (the member manifests install it, #15). The API
+# omits a false globalDefault, so an absent key is the non-default shape;
+# a missing class (or a failed read) never passes.
 member_class_shape_ok() { # <plane> <class>
-  kubectl --context "$(kctx "$1")" get priorityclass "$2" -o json 2>/dev/null \
-    | jq -e '.globalDefault == false and .preemptionPolicy == "Never"' >/dev/null
+  local pc
+  pc="$(kubectl --context "$(kctx "$1")" get priorityclass "$2" -o json 2>/dev/null)" || return 1
+  priority_class_ok_json "$pc"
 }
 
 # --- maintenance (Act D) helpers ----------------------------------------------

@@ -45,8 +45,11 @@
 #     the battery.
 #
 # Every refused preflight asserts ZERO destructive calls (no create, patch
-# or delete reached the stub). Also checked: the effective-identity and
-# leader-last helpers are byte-identical to the kind drill's, the chain
+# or delete reached the stub). The quota-gauge fixtures are the real etcd
+# 3.6 `endpoint status -w json` shape (Status.dbSizeQuota), with the 3.5
+# client's field-absent shape as a refusal. Also checked: the
+# effective-identity, leader-last, quota-gauge and PriorityClass-shape
+# helpers are byte-identical to the kind drill's, the chain
 # wiring keeps tuning a standalone mode OUTSIDE merge-batch (whose step
 # count is unchanged) and never a suite-list word, and the run-alone rule
 # (harness/aws/e2e/chain-modes.sh) accepts `tuning` alone and every mode
@@ -266,8 +269,9 @@ kfleet_ok() {
       status: {conditions: [{type: "Ready", status: "True"}]}}')"
     kput "$dp" storageclass etcd-gp3 "sc-uid-$dp" \
       '{"provisioner":"ebs.csi.example","volumeBindingMode":"WaitForFirstConsumer"}'
+    # The live shape: the API OMITS a false globalDefault (never "false").
     kput "$dp" priorityclass etcd-multicluster-member "pc-uid-$dp" \
-      '{"value":1000,"preemptionPolicy":"Never","globalDefault":false}'
+      '{"value":100002000,"preemptionPolicy":"Never"}'
     kput "$dp" crd members.etcd-multicluster.managed.openshift.io "crd-m-$dp" \
       '{"spec":{"versions":[{"name":"v1alpha1","schema":{"openAPIV3Schema":{"properties":{"spec":{"properties":{"effectiveConfig":{"type":"object"}}}}}}}]}}'
     kput "$dp" deployment etcd-multicluster-member-operator-controller-manager "dep-m-$dp" \
@@ -1155,10 +1159,49 @@ expect_refused "a learner is not a voter" voters_match_json \
 expect_refused "an extra etcd member fails the match" voters_match_json "refuses voters_match_json '$ML' \"\$(printf 'a\nb\n')\""
 expect_refused "a missing etcd member fails the match" voters_match_json "refuses voters_match_json '$ML' \"\$(printf 'a\nb\nc\nd\n')\""
 expect_refused "no ready members never matches" voters_match_json "refuses voters_match_json '{\"members\":[]}' ''"
-expect_ok "the quota on every endpoint" 'quota_all_json "[{\"Status\":{\"quota\":8589934592}},{\"Status\":{\"quota\":8589934592}}]" 8589934592'
+# The gauge fixtures are the REAL `etcdctl endpoint status -w json` shapes.
+# The earlier fixtures carried an invented Status.quota key — the very key
+# the predicate read — so the battery agreed with the bug instead of with
+# etcd, and no case fed it the field-absent shape a 3.5 client produces.
+# es36 <quota>... — an etcd 3.6 client's array, one endpoint per quota
+# (Status.dbSizeQuota); es35 <n> — a 3.5 client's array against the same
+# 3.6 server: the same keys, dbSizeQuota absent.
+es36() {
+  local q out="" i=0
+  for q in "$@"; do
+    i=$((i + 1))
+    out+="${out:+,}{\"Endpoint\":\"https://10.0.0.$i:2379\",\"Status\":{\"header\":{\"cluster_id\":11,\"member_id\":$i,\"revision\":7,\"raft_term\":2},\"version\":\"3.6.16\",\"dbSize\":20480,\"leader\":1,\"raftIndex\":9,\"raftTerm\":2,\"raftAppliedIndex\":9,\"dbSizeInUse\":16384,\"dbSizeQuota\":$q}}"
+  done
+  printf '[%s]' "$out"
+}
+es35() {
+  local out="" i
+  for i in $(seq 1 "$1"); do
+    out+="${out:+,}{\"Endpoint\":\"https://10.0.0.$i:2379\",\"Status\":{\"header\":{\"cluster_id\":11,\"member_id\":$i,\"revision\":7,\"raft_term\":2},\"version\":\"3.6.16\",\"dbSize\":20480,\"leader\":1,\"raftIndex\":9,\"raftTerm\":2,\"raftAppliedIndex\":9,\"dbSizeInUse\":16384}}"
+  done
+  printf '[%s]' "$out"
+}
+expect_ok "the etcd 3.6 shape (Status.dbSizeQuota) at the quota on every endpoint passes" \
+  "quota_all_json '$(es36 8589934592 8589934592 8589934592)' 8589934592"
 expect_refused "one endpoint on another quota fails" quota_all_json \
-  'refuses quota_all_json "[{\"Status\":{\"quota\":8589934592}},{\"Status\":{\"quota\":2147483648}}]" 8589934592'
+  "refuses quota_all_json '$(es36 8589934592 2147483648 8589934592)' 8589934592"
+expect_refused "the etcd 3.5 client shape (dbSizeQuota absent) never passes the gauge" quota_all_json \
+  "refuses quota_all_json '$(es35 3)' 8589934592"
+expect_refused "one endpoint without dbSizeQuota fails even when the rest match" quota_all_json \
+  "refuses quota_all_json \"\$(jq -c '.[1].Status |= del(.dbSizeQuota)' <<<'$(es36 8589934592 8589934592 8589934592)')\" 8589934592"
+expect_refused "a non-numeric dbSizeQuota never passes" quota_all_json \
+  "refuses quota_all_json \"\$(jq -c '.[0].Status.dbSizeQuota = \"8589934592\"' <<<'$(es36 8589934592)')\" 8589934592"
+expect_refused "the invented Status.quota key (the old fixture shape) never passes" quota_all_json \
+  'refuses quota_all_json "[{\"Status\":{\"quota\":8589934592}},{\"Status\":{\"quota\":8589934592}}]" 8589934592'
 expect_refused "no endpoints never pass the gauge" quota_all_json 'refuses quota_all_json "[]" 8589934592'
+expect_ok "a PriorityClass with globalDefault OMITTED (the live shape) is non-default and PreemptNever" \
+  'priority_class_ok_json "{\"value\":100002000,\"preemptionPolicy\":\"Never\"}"'
+expect_ok "an explicit globalDefault false passes too" \
+  'priority_class_ok_json "{\"value\":100002000,\"preemptionPolicy\":\"Never\",\"globalDefault\":false}"'
+expect_refused "an explicit globalDefault true fails" priority_class_ok_json \
+  'refuses priority_class_ok_json "{\"value\":100002000,\"preemptionPolicy\":\"Never\",\"globalDefault\":true}"'
+expect_refused "a preempting class fails" priority_class_ok_json \
+  'refuses priority_class_ok_json "{\"value\":100002000,\"preemptionPolicy\":\"PreemptLowerPriority\"}"'
 expect_ok "every voter past both thresholds" 'thresholds_json "[{\"Status\":{\"dbSize\":157286400,\"dbSizeInUse\":1048576}}]"'
 expect_ok "exactly 45.00% at 100 MiB passes (rounded to .01)" 'thresholds_json "[{\"Status\":{\"dbSize\":209715200,\"dbSizeInUse\":115343360}}]"'
 expect_refused "below 100 MiB on disk fails" thresholds_json 'refuses thresholds_json "[{\"Status\":{\"dbSize\":103809024,\"dbSizeInUse\":1048576}}]"'
@@ -1232,7 +1275,10 @@ expect_ok "rejected counts a refusal for another reason as a FAIL" '
   [ "$E2E_PASSES" = 0 ] && [ "$E2E_FAILURES" = 1 ]'
 
 # === 12. drift against the kind drill ===============================================
-for fn in effective_identity leader_last_samples_ok; do
+# The live-shape predicates too: the kind drill once read a PriorityClass
+# with `.globalDefault == false` (false on the API's omitted key) while
+# this suite read it with `// false` — one shared text, judged here.
+for fn in effective_identity leader_last_samples_ok quota_all_json priority_class_ok_json; do
   a="$(fn_body "$SUITE" "$fn" || true)"
   b="$(fn_body "$KIND_SUITE" "$fn" || true)"
   if [ -n "$a" ] && [ "$a" = "$b" ]; then ok; else bad "$fn() drifted from the kind drill (harness/e2e/tuning.sh)"; fi

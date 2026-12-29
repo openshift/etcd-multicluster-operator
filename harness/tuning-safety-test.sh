@@ -3,7 +3,12 @@
 # (#15, ADR-0057): the fail-fast preflight, the create-response UID
 # registration, the UID-preconditioned raw DELETE, the RV-tested
 # Dataplane-template patch/rollback and the registered-only cleanup in
-# harness/e2e/tuning.sh.
+# harness/e2e/tuning.sh — plus the live-shape gauges: the quota gauge fed
+# the REAL etcd 3.6 `endpoint status -w json` shape (Status.dbSizeQuota)
+# and the 3.5 client's field-absent shape, and the PriorityClass shape
+# check fed the API's omitted globalDefault. Neither was extracted before,
+# so the battery never saw the gauge read a key etcd does not emit, nor
+# the class check reject the API's omitted false.
 #
 # The functions under test are extracted VERBATIM from the shipped suite
 # (the meta-test 4f sed pattern), so the code that runs live is the code
@@ -54,7 +59,8 @@ for fn in preflight_refuse_foreign_quorums preflight_refuse_fixture_collisions \
           owned_delete owned_wait_gone quorum_gone ns_gone_everywhere \
           volume_templates_json canon plane_read plane_rv plane_cur \
           plane_write plane_response_tpl dataplane_template_free \
-          dataplane_stamped plane_restore patch_planes restore_planes cleanup; do
+          dataplane_stamped plane_restore patch_planes restore_planes cleanup \
+          quota_all_json quota_gauge_ok priority_class_ok_json member_class_shape_ok; do
   extract "$fn"
 done
 
@@ -171,6 +177,12 @@ kobj_json() { # <kind> <name> — the full object JSON (get -o json / patch resp
     if [ -z "$extra" ]; then tpl=null; else tpl="$extra"; fi
     printf '{"kind":"Dataplane","metadata":{"name":"%s","uid":"%s","resourceVersion":"%s"},"spec":{"volumeClaimTemplates":%s}}\n' \
       "$name" "$uid" "$rv" "$tpl"
+  elif [ "$kind" = "priorityclass" ]; then
+    # <extra> holds the class's top-level fields exactly as the API
+    # serves them (a false globalDefault is OMITTED, never "false").
+    if [ -z "$extra" ]; then extra='{}'; fi
+    printf '{"kind":"PriorityClass","metadata":{"name":"%s","uid":"%s","resourceVersion":"%s"}}' \
+      "$name" "$uid" "$rv" | jq -c --argjson x "$extra" '. + $x'
   else
     printf '{"kind":"%s","metadata":{"name":"%s","uid":"%s","resourceVersion":"%s"}}\n' \
       "$kind" "$name" "$uid" "$rv"
@@ -317,6 +329,23 @@ kubectl() {
       return 0;;
     *) return 0;;
   esac
+}
+
+# etcd_client (lib.sh's etcdctl wrapper) answers with the case's $KES —
+# a captured-shape `endpoint status -w json` array — or fails under KERR.
+KES=""
+etcd_client() {
+  printf 'ETCDCTL %s\n' "$*" >> "$KLOG"
+  if [ -n "$KERR" ]; then echo "Error: context deadline exceeded (injected)" >&2; return 1; fi
+  printf '%s\n' "$KES"
+}
+# clean_false <cmd...> — exit 0 only when the predicate returned exactly 1
+# (a clean NO): an error (127 command not found, a jq compile error's 3)
+# is never mistaken for a refusal.
+clean_false() {
+  local rc=0
+  "$@" || rc=$?
+  [ "$rc" = 1 ]
 }
 
 source "$FNS"
@@ -743,6 +772,76 @@ expect_fail "a concurrent edit between the restore read and write leaves the for
   exit "$rc"
 '
 expect_patches_rv_tested "the refused restore was RV-tested"
+
+# === 10. the live-shape gauges: the quota gauge and the PriorityClass shape ====
+# es36 <quota>... — the etcd 3.6 client's `endpoint status -w json` array,
+# one endpoint per quota (Status.dbSizeQuota); es35 <n> — the 3.5 client's
+# array against the same 3.6 server: the same keys, dbSizeQuota absent.
+es36() {
+  local q out="" i=0
+  for q in "$@"; do
+    i=$((i + 1))
+    out+="${out:+,}{\"Endpoint\":\"https://10.0.0.$i:2379\",\"Status\":{\"header\":{\"cluster_id\":11,\"member_id\":$i,\"revision\":7,\"raft_term\":2},\"version\":\"3.6.16\",\"dbSize\":20480,\"leader\":1,\"raftIndex\":9,\"raftTerm\":2,\"raftAppliedIndex\":9,\"dbSizeInUse\":16384,\"dbSizeQuota\":$q}}"
+  done
+  printf '[%s]' "$out"
+}
+es35() {
+  local out="" i
+  for i in $(seq 1 "$1"); do
+    out+="${out:+,}{\"Endpoint\":\"https://10.0.0.$i:2379\",\"Status\":{\"header\":{\"cluster_id\":11,\"member_id\":$i,\"revision\":7,\"raft_term\":2},\"version\":\"3.6.16\",\"dbSize\":20480,\"leader\":1,\"raftIndex\":9,\"raftTerm\":2,\"raftAppliedIndex\":9,\"dbSizeInUse\":16384}}"
+  done
+  printf '[%s]' "$out"
+}
+expect_ok "the quota gauge passes the etcd 3.6 shape (Status.dbSizeQuota) at the quota on every endpoint" "
+  KES='$(es36 8589934592 8589934592 8589934592)'
+  quota_gauge_ok /certs ep1,ep2,ep3 8589934592
+"
+expect_log "the gauge read etcd's endpoint status over the cluster" '^ETCDCTL /certs ep1,ep2,ep3 endpoint status --cluster -w json$'
+expect_ok "the quota gauge fails the etcd 3.5 client shape (dbSizeQuota absent) — never a pass" "
+  KES='$(es35 3)'
+  clean_false quota_gauge_ok /certs ep1,ep2,ep3 8589934592
+"
+expect_ok "the quota gauge fails one endpoint on another quota" "
+  KES='$(es36 8589934592 2147483648 8589934592)'
+  clean_false quota_gauge_ok /certs ep1,ep2,ep3 8589934592
+"
+expect_ok "the quota gauge fails the invented Status.quota key" '
+  KES="[{\"Status\":{\"quota\":8589934592}},{\"Status\":{\"quota\":8589934592}}]"
+  clean_false quota_gauge_ok /certs ep1,ep2 8589934592
+'
+expect_ok "the quota gauge fails an empty endpoint list" '
+  KES="[]"
+  clean_false quota_gauge_ok /certs ep1 8589934592
+'
+expect_ok "the quota gauge fails a failed read (never an empty pass)" '
+  KERR="etcd unreachable"
+  clean_false quota_gauge_ok /certs ep1 8589934592
+'
+expect_ok "the class check passes a class with globalDefault OMITTED (the API's false)" '
+  kput priorityclass etcd-multicluster-member pc-uid "{\"value\":100002000,\"preemptionPolicy\":\"Never\"}"
+  member_class_shape_ok dp1 etcd-multicluster-member
+'
+expect_log "the class check read the class on the plane" '^CALL --context kind-dp1 get priorityclass etcd-multicluster-member -o json$'
+expect_ok "the class check passes an explicit globalDefault false" '
+  kput priorityclass etcd-multicluster-member pc-uid "{\"value\":100002000,\"preemptionPolicy\":\"Never\",\"globalDefault\":false}"
+  member_class_shape_ok dp1 etcd-multicluster-member
+'
+expect_ok "the class check fails an explicit globalDefault true" '
+  kput priorityclass etcd-multicluster-member pc-uid "{\"value\":100002000,\"preemptionPolicy\":\"Never\",\"globalDefault\":true}"
+  clean_false member_class_shape_ok dp1 etcd-multicluster-member
+'
+expect_ok "the class check fails a preempting class" '
+  kput priorityclass etcd-multicluster-member pc-uid "{\"value\":100002000,\"preemptionPolicy\":\"PreemptLowerPriority\"}"
+  clean_false member_class_shape_ok dp1 etcd-multicluster-member
+'
+expect_ok "the class check fails a missing class" '
+  clean_false member_class_shape_ok dp1 etcd-multicluster-member
+'
+expect_ok "the class check fails a failed read (never a present class)" '
+  kput priorityclass etcd-multicluster-member pc-uid "{\"value\":100002000,\"preemptionPolicy\":\"Never\"}"
+  KERR="apiserver down"
+  clean_false member_class_shape_ok dp1 etcd-multicluster-member
+'
 
 total=$((pass + failed))
 if [ "$total" -lt 40 ]; then

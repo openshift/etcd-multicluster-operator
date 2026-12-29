@@ -262,9 +262,15 @@ voters_match_json() { # <member-list-json> <names, one per line> — exactly tho
     and ([.members[]? | select(.isLearner == true)] | length) == 0
     and ([.members[]?.name] | sort) == $want' >/dev/null
 }
-quota_all_json() { # <endpoint-status-json> <want-bytes> — the live quota on every endpoint
+# quota_all_json reads etcd's own field: `etcdctl endpoint status -w json`
+# reports the backend quota as Status.dbSizeQuota (etcd 3.6; the client
+# pod runs the payload's own 3.6 etcdctl). A 3.5 etcdctl omits the field
+# entirely, so an absent or non-numeric value is never a pass. Kept
+# byte-identical to the kind drill's (harness/aws-tuning-safety-test.sh
+# checks the drift).
+quota_all_json() { # <endpoint-status-json> <want-bytes> — the live quota (Status.dbSizeQuota) on every endpoint
   printf '%s' "$1" | jq -e --argjson want "$2" \
-    'length > 0 and ([.[] | .Status.quota] | all(. == $want))' >/dev/null
+    'length > 0 and all(.[]; (.Status.dbSizeQuota | type) == "number" and .Status.dbSizeQuota == $want)' >/dev/null
 }
 thresholds_json() { # <endpoint-status-json> — every voter >= 100 MiB on disk AND >= 45% fragmented (rounded to .01)
   printf '%s' "$1" | jq -e 'length > 0 and all(.[];
@@ -294,6 +300,8 @@ template_gi_json() { # <dataplane-json> <class> — the template size in whole G
 dp_ready_json() { # <dataplane-json>
   printf '%s' "$1" | jq -e 'any(.status.conditions[]?; .type == "Ready" and .status == "True")' >/dev/null
 }
+# The API omits a false globalDefault: an absent key is the non-default
+# shape. Kept byte-identical to the kind drill's.
 priority_class_ok_json() { # <priorityclass-json> — non-global-default, PreemptNever (ADR-0057 D8)
   printf '%s' "$1" | jq -e '((.globalDefault // false) == false) and .preemptionPolicy == "Never"' >/dev/null
 }
