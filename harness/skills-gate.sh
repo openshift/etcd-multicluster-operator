@@ -14,6 +14,11 @@
 #     exports a variable: shell state does NOT persist between a
 #     control run's commands, so steps must be self-contained and
 #     re-derive earlier values by read-only query;
+#   - every Command block passes the control guard in its section's mode,
+#     carries no raw state-changing CLI call (the guard's raw-mutation
+#     lint: a mutation is a repository verb — scripts/aws|openshift/*.sh,
+#     harness/aws/e2e/run.sh, make — ADR-0058), carries no here-document,
+#     and names only verbs its wrapper dispatches;
 #   - .claude/skills/<name> is a relative symlink to
 #     ../../skills/<name> for every skills/mco-*, and nothing in
 #     .claude/skills dangles or points elsewhere;
@@ -40,6 +45,39 @@ bad() { printf 'skills-gate: %s\n' "$1" >&2; failures=$((failures + 1)); }
 
 [ -d "$SKILLS" ] || bad "no skills/ directory — the catalog is missing"
 
+# script_verbs <script> — the verbs a repository wrapper dispatches: every
+# alternative in the case labels of its top-level `case "$cmd|$CMD|$1"`
+# dispatch blocks (a usage pre-check counts too; `*` is dropped).
+script_verbs() {
+  awk '
+    /^case "\$\{?(1|cmd|CMD|mode|VERB|verb)\}?" in/ { inside = 1; next }
+    inside && /^esac/ { inside = 0; next }
+    inside && /^  [a-z][a-z0-9|-]*\)/ {
+      lab = $1; sub(/\).*/, "", lab); n = split(lab, alt, "|")
+      for (i = 1; i <= n; i++) print alt[i]
+    }
+  ' "$1" | sort -u
+}
+
+# verb_check <skill-file> <step> <cmd> — a Command block that invokes a
+# repository wrapper with a verb (scripts/aws|openshift/<x>.sh <verb>,
+# harness/aws/e2e/run.sh <mode>) names a verb the wrapper dispatches. A
+# wrapper with no dispatch block (verify.sh, preflight.sh, teardown.sh)
+# takes no verb check. Variable verbs ("$ROLE", $mode) are left to Expect.
+verb_check() {
+  local f="$1" step="$2" cmd="$3" hit script verb verbs
+  while IFS= read -r hit; do
+    [ -n "$hit" ] || continue
+    script="${hit%% *}"; verb="${hit#* }"
+    [ -f "$ROOT/$script" ] || { bad "${f#"$ROOT"/}: ${step#'### '} invokes $script, which does not exist"; continue; }
+    case "$verb" in ''|-*|'$'*|'"'*) continue ;; esac
+    verbs="$(script_verbs "$ROOT/$script")"
+    [ -n "$verbs" ] || continue
+    grep -qxF -- "$verb" <<<"$verbs" \
+      || bad "${f#"$ROOT"/}: ${step#'### '} invokes '$script $verb', but $script dispatches only: $(tr '\n' ' ' <<<"$verbs")"
+  done < <(grep -oE '(scripts/(aws|openshift)/[a-z-]+\.sh|harness/aws/e2e/run\.sh)( +[^ ;&|)]+)?' <<<"$cmd" | sed -E 's/ +/ /' || true)
+}
+
 # check_skill <dir> — one skills/<name>/SKILL.md against the contract
 # guard_check <skill-file> — every Command block must pass the control
 # guard (scripts/sop-control/guard.sh) in the mode its section declares:
@@ -53,16 +91,24 @@ guard_check() {
     mode="${blk%%$'\n'*}"; blk="${blk#*$'\n'}"
     step="${blk%%$'\n'*}"; cmd="${blk#*$'\n'}"
     hook="$(jq -n --arg c "$cmd" '{tool_name:"Bash",tool_input:{command:$c}}')"
-    if ! out="$(AWS_REGION=gate-region-1 AWS_PROFILE=gate-profile MCO_CONTROL_MODE="$mode" \
+    # MCO_GUARD_LINT=raw-mutation (#80, ADR-0058): the guard also reports
+    # a raw state-changing CLI call. Skills invoke the repository verb that
+    # owns a change and keep only the judgment (Expect, Success read-back,
+    # On failure); the scripts are the one home of the procedure.
+    if ! out="$(MCO_GUARD_LINT=raw-mutation AWS_REGION=gate-region-1 AWS_PROFILE=gate-profile MCO_CONTROL_MODE="$mode" \
           bash "$ROOT/scripts/sop-control/guard.sh" <<<"$hook" 2>&1 >/dev/null)"; then
-      bad "${f#"$ROOT"/}: ${step#'### '} would be blocked by the control guard ($mode mode): ${out%%$'\n'*}"
+      while IFS= read -r line; do
+        case "$line" in
+          *"raw mutation:"*) bad "${f#"$ROOT"/}: ${step#'### '} ${line#control guard: }" ;;
+          *) bad "${f#"$ROOT"/}: ${step#'### '} would be blocked by the control guard ($mode mode): ${line#control guard: }" ;;
+        esac
+      done <<<"$out"
     fi
-    # The AWS chain's runner strips the 4-space indent; an indented here-doc
-    # terminator never closes, so its skills carry none (build input with jq -n).
-    case "$f" in */mco-aws-registry/*|*/mco-launch-eks/*|*/mco-verify-fleet/*|*/mco-suite-run/*)
-      hd="$(grep -Ec '(^|[^<])<<([^<]|$)' <<<"$cmd" || true)"
-      [ "$hd" = 0 ] || bad "${f#"$ROOT"/}: ${step#'### '} carries $hd here-document(s) (the AWS chain's runner breaks on an indented terminator; use jq -n)" ;;
-    esac
+    # The control model transcribes each indented block; an indented
+    # here-doc terminator never closes (b90fb99), so no skill carries one.
+    hd="$(grep -Ec '(^|[^<])<<([^<]|$)' <<<"$cmd" || true)"
+    [ "$hd" = 0 ] || bad "${f#"$ROOT"/}: ${step#'### '} carries $hd here-document(s) (an indented terminator never closes; call the repository verb, or build input with jq -n)"
+    verb_check "$f" "$step" "$cmd"
   done < <(awk '
     /^### Teardown/ { mode = "teardown" }
     /^## / && !/^## Procedure/ { if (mode != "") mode = "build-done" }
@@ -239,8 +285,14 @@ while IFS= read -r hit; do
 done < <(grep -rnEo "sed -n ('[^']*'|\"(\\\\\"|[^\"])*\") scripts/lib\\.sh" "$SKILLS" || true)
 
 # --- every skills/<dir> is a skill under contract --------------------------
+# Optional arguments name the skills to check (a chunk converting a subset
+# reads only its own findings); the wiring and portability checks below
+# always cover the whole catalog.
 for dir in "$SKILLS"/*/; do
   [ -d "$dir" ] || continue
+  if [ $# -gt 0 ]; then
+    case " $* " in *" $(basename "$dir") "*) ;; *) continue ;; esac
+  fi
   check_skill "${dir%/}"
   case "$(basename "$dir")" in
     mco-*) guard_check "${dir%/}/SKILL.md" ;;
