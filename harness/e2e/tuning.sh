@@ -1340,9 +1340,15 @@ rejected "C1: a required TLS group preference (tls.curvePreferences) is rejected
 # whichever fires), naming the field, and the dry run leaves the stored
 # object untouched. `rejected` fails the witness unless the denial both
 # fails AND cites the field, so a CLI or connection error cannot pass.
+# The PUT keeps the object's uid (it targets exactly this object) but drops
+# its metadata.resourceVersion: with it, the PUT is an optimistic-concurrency
+# update, and a controller write between the read and the PUT is answered
+# 409 Conflict before admission ever runs (the live EKS failure). Without it
+# the update is unconditional, which custom resources allow, so the request
+# always reaches admission; dryRun=All stores nothing either way.
 C1_OBJ="$(mktemp /tmp/tuning-c1-ignore-XXXXXX.json)"
 kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$MAIN" -o json \
-  | jq '.spec.tuning.tls.curvePreferences = ["X25519"]' > "$C1_OBJ"
+  | jq 'del(.metadata.resourceVersion) | .spec.tuning.tls.curvePreferences = ["X25519"]' > "$C1_OBJ"
 rejected "C1: the same refusal holds under fieldValidation=Ignore (a real server dry run, never a CLI flag)" \
   "curvePreferences" \
   kubectl --context "$MGMT" replace --raw \

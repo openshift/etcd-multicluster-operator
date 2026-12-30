@@ -1557,8 +1557,16 @@ C1_TUNING_BEFORE="$(q_json "$MAIN" | jq -c '.spec.tuning')"
 rejected "C1: a required TLS group preference (tls.curvePreferences) is rejected at admission" \
   "curvePreferences" \
   owned_patch etcdcluster "$MAIN" '{"spec":{"tuning":{"tls":{"curvePreferences":["X25519"]}}}}'
+# The fieldValidation=Ignore witness is a real dry-run PUT of the live object
+# with the curve preference added. It keeps the object's uid (it targets
+# exactly this object) but drops its metadata.resourceVersion: with it, the
+# PUT is an optimistic-concurrency update, and a controller write between
+# the read and the PUT is answered 409 Conflict before admission ever runs
+# (found live on EKS). Without it the update is unconditional, which custom
+# resources allow, so the request always reaches admission; dryRun=All
+# stores nothing either way.
 C1_OBJ="$TMP/c1-ignore.json"
-q_json "$MAIN" | jq '.spec.tuning.tls.curvePreferences = ["X25519"]' > "$C1_OBJ"
+q_json "$MAIN" | jq 'del(.metadata.resourceVersion) | .spec.tuning.tls.curvePreferences = ["X25519"]' > "$C1_OBJ"
 rejected "C1: the same refusal holds under fieldValidation=Ignore (a real server dry run, never a CLI flag)" \
   "curvePreferences" \
   kc mgmt replace --raw \
