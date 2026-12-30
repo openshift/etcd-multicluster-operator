@@ -202,6 +202,14 @@ block@@build@@bash "scripts/openshift/teardown.sh"
 allow@@teardown@@bash scripts/openshift/teardown.sh
 allow@@build@@scripts/openshift/verify.sh pilot-a
 allow@@build@@scripts/openshift/deploy.sh member
+allow@@build@@harness/aws/e2e/launch.sh three
+allow@@build@@harness/aws/e2e/operate.sh one
+allow@@build@@harness/aws/e2e/run.sh smoke
+block@@build@@harness/aws/e2e/stop.sh three
+block@@build@@bash harness/aws/e2e/move.sh
+block@@build@@FAILURE_DOMAIN=clusterZone harness/aws/e2e/multi.sh
+allow@@teardown@@harness/aws/e2e/stop.sh three
+allow@@teardown@@harness/aws/e2e/move.sh
 # --- blocked always: git, tracker, nesting ----------------------------------
 block@@build@@git push
 block@@build@@git -C /tmp/repo push origin main

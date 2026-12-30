@@ -51,6 +51,9 @@
 #       cycle downs the fleet twice — #45 C5), and
 #       scripts/openshift/teardown.sh at all (it has no verbs: every run
 #       of it deletes)
+#     - harness/aws/e2e/stop.sh, move.sh and multi.sh (they delete
+#       quorums or a Dataplane; launch/operate and the run.sh chain stay
+#       build-ok)
 #     - helm uninstall (helm's delete)
 #     exactly TWO build-mode exceptions:
 #     - aws ec2 revoke-security-group-ingress with
@@ -154,6 +157,7 @@ function basename_(p,   m) { p = stripq(p); m = split(p, pa, "/"); return pa[m] 
 # awsscript:<name> for scripts/aws/*.sh, ocpscript:<name> for
 # scripts/openshift/*.sh.
 function scriptprog(r) {
+  if (r ~ /harness\/aws\/e2e\//) return "e2escript:" basename_(r)
   return ((r ~ /scripts\/openshift\//) ? "ocpscript:" : "awsscript:") basename_(r)
 }
 function viol(msg) { nv++; v[nv] = msg }
@@ -271,7 +275,7 @@ function rawmut(p,   op, sub2) {
 }
 function applyrules(p,   j, t, haskc, hasctx, hasruleids, verb) {
   if (lint == "raw-mutation") rawmut(p)
-  if (p == "aws" || p == "eksctl" || p == "kubectl" || p == "oc" || p == "helm" || p == "rosa" || p ~ /^(awsscript|ocpscript):/) {
+  if (p == "aws" || p == "eksctl" || p == "kubectl" || p == "oc" || p == "helm" || p == "rosa" || p ~ /^(awsscript|ocpscript|e2escript):/) {
     if (region == "" || profile == "")
       viol("the binding is not loaded (the guard has no AWS_REGION/AWS_PROFILE) — refusing to run " p)
   }
@@ -354,6 +358,14 @@ function applyrules(p,   j, t, haskc, hasctx, hasruleids, verb) {
           || t == "fleet-reset" || t == "decommission-static" || t ~ /-down$/)
         viol(substr(p, index(p, ":") + 1) " " t " is a destructive verb and this run is in build mode (teardown steps need --mode teardown)")
     }
+  } else if (p ~ /^e2escript:/) {
+    # #80: the suites a skill may call directly. stop.sh deletes its
+    # profile's quorum, move.sh deletes and restores a Dataplane, multi.sh
+    # creates and deletes a second quorum — teardown-mode only, as the raw
+    # kubectl deletes they replace were. run.sh (the chain) and the
+    # launch/operate suites stay build-ok.
+    if (!teardown && (p == "e2escript:stop.sh" || p == "e2escript:move.sh" || p == "e2escript:multi.sh"))
+      viol("harness/aws/e2e/" substr(p, 11) " deletes fleet objects and this run is in build mode (teardown steps need --mode teardown)")
   } else if (p == "claude") {
     viol("launching nested claude sessions is blocked in a control run")
   } else if (p == "gh") {
@@ -367,7 +379,7 @@ function flushseg() {
   # slipped through — check here instead, covering both.
   if (pending != "") { viol("--" pending " is missing its value"); pending = "" }
   if (prog == "bash" || prog == "sh" || prog == "source" || prog == ".") {
-    if (nt >= 1 && rtoks[1] ~ /scripts\/(aws|openshift)\/[a-z-]+\.sh/) {
+    if (nt >= 1 && rtoks[1] ~ /(scripts\/(aws|openshift)|harness\/aws\/e2e)\/[a-z-]+\.sh/) {
       prog = scriptprog(rtoks[1])
       for (j = 2; j <= nt; j++) { toks[j-1] = toks[j]; rtoks[j-1] = rtoks[j] }
       nt--
@@ -421,7 +433,7 @@ END {
               || tok == "do" || tok == "while" || tok == "until" || tok == "for" \
               || tok == "!" || tok == "{" || tok == "}" || tok == "\\") {
         # transparent: the command is still to come
-      } else if (rtok ~ /scripts\/(aws|openshift)\/[a-z-]+\.sh/) {
+      } else if (rtok ~ /(scripts\/(aws|openshift)|harness\/aws\/e2e)\/[a-z-]+\.sh/) {
         prog = scriptprog(rtok); segfresh = 0
       } else {
         prog = basename_(rtok); segfresh = 0
