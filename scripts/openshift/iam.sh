@@ -182,13 +182,23 @@ iam_down() {
   doc="$(awsx iam get-role --role-name "$(dp_admin_name)" --query 'Role.AssumeRolePolicyDocument' --output json 2>/dev/null || echo '{}')"
   if echo "$doc" | jq -e --arg arn "$(rosa_role_arn)" \
       '.Statement[]? | select(.Effect=="Allow") | .Principal.AWS? // empty | select(. == $arn or (type=="array" and index($arn)))' >/dev/null 2>&1; then
-    doc="$(echo "$doc" | jq --arg arn "$(rosa_role_arn)" \
-      '[.Statement[] | select(((.Principal.AWS? // "") != $arn) and (((.Principal.AWS? // []) | index($arn)) == null))] | if length > 0 then {Version: "2012-10-17", Statement: .} else {Version: "2012-10-17", Statement: []} end')"
+    doc="$(echo "$doc" | jq --arg arn "$(rosa_role_arn)" --arg acct "$ACCOUNT_ID" \
+      '[.Statement[] | select(((.Principal.AWS? // "") != $arn) and (((.Principal.AWS? // []) | index($arn)) == null))]
+       | if length > 0 then {Version: "2012-10-17", Statement: .}
+         else {Version: "2012-10-17", Statement: [{Sid: "PlaceholderUntilControlIdentity",
+               Effect: "Allow", Principal: {AWS: ("arn:aws:iam::" + $acct + ":root")},
+               Action: "sts:AssumeRole"}]} end')"
+    # IAM rejects an empty Statement list, so on a mgmt-less shape (where
+    # iam.sh up dropped sts.sh's marked placeholder) the revert writes that
+    # placeholder back instead (#80). A failed update stops the teardown:
+    # deleting the role anyway left a dangling principal in dp-admin's trust.
     echo "$doc" > "$ROSA_STATE/dp-admin-trust.json"
     python3 -m json.tool "$ROSA_STATE/dp-admin-trust.json" >/dev/null \
-      && awsx iam update-assume-role-policy --role-name "$(dp_admin_name)" \
-        --policy-document "file://$ROSA_STATE/dp-admin-trust.json" >/dev/null \
-      && log "dp-admin trust: control-role statement removed"
+      || fail "dp-admin trust revert is invalid JSON"
+    awsx iam update-assume-role-policy --role-name "$(dp_admin_name)" \
+      --policy-document "file://$ROSA_STATE/dp-admin-trust.json" >/dev/null \
+      || fail "dp-admin trust revert failed — the control role is kept so the trust never names a deleted principal"
+    log "dp-admin trust: control-role statement removed"
   fi
   # Inline policies must be detached before the role can be deleted (a bare
   # delete-role on a role with policies fails, and the failure must not be
