@@ -33,7 +33,7 @@ persistent volumes (83 assertions).
   (clusters, registry, deploy, images, VIP), `aws/` (the EKS fleet),
   `sop-control/` (the control-run tooling).
 - [`skills/`](skills/) — the fleet SOP catalog (#45): one
-  `skills/<name>/SKILL.md` per harness operation, raw commands and
+  `skills/<name>/SKILL.md` per harness operation, repository verbs and
   read-back checks, account-agnostic (see "Skills" below).
 - [`harness/`](harness/) + `Makefile` — the dev/test suites and gates
   (ADR-0013): 5 kind clusters on rootless podman, driven from a
@@ -52,7 +52,9 @@ The fleet's runbooks are versioned SOP skills in
 [`skills/`](skills/) — one `skills/<name>/SKILL.md` per operation,
 six sections, every step carrying its command, expected output,
 read-back success check and on-failure action, so a careful junior
-operator, a CI runner or an agent can follow them literally. The
+operator, a CI runner or an agent can follow them literally. A step
+that changes the fleet runs one repository verb; the raw CLI appears
+only in read-only checks (ADR-0058). The
 authoring contract and the catalog index live in
 [`skills/README.md`](skills/README.md); `harness/skills-gate.sh`
 (`make lint`) enforces the format. The same files are consumed by

@@ -2,11 +2,14 @@
 
 Every harness operation that launches, verifies, exercises or tears
 down the fleet has a skill here: a step-by-step SOP a careful junior
-operator (human, CI runner, or agent) can follow literally, with raw
-commands first — the wrapper scripts are the CI equivalent, cited per
-step, not a prerequisite. Skills are versioned with the code they
-describe: a change to a `scripts/aws/` or `scripts/openshift/` verb
-updates its skill in the same pull request.
+operator (human, CI runner, or agent) can follow literally. A step that
+changes the fleet runs one repository verb (`scripts/aws/*.sh`,
+`scripts/openshift/*.sh`, `harness/aws/e2e/*.sh`, `make`); the skill
+holds the judgment — preconditions, the expected output, an independent
+read-only Success check, and what to do on failure (ADR-0058). Skills
+are versioned with the code they describe: a change to a verb's
+behavior, output or arguments updates its skill in the same pull
+request.
 
 Authoring conventions live in
 `skills/_template/SKILL.md`; the gate that enforces them is
@@ -17,11 +20,9 @@ the repository README's "Skills" section.
 ## The catalog
 
 One row per skill, in fleet-layer order (the order a cold operator
-builds in). The "CI equivalent" is the repo script that automates the
-same procedure — the skill's raw steps are the operator-facing form,
-not a prerequisite for it.
+builds in). "Verbs" names the repository scripts the skill drives.
 
-| Skill | Owns | CI equivalent |
+| Skill | Owns | Verbs |
 |---|---|---|
 | `mco-aws-vpc` | the network layer: one VPC + bastion/NAT per member plus the VIP VPC | `scripts/aws/network.sh` |
 | `mco-aws-tgw` | the Transit Gateway: attachments, routes, the ICMP proof | `scripts/aws/tgw.sh` |
@@ -79,23 +80,32 @@ empty, so `lib.sh`'s seam sources the created cluster's fields from
 ```
 ### Step N: <one purpose>
 Command:
-    <one command; every aws call carries --profile "$AWS_PROFILE" --region "$AWS_REGION";
-     every kubectl names --kubeconfig "$KCFG" --context "$FLEET-<c>">
-Expect: <output shape>
+    <one repository verb for a change (scripts/aws|openshift/<x>.sh <verb>,
+     harness/aws/e2e/<suite>.sh, make <target>), or one read-only query; every
+     aws call carries --profile "$AWS_PROFILE" --region "$AWS_REGION"; every
+     kubectl names --kubeconfig "$KCFG" --context "$FLEET-<c>">
+Expect: <output shape — for a verb, the log lines it prints>
 Success: <converged end-state check, a read-back query; never an exit code alone>
 On failure: retry once | stop | escalate: <exact report line>
 Idempotent: yes|no (<why>)
-CI equivalent: <harness verb> (when one exists)
 ```
 
 Rules the gate enforces and reviewers expect:
 
+- **A change runs a repository verb** (ADR-0058). No raw
+  `aws`/`kubectl`/`oc`/`eksctl`/`helm`/`rosa`/`skopeo` call that creates,
+  changes or deletes something: `skills-gate.sh` replays every block
+  through the control guard's raw-mutation lint and fails it, and fails a
+  `scripts/...sh <verb>` whose verb the script does not dispatch. The raw
+  CLI is for preconditions and read-backs.
+- **No here-documents.** A control model transcribes each indented block;
+  an indented terminator never closes.
 - **One command, one purpose.** No compound chains a weaker executor
-  must decompose; a bounded `until`/`for` loop around one action is one
-  command.
-- **Success is a read-back**, never the command's exit code alone —
-  raw steps bypass the wrapper's waits, so an exit-code criterion lets
-  the executor race convergence.
+  must decompose; a bounded `until`/`for` loop around one read-only
+  query is one command.
+- **Success is a read-back**, never the command's exit code or the
+  verb's own log alone — an independent live query proves the state the
+  verb claims.
 - **Steps are self-contained.** Shell state does NOT persist between
   a control run's commands, so a Command block never sources the
   binding and never `export`s; any value an earlier step produced (a
