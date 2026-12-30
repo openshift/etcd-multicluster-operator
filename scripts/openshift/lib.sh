@@ -220,7 +220,7 @@ kcc() { kubectl --kubeconfig "$CONTROL_KCFG" --context "$CONTROL_CTX" "$@"; }
 # ---------------------------------------------------------------------------
 # The member-side and control-side ROSA seams (#9 C3d, the mixed fleet).
 # verify.sh and teardown.sh address THREE clusters, never through the
-# hydration pointer's position (mco-rosa-launch Step 13 deliberately
+# hydration pointer's position (mco-rosa-launch Step 9 deliberately
 # leaves it at the CONTROL record for the CI verbs): kcc above — the
 # control-PLANE target; rmc — the MEMBER-side ROSA cluster (part A's
 # member operator, the VIP, the pilot member pods); crc — the
