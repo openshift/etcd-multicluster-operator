@@ -135,7 +135,7 @@ for fn in effective_identity leader_last_samples_ok pod_ready_json voters_match_
           dp_ready_json priority_class_ok_json storage_class_ok_json \
           maintenance_verdict_json maintenance_settled_json maintenance_ambiguous_json \
           maintenance_cooling_json last_check_after_json \
-          health_serial_ok same_identity claims_retained merge_uid_json \
+          health_serial_ok assert_serial same_identity claims_retained merge_uid_json \
           q_json q_field q_field_empty quorum_gone ns_gone_everywhere \
           maintenance_settled wait_maintenance_recovered rejected not_on_eks \
           owned_register raw_delete_target owned_get_name owned_wait_gone owned_delete \
@@ -181,7 +181,7 @@ declare -A OWNED=()
 CLEANUP_ERRORS=0
 E2E_PASSES=0; E2E_FAILURES=0; E2E_NOTES=0
 UNRUN=()
-MAINT_PID=""; HEALTH_PID=""; WRITER_ACTIVE=0; TMP=""; MAINT_WATCH_PID=""; MAINT_FIFO_DIR=""; MAINT_WATCH_STATE=""
+MAINT_PID=""; HEALTH_PID=""; HEALTH_LOG=""; WRITER_ACTIVE=0; TMP=""; MAINT_WATCH_PID=""; MAINT_FIFO_DIR=""; MAINT_WATCH_STATE=""
 KCFG=/synthetic/kubeconfig; FLEET=eqo-synthetic
 log()  { printf '[tuning] %s\n' "$*" >&2; }
 fail() { printf '[tuning] FAIL: %s\n' "$*" >&2; exit 1; }
@@ -1383,6 +1383,14 @@ expect_refused "two voters unhealthy at once fails the serial witness" health_se
   f="$KSTORE/health"; printf "S 1 0 3\nS 2 2 3\nS 3 0 3\nS 4 0 3\nS 5 0 3\n" > "$f"; refuses health_serial_ok "$f" 5'
 expect_refused "too few readable samples never pass (unreadable is not healthy)" health_serial_ok '
   f="$KSTORE/health"; printf "S 1 ERR\nS 2 ERR\nS 3 0 3\nS 4 ERR\n" > "$f"; refuses health_serial_ok "$f" 5'
+# assert_serial as acts B, C4, D2 and E3 call it (the label is its only
+# argument), under the preamble's set -u: a label never assigned is an
+# unbound variable that kills the suite at its first serial assertion.
+expect_ok "act B: assert_serial names its label in the counted PASS line (never an unbound variable under set -u)" '
+  HEALTH_LOG="$KSTORE/health"; printf "S 1 0 3\nS 2 1 3\nS 3 0 3\nS 4 1 3\nS 5 0 3\n" > "$HEALTH_LOG"
+  out="$(assert_serial "act B"; printf "passes=%s failures=%s\n" "$E2E_PASSES" "$E2E_FAILURES")"
+  grep -qxF "PASS  [act B] serial restart: never more than one unhealthy voter (max 1 over 5 readable sample(s))" <<<"$out" \
+    && grep -q "^passes=1 failures=0$" <<<"$out"'
 expect_ok "identical complete identity snapshots are unchanged" \
   'same_identity "$(printf "a u1 p1\nb u2 p2\nc u3 p3\n")" "$(printf "a u1 p1\nb u2 p2\nc u3 p3\n")"'
 expect_refused "a restarted pod (new pod UID) is a change" same_identity \

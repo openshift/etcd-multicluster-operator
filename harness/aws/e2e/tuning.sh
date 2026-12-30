@@ -845,7 +845,7 @@ health_sampler_stop() {
   fi
 }
 assert_serial() { # <label> — the roll restarted voters one at a time
-  local valid max
+  local label="$1" valid max
   valid="$(awk '$1 == "S" && $3 != "ERR"' "$HEALTH_LOG" | grep -c . || true)"
   max="$(awk '$1 == "S" && $3 != "ERR" && $3 + 0 > m { m = $3 + 0 } END { print m + 0 }' "$HEALTH_LOG")"
   assert "[$label] serial restart: never more than one unhealthy voter (max $max over $valid readable sample(s))" \
