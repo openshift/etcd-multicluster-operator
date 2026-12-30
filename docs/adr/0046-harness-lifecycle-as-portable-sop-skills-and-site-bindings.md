@@ -5,6 +5,10 @@
 - **Work items:** #45 (this decision); closes #39, #57, #38 and #52 with
   it; #49 keeps its CI-job and wall-time scope with a note naming what
   landed here
+- **Amended by:** [ADR-0058](0058-skills-invoke-repository-verbs.md) (#80):
+  a change step invokes the repository verb; raw commands remain only for
+  read-only checks (the skills contract below and its duplication
+  consequence)
 
 ## Context
 
