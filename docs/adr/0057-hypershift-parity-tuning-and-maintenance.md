@@ -1,9 +1,10 @@
 # ADR-0057: HyperShift-parity workload tuning and hub-coordinated maintenance — a typed EtcdCluster policy, the Member effective configuration, and leader-last defrag
 
-- **Status:** Proposed (#15) — the implementation is complete on this
-  branch (member-operator, control-operator and the `e2e-tuning` drill);
-  the kind witness and the Tier-3 chain have not been run against it
-  yet, so nothing here is claimed as witnessed
+- **Status:** Accepted 2026-12-30 (#15) — witnessed on control
+  `2e3a948`, member `1ab6f7e`: Tier 1, all 15 selected kind suites (the
+  `e2e-tuning` drill 209/0, acts A–G), the EKS tuning chain (222/0) and the
+  merge-batch chain (669/1; the one failure is a harness sampling artifact,
+  recorded under Verification)
 - **Date:** 2026-12-28
 - **Work items:** #15 (supplies the tuning half of the #75 ROSA HCP
   migration's parity preconditions, [ADR-0054](0054-rosa-hcp-managed-to-unmanaged-migration.md) D5;
@@ -219,6 +220,10 @@ across payload lines (3.5 flags versus 3.6 feature gates), the fork's
 merely because it exists is not support. Nothing here turns on
 corruption checking, and no unsafe fsync, arbitrary flag, environment
 or raw PodSpec escape hatch is exposed anywhere.
+Likewise for compute: `resources` are requests with optional limits;
+Guaranteed QoS is not mandated, sidecar budgets are not copied onto the
+server, and no `GOMAXPROCS`/`GOMEMLIMIT` override is set without an
+observed need.
 
 ## Consequences
 
@@ -257,7 +262,7 @@ or raw PodSpec escape hatch is exposed anywhere.
 
 ## Verification
 
-Status stays `Proposed` until all of the following are recorded:
+Acceptance required all of the following (recorded below):
 
 - Tier 1: member-operator envtest (the fixed pre-feature legacy golden
   render, applied-config observation and stale transitions, admission
@@ -344,10 +349,36 @@ Status stays `Proposed` until all of the following are recorded:
   above names a witness for the stalled-roll rollback, and none is
   claimed.
 
-**Not yet witnessed on this branch:** the kind drill and the chain have
-not been run against these commits; the supervisor owns that execution.
-Nothing in this record claims qualification of the #75 migration — that
-gate is [ADR-0054](0054-rosa-hcp-managed-to-unmanaged-migration.md) D4/D5's, and it still owes #19, #20 and the live drill.
+**Witnessed (2026-12-29/30, control `2e3a948`, member `1ab6f7e`):**
+
+- Tier 1: `make gates` and the full control-operator suite under `-race`.
+- Tier 2: all 15 selected kind suites green. `e2e-tuning` passed 209/0
+  across acts A–G: the leader was defragmented last with leadership held,
+  every dbSize halved, legacy adoption ran on bound 16Gi claims, the
+  capacity refusal held, and a tuned restore returned to three voters
+  with every declared setting live.
+- Tier 3, EKS tuning chain (harness `87e64e1`): 222/0, acts A–F. The C1
+  curve refusal reached admission through a real
+  `fieldValidation=Ignore` dry run. D2 rolled voters one at a time
+  (at most one unhealthy), defrag reclaimed space on every endpoint
+  with the leader last and its term held, the legacy quota rose on
+  retained claims, and the capacity refusal held.
+- Tier 3, merge-batch chain (harness `b90fb99`): 669/1, ending in the
+  zero state. The one failure is the update suite's T1 "never more than
+  one member pod down" sample. Its sequential cross-plane reads saw one
+  member's replacement still starting and, seconds later, the next
+  member terminating. The operator log shows that delete only after the
+  first member's return held. Writer failures were 0, raft IDs were
+  kept and the leader restarted last. The witness is recorded as a
+  harness artifact and is not claimed as a pass.
+
+Known gaps carried with #15: act G is not run on EKS (it needs S3 and
+the backup IAM attachment); the EKS deploy path re-applies the control
+RBAC only on `sts.sh up`; and the T1 witness should re-read a
+down-counted member before flagging a violation. Nothing in this record
+claims qualification of the #75 migration — that gate is
+[ADR-0054](0054-rosa-hcp-managed-to-unmanaged-migration.md) D4/D5's, and
+it still owes #19, #20 and the live drill.
 
 ## Residual / unwitnessed boundaries
 
