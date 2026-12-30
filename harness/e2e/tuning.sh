@@ -1340,21 +1340,48 @@ rejected "C1: a required TLS group preference (tls.curvePreferences) is rejected
 # whichever fires), naming the field, and the dry run leaves the stored
 # object untouched. `rejected` fails the witness unless the denial both
 # fails AND cites the field, so a CLI or connection error cannot pass.
-# The PUT keeps the object's uid (it targets exactly this object) but drops
-# its metadata.resourceVersion: with it, the PUT is an optimistic-concurrency
-# update, and a controller write between the read and the PUT is answered
-# 409 Conflict before admission ever runs (the live EKS failure). Without it
-# the update is unconditional, which custom resources allow, so the request
-# always reaches admission; dryRun=All stores nothing either way.
-C1_OBJ="$(mktemp /tmp/tuning-c1-ignore-XXXXXX.json)"
-kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$MAIN" -o json \
-  | jq 'del(.metadata.resourceVersion) | .spec.tuning.tls.curvePreferences = ["X25519"]' > "$C1_OBJ"
+# The PUT is an update, and a custom resource's update must carry
+# metadata.resourceVersion (without it the API server answers 422 Invalid
+# before admission). So the object is re-read and C1_OBJ rebuilt (uid and
+# resourceVersion as read) immediately before EVERY attempt. A controller
+# write between that read and the PUT is answered 409 Conflict on this
+# object: refused before admission ran, so it is no verdict, and it is the
+# ONLY answer retried — at most C1_ATTEMPTS attempts, no pause (each one
+# starts from a fresh read). Any other answer, a 422 included, ends the loop
+# and is judged by `rejected` as it stands. A Conflict on every attempt
+# FAILS the witness with a message naming the exhausted Conflicts (it never
+# cites the field, so it can never pass by exhaustion).
+C1_ATTEMPTS=5
+c1_ignore_put() { # the final attempt's answer on stdout, its status returned
+  local obj attempt rc out=""
+  obj="$(mktemp /tmp/tuning-c1-ignore-XXXXXX.json)"
+  for ((attempt = 1; attempt <= C1_ATTEMPTS; attempt++)); do
+    if ! kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdcluster "$MAIN" -o json \
+        | jq '.spec.tuning.tls.curvePreferences = ["X25519"]' > "$obj"; then
+      rm -f "$obj"
+      printf 'C1: cannot read %s to build dry-run PUT attempt %s\n' "$MAIN" "$attempt"
+      return 1
+    fi
+    rc=0
+    out="$(kubectl --context "$MGMT" replace --raw \
+      "/apis/etcd-multicluster.managed.openshift.io/v1alpha1/namespaces/$QUORUM_NAMESPACE/etcdclusters/$MAIN?fieldValidation=Ignore&dryRun=All" \
+      -f "$obj" 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ] &&
+       [[ "$out" == *"(Conflict): Operation cannot be fulfilled on etcdclusters.etcd-multicluster.managed.openshift.io \"$MAIN\":"* ]]; then
+      continue
+    fi
+    rm -f "$obj"
+    printf '%s\n' "$out"
+    return "$rc"
+  done
+  rm -f "$obj"
+  printf 'C1: all %s dry-run PUT attempts met a 409 Conflict on %s (the object changed between each read and its PUT) — admission never ran, no verdict; the last answer: %s\n' \
+    "$C1_ATTEMPTS" "$MAIN" "$out"
+  return 1
+}
 rejected "C1: the same refusal holds under fieldValidation=Ignore (a real server dry run, never a CLI flag)" \
   "curvePreferences" \
-  kubectl --context "$MGMT" replace --raw \
-    "/apis/etcd-multicluster.managed.openshift.io/v1alpha1/namespaces/$QUORUM_NAMESPACE/etcdclusters/$MAIN?fieldValidation=Ignore&dryRun=All" \
-    -f "$C1_OBJ"
-rm -f "$C1_OBJ"
+  c1_ignore_put
 # Proof the refusals changed nothing: the stored spec is byte-identical,
 # no curve preference landed, and no member moved.
 assert "C1: the stored spec.tuning is exactly what it was before the refused writes" \

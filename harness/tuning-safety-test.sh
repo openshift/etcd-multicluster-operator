@@ -35,9 +35,11 @@
 # the cycle skipped all fail), the watch must be proven established and
 # still running when the cycle closes, and the leader is joined to the
 # member list by ID. Act C's fieldValidation=Ignore witness is driven as
-# shipped against a stub that answers a PUT carrying a resourceVersion with
-# the 409 Conflict a concurrent controller write earns: the dry run must
-# reach admission, posting this object's uid but no resourceVersion.
+# shipped against a stub that answers as the API server does (no
+# resourceVersion: 422; a stale one: 409 Conflict; the current one:
+# admission): every PUT carries this object's uid and resourceVersion from a
+# fresh read, a Conflict alone is retried (at most 5 attempts), a 422 or any
+# other answer is judged at once, and a Conflict on every attempt fails.
 #
 # The functions under test are extracted VERBATIM from the shipped suite
 # (the meta-test 4f sed pattern), so the code that runs live is the code
@@ -2119,24 +2121,36 @@ expect_ok "control: leader_term fails an unreadable member list" '
 '
 
 # === 16. C1's fieldValidation=Ignore witness: a dry run that reaches admission ===
-# The live EKS failure: the witness PUT the object it had just read, and the
-# read carries metadata.resourceVersion, so the PUT was an optimistic-
-# concurrency update. A controller write landed between the read and the PUT,
-# and the API server answered 409 Conflict before admission ran: the witness
-# failed without the field ever being judged (kind passed only by timing).
-# The shipped block — from its temp file through the witness and its cleanup
-# — is driven with the suite's own `rejected` against an executable kubectl
-# stub on PATH. The stub serves the object (uid and resourceVersion included)
-# and answers the PUT as that race does, deterministically: an object posted
-# WITH a resourceVersion is the live 409 Conflict (the object has been
-# modified); one without reaches admission, whose denial names
-# curvePreferences. In the control every PUT is denied naming no field. The
-# stub keeps the posted object and logs every call.
+# Two live EKS failures. With the read object's resourceVersion, a controller
+# write between the read and the PUT was answered 409 Conflict before
+# admission ran (fcfe0a9). Without it, the API server answered 422 Invalid
+# (metadata.resourceVersion must be specified for an update; a custom
+# resource never takes an unconditional update) — also before admission
+# (35c1c4e). Either way the field was never judged. The shipped block — from
+# its first line through the witness (and its cleanup, where it has one) —
+# is driven with the suite's own `rejected` against an executable kubectl
+# stub on PATH that answers as that API server did:
+#   - a PUT without metadata.resourceVersion: the live 422 text;
+#   - a PUT whose resourceVersion is not the object's current one: the live
+#     409 Conflict text;
+#   - a PUT carrying the current one reaches admission, whose denial names
+#     spec.tuning.tls.curvePreferences (C1_ANSWER=plain: a denial naming no
+#     field; C1_ANSWER=invalid: every PUT is a 422 naming another field).
+# The stored resourceVersion is bumped right after the first read (the
+# controller write) and then held (C1_CHURN=once), bumped after every read
+# (always), or never (none). The stub logs every read (GET) and PUT in order
+# and keeps the Nth posted object as posted.N.json.
 C1D="$WORK/c1"
 mkdir -p "$C1D/bin"
-awk '/^C1_OBJ=/ { f = 1 } f { print } f && /^rm -f "\$C1_OBJ"$/ { exit }' "$SUITE" > "$C1D/block.sh"
+# From the block's first line (C1_ATTEMPTS, or the temp file of a suite that
+# PUTs once) through the end of the witness's rejected call, plus the temp
+# file's cleanup line where one follows.
+awk '/^C1_OBJ=/ || /^C1_ATTEMPTS=/ { f = 1 }
+     f && /^rejected "C1: the same refusal holds under fieldValidation=Ignore/ { r = 1 }
+     f { print }
+     r && !/\\$/ { if ((getline nxt) > 0 && nxt ~ /^rm -f "\$C1_OBJ"$/) print nxt; exit }' "$SUITE" > "$C1D/block.sh"
 if ! grep -qF 'rejected "C1: the same refusal holds under fieldValidation=Ignore (a real server dry run, never a CLI flag)"' "$C1D/block.sh" ||
-   ! grep -qF '?fieldValidation=Ignore&dryRun=All' "$C1D/block.sh" || ! grep -q '^rm -f "\$C1_OBJ"$' "$C1D/block.sh"; then
+   ! grep -qF '?fieldValidation=Ignore&dryRun=All' "$C1D/block.sh"; then
   printf 'tuning-safety-test: the C1 fieldValidation=Ignore witness not found in %s\n' "$SUITE" >&2
   exit 1
 fi
@@ -2146,10 +2160,9 @@ fi
 if grep -q '^rejected() {' "$SUITE"; then sed -n '/^rejected() {/,/^}/p' "$SUITE" >> "$C1D/fns.sh"; fi
 cat > "$C1D/bin/kubectl" <<'STUB'
 #!/usr/bin/env bash
-# The C1 stub: the quorum read and the dry-run PUT, nothing else. One log
-# line per call in $C1_LOG; the posted object is kept as $C1_DIR/posted.json.
+# The C1 stub: the quorum read and the dry-run PUT, answered as the live API
+# server answered. "GET <args>" / "PUT <args>" per call in $C1_LOG, in order.
 all="$*"
-printf 'CALL %s\n' "$all" >> "$C1_LOG"
 fmt="" raw="" file="" pos=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -2164,21 +2177,42 @@ done
 case "${pos[*]}" in
   "get etcdcluster tuning-main")
     if [ "$fmt" != json ]; then printf 'error: unsupported read (stub): -o %s\n' "$fmt" >&2; exit 3; fi
+    printf 'GET %s\n' "$all" >> "$C1_LOG"
     cat "$C1_DIR/object.json"
+    reads=$(( $(cat "$C1_DIR/reads") + 1 ))
+    printf '%s\n' "$reads" > "$C1_DIR/reads"
+    if [ "$C1_CHURN" = always ] || { [ "$C1_CHURN" = once ] && [ "$reads" -eq 1 ]; }; then
+      jq -c '.metadata.resourceVersion = ((.metadata.resourceVersion | tonumber) + 1 | tostring)' \
+        "$C1_DIR/object.json" > "$C1_DIR/object.next"
+      mv "$C1_DIR/object.next" "$C1_DIR/object.json"
+    fi
     exit 0;;
   replace)
     if [ -z "$raw" ] || [ -z "$file" ]; then printf 'error: unsupported replace (stub): %s\n' "$all" >&2; exit 3; fi
-    cp "$file" "$C1_DIR/posted.json"
+    printf 'PUT %s\n' "$all" >> "$C1_LOG"
+    puts=$(( $(cat "$C1_DIR/puts") + 1 ))
+    printf '%s\n' "$puts" > "$C1_DIR/puts"
+    cp "$file" "$C1_DIR/posted.$puts.json"
     name="${raw%%\?*}"; name="${name##*/}"
-    if [ "$C1_DENIAL" = plain ]; then
-      echo 'Error from server (InternalError): Internal error occurred: failed calling webhook (injected; it names no field)' >&2
+    if [ "$C1_ANSWER" = invalid ]; then
+      printf 'The etcdclusters "%s" is invalid: spec.members: Invalid value: 3: an injected 422 naming another field\n' "$name" >&2
       exit 1
     fi
-    if jq -e '.metadata | has("resourceVersion")' "$file" >/dev/null; then
+    sent="$(jq -r '.metadata.resourceVersion // ""' "$file")"
+    cur="$(jq -r '.metadata.resourceVersion' "$C1_DIR/object.json")"
+    if [ -z "$sent" ]; then
+      printf 'The etcdclusters "%s" is invalid: metadata.resourceVersion: Invalid value: 0: must be specified for an update\n' "$name" >&2
+      exit 1
+    fi
+    if [ "$sent" != "$cur" ]; then
       printf 'Error from server (Conflict): Operation cannot be fulfilled on etcdclusters.etcd-multicluster.managed.openshift.io "%s": the object has been modified; please apply your changes to the latest version and try again\n' "$name" >&2
       exit 1
     fi
-    printf 'The EtcdCluster "%s" is invalid: spec.tuning.tls.curvePreferences: Forbidden: a required TLS group preference cannot be honoured (injected admission denial)\n' "$name" >&2
+    if [ "$C1_ANSWER" = plain ]; then
+      echo 'Error from server (InternalError): Internal error occurred: failed calling webhook (injected; it names no field)' >&2
+    else
+      printf 'The EtcdCluster "%s" is invalid: spec.tuning.tls.curvePreferences: Forbidden: a required TLS group preference cannot be honoured (injected admission denial)\n' "$name" >&2
+    fi
     exit 1;;
 esac
 printf 'error: unsupported verb (stub): kubectl %s\n' "$all" >&2
@@ -2189,18 +2223,21 @@ C1_OBJ_JSON='{"apiVersion":"etcd-multicluster.managed.openshift.io/v1alpha1","ki
 C1_PATH='/apis/etcd-multicluster.managed.openshift.io/v1alpha1/namespaces/etcd-multicluster/etcdclusters/tuning-main?fieldValidation=Ignore&dryRun=All'
 C1_WITNESS='C1: the same refusal holds under fieldValidation=Ignore (a real server dry run, never a CLI flag)'
 C1_RC=0; C1_OUT=""; C1_RUN=""
-# run_c1 <tag> <naming|plain> — the shipped C1 block against the stub; the
-# tag's directory is recreated empty, so a run never reads another's files.
+# run_c1 <tag> <none|once|always> <naming|plain|invalid> — the shipped C1
+# block against the stub; the tag's directory is recreated empty, so a run
+# never reads another's files.
 run_c1() {
   local d="$C1D/$1"
   rm -rf -- "$d"
   mkdir -p "$d"
   C1_RUN="$d"
   : > "$d/calls.log"
+  printf '0\n' > "$d/reads"
+  printf '0\n' > "$d/puts"
   printf '%s\n' "$C1_OBJ_JSON" > "$d/object.json"
   {
     printf 'set -euo pipefail\n'
-    printf 'export C1_LOG=%q C1_DIR=%q C1_DENIAL=%q\n' "$d/calls.log" "$d" "$2"
+    printf 'export C1_LOG=%q C1_DIR=%q C1_CHURN=%q C1_ANSWER=%q\n' "$d/calls.log" "$d" "$2" "$3"
     printf 'PATH=%q:"$PATH"\n' "$C1D/bin"
     printf 'log() { printf "[tuning] %%s\\n" "$*" >&2; }\n'
     printf 'fail() { printf "[tuning] FAIL: %%s\\n" "$*" >&2; exit 1; }\n'
@@ -2216,29 +2253,64 @@ c1_check() { # c1_check <desc> <command...> — never on a run carrying a setup 
   if ! grep -qE 'unbound variable|command not found|syntax error|unsupported .*\(stub\)' <<< "$C1_OUT" && "$@"; then ok
   else bad "$desc (rc $C1_RC; $(tail -n1 <<< "$C1_OUT" || true))"; fi
 }
-c1_passed() { # the witness PASSED, nothing counted as a failure, no Conflict on the way
-  [ "$C1_RC" -eq 0 ] && grep -qxF "PASS  $C1_WITNESS" <<< "$C1_OUT" &&
-    grep -qx 'C1-DONE failures=0' <<< "$C1_OUT" && ! grep -q 'Conflict' <<< "$C1_OUT"
+c1_calls() { # the run's reads and PUTs in order: G per read, P per PUT
+  awk '{ printf "%s", substr($1, 1, 1) } END { printf "\n" }' "$C1_RUN/calls.log"
 }
-c1_posted_ok() { # this object (its uid) with the curve preference, its resourceVersion the only field dropped, via the dry-run query
-  jq -e '(.metadata | has("resourceVersion") | not) and .metadata.uid == "uid-c1-main"
-         and .spec.tuning.tls.curvePreferences == ["X25519"]' "$C1_RUN/posted.json" >/dev/null &&
-    [ "$(jq -cS 'del(.spec.tuning.tls.curvePreferences)' "$C1_RUN/posted.json")" = "$(jq -cS 'del(.metadata.resourceVersion)' "$C1_RUN/object.json")" ] &&
-    grep -qF -- "replace --raw $C1_PATH -f " "$C1_RUN/calls.log"
+c1_puts_queried() { # every PUT went through the fieldValidation=Ignore&dryRun=All query
+  [ "$(grep -c '^PUT ' "$C1_RUN/calls.log" || true)" = "$(grep -cF -- "replace --raw $C1_PATH -f " "$C1_RUN/calls.log" || true)" ]
+}
+c1_posted_this() { # every object the run posted: this object's uid, a resourceVersion, the curve preference
+  local f n=0
+  for f in "$C1_RUN"/posted.*.json; do
+    [ -e "$f" ] || return 1
+    jq -e '(.metadata.resourceVersion | type) == "string" and .metadata.resourceVersion != ""
+           and .metadata.uid == "uid-c1-main" and .spec.tuning.tls.curvePreferences == ["X25519"]' "$f" >/dev/null || return 1
+    n=$((n + 1))
+  done
+  [ "$n" -ge 1 ]
+}
+c1_passed_after_retry() { # a: one Conflict, then a fresh read whose PUT reached admission — PASS
+  [ "$C1_RC" -eq 0 ] && grep -qxF "PASS  $C1_WITNESS" <<< "$C1_OUT" &&
+    grep -qx 'C1-DONE failures=0' <<< "$C1_OUT" && ! grep -q 'Conflict' <<< "$C1_OUT" &&
+    [ "$(c1_calls)" = GPGP ] && c1_puts_queried && c1_posted_this &&
+    [ "$(jq -r .metadata.resourceVersion "$C1_RUN/posted.1.json")" = 4711 ] &&
+    [ "$(jq -r .metadata.resourceVersion "$C1_RUN/posted.2.json")" = 4712 ]
+}
+c1_never_unversioned() { # b: over every run, each posted object carries metadata.resourceVersion
+  local f n=0
+  for f in "$C1D"/*/posted.*.json; do
+    [ -e "$f" ] || return 1
+    jq -e '(.metadata.resourceVersion | type) == "string" and .metadata.resourceVersion != ""' "$f" >/dev/null || return 1
+    n=$((n + 1))
+  done
+  [ "$n" -ge 1 ]
 }
 c1_failed_unnamed() { # the witness FAILED as a denial naming no field, counted once
   [ "$C1_RC" -eq 0 ] && grep -qF "FAIL  $C1_WITNESS (denied without naming curvePreferences)" <<< "$C1_OUT" &&
     grep -qx 'C1-DONE failures=1' <<< "$C1_OUT" && ! grep -qF "PASS  $C1_WITNESS" <<< "$C1_OUT"
 }
+c1_exhausted() { # c: a Conflict on every one of the 5 attempts, each from a fresh read — FAIL, naming them
+  c1_failed_unnamed && [ "$(c1_calls)" = GPGPGPGPGP ] && c1_puts_queried && c1_posted_this &&
+    grep -qF 'all 5 dry-run PUT attempts met a 409 Conflict on tuning-main' <<< "$C1_OUT"
+}
+c1_invalid_once() { # e: a 422 ends the attempts at once — exactly one PUT, FAIL
+  c1_failed_unnamed && [ "$(c1_calls)" = GP ] && grep -qF 'is invalid: spec.members' <<< "$C1_OUT"
+}
 
-run_c1 stale naming
-c1_check "C1: the fieldValidation=Ignore witness PASSES though the object changed after the read (the dry-run PUT reaches admission, never a 409 Conflict on a stale resourceVersion)" \
-  c1_passed
-c1_check "C1: the dry-run PUT posts this object (its uid) with the curve preference and without its resourceVersion — nothing else dropped — through fieldValidation=Ignore&dryRun=All" \
-  c1_posted_ok
-run_c1 unnamed plain
+run_c1 conflict-once once naming
+c1_check "C1: the fieldValidation=Ignore witness PASSES when the first PUT meets a 409 Conflict (the object changed after the read) and the retry, from a fresh read, reaches admission" \
+  c1_passed_after_retry
+run_c1 conflict-always always naming
+c1_check "C1: a 409 Conflict on every attempt FAILS the witness after exactly 5 attempts, each from a fresh read, naming the exhausted Conflicts (never a pass by exhaustion)" \
+  c1_exhausted
+run_c1 unnamed none plain
 c1_check "control: a denial that names no field still FAILS the fieldValidation=Ignore witness" \
   c1_failed_unnamed
+run_c1 invalid none invalid
+c1_check "C1: a 422 is never retried (exactly one PUT) and FAILS the witness" \
+  c1_invalid_once
+c1_check "C1: a PUT without metadata.resourceVersion is never sent (every object posted in every run carries one)" \
+  c1_never_unversioned
 
 total=$((pass + failed))
 if [ "$total" -lt 40 ]; then
