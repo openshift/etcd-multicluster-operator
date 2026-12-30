@@ -48,7 +48,7 @@ bad() { printf 'skills-gate: %s\n' "$1" >&2; failures=$((failures + 1)); }
 # (#45 L1: an `aws ssm wait` without --region/--profile). Synthetic
 # binding values: the blocks reference $AWS_REGION/$AWS_PROFILE literally.
 guard_check() {
-  local f="$1" blk step mode cmd out hook
+  local f="$1" blk step mode cmd out hook hd
   while IFS= read -r -d '' blk; do
     mode="${blk%%$'\n'*}"; blk="${blk#*$'\n'}"
     step="${blk%%$'\n'*}"; cmd="${blk#*$'\n'}"
@@ -57,6 +57,12 @@ guard_check() {
           bash "$ROOT/scripts/sop-control/guard.sh" <<<"$hook" 2>&1 >/dev/null)"; then
       bad "${f#"$ROOT"/}: ${step#'### '} would be blocked by the control guard ($mode mode): ${out%%$'\n'*}"
     fi
+    # The AWS chain's runner strips the 4-space indent; an indented here-doc
+    # terminator never closes, so its skills carry none (build input with jq -n).
+    case "$f" in */mco-aws-registry/*|*/mco-launch-eks/*|*/mco-verify-fleet/*|*/mco-suite-run/*)
+      hd="$(grep -Ec '(^|[^<])<<([^<]|$)' <<<"$cmd" || true)"
+      [ "$hd" = 0 ] || bad "${f#"$ROOT"/}: ${step#'### '} carries $hd here-document(s) (the AWS chain's runner breaks on an indented terminator; use jq -n)" ;;
+    esac
   done < <(awk '
     /^### Teardown/ { mode = "teardown" }
     /^## / && !/^## Procedure/ { if (mode != "") mode = "build-done" }

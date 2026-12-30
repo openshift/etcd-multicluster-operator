@@ -126,6 +126,8 @@ set -euo pipefail
 # shellcheck disable=SC1091
 export OPERAND_PINS_LABEL_SKIP=1 # the act-pairs label below replaces lib.sh's cache-pins label
 source "$(dirname "$0")/lib.sh"
+# The creation-canary observer shared with the kind suite (#15).
+source "$(dirname "$0")/../../canary-verdict.sh"
 
 # Resolve the act pairs at run start (host: tools + pull secret present),
 # validate the chain, print the source label (live | CACHE) and re-point
@@ -143,6 +145,10 @@ NLB="$(dirname "$0")/../../../scripts/aws/nlb.sh"
 # and gated; a 3-member roll does that once per member.
 INPLACE_BUDGET=$((MEMBER_COUNT * (NODE_LAUNCH_S + 600)))
 REPLACE_BUDGET=$((MEMBER_COUNT * (NODE_LAUNCH_S + 800)))
+# One canary verdict's budget: the suite's existing L2 verdict wait (the
+# operator's 180 s canary deadline, updateGateTimeout, plus EKS's slower
+# passes). The creation-canary gate and both L2 verdict waits read it.
+CANARY_VERDICT_BUDGET=300
 # Scratch quorums (witnesses R1 and R3). None of the quorums declares a
 # port (#36, ADR-0043): the operator assigns each its own slot on the NLB
 # pool, so the main quorum and both scratch quorums coexist without the
@@ -999,8 +1005,55 @@ fi
 # ============================================================================
 clear_harness_quorums
 
+# --- the creation-canary gate (#15) -------------------------------------------
+# The creation canary is asynchronous and report-only (OD-5): the quorum
+# goes healthy and applies V0 while ImageVerified is still absent or
+# Unknown/Measuring and measuredImage is unset (the kind twin sampled
+# exactly that twice and moved straight on to A1's spec.image write). The
+# gate waits — bounded by CANARY_VERDICT_BUDGET — for the verdict on the
+# fixture THIS run created (UID and generation from the create response),
+# decides on one coherent object read (canary-verdict.sh), and asserts on
+# that same read. Anything but a converging pending — a refusal, a timeout,
+# a failed read, a replaced or mutated object, a stale verdict or a wrong
+# measurement — stops the suite before the first spec mutation. Pod stamps
+# are asserted separately and never stand in for the measurement.
+
+# bottom_read <timeout-s> — the one EtcdCluster read the gate decides on,
+# on the management cluster, its GET bounded by the observer's remaining
+# budget. Refuses (no request at all) without a positive whole-second
+# bound: kubectl reads --request-timeout=0 as "no timeout".
+bottom_read() {
+  case "${1:-}" in ""|0*|*[!0-9]*) return 2 ;; esac
+  kc mgmt --request-timeout="${1}s" -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" -o json
+}
+
+# bottom_canary_gate — wait for the creation canary's verdict, assert both
+# halves of the measurement on the gate's final read, fail closed. assert()
+# only counts a FAIL row, so the gate keeps each assertion's own result: a
+# failure of either one stops the suite even when the wait said verified.
+bottom_canary_gate() {
+  local verified=1 v_ok=1 m_ok=1
+  canary_wait_verified "[bottom]" "$CANARY_VERDICT_BUDGET" "$BOTTOM_UID" "$BOTTOM_GEN" \
+    "$IMG_V0" "$ETCD_VERSION_V0" bottom_read || verified=0
+  canary_json_verified "$CANARY_WAIT_JSON" "$BOTTOM_UID" "$BOTTOM_GEN" || v_ok=0
+  canary_json_measured "$CANARY_WAIT_JSON" "$IMG_V0" "$ETCD_VERSION_V0" || m_ok=0
+  assert "[bottom] ImageVerified=True/Verified (the canary measured the bottom rung ECR digest at creation)" \
+    test "$v_ok" -eq 1
+  assert "[bottom] measuredImage records the bottom rung ECR digest at etcd $ETCD_VERSION_V0" \
+    test "$m_ok" -eq 1
+  if [ "$verified" -ne 1 ] || [ "$v_ok" -ne 1 ] || [ "$m_ok" -ne 1 ]; then
+    dump_state || true
+    fail "[bottom] creation canary not verified (wait=$verified ImageVerified-assertion=$v_ok measuredImage-assertion=$m_ok): $CANARY_WAIT_DIAG — stopping before the first spec mutation (A1)"
+  fi
+  log "ready: [bottom] creation canary $CANARY_WAIT_DIAG"
+}
+
 log "creating $NAME at the chain's bottom, V0 (etcd $ETCD_VERSION_V0 / delivered $ETCD_DELIVERED_V0), port assigned by the operator"
-kc mgmt -n "$QUORUM_NAMESPACE" apply -f - >/dev/null <<YAML
+# create, not apply: clear_harness_quorums leaves no harness $NAME (and a
+# foreign object of that name must not be adopted), and the response is the
+# fixture's identity — the UID and generation the canary gate must see again.
+BOTTOM_CREATED="$(kc mgmt -n "$QUORUM_NAMESPACE" create -f - \
+  -o jsonpath='{.metadata.uid} {.metadata.generation}' <<YAML
 apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
 metadata:
@@ -1016,6 +1069,12 @@ spec:
   endpoint:
     provider: aws-nlb
 YAML
+)"
+read -r BOTTOM_UID BOTTOM_GEN _ <<< "$BOTTOM_CREATED"
+if [ -z "${BOTTOM_UID:-}" ] || [ -z "${BOTTOM_GEN:-}" ]; then
+  fail "the create response for $NAME carried no UID/generation (got '$BOTTOM_CREATED')"
+fi
+log "created $NAME uid=$BOTTOM_UID generation=$BOTTOM_GEN"
 wait_healthy "$((5 * NODE_LAUNCH_S))"
 wait_applied "$IMG_V0" "$ETCD_DELIVERED_V0" 300
 wait_endpoint_ready 600
@@ -1029,15 +1088,10 @@ assert "[bottom] appliedImage is the bottom rung ECR digest pin" test "$(applied
 assert "[bottom] appliedVersion is $ETCD_DELIVERED_V0" test "$(applied_version)" = "$ETCD_DELIVERED_V0"
 # The canary measured spec.image at creation (OD-5: report only, never a
 # creation gate) — through the ECR mirror references, under the dp-admin
-# identity — and every founding pod stamped its version at start.
-assert "[bottom] ImageVerified=True/Verified (the canary measured the bottom rung ECR digest at creation)" \
-  bash -c "[ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
-      -o jsonpath='{.status.conditions[?(@.type==\"ImageVerified\")].status}/{.status.conditions[?(@.type==\"ImageVerified\")].reason}')\" = True/Verified ]"
-assert "[bottom] measuredImage records the bottom rung ECR digest at etcd $ETCD_VERSION_V0" \
-  bash -c "[ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
-      -o jsonpath='{.status.measuredImage.image}')\" = '$IMG_V0' ] &&
-  [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
-      -o jsonpath='{.status.measuredImage.etcdVersion}')\" = '$ETCD_VERSION_V0' ]"
+# identity — and every founding pod stamped its version at start. Report
+# only, never a creation gate — so the SUITE waits for it, bounded, before
+# A1 moves spec.image.
+bottom_canary_gate
 while read -r _bottom_plane _bottom_member; do
   [ -n "$_bottom_member" ] || continue
   assert "[bottom] $_bottom_member's pod-start stamp is $ETCD_VERSION_V0" \
@@ -1380,7 +1434,7 @@ start_reason_poller "$NAME"
 assert "[L2] the regressed image write is ADMITTED (a legal respin; the floor is the roll gate's, not admission's)" \
   kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$NAME" --type merge \
     -p "{\"spec\":{\"image\":\"$IMG_V0\"}}"
-wait_for "L2: ImageVerified=False/BelowObservedVersion and measuredImage={V0, $ETCD_VERSION_V0}" 300 bash -c "
+wait_for "L2: ImageVerified=False/BelowObservedVersion and measuredImage={V0, $ETCD_VERSION_V0}" "$CANARY_VERDICT_BUDGET" bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"ImageVerified\")].status}/{.status.conditions[?(@.type==\"ImageVerified\")].reason}')\" = False/BelowObservedVersion ] &&
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
@@ -1412,7 +1466,7 @@ log "act L2: reverting spec.image to the top rung (one spec write, one gate pass
 assert "[L2] the revert write is ADMITTED" \
   kc mgmt -n "$QUORUM_NAMESPACE" patch etcdcluster "$NAME" --type merge \
     -p "{\"spec\":{\"image\":\"$IMG_V2\"}}"
-wait_for "L2: ImageVerified=True on the reverted image" 300 bash -c "
+wait_for "L2: ImageVerified=True on the reverted image" "$CANARY_VERDICT_BUDGET" bash -c "
   [ \"\$(kubectl --kubeconfig '$KCFG' --context $FLEET-mgmt -n $QUORUM_NAMESPACE get etcdcluster $NAME \
       -o jsonpath='{.status.conditions[?(@.type==\"ImageVerified\")].status}')\" = True ]"
 stop_reason_poller

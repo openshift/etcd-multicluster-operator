@@ -26,16 +26,22 @@ Direct inspection of `openshift/hypershift` (`main`, 2026-12-27) and `etcd-multi
    - `reconcileUnmanagedEtcd` (`hostedcontrolplane_controller.go:2449-2457`) requires client Secret keys `etcd-client-ca.crt`, `etcd-client.crt`, and `etcd-client.key`, whereas `EtcdCluster` currently issues `kubernetes.io/tls` (`ca.crt`, `tls.crt`, `tls.key`).
 4. **HyperShift inboard etcd and `etcd-multicluster-operator` do not have tuning, backup, or observability parity today.**
 
-| Setting | HyperShift inboard `etcd` | `etcd-multicluster-operator` today | Impact |
+   The table states the gap as audited (2026-12-27) and what now exists
+   on the #6/#15 branches — neither of which declares this migration
+   ready: [ADR-0055](0055-backup-restore-s3-kms-presigned.md) is Accepted
+   with live witnesses, [ADR-0057](0057-hypershift-parity-tuning-and-maintenance.md)
+   is Proposed with its kind drill and Tier-3 chain unwitnessed.
+
+| Setting | HyperShift inboard `etcd` | `etcd-multicluster-operator` | Impact |
 |---|---|---|---|
-| `--quota-backend-bytes` | `8589934592` (8 GiB) | Unset (upstream 2 GiB default) | DBs >2 GiB trigger `NOSPACE` read-only lock |
-| Defragmentation | `etcd-defrag-controller` (10m, >100 MB, >45% fragmented, leader-safe) | Absent (#15) | Unreclaimed free space grows into quota |
-| TLS security profile | `ETCD_TLS_MIN_VERSION`, `ETCD_CIPHER_SUITES`, `ETCD_LISTEN_CURVE_PREFERENCES` from `HCP.Spec.Configuration.TLSSecurityProfile` | Unset (Go/FIPS defaults only) (#15) | Compliance regression on `Modern` or custom profiles |
-| `--snapshot-count` | `10000` | Unset (upstream `100000`) (#15) | 10x WAL/memory retention, slower learner catch-up |
-| Requests and priority | `300m` CPU / `600Mi` memory, `priorityClassName: hypershift-etcd` | `100m` CPU / `256Mi` memory, no PriorityClass (#15) | Throttling or eviction under ROSA control-plane load |
-| PVC size | Per-`HostedCluster` (`Managed.Storage.PersistentVolume.Size`, default `8Gi`) | Per-`Dataplane` template only (#15) | Must exceed 2x backend quota and oversized HCs |
-| Backup and restore | `HCPEtcdBackup` + OADP (`Managed`-only) | Absent (#6) | Cutover removes HyperShift backup coverage |
-| Metrics | `ETCD_METRICS=extensive`, `etcd-metrics` proxy (`:2381`), `ServiceMonitor` | Absent (#20) | Cutover removes HyperShift's `etcd` ServiceMonitor |
+| `--quota-backend-bytes` | `8589934592` (8 GiB) | 8 GiB baseline through `spec.tuning.backendQuota`, bounded 1Gi–8Gi (#15, ADR-0057); a legacy quorum keeps the 2 GiB binary default until adopted | DBs >2 GiB trigger `NOSPACE` read-only lock on an unadopted legacy quorum |
+| Defragmentation | `etcd-defrag-controller` (10m, >100 MB, >45% fragmented, leader-safe) | Hub-coordinated defrag with the same fixed thresholds, followers first, leader last (#15, ADR-0057) | Unreclaimed free space grows into quota |
+| TLS security profile | `ETCD_TLS_MIN_VERSION`, `ETCD_CIPHER_SUITES`, `ETCD_LISTEN_CURVE_PREFERENCES` from `HCP.Spec.Configuration.TLSSecurityProfile` | Bounded `spec.tuning.tls`: a 1.2 floor with a secure suite allowlist, 1.3 with no suite list; required curve preferences are always rejected (#15, ADR-0057) | Compliance regression on `Modern` or custom profiles — a source policy requiring curve groups fails closed and must be refused, not approximated |
+| `--snapshot-count` | `10000` | 10000 baseline through `spec.tuning.snapshotCount` (#15, ADR-0057) | 10x WAL/memory retention, slower learner catch-up |
+| Requests and priority | `300m` CPU / `600Mi` memory, `priorityClassName: hypershift-etcd` | 300m/600Mi requests with no limits and the non-preempting `etcd-multicluster-member` class of equivalent value, through `spec.tuning` (#15, ADR-0057) | Throttling or eviction under ROSA control-plane load |
+| PVC size | Per-`HostedCluster` (`Managed.Storage.PersistentVolume.Size`, default `8Gi`) | Per-`Dataplane` template plus the per-quorum `spec.tuning.minimumDataVolumeSize`; a fresh claim takes max(template, floor, 2x quota) (#15, ADR-0057) | Must exceed 2x backend quota and oversized HCs |
+| Backup and restore | `HCPEtcdBackup` + OADP (`Managed`-only) | Management-cluster S3/KMS snapshot Jobs, on-demand trigger, retention pruning, SigV4 presigned creation-time restore (#6, ADR-0055 — Accepted) | Cutover coverage now exists on the outboard side |
+| Metrics | `ETCD_METRICS=extensive`, `etcd-metrics` proxy (`:2381`), `ServiceMonitor` | `--metrics=extensive` is the fixed baseline level (not user-settable); the secure scrape surface and `ServiceMonitor` remain absent (#20) | Cutover still removes HyperShift's `etcd` ServiceMonitor |
 | Cert renewal | CPO-managed rotation | cert-manager renews Secrets without member reload (#19) | Expiry cliff on member serving/peer certs |
 
 ## Decision
@@ -81,9 +87,9 @@ The skill conforms to `skills/README.md` (six sections, self-contained `### Step
 - **Negative / Accepted Trade-offs:**
   - Cutover incurs a bounded guest control-plane API outage (writes and reads paused while API servers are scaled to `0`) covering snapshot save, restore, `1 -> 3` learner convergence, and API-server startup. Guest workloads on worker nodes continue running.
   - Clusters using TechPreview `Managed.Shards` are excluded from single-endpoint `Managed -> Unmanaged` cutover.
-- **Current Limitations (unbuilt as of 2026-12-27):**
-  - Automated S3/KMS backup and declarative snapshot-restore bootstrap do not exist yet (#6).
-  - HyperShift-parity etcd tuning knobs (`quotaBackendBytes`, `snapshotCount`, TLS security profile, member requests/PriorityClass, per-quorum PVC sizing) and scheduled defragmentation do not exist yet (#15).
+- **Current Limitations (updated 2026-12-28):**
+  - Automated S3/KMS backup and the declarative snapshot-restore bootstrap exist and are witnessed (#6, [ADR-0055](0055-backup-restore-s3-kms-presigned.md)).
+  - HyperShift-parity tuning (`spec.tuning`: quota, snapshot count, TLS policy, requests/priority class, per-quorum PVC floor) and scheduled defragmentation exist on the #15 branch ([ADR-0057](0057-hypershift-parity-tuning-and-maintenance.md), Proposed — the kind drill and Tier-3 chain are unwitnessed, and legacy quorums keep their legacy render until adopted).
   - HyperShift-format client Secret projection (`etcd-client-*.crt`) and renewed-cert member rollout do not exist yet (#19).
   - `--metrics=extensive` and metrics/ServiceMonitor exposure do not exist yet (#20).
   - Per-consumer client certificates for post-migration cross-management-cluster HCP mobility remain separate (#3, ADR-0012).

@@ -9,7 +9,11 @@ ARG GO_VERSION=1.27.3
 ARG KIND_VERSION=v0.33.0
 ARG KUBECTL_VERSION=v1.37.2
 ARG KUBEBUILDER_VERSION=v4.16.0
-ARG ETCDCTL_VERSION=v3.5.35
+# etcdctl is the 3.6 release the top update rung measures (scripts/lib.sh
+# ETCD_VERSION_V2). The tuning drill's quota gauge reads Status.dbSizeQuota
+# from `endpoint status -w json`; a 3.5 etcdctl drops that field even
+# against a 3.6 server, so an older client fails the gauge by design.
+ARG ETCDCTL_VERSION=v3.6.16
 
 RUN dnf install -y --setopt=install_weak_deps=False \
       podman git make jq curl tar gzip less procps-ng findutils openssl skopeo \

@@ -23,16 +23,34 @@
 #                                           restored] -> update ->
 #                                           [mixed-arch, when MIXED_ARCH=1]
 #                                           -> assert_fleet_zero -> verify
+#   harness/aws/e2e/run.sh tuning           the #15 focused tuning
+#                                           acceptance, ALONE (below)
 #   harness/aws/e2e/run.sh <suite[:arg]>... explicit suites, in order
 #                                           (launch/operate/stop take
 #                                           :one|:three; failover, move,
 #                                           multi, readvertise, samename,
 #                                           pool, update, mixed-arch and
-#                                           verify take no
-#                                           argument; pool is bracketed
-#                                           by the operator redeploy and
-#                                           its restore, as in
-#                                           merge-batch)
+#                                           verify take no argument; pool
+#                                           is bracketed by the operator
+#                                           redeploy and its restore, as
+#                                           in merge-batch)
+#
+# tuning (#15, ADR-0057) is OPT-IN and runs ALONE: the single word
+# `tuning` is the whole mode, never a merge-batch step (the merge-batch
+# list above is unchanged) and never beside another word, flag or
+# argument. It is the focused tuning acceptance owed BESIDE a green
+# merge-batch (as its own chain), and it refuses to start beside any
+# standing EtcdCluster. Several suites run the harness-quorum sweep as
+# their own clean slate (update.sh and mixed-arch.sh included), so no
+# prefix is safe; every other mode naming tuning is refused by
+# harness/aws/e2e/chain-modes.sh as this script's FIRST act — exit 2,
+# before lib.sh is sourced (it reads the fleet), before any log or exit
+# file exists, before the EXIT trap is installed and before any step
+# runs. In the tuning mode the EXIT trap is scoped from the start: it
+# deletes NOTHING — no harness-quorum sweep, on success or failure,
+# TEARDOWN or not — and verifies the zero state read-only and fail-closed
+# (assert_fleet_zero_strict), failing the chain visibly on residue, which
+# is left as found. Every other mode keeps the #39 sweep unchanged.
 #
 # Markers (one per step, teed to the log and stdout):
 #   CHAIN_STEP: <n>/<total> <name> start=<UTC ISO-8601>
@@ -47,7 +65,9 @@
 # $AWS_STATE_DIR/chain-<ts>.exit holding rc=, stopped_at=, pass= and
 # fail= (the PASS/FAIL line counts of the whole log, the trap's own
 # zero-state lines included), elapsed=<n>s (the chain's wall clock) and
-# the CHAIN_RESULT line itself — the file is self-certifying: a green
+# the CHAIN_RESULT line itself, and the process exits with that same rc
+# (a residue verdict added by the trap is never a 0 exit beside a red
+# file) — the file is self-certifying: a green
 # chain reads `CHAIN_RESULT: PASS <n> FAIL 0 rc=0` with `stopped_at=-`
 # (scripts/sop-control/aws-verify-chain.sh checks exactly that). The
 # step markers keep their original prefixes (`CHAIN_STEP: <n>/<total>
@@ -56,13 +76,26 @@
 # operator's flags if the pool bracket changed them and the restore step
 # never ran, and skips the quorum clear + zero-state assert when
 # TEARDOWN=0 is set in the environment (debugging a broken chain on a
-# fleet you intend to keep dirty).
+# fleet you intend to keep dirty) — except in the tuning mode, whose trap
+# clears nothing and always runs the read-only zero-state assert.
 #
 # A step's own summary line ("== <suite>: N passed, M failed") and exit
 # code are its verdict; the runner never re-implements a suite's
 # assertions. The failure-domain policy is FAILURE_DOMAIN in the
 # environment (default cluster; the suites read it themselves).
 set -euo pipefail
+# The tuning mode rule holds BEFORE any live work (#15), for EVERY mode —
+# no word (smoke, merge-batch, a flag) bypasses it: lib.sh's sourcing below
+# already reads the fleet, so a mode naming tuning other than `tuning`
+# alone is refused here — nothing read, written or logged, no exit file,
+# no trap, no step.
+# shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
+source "$(dirname "$0")/chain-modes.sh"
+chain_mode_ok "$@" || {
+  printf 'usage: %s tuning — unsupported tuning mode: tuning runs alone (run any other suite as its own chain)\n' "$0" >&2
+  exit 2
+}
 # shellcheck source-path=SCRIPTDIR
 # shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
@@ -76,9 +109,11 @@ EXIT_FILE="$AWS_STATE_DIR/chain-$AWS_E2E_RUN_TS.exit"
 
 usage() {
   cat >&2 <<EOF
-usage: $0 smoke | merge-batch | <suite[:arg]>...
+usage: $0 smoke | merge-batch | tuning | <suite[:arg]>...
   smoke        launch one -> operate one -> stop one
   merge-batch  the full merge-batch gate (see the header comment)
+  tuning       the #15 focused tuning acceptance — opt-in, ALONE only
+               (never part of merge-batch, never beside another word)
   suites       launch:one|three operate:one|three stop:one|three
                failover move multi readvertise samename pool update
                mixed-arch verify
@@ -94,6 +129,11 @@ exec > >(tee -a "$LOG") 2>&1
 # One function per step; NEED_RESTORE brackets the pool act, whose
 # operator runs a THREE-port --endpoint-port-range (pool.sh's shape).
 NEED_RESTORE=0
+# BROAD_TEARDOWN — 1 (the #39 default): the EXIT trap sweeps every harness
+# quorum. The tuning mode sets it to 0 when the mode is selected, BEFORE
+# the trap is installed, and nothing sets it back: that chain's trap
+# deletes nothing.
+BROAD_TEARDOWN=1
 s_launch_one()     { "$E2E_DIR/launch.sh" one; }
 s_operate_one()    { "$E2E_DIR/operate.sh" one; }
 s_stop_one()       { "$E2E_DIR/stop.sh" one; }
@@ -124,6 +164,11 @@ s_update()         { "$E2E_DIR/update.sh"; }
 # architectures to member pods (a Graviton NodePool, #63), so merge-batch
 # runs it only when MIXED_ARCH=1; name it explicitly otherwise.
 s_mixed_arch()     { "$E2E_DIR/mixed-arch.sh"; }
+# The #15 focused tuning acceptance (ADR-0057) on EKS: opt-in, the whole
+# mode alone — never added to merge-batch, whose step count is unchanged.
+# It owns only what it creates (UID-registered, UID-preconditioned
+# deletes), so its chain never sweeps (the tuning mode below).
+s_tuning()         { bash "$E2E_DIR/tuning.sh"; }
 # The zero-state step fails the chain when its asserts fail (assert only
 # counts; the step converts the count into an exit code for run()).
 s_assert_zero() {
@@ -191,6 +236,12 @@ case "${1:-}" in
     if [ "${MIXED_ARCH:-0}" = 1 ]; then add_step mixed-arch s_mixed_arch; fi
     add_step assert-fleet-zero s_assert_zero
     add_step verify s_verify ;;
+  tuning)
+    # Alone only (chain-modes.sh refused every other form above; the count
+    # check is defence in depth). The trap is scoped before it exists.
+    [ $# -eq 1 ] || usage
+    BROAD_TEARDOWN=0
+    add_step tuning s_tuning ;;
   ""|-h|--help) usage ;;
   *)
     for spec in "$@"; do
@@ -226,7 +277,9 @@ run() {
 # them and the restore step never ran, clears every harness quorum with
 # the operators live, asserts the zero state, and writes the .exit file
 # with rc, stopped-at and the PASS/FAIL tallies. TEARDOWN=0 skips the
-# quorum clear and the zero-state assert (never the .exit file).
+# quorum clear and the zero-state assert (never the .exit file). The
+# tuning mode (BROAD_TEARDOWN=0) never clears anything: it only verifies
+# the zero state read-only, TEARDOWN or not.
 on_exit() {
   local rc="$?"
   local residue=0 before_failures pass fail chain_elapsed
@@ -238,7 +291,21 @@ on_exit() {
       printf '[chain] WARN: the operator restore failed — the fleet may still carry --endpoint-port-range=2379-2381\n'
     fi
   fi
-  if [ "${TEARDOWN:-1}" = 1 ]; then
+  if [ "${BROAD_TEARDOWN:-1}" = 0 ]; then
+    # The tuning mode (#15): no sweep, success or failure, TEARDOWN or not —
+    # tuning removed only its own UID-registered fixtures. The verification
+    # is read-only and fail-closed (a failed read is residue, never an empty
+    # fleet); residue is left exactly as found.
+    printf '[chain] teardown: scoped (tuning mode) — the chain deletes nothing; verifying the zero state read-only\n'
+    before_failures="$E2E_FAILURES"
+    ( assert_fleet_zero_strict && [ "$E2E_FAILURES" -eq "$before_failures" ] ) || residue=1
+    if [ "$residue" = 0 ]; then
+      printf '[chain] teardown: the zero state holds\n'
+    else
+      printf '[chain] teardown: ZERO STATE FAILED — residue left as found (nothing deleted): report it, never sweep it\n'
+      if [ "$rc" -eq 0 ]; then rc=1; fi
+    fi
+  elif [ "${TEARDOWN:-1}" = 1 ]; then
     printf '[chain] teardown: clearing harness quorums and asserting the fleet zero state\n'
     before_failures="$E2E_FAILURES"
     ( clear_harness_quorums ) || residue=1
@@ -265,6 +332,9 @@ on_exit() {
     printf 'elapsed=%ss\n' "$chain_elapsed"
     printf 'CHAIN_RESULT: PASS %d FAIL %d rc=%d\n' "${pass:-0}" "${fail:-0}" "$rc"
   } > "$EXIT_FILE"
+  # The process exits with the recorded rc, so a residue verdict the trap
+  # added is never a green exit code beside a red exit file.
+  exit "$rc"
 }
 trap on_exit EXIT
 

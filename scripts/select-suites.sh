@@ -53,13 +53,14 @@ case "$FORMAT" in markdown|env|targets) ;; *) usage ;; esac
 
 # Kind suites in producer (topological) order: create -> admission ->
 # scale -> readvertise -> consumer -> replace -> update -> destroy, then
-# the standalone suites. e2e-availability and e2e-recovery (ADR-0052) and
-# e2e-backup (#6, ADR-0055) are the self-contained drills, ordered
-# before the other standalone suites but never part of the fallback set:
-# they are owed by their change classes, not by every unrecognized diff.
+# the standalone suites. e2e-availability and e2e-recovery (ADR-0052),
+# e2e-backup (#6, ADR-0055) and e2e-tuning (#15, ADR-0057) are the
+# self-contained drills, ordered before the other standalone suites but
+# never part of the fallback set: they are owed by their change classes,
+# not by every unrecognized diff.
 ORDER=(e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer
        e2e-replace e2e-update e2e-destroy e2e-availability e2e-recovery
-       e2e-backup e2e-multi e2e-pvc perf-smoke)
+       e2e-backup e2e-tuning e2e-multi e2e-pvc perf-smoke)
 FULL_KIND=(e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer
            e2e-replace e2e-update e2e-destroy e2e-pvc)
 WITNESS_ORDER=(L0 W1 W2 readvertise-1voter failover perf)
@@ -105,6 +106,13 @@ kind_suite() {
     # sweeps standing quorums, deploys its own S3 mock and founds its own
     # backup and restored quorums.
     backup)      suites e2e-backup ;;
+    # The #15 tuning/maintenance drill (ADR-0057): self-contained and
+    # fail-fast — it refuses a non-empty fleet (standing quorums
+    # anywhere, fixture-name collisions, foreign plane templates) and
+    # founds its own baseline, legacy, PVC-guard and restored quorums,
+    # deploying its own S3 mock fixture (the backup drill's image) for
+    # its restore act.
+    tuning)      suites e2e-tuning ;;
     multi)       suites e2e-multi ;;
     pvc)         suites e2e-pvc; wit W1 ;;
     *)           return 1 ;;
@@ -167,6 +175,13 @@ classify() {
         case "$p" in
           internal/*|pkg/*) m=1; rule_storage ;;
         esac
+        # ADR-0057: the shared tuning surface (#15) — the single
+        # resolution/validation/flag render and the effective-config
+        # contract both operators and the webhook derive from — is
+        # proven live by the tuning drill on top of its storage rules.
+        case "$p" in
+          pkg/effectiveconfig/*|api/v1alpha1/effective_config.go) m=1; suites e2e-tuning ;;
+        esac
       else
         case "$p" in
           internal/controller/*placement*)
@@ -198,6 +213,16 @@ classify() {
         case "$p" in
           internal/controller/*backup*|internal/controller/*restore*|cmd/backup_upload*)
             m=1; suites e2e-backup ;;
+        esac
+        # ADR-0057: the tuning policy surface (#15) — the user-facing
+        # policy and its resolution, the durable adoption discriminator,
+        # the roll guards and the hub-coordinated defrag maintenance.
+        # The guards ride the update engine, so tuning.go owes the
+        # update suite beside its own drill.
+        case "$p" in
+          api/v1alpha1/tuning_types.go|api/v1alpha1/maintenance_types.go|internal/tuning/*) m=1; suites e2e-tuning ;;
+          internal/controller/tuning.go) m=1; suites e2e-tuning e2e-update ;;
+          internal/controller/maintenance.go) m=1; suites e2e-tuning ;;
         esac
         case "$p" in
           internal/controller/*update*|internal/controller/*version*|internal/controller/*drift*|internal/controller/*inplace*)

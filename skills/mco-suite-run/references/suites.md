@@ -16,6 +16,7 @@ that can include one are budgeted in multiples of it).
 | `smoke` | launch one → operate one → stop one | ~30–45 min |
 | `merge-batch` | launch one → verify → operate one → stop one → launch three → operate three → failover → stop three → move → multi → readvertise → samename → operators@2379-2381 → pool → operators restored → update → [mixed-arch when `MIXED_ARCH=1`] → assert-fleet-zero → verify (18 steps; 19 with the witness) | ~2.5–3.5 h (update alone is ~45–55 min) — see the measured baseline below |
 | explicit `<suite[:arg]>...` | the named suites, in order (pool is bracketed by the operator redeploy and its restore, as in merge-batch) | the sum of the suites' budgets |
+| `tuning` | the #15 focused tuning acceptance, ALONE: opt-in, never in merge-batch and never beside another word (any other mode naming tuning exits 2 before any live work); its trap deletes nothing and verifies the zero state read-only | ~3–4 h (the tuning section) |
 
 The runner prints `CHAIN_STEP: <n>/<total> <name> start=<UTC ISO-8601>`
 before each step, `CHAIN_STEP_DONE: <name> elapsed=<n>s end=<UTC
@@ -29,7 +30,9 @@ operator's flags if the pool bracket changed them, and writes
 `elapsed=<n>s` and the `CHAIN_RESULT:` line itself (the file is
 self-certifying: `scripts/sop-control/aws-verify-chain.sh` requires
 `CHAIN_RESULT: PASS <n≥1> FAIL 0 rc=0` and `stopped_at=-` in it). `TEARDOWN=0` in the environment skips the trap's
-clear-and-assert (debugging only).
+clear-and-assert (debugging only). The `tuning` mode is the exception:
+its trap never clears anything and always runs the read-only,
+fail-closed zero-state assert.
 
 ### The measured baseline (2026-12-02)
 
@@ -331,6 +334,138 @@ on its first suites.
 - **Teardown:** the suite deletes its own quorum and ends with the shared
   zero-state assert.
 
+### tuning (opt-in, alone)
+
+- **Proves:** #15's focused tuning acceptance (ADR-0057) on the EKS
+  fleet's real shape: PVC-backed members on the fleet's own data claim
+  template, the NLB endpoint, the ECR operand rungs. A: a fresh quorum
+  with no `spec.tuning` stores nothing in spec, is stamped Baseline, and
+  every READY VOTER pod (etcd lists exactly those voters) runs the
+  production baseline: args, 300m/600Mi requests, no limits, the
+  non-preempting member class, the observed identity pinned to the live
+  pod, a Bound 16Gi member-owned claim, an 8 GiB gauge on every endpoint.
+  B: a config-only roll under a continuous NLB writer, sampled for serial
+  restart (never more than one unhealthy voter), with bounded writer
+  failures and no lost writes. C1–C4: the fail-closed guards (curve
+  preferences refused at admission, including a server dry run under
+  `fieldValidation=Ignore`; QuotaReductionRejected; TLSDowngradeRejected;
+  PriorityClassMissing on a combined V1→V2 image + config roll) are
+  refused before any voter moves. Each DECLINED spec is then reverted
+  before any member rolled, and its gate must clear within a fixed bound
+  with nobody moved. That is a bounded revert of a refused change, not a
+  rollback of a running roll (R* below). The fixed C4 target then
+  converges serially under the writer. D: real fragmentation past both
+  thresholds; the hub cycle observed with the Raft leader last; real
+  reclaim on every endpoint; a clean close. D2: the next update, admitted
+  only after actual recovery (see the judgment boundary). E: a
+  seeded-legacy quorum stamped Legacy and rendering legacy; maintenance
+  alone adopts nothing; enrolling at template/2 keeps every claim (same
+  PVC UIDs) and the data (raft IDs, sentinels) through a serial roll;
+  clearing the field never reverts to the legacy render, and the baseline
+  8Gi raise is refused InsufficientCapacity on those claims. Re-declaring
+  template/2 (a revert of the declined change, before any member rolled)
+  clears the block within a bound. F: the per-quorum floor binds claims
+  above the template, and an 8Gi raise on them is refused before any
+  voter moves.
+- **NOT RUN on EKS** (printed as `NOTE  NOT RUN ON EKS — …` lines, never a
+  PASS):
+  - **G** — the restored 1→3 settings. Needs an S3 endpoint that both
+    operators reach: the kind S3 mock exists only in the kind registry,
+    and real S3 needs the backup IAM policy on the mgmt role, which is
+    standing fleet IAM.
+  - **E\*** — the kind act E's full 8Gi enrollment on 16Gi claims. Needs
+    every Dataplane's shared claim template re-stamped.
+  - **M\*** — a forced ambiguous defrag, an update held behind an
+    in-flight defrag dispatch, and backup/maintenance overlap. These need
+    fault injection into the control operator and a backup path.
+  - **R\*** — a rollback of a STALLED, RUNNING member roll. Needs a roll
+    wedged mid-quorum by fault injection. The C/E reverts above do not
+    stand in for it.
+
+  Evidence: G and E\* come from the kind `make e2e-tuning`. For M\*,
+  ADR-0057 Tier 1 names control-operator envtest; that coverage is
+  claimed there and cannot be verified from the harness checkout, which
+  does not carry the operator modules. No live or envtest evidence for
+  R\* can be verified from here.
+- **Preconditions** (all proven by a read-only preflight before any write;
+  a failure there refuses the run):
+  - zero EtcdClusters in any namespace (the suite never sweeps a quorum),
+    and the fleet at the chain's zero state
+  - the #15 CRDs and operators on this branch (`registry.sh all` +
+    `deploy.sh all`)
+  - ECR's V1/V2 composed indexes equal to the committed cache digests,
+    both arches read back
+  - every Dataplane Ready with the fleet's one gp3 data template, sized
+    4–13Gi and the same on every plane
+  - `etcd-gp3` (WaitForFirstConsumer) and the non-preempting
+    `etcd-multicluster-member` class on every plane
+  - the C4 class `eqo-tuning-missing-class` ABSENT everywhere
+  - no fixture-name collision
+- **Args:** none. Opt-in only: never a `merge-batch` step (the
+  merge-batch count is unchanged). The ONE supported mode is the single
+  word `tuning`, run as its own chain (`run.sh tuning`, `--mode tuning`,
+  `MCO_CHAIN_MODE=tuning`).
+
+  Every other mode naming tuning is refused before any live work (exit 2
+  from `run.sh` and `aws-verify-chain.sh`, exit 1 from Step 2, each with
+  `chain mode: tuning runs alone`) by `harness/aws/e2e/chain-modes.sh`.
+  `run.sh` applies it as its first act, before it sources the fleet
+  library, writes a log or exit file, installs its EXIT trap or runs any
+  step. Refused, for example:
+  - a prefix or suffix suite: `update tuning`, `mixed-arch tuning`,
+    `verify tuning`, `verify update tuning`, `tuning update`,
+    `launch:one tuning`. `update.sh`, `mixed-arch.sh` and other creator
+    suites run `clear_harness_quorums` as their own clean slate, so no
+    prefix is safe;
+  - a composite mode or flag beside it: `smoke tuning`,
+    `merge-batch tuning`, `--help tuning`;
+  - tuning twice, `tuning:<arg>`, or `tuning <arg>`.
+
+  Run any other suite as its own chain, one at a time. Modes without
+  tuning (smoke, merge-batch, `update verify`, every other suite list)
+  are unchanged.
+- **Duration budget:** ~3–4 h. It runs five rolls, waits out the fixed
+  10-minute maintenance cadence, and launches three PVC-backed quorums one
+  at a time.
+- **Tally:** roughly 180–200 PASS rows (unmeasured; the zero-state tail
+  scales with the plane count) plus the NOT-RUN NOTE lines. A missing act
+  is never counted as a pass.
+- **Judgment boundary:**
+  - An ambiguous outcome sampled during D is a FAIL: either a cool-down
+    or a durable recovery claim (`status.maintenance.recovery` present).
+    The suite then holds every further disruptive act until ACTUAL
+    recovery. That means: no recovery claim, no `status.maintenance.action`
+    intent, no pending cycle, no running cool-down, exactly one
+    MaintenanceDefrag condition and it is False, QuorumHealthy True, and
+    the voters ready. A malformed maintenance record holds too. A claim
+    still on record is unsettled even after its cool-down expired. Never
+    shorten that wait.
+  - A refusal reason other than the expected one is a product finding
+    (`Updating=False/<reason>`).
+  - A changed PVC UID across E3 is a retention defect, never flake.
+  - The suite writes no Dataplane, StorageClass, PriorityClass or operator
+    flag. A shared-object drift reported at the tail (a replaced UID or a
+    changed template) is someone else's write: report it, never "restore" it.
+- **Teardown:** each quorum is retired by a UID-preconditioned delete as
+  soon as its acts are done, then the suite removes its own client
+  namespace. It proves the shared objects untouched and ends with the
+  fail-closed zero-state assert (`assert_fleet_zero_strict`). On a
+  mid-run death or refusal, the suite's own EXIT trap removes only what
+  it registered: one UID-preconditioned delete per fixture, bounded, and
+  idempotent. The tuning chain's EXIT trap never sweeps, whether on
+  success, failure or `TEARDOWN=0`. It verifies
+  the zero state read-only and fail-closed: a failed read is residue.
+  Anything left is reported (`ZERO STATE FAILED — residue left as found`)
+  and the chain fails; it is never deleted. Examples: a pre-existing or
+  late-arriving labelled quorum, a same-name successor, a replaced UID,
+  an unverified delete. Leave it as found (SKILL.md Step 5).
+  Offline regression: `harness/aws-tuning-safety-test.sh` (the suite's
+  parts) and `harness/aws-tuning-chain-test.sh` (the real runner end to
+  end, against a stubbed fleet API). The chain test's refusal and
+  early-failure scenarios run the real `tuning.sh`; its green tuning
+  path and every other suite are STAND-INS, so it proves the runner's
+  modes, refusals, trap and exit status, never a live act.
+
 ### verify
 
 - **Proves:** the fleet's paths and policies as PASS/FAIL rows (the
@@ -411,7 +546,10 @@ e2e-replace e2e-update e2e-destroy e2e-pvc`).
 Tier 2 kind suites run in producer order — `e2e-create` →
 `e2e-admission` → `e2e-scale` → `e2e-readvertise` → `e2e-consumer` →
 `e2e-replace` → `e2e-update` → `e2e-destroy` — with the self-contained
-`e2e-multi`, `e2e-pvc` and `perf-smoke` after them. `make warm-ladder`
+`e2e-multi`, `e2e-pvc` and `perf-smoke` after them, and the
+self-contained drills (`e2e-availability`, `e2e-recovery`,
+`e2e-backup`, `e2e-tuning`) owed by their own change classes and never
+part of the fallback set. `make warm-ladder`
 pre-pulls the update ladder's rungs onto the kind nodes first so
 `e2e-update` never meets a cold registry pull (`CanaryTimedOut`); run
 `make update-pairs` on the host before it (the update suite's replace /
@@ -428,6 +566,7 @@ and the suite fails closed without them).
 | API types or admission webhook (`member:`/`control:` `api/**`, `internal/webhook/**`) | `e2e-create e2e-admission e2e-update e2e-destroy` | — | merge-batch |
 | placement / failure-domain / zone / dataplane selection | `e2e-create e2e-scale e2e-replace e2e-destroy e2e-multi` | perf (density headroom) | merge-batch |
 | update / version classifier / drift / in-place intent | `e2e-update`, `e2e-pvc` | L0, W1 | merge-batch (the T0/T1/R1/R3 witnesses live in `update`) |
+| workload tuning / effective configuration / hub-coordinated maintenance (`member:pkg/effectiveconfig/**`, `member:api/v1alpha1/effective_config.go`, `control:api/v1alpha1/{tuning,maintenance}_types.go`, `control:internal/tuning/**`, `control:internal/controller/{tuning,maintenance}.go`) | the tuning drill `e2e-tuning`; the control roll guards additionally owe `e2e-update` | — | merge-batch, plus the focused opt-in `tuning` chain (`--mode tuning`) |
 | storage / PVC / data hygiene / member pod template (`member:internal/**`, `member:pkg/**`, `control:internal/controller/*project*`, `*pvc*`, `*claim*`) | `e2e-create e2e-scale e2e-readvertise e2e-replace e2e-update e2e-destroy e2e-pvc` | W1, W2, readvertise-1voter | `readvertise` (PVC-backed node loss), merge-batch |
 | endpoint / VIP / NLB / IAM / AWS or OpenShift scripts (`control:internal/endpoint/**`, `control:config/aws/iam/**`, `aws/**`, `scripts/aws/**`, `scripts/openshift/**`, `harness/aws/**`) | `e2e-create e2e-consumer e2e-destroy e2e-multi`; the selector flags `aws-touching=true` | failover (endpoint tier) | **owes live AWS/ROSA verification:** `verify`, `launch:one operate:one stop:one`, `pool`, then merge-batch |
 | CRD shape (a spec field added/removed) | kind reset (`clusters-down/up`, `make images deploy`) then the full set — a rebuilt fleet has no stale CRD | — | `deploy.sh fleet-reset --confirm-fleet-reset`, then merge-batch |
