@@ -1,58 +1,64 @@
 ---
 name: mco-quorum-lifecycle
-description: "Launch, use and stop one EtcdCluster on the fleet with raw kubectl — the acceptance-8 pilot: apply a harness-quorum-labelled quorum (aws-nlb provider, no host, no port: the operator assigns the slot), kubectl wait on QuorumHealthy/EndpointReady, read status.endpoint and status.placement, exercise it the way a consumer does (etcdctl through a client pod on the spare plane with the quorum's client Secret: put/get, member list, endpoint health, txn, TLS rejections), then stop it and wait for every per-plane namespace, PVC and PV to be gone. One- and three-member profiles via a parameter. Move (Dataplane delete -> evacuation) and a second coexisting quorum are optional teardown-mode acts. CI equivalent: the launch/operate/stop suites."
+description: "Launch, use and stop one EtcdCluster on the fleet through the AWS e2e suites — the acceptance-8 pilot: harness/aws/e2e/launch.sh one|three (clean slate, a harness-quorum-labelled aws-nlb quorum with no host and no port, QuorumHealthy/EndpointReady, placement, per-member and endpoint-tier asserts), then independent read-backs of the conditions, status.endpoint, status.placement, the member pods/Services/claims/advertisement and etcdctl member list/health/status through kubectl exec; operate.sh one|three (a consumer on the spare plane: put/get through status.endpoint, per-member reads, txn, TLS rejections) with a settled-state read-back. One- and three-member profiles via MCO_QUORUM_PROFILE, the failure-domain policy via FAILURE_DOMAIN. Teardown: stop.sh with its namespace/claim/volume read-back, then the optional move.sh (Dataplane delete -> evacuation) and multi.sh (coexisting quorums through the shared NLB pool) acts, each behind a foreign-member precondition and followed by a fleet-whole read-back."
 ---
 
-# Quorum lifecycle with raw kubectl (launch → operate → stop)
+# Quorum lifecycle (launch → operate → stop)
 
-The pilot of the SOP contract (#45 acceptance 8): everything the
-`launch.sh` / `operate.sh` / `stop.sh` suites do, as raw `kubectl` calls
-a careful junior operator can follow literally — same names, same
-labels, same waits, no suite script in sight. The quorum declares
-`provider: aws-nlb` with **no host and no port** (ADR-0031/0043): the
-control operator picks the listener slot on its NLB pool and publishes
-the consumer URL in `status.endpoint`; the skill never creates, syncs or
-detaches an AWS resource. Placement is the operator's too
-(ADR-0039): the spec names no plane, and the skill reads the result from
-`status.placement.current`.
+The pilot of the SOP contract (#45 acceptance 8): one quorum's whole
+life through the suites that own it — `harness/aws/e2e/launch.sh`,
+`operate.sh`, `stop.sh` — with the judgment and the independent
+read-backs here. The quorum declares `provider: aws-nlb` with **no host
+and no port** (ADR-0031/0043): the control operator picks the listener
+slot on its NLB pool and publishes the consumer URL in
+`status.endpoint`; nothing here creates, syncs or detaches an AWS
+resource. Placement is the operator's too (ADR-0039, load-aware per
+ADR-0048): the spec names no plane, and every read-back takes the
+planes from `status.placement.current`. On the data planes the quorum
+lives in its fleet namespace `status.fleet.id` (ADR-0049) — never the
+EtcdCluster name, never the control-side namespace.
 
-CI equivalent: `harness/aws/e2e/launch.sh`, `operate.sh`, `stop.sh`
-(one profile per invocation); the chain runner
-(`harness/aws/e2e/run.sh smoke`) is the scripted form of this whole
-skill.
+The chain runner (`harness/aws/e2e/run.sh smoke`, `mco-suite-run`) is
+the scripted form of this whole skill.
 
 ## Inputs
 
 - The site binding and fleet shape, already loaded in the shell that
   runs the steps (Step 0 confirms; the control runner loads them via
   CLAUDE_ENV_FILE, a human operator sources them once in their own
-  shell). Shape values it relies on: `DATA_PLANES`, `NODE_LAUNCH_S`,
-  `MEMBER_STORAGE_CLASS`, `ENDPOINT_PORT_RANGE` (default 2379-2428).
-- **Profile parameter** — `MCO_QUORUM_PROFILE` in the environment of
-  the shell that runs the steps: `one` (default; `eqo-one`, 1 member on
-  dp1) or `three` (`eqo-three`, 3 members on dp1–dp3). Every step reads
-  it itself (shell state does not persist between steps); the control
-  runner passes it via `--task`, a human exports it once. The
-  failure-domain policy is `cluster` (the suites' default;
-  `clusterZone` is the suites' `FAILURE_DOMAIN` variant, not this
-  skill's).
+  shell). Shape values it relies on: `DATA_PLANES`,
+  `MEMBER_STORAGE_CLASS`, `NODEPORT_RANGE_START`, `NODEPORT_RANGE_END`,
+  `ENDPOINT_PORT_RANGE` (default 2379-2428).
+- **Profile** — `MCO_QUORUM_PROFILE`: `one` (default; `eqo-one`, 1
+  member) or `three` (`eqo-three`, 3 members). **Policy** —
+  `FAILURE_DOMAIN`: `cluster` (default) or `clusterZone` (the suites
+  then also assert one distinct zone per member). Every step reads
+  them itself (shell state does not persist between steps); the
+  control runner forwards both through CLAUDE_ENV_FILE
+  (`scripts/sop-control/run.sh`), a human exports them once.
 - State: `$AWS_STATE_DIR/kubeconfig` (contexts) and
   `$AWS_STATE_DIR/images.env` (the ECR operand digest
   `ECR_ETCD_IMAGE_V2`, written by `mco-aws-registry`). The quorum
-  namespace and the delivered rung are read from `scripts/lib.sh` where
-  a step needs them.
-- The spare plane is `dp4` (the fleet's `DATA_PLANES` minus the
-  profile's planes): it hosts no member, so its pod reaches the quorum
-  across the Transit Gateway like a real consumer.
+  namespace is read from `scripts/lib.sh`.
+- The consumer side: `operate.sh` runs its client pod on `dp4` (the
+  suites' fixed `CLIENT_DP`). When placement left dp4 without a member
+  of the quorum, the client reaches it across the Transit Gateway like a
+  real consumer. Placement is load-aware, so Step 5 shows whether dp4
+  hosts one.
 
 ## Preconditions
 
-The fleet must be built and launched (`mco-launch-eks`): clusters
-ACTIVE, both operators deployed, every Dataplane Ready, the ECR operand
-mirrored. Step 1 is that check. No quorum of the chosen name may stand
-(Step 2) — a standing one means the Teardown section ran short, so run
-it first (or pick the other profile). Other harness quorums may coexist
-(operator-assigned ports); foreign quorums are never touched.
+The fleet must be built and launched (`mco-launch-eks`): both operators
+deployed, every Dataplane Ready, the ECR operand mirrored (Step 1). The
+suites start from a clean slate: `launch.sh`, `move.sh` and `multi.sh`
+each delete EVERY harness-labelled quorum on the fleet first (the
+`clear_harness_quorums` helper, operators live so the finalizers do the
+cleanup) — Step 2 lists what that would remove, and a harness quorum
+other than this profile's own is an escalation, not a silent loss.
+Foreign (unlabelled) quorums are never deleted by the suites; but a
+Dataplane deletion evacuates every member on that plane, foreign ones
+included, so each optional teardown act first proves its plane hosts no
+foreign member (Steps 12 and 15).
 
 ## Procedure
 
@@ -63,568 +69,336 @@ Expect: one line: `<profile> <region> <fleet> <member-count>`
 Success: all four fields are non-empty and the member count matches the shape (`AWS_CLUSTERS` in scripts/aws/params.env)
 On failure: stop — the binding is not loaded. Under the control runner that means CLAUDE_ENV_FILE is not set; a human operator loads it once in their own shell with `set -a; source scripts/aws/site.env; source scripts/aws/params.env; set +a; export AWS_STATE_DIR="$PWD/state/aws/$FLEET.$AWS_REGION"` (from the repository root) and re-runs this step
 Idempotent: yes (read-only)
-CI equivalent: `scripts/aws/lib.sh` sourcing the binding before params.env
 
-### Step 1: prove the fleet is launched (operators and Dataplanes)
+### Step 1: prove the fleet is launched (operators, Dataplanes, operand)
 Command:
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
+    echo "control operator $(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
       -n etcd-multicluster-operator get deployment etcd-multicluster-operator-controller-manager \
-      -o jsonpath='{.status.readyReplicas}/{.status.replicas}{"\n"}'
+      -o jsonpath='{.status.readyReplicas}/{.status.replicas}')"
     for dp in "${DATA_PLANES[@]}"; do
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" \
+      echo "$dp member operator $(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" \
         -n etcd-multicluster-member-operator get deployment etcd-multicluster-member-operator-controller-manager \
-        -o jsonpath='{.status.readyReplicas}/{.status.replicas}{"\n"}'
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplane "$dp" \
-        -o jsonpath='{.metadata.name}={.status.conditions[?(@.type=="Ready")].status}{"\n"}'
+        -o jsonpath='{.status.readyReplicas}/{.status.replicas}') Dataplane Ready=$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" \
+        --context "$FLEET-mgmt" get dataplane "$dp" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')"
     done
-Expect: one `1/1` line for the control operator, then per data plane a `1/1` line and a `<dp>=True` line
-Success: every operator Deployment reports ready and every Dataplane reports `Ready=True` — a quorum projects Members through exactly these operators and planes
-On failure: stop — run `mco-launch-eks` first; if every context times out at once, see the failure taxonomy
+    echo "operand: $(sed -n 's/^ECR_ETCD_IMAGE_V2=//p' "$AWS_STATE_DIR/images.env")"
+Expect: `control operator 1/1`, one `<dp> member operator 1/1 Dataplane Ready=True` line per data plane, and `operand: <ecr-registry>/<repo>@sha256:<digest>`
+Success: every operator Deployment reports ready, every Dataplane reports `Ready=True`, and the operand is a digest reference — a quorum projects Members through exactly these operators and planes
+On failure: stop — run `mco-launch-eks` (and `mco-aws-registry` for a missing operand) first; if every context times out at once, see the failure taxonomy
 Idempotent: yes (read-only)
-CI equivalent: `scripts/aws/verify.sh` (its operator rows)
 
-### Step 2: prove no quorum of the chosen name stands
+### Step 2: list what launch.sh's clean slate will delete
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
-    case "$profile" in
-      one) qname=eqo-one ;;
-      three) qname=eqo-three ;;
-      *) echo "MCO_QUORUM_PROFILE must be one or three (got '$profile')"; exit 1 ;;
-    esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" get etcdcluster "$qname" -o name 2>&1 | tail -1
-Expect: `Error from server (NotFound)` naming `etcdclusters.etcd-multicluster.managed.openshift.io "<qname>"` (or the object name if one stands)
-Success: the get answers NotFound — the name is free for a clean-slate create; the suites reach the same slate by deleting every harness quorum (their `clear_harness_quorums`), this skill only needs ITS name free
-On failure: stop — a quorum of this name stands (an earlier run's); run this skill's Teardown section first, then re-run from Step 0
+    case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) echo "MCO_QUORUM_PROFILE must be one or three (got '$profile')"; exit 1 ;; esac
+    case "${FAILURE_DOMAIN:-cluster}" in cluster|clusterZone) ;; *) echo "FAILURE_DOMAIN must be cluster or clusterZone (got '$FAILURE_DOMAIN')"; exit 1 ;; esac
+    echo "profile $profile -> $qname, failureDomain ${FAILURE_DOMAIN:-cluster}"
+    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get etcdclusters -A -l harness-quorum=true \
+      -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' | while read -r q; do
+      [ -n "$q" ] || continue
+      case "$q" in */"$qname") echo "own: $q (launch.sh deletes and recreates it)" ;; *) echo "OTHER: $q" ;; esac
+    done
+Expect: the profile line, then zero or more `own:` / `OTHER:` lines
+Success: no `OTHER:` line — the clean slate removes at most this profile's own earlier quorum (a standing one is an earlier run's, and launch.sh recreates it from scratch)
+On failure: escalate: `harness quorums <the OTHER names> stand; launch.sh deletes every harness quorum (its clean slate) — confirm they may go, or let their owner tear them down first`
 Idempotent: yes (read-only)
-CI equivalent: `harness/aws/e2e/launch.sh` (its clean slate)
 
-### Step 3: apply the EtcdCluster (aws-nlb provider, no host, no port)
+### Step 3: launch the quorum
 Command:
-    profile="${MCO_QUORUM_PROFILE:-one}"
-    case "$profile" in
-      one) qname=eqo-one; qmembers=1 ;;
-      three) qname=eqo-three; qmembers=3 ;;
-      *) echo "MCO_QUORUM_PROFILE must be one or three (got '$profile')"; exit 1 ;;
-    esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    image="$(sed -n 's/^ECR_ETCD_IMAGE_V2=//p' "$AWS_STATE_DIR/images.env")"
-    delivered="$(sed -n 's/^ETCD_DELIVERED_V2="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
-    [ -n "$image" ] || { echo "no ECR_ETCD_IMAGE_V2 in \$AWS_STATE_DIR/images.env — run mco-aws-registry"; exit 1; }
-    [ -n "$delivered" ] || { echo "no ETCD_DELIVERED_V2 in scripts/lib.sh — SHAPE-DEFECT"; exit 1; }
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" apply -f - <<EOF
-    apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
-    kind: EtcdCluster
-    metadata:
-      name: $qname
-      namespace: $qns
-      labels:
-        # Harness-owned (#18 steer): fleet-wide listings ignore foreign
-        # quorums on the shared fleet; cleanup names exact objects.
-        harness-quorum: "true"
-    spec:
-      members: $qmembers
-      image: $image
-      deliveredVersion: "$delivered"
-      failureDomain: cluster
-      endpoint:
-        provider: aws-nlb
-    EOF
-Expect: one line: `etcdcluster.etcd-multicluster.managed.openshift.io/<qname> created` (or `unchanged` on a re-run)
-Success: re-reading the object shows `spec.members` = the profile's member count, `spec.endpoint.provider` = aws-nlb, an empty `spec.endpoint.host` and an empty `spec.endpoint.port` (the operator assigns the slot), and the `harness-quorum: "true"` label — the label is what every fleet-wide harness listing and the zero-state checks scope to
-On failure: stop — an admission denial names the field the webhook rejected (check the message); a wrong member count means the profile parameter was not `one` or `three`
-Idempotent: yes (kubectl apply on the same spec is a no-op)
-CI equivalent: `harness/aws/e2e/launch.sh` (its apply block)
+    harness/aws/e2e/launch.sh "${MCO_QUORUM_PROFILE:-one}"
+Expect: `[launch.sh] no harness quorums to clear` (or `deleting harness EtcdClusters: <list>`), `[launch.sh] creating EtcdCluster <qname> (<n> member(s), placement load-aware and control-selected; failureDomain <policy>)`, `[launch.sh] ready: QuorumHealthy=True`, `[launch.sh] ready: EndpointReady=True on <qname>`, `[launch.sh] endpoint https://<nlb-dns>:<port> healthy <s>s after apply`, `[launch.sh] <qname> placed on: <planes>`, then `PASS  <row>` lines (placement and failure domain, per placed plane: Member exists, pod Running/Ready on an ordinary worker, advertisement == the pod's node IP, Local Service with the SAN check on, the ECR operand by digest, the data claim Bound on the gp3 class and mounted, the status NodePorts published, a ready EndpointSlice; then member list, endpoint health, endpoint status, status.endpoints, EndpointReady, the pool slot, an empty `spec.endpoint.host`, target-group targets == member pod IPs), the member list and endpoint status tables, and last `== launch.sh: <n> passed, 0 failed`. About 15–25 min (one Karpenter node launch per member in parallel; a brand-new pool NLB adds 2–5 min)
+Success: Steps 4–7 read the converged quorum back independently: healthy, published, placed, every member serving
+On failure: stop — report every `FAIL  <row>` line, the closing tally and the failure-state file the suite names (`state/aws-deploy/failure-<qname>.txt`); a member stuck Pending means its plane cannot launch a node, a peer x509 error a SAN/advertisement defect (failure taxonomy). A flake (a lagging target registration) may be re-run once: the suite starts over from its clean slate
+Idempotent: yes (the clean slate deletes and recreates the profile's quorum)
 
-### Step 4: wait for QuorumHealthy=True
+### Step 4: read back the quorum's spec, conditions and consumer URL
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" wait --for=condition=QuorumHealthy "etcdcluster/$qname" \
-      --timeout="$((5 * ${NODE_LAUNCH_S:-180}))s"
-Expect: one line: `etcdcluster.etcd-multicluster.managed.openshift.io/<qname> condition met`
-Success: the quorum is healthy — every member pod was scheduled (each plane launches its node on demand, about NODE_LAUNCH_S per member, in parallel across planes — the 5 × NODE_LAUNCH_S budget covers a slow launch plus a retry), etcd formed, and the operator's health probe answers
-On failure: stop — report the EtcdCluster's `status.conditions` (a member stuck Pending means its plane cannot launch a node; a peer x509 error means a SAN/advertisement defect — see the failure taxonomy)
-Idempotent: yes (wait on a converged condition returns at once)
-CI equivalent: `harness/aws/e2e/launch.sh` (its QuorumHealthy wait)
+    echo "mirrored operand: $(sed -n 's/^ECR_ETCD_IMAGE_V2=//p' "$AWS_STATE_DIR/images.env")"
+    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" get etcdcluster "$qname" -o json \
+      | jq -r '"label=\(.metadata.labels["harness-quorum"]) members=\(.spec.members) failureDomain=\(.spec.failureDomain)",
+               "provider=\(.spec.endpoint.provider) host=[\(.spec.endpoint.host // "")] port=[\(.spec.endpoint.port // "")]",
+               "image=\(.spec.image)",
+               "QuorumHealthy=\([.status.conditions[]? | select(.type == "QuorumHealthy") | .status][0]) EndpointReady=\([.status.conditions[]? | select(.type == "EndpointReady") | .status][0])",
+               "endpoint=\(.status.endpoint)", "fleet.id=\(.status.fleet.id)"'
+Expect: the mirrored operand, then `label=true members=<1|3> failureDomain=<policy>`, `provider=aws-nlb host=[] port=[]`, `image=<same digest reference>`, `QuorumHealthy=True EndpointReady=True`, `endpoint=https://<nlb-dns>:<port>` and `fleet.id=<prefix>-<hash>`
+Success: the `harness-quorum: "true"` label is set (every fleet-wide harness listing and the zero-state checks scope to it), `spec.members` is the profile's count, the policy is `${FAILURE_DOMAIN:-cluster}`, the provider is aws-nlb with an empty host and port (the operator assigns the slot), the image is the mirrored digest, both conditions are `True` — for an aws-nlb quorum EndpointReady means the listener exists AND every target is healthy (ADR-0031 D1) — and `status.endpoint` is an `https://` URL whose port lies inside `ENDPOINT_PORT_RANGE`
+On failure: stop — read `status.conditions` (EndpointReady reasons `ProviderNotConfigured`, `PortConflict`, `NoTargets`, `TargetsUnhealthy`) and the control operator's logs before touching AWS
+Idempotent: yes (read-only)
 
-### Step 5: wait for EndpointReady=True and read the consumer URL
+### Step 5: read back the placement the operator chose
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" wait --for=condition=EndpointReady "etcdcluster/$qname" --timeout=600s
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" get etcdcluster "$qname" -o jsonpath='{.status.endpoint}{"\n"}'
-Expect: the condition-met line, then one URL line: `https://<nlb-dns>:<port>`
-Success: `status.endpoint` is a `https://` URL whose port lies inside `ENDPOINT_PORT_RANGE` (default 2379-2428) — for an aws-nlb quorum EndpointReady means the listener exists AND every target of the quorum's target group is healthy (ADR-0031 D1), and the URL is the operator's pick, never a spec declaration
-On failure: stop — a missing `status.endpoint` after the wait means the operator's aws-nlb path failed; read `status.conditions` (EndpointReady reasons like `ProviderNotConfigured`, `PortConflict`, `NoTargets`, `TargetsUnhealthy`) and the control operator's logs before touching AWS
-Idempotent: yes (read-only once converged)
-CI equivalent: `harness/aws/e2e/launch.sh` (its EndpointReady wait + `quorum_endpoint`)
-
-### Step 6: read the placement the operator chose
-Command:
-    profile="${MCO_QUORUM_PROFILE:-one}"
-    case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" get etcdcluster "$qname" -o jsonpath='{.spec.members}{"\n"}'
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" get etcdcluster "$qname" \
-      -o jsonpath='{range .status.placement.current[*]}{.name} {.member}{"\n"}{end}'
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" get etcdcluster "$qname" -o jsonpath='target: {.status.placement.target[*].name}{"\n"}'
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" get etcdcluster "$qname" \
-      -o jsonpath='{range .status.memberStatuses[*]}{.dataPlane} {.name} {.clientEndpoint} {.peerEndpoint}{"\n"}{end}'
-Expect: the member count, one `<plane> <member>` row per member (member names carry the `-a`/`-b` suffix, not the plane's name), the target plane list, and one status row per member with its client and peer URLs
-Success: `status.placement.current` counts `spec.members`, its plane names are pairwise distinct (the `cluster` policy), `target` equals `current` set-wise (a settled quorum — nothing in flight), and every memberStatus carries both endpoints — the founding set is the first eligible planes in name order, which is dp1 for `one` and dp1,dp2,dp3 for `three` on this fleet's shape
+    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" get etcdcluster "$qname" \
+      -o jsonpath='{range .status.placement.current[*]}current {.name} {.member}{"\n"}{end}target: {.status.placement.target[*].name}{"\n"}{range .status.memberStatuses[*]}status {.dataPlane} {.name} {.clientEndpoint} {.peerEndpoint}{"\n"}{end}PlacementVerified={.status.conditions[?(@.type=="PlacementVerified")].status}{"\n"}'
+Expect: one `current <plane> <member>` row per member (member names carry the `-a`/`-b` suffix, not the plane's name), the target plane list, one `status <plane> <member> <client-url> <peer-url>` row per member, and `PlacementVerified=True`
+Success: `placement.current` counts `spec.members`, its plane names are pairwise distinct (both policies promise distinct planes), `target` equals `current` set-wise (settled — nothing in flight), every memberStatus carries both URLs with ports inside `$NODEPORT_RANGE_START`–`$NODEPORT_RANGE_END`, and `PlacementVerified=True`
 On failure: retry once — placement settles with health; a target that keeps differing from current means a placement change is mid-flight (report the two lists)
 Idempotent: yes (read-only)
-CI equivalent: `harness/aws/e2e/launch.sh` (its `placement_settled` assert)
 
-### Step 7: per-member read-backs on the planes the operator chose
+### Step 6: read back every member on the planes the operator chose
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    tmp="$(mktemp -d)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" get etcdcluster "$qname" -o json \
-      | jq -r '.status.placement.current[] | [.name, .member] | @tsv' > "$tmp/placement.tsv"
-    while IFS=$'\t' read -r plane member; do
+    fid="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" get etcdcluster "$qname" -o jsonpath='{.status.fleet.id}')"
+    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" get etcdcluster "$qname" \
+      -o jsonpath='{range .status.placement.current[*]}{.name} {.member}{"\n"}{end}' | while read -r plane member; do
       [ -n "$member" ] || continue
-      echo "== $plane / $member"
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$plane" \
-        -n "$qname" get member "$member" -o name
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$plane" \
-        -n "$qname" get pod "$member" \
-        -o jsonpath='pod: {.status.phase}/{.status.conditions[?(@.type=="Ready")].status} on {.spec.nodeName}{"\n"}'
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$plane" \
-        -n "$qname" get service "$member" \
+      echo "== $plane / $member (namespace $fid)"
+      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$plane" -n "$fid" get pod "$member" \
+        -o jsonpath='pod: {.status.phase}/{.status.conditions[?(@.type=="Ready")].status} on {.spec.nodeName} hostIP {.status.hostIP}{"\n"}'
+      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$plane" -n "$fid" get service "$member" \
         -o jsonpath='svc: client={.spec.ports[?(@.name=="client")].nodePort} peer={.spec.ports[?(@.name=="peer")].nodePort} policy={.spec.externalTrafficPolicy}{"\n"}'
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$plane" \
-        -n "$qname" get pvc "$member-data" \
+      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$plane" -n "$fid" get pvc "$member-data" \
         -o jsonpath='pvc: {.status.phase} on {.spec.storageClassName}{"\n"}'
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$plane" \
-        -n "$qname" get member "$member" \
-        -o jsonpath='advertisement: {.spec.advertisement.address} (node {.spec.advertisement.nodeName}){"\n"}'
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$plane" \
-        -n "$qname" get pod "$member" -o jsonpath='pod hostIP: {.status.hostIP}{"\n"}'
-    done < "$tmp/placement.tsv"
-    rm -rf "$tmp"
-Expect: per member a header and five rows (member name, pod phase/ready/node, service NodePorts and policy, PVC phase/class, advertisement address/node, pod hostIP)
-Success: every member pod is `Running/True` on an ordinary worker, its Service publishes the client and peer NodePorts with `externalTrafficPolicy: Local`, its `<member>-data` claim is `Bound` on `$MEMBER_STORAGE_CLASS`, and the member advertises its pod's node IP (`spec.advertisement.address` == the pod's `status.hostIP`, and the node names agree) — the quorum's fleet namespace on each data plane is `status.fleet.id` (`$(fleet_ns <mgmt-ns> <qname>)` in `harness/e2e/lib.sh`; prefix + short hash, NOT the EtcdCluster name and NOT the mgmt-side namespace — ADR-0049)
-On failure: stop — report the member and the row; a PVC stuck Pending means the StorageClass is missing on that plane (`mco-launch-eks` Step 6); an advertisement that disagrees with the pod's hostIP is a product defect
+      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$plane" -n "$fid" get member "$member" \
+        -o jsonpath='member: advertises {.spec.advertisement.address} (node {.spec.advertisement.nodeName}) status.nodeIP {.status.nodeIP}{"\n"}'
+    done
+Expect: per member a header and four rows: the pod (phase/ready, node, hostIP), the Service (NodePorts, policy), the claim (phase, class), the Member (advertised address and node, status node IP)
+Success: every member pod is `Running/True`, its Service publishes exactly the client and peer NodePorts of its Step 5 status URLs with `externalTrafficPolicy: Local`, its `<member>-data` claim is `Bound` on `$MEMBER_STORAGE_CLASS`, and the member advertises its pod's node IP (`spec.advertisement.address` == `status.nodeIP` == the pod's `hostIP`, and the advertised node is the pod's node)
+On failure: stop — report the member and the row; a claim stuck Pending means the StorageClass is missing on that plane (`mco-launch-eks`); an advertisement that disagrees with the pod's hostIP is a product defect
 Idempotent: yes (read-only)
-CI equivalent: `harness/aws/e2e/launch.sh` (its per-plane assert block)
 
-### Step 8: etcdctl from inside a member pod (member list, health, status)
-Command:
-    profile="${MCO_QUORUM_PROFILE:-one}"
-    case "$profile" in one) qname=eqo-one; qmembers=1 ;; three) qname=eqo-three; qmembers=3 ;; *) exit 1 ;; esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    tmp="$(mktemp -d)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" get etcdcluster "$qname" -o json \
-      | jq -r '.status.memberStatuses[0] | [.dataPlane, .name, .clientEndpoint] | @tsv' > "$tmp/first.tsv"
-    IFS=$'\t' read -r plane member ep < "$tmp/first.tsv"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$plane" \
-      -n "$qname" exec "$member" -c etcd -- /usr/bin/etcdctl \
-      --endpoints="$ep" --cacert=/etc/etcd/tls/ca/ca.crt \
-      --cert=/etc/etcd/tls/server/tls.crt --key=/etc/etcd/tls/server/tls.key \
-      member list -w json | jq -c '{members: [.members[].name], learners: [.members[] | select(.isLearner)] | length}'
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$plane" \
-      -n "$qname" exec "$member" -c etcd -- /usr/bin/etcdctl \
-      --endpoints="$ep" --cacert=/etc/etcd/tls/ca/ca.crt \
-      --cert=/etc/etcd/tls/server/tls.crt --key=/etc/etcd/tls/server/tls.key \
-      endpoint health --cluster
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$plane" \
-      -n "$qname" exec "$member" -c etcd -- /usr/bin/etcdctl \
-      --endpoints="$ep" --cacert=/etc/etcd/tls/ca/ca.crt \
-      --cert=/etc/etcd/tls/server/tls.crt --key=/etc/etcd/tls/server/tls.key \
-      endpoint status --cluster -w table
-    rm -rf "$tmp"
-Expect: a one-line JSON summary of the member list, one `is healthy` line per member, and the endpoint status table
-Success: the member list has exactly `$qmembers` voters and zero learners, every endpoint reports healthy, and the status table shows one leader with the same raft term across members — run against the member's OWN advertised client endpoint with the pod's own mTLS material (the readiness probe's path)
-On failure: stop — an `etcdctl` timeout against the member's own endpoint with a healthy condition means the endpoint publication lags; re-run once, then report
-Idempotent: yes (read-only etcdctl)
-CI equivalent: `harness/aws/e2e/launch.sh` (its member list / health / status asserts)
-
-### Step 9: stand up the consumer client pod on the spare plane
+### Step 7: etcdctl from inside a member pod (member list, health, status)
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    image="$(sed -n 's/^ECR_ETCD_IMAGE_V2=//p' "$AWS_STATE_DIR/images.env")"
-    cns=eqo-e2e-client
-    tmp="$(mktemp -d)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" \
-      create namespace "$cns" --dry-run=client -o yaml \
-      | kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" apply -f -
-    for _ in $(seq 1 30); do
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" -n "$cns" \
-        get serviceaccount default >/dev/null 2>&1 && break
-      sleep 1
+    fid="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" get etcdcluster "$qname" -o jsonpath='{.status.fleet.id}')"
+    plane="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" get etcdcluster "$qname" -o jsonpath='{.status.memberStatuses[0].dataPlane}')"
+    member="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" get etcdcluster "$qname" -o jsonpath='{.status.memberStatuses[0].name}')"
+    ep="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" get etcdcluster "$qname" -o jsonpath='{.status.memberStatuses[0].clientEndpoint}')"
+    for args in "member list -w json" "endpoint health --cluster" "endpoint status --cluster -w table"; do
+      echo "== etcdctl $args (via $plane/$member)"
+      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$plane" -n "$fid" exec "$member" -c etcd -- \
+        /usr/bin/etcdctl --endpoints="$ep" --cacert=/etc/etcd/tls/ca/ca.crt \
+        --cert=/etc/etcd/tls/server/tls.crt --key=/etc/etcd/tls/server/tls.key $args
     done
-    for k in ca.crt tls.crt tls.key; do
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" get secret "$qname-client-tls" \
-        -o jsonpath="{.data.${k//./\\.}}" | base64 -d > "$tmp/$k"
-      [ -s "$tmp/$k" ] || { echo "client secret $qname-client-tls lacks $k"; exit 1; }
-    done
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" -n "$cns" \
-      create secret generic client-tls --from-file="$tmp/ca.crt" --from-file="$tmp/tls.crt" \
-      --from-file="$tmp/tls.key" --dry-run=client -o yaml \
-      | kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" -n "$cns" apply -f -
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" -n "$cns" apply -f - <<EOF
-    apiVersion: v1
-    kind: Pod
-    metadata:
-      name: etcd-client
-      namespace: $cns
-    spec:
-      terminationGracePeriodSeconds: 0
-      containers:
-      - name: etcdctl
-        image: $image
-        command: ["/bin/sh", "-c", "sleep 3600"]
-        volumeMounts:
-        - {name: certs, mountPath: /certs, readOnly: true}
-      volumes:
-      - name: certs
-        secret: {secretName: client-tls}
-    EOF
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" -n "$cns" \
-      wait --for=condition=Ready pod/etcd-client --timeout="$((2 * ${NODE_LAUNCH_S:-180}))s"
-    rm -rf "$tmp"
-Expect: the namespace/secret/apply outputs, then `pod/etcd-client condition met`
-Success: the client pod is Ready on the spare plane (dp4 hosts no member, so the pod reaches the quorum across the Transit Gateway like a consumer; the wait budget includes a Karpenter node launch — the plane keeps no node warm) with the quorum's client Secret mounted at `/certs`
-On failure: stop — report the pod's events; a pending pod past the budget means the plane cannot launch a node; a REUSED standing pod after a teardown-and-relaunch of the same quorum name may briefly serve the previous quorum's client certificate (kubelet has not re-synced the secret volume) — delete the `eqo-e2e-client` namespace and re-run this step
-Idempotent: yes (namespace/secret/pod are created-or-reused; a standing pod with the same spec is reused)
-CI equivalent: `harness/aws/e2e/operate.sh` (its client setup)
+Expect: the member list JSON, one `is healthy` line per member, and the endpoint status table
+Success: the member list has exactly the profile's member count of voters and zero learners (`"isLearner": true` appears nowhere), every endpoint reports healthy, and the status table shows one leader with the same raft term on every member — run against the member's OWN advertised client endpoint with the pod's own mTLS material (the readiness probe's path)
+On failure: retry once (an endpoint publication can lag a healthy condition), then stop and report
+Idempotent: yes (read-only etcdctl)
 
-### Step 10: use the quorum the way a consumer does (put/get, member list, txn, TLS rejections)
+### Step 8: use the quorum the way a consumer does
+Command:
+    harness/aws/e2e/operate.sh "${MCO_QUORUM_PROFILE:-one}"
+Expect: `[operate.sh] consumer endpoint: https://<nlb-dns>:<port> (from status.endpoint)`, `[operate.sh] ready: client pod Ready on dp4`, `[operate.sh] ready: the published status.endpoint answers 5 times in a row`, then `PASS  <row>` lines — the placement still satisfied, a PUT through the published status.endpoint verifies TLS and succeeds, the GET returns the value, the client sees the profile's voter count over the endpoint list, put/get through the endpoint list, one linearizable read of the write per member endpoint, txn compare-and-swap succeeds, the value after the txn is `swapped`, delete removes the key, a client without a certificate is rejected, plain HTTP is rejected — and last `== operate.sh: <n> passed, 0 failed`. About 8–12 min (the client pod may launch a node on dp4)
+Success: Step 9 reads the quorum back still healthy and the consumer namespace gone; the consumer checks themselves are the suite's (a fresh pool NLB is EndpointReady before every zone's NLB node serves, so it requires five consecutive answers before asserting through the URL)
+On failure: stop — report each `FAIL  <row>`; a linearizable read failing on ONE member only is a replication or endpoint lag (re-run the step once), all of them failing is the write path; a healthy quorum with a failing URL path is the endpoint tier (failure taxonomy)
+Idempotent: yes (each run writes a unique value and deletes its key; the client namespace is recreated and removed on exit)
+
+### Step 9: read back the quorum's settled state after use
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
-    case "$profile" in one) qname=eqo-one; qmembers=1 ;; three) qname=eqo-three; qmembers=3 ;; *) exit 1 ;; esac
+    case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    cns=eqo-e2e-client
-    VIP="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" get etcdcluster "$qname" -o jsonpath='{.status.endpoint}')"
-    EPS="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" get etcdcluster "$qname" -o jsonpath='{.status.endpoints[*]}')"
-    EPS_CSV="${EPS// /,}"
-    KEY="/eqo/e2e/$qname"
-    VAL="v-$(date +%s)"
-    cl() {
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" -n "$cns" \
-        exec etcd-client -- /usr/bin/etcdctl --endpoints="$1" \
-        --cacert=/certs/ca.crt --cert=/certs/tls.crt --key=/certs/tls.key "${@:2}"
-    }
-    # A fresh pool NLB is EndpointReady (target healthy) before every
-    # zone's NLB node serves: one answer can come from a ready node and
-    # the next from one that is not. Require 5 CONSECUTIVE answers
-    # (each a fresh client, so a fresh DNS pick) within 300 s before
-    # asserting anything through the VIP.
-    streak=0
-    for _ in $(seq 1 60); do
-      if cl "$VIP" endpoint health --dial-timeout=3s --command-timeout=5s >/dev/null 2>&1; then
-        streak=$((streak + 1)); [ "$streak" -ge 5 ] && break
-      else
-        streak=0
-      fi
-      sleep 3
-    done
-    [ "$streak" -ge 5 ] && echo "VIP answers endpoint health (5 consecutive)" || echo "VIP never answered 5 times in a row within the loop's budget (60 tries, each up to ~8s plus a 3s backoff)"
-    cl "$VIP" put "$KEY" "$VAL"
-    echo "get through the VIP: $(cl "$VIP" get "$KEY" --print-value-only)"
-    echo "voters over the endpoint list: $(cl "$EPS_CSV" member list -w json | jq '.members | length')"
-    for ep in $EPS; do
-      echo "read via $ep: $(cl "$ep" get "$KEY" --print-value-only)"
-    done
-    printf 'value("%s") = "%s"\n\nput %s swapped\n\nput %s lost\n\n' "$KEY" "$VAL" "$KEY" "$KEY" \
-      | kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" -n "$cns" \
-        exec -i etcd-client -- /usr/bin/etcdctl --endpoints="$EPS_CSV" \
-        --cacert=/certs/ca.crt --cert=/certs/tls.crt --key=/certs/tls.key txn | tail -1
-    echo "value after the txn: $(cl "$EPS_CSV" get "$KEY" --print-value-only)"
-    echo "deleted: $(cl "$EPS_CSV" del "$KEY")"
-    if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" -n "$cns" \
-        exec etcd-client -- /usr/bin/etcdctl --endpoints="$VIP" \
-        --cacert=/certs/ca.crt --command-timeout=5s get "$KEY" 2>/dev/null; then
-      echo "UNEXPECTED: a client without a certificate was served"
-    else
-      echo "rejected: client without a certificate"
-    fi
-    if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" -n "$cns" \
-        exec etcd-client -- /usr/bin/etcdctl --endpoints="${VIP/https:/http:}" \
-        --command-timeout=5s get "$KEY" 2>/dev/null; then
-      echo "UNEXPECTED: plain HTTP was served"
-    else
-      echo "rejected: plain HTTP"
-    fi
-Expect: the put's OK, the value read back through the VIP, the voter count, one read-back per member endpoint, the txn's SUCCESS, the swapped value, the delete count `1`, and the two `rejected:` lines
-Success: a PUT and GET through the published `status.endpoint` verify TLS and succeed, the member list over the endpoint list counts `$qmembers` voters, every member answers a linearizable read of the write (replication across the VPCs, one endpoint at a time), the compare-and-swap txn succeeds and swaps the value, the delete removes the key, and a client without a certificate or over plain HTTP is rejected — the published URL, not the member list, is what a consumer is wired to
-On failure: stop — report which check; a healthy quorum with a failing VIP path is the endpoint tier (see the failure taxonomy); re-run the step once first (a replaced member's target may still be registering)
-Idempotent: yes (each check writes a unique key and deletes it)
-CI equivalent: `harness/aws/e2e/operate.sh` (its whole assert block)
-
-### Step 11: read back the launched quorum's settled state
-Command:
-    profile="${MCO_QUORUM_PROFILE:-one}"
-    case "$profile" in one) qname=eqo-one; qmembers=1 ;; three) qname=eqo-three; qmembers=3 ;; *) exit 1 ;; esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" get etcdcluster "$qname" \
+    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" get etcdcluster "$qname" \
       -o jsonpath='{.metadata.name} healthy={.status.conditions[?(@.type=="QuorumHealthy")].status} endpoint={.status.conditions[?(@.type=="EndpointReady")].status} members={.status.memberStatuses[*].name}{"\n"}'
-Expect: one line naming the quorum with `healthy=True endpoint=True` and the member names
-Success: both conditions are still True and the member set matches Step 6's placement — the quorum this skill created is live, healthy, fronted by the operator's NLB slot, and settled
+    echo "dp4 eqo-e2e-client: $(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" get namespace eqo-e2e-client \
+      -o jsonpath='{.status.phase}' 2>/dev/null || echo gone)"
+Expect: one line naming the quorum with `healthy=True endpoint=True` and the member names, then `dp4 eqo-e2e-client: gone` (or `Terminating`)
+Success: both conditions are still True and the member set matches Step 5's placement — the quorum is live, healthy, fronted by the operator's NLB slot and settled — and the consumer namespace is gone or terminating (`operate.sh` removes it on exit; a client pod left behind holds a paid node on a zero-scale plane)
 On failure: stop
 Idempotent: yes (read-only)
-CI equivalent: `harness/aws/e2e/launch.sh` (its tail read-backs)
 
-### Teardown (run ONLY with --mode teardown): the optional move and multi acts, then stop
+### Teardown (run ONLY with --mode teardown): stop, then the optional move and multi acts
 
-The stop semantics mirror `stop.sh` call for call: the EtcdCluster is
-deleted and everything it projected must go — the operators' finalizers
-retire the NLB listener and target group, the per-quorum namespaces on
-the planes and the member PVCs, so the steps only DELETE the quorum and
-WAIT. Before the stop, two optional acts exercise the heavier lifecycle
-paths (they delete Kubernetes objects the suite recreates, which is why
-they live here and not in build mode): the **move** (a Dataplane
-deletion evacuates the member onto the spare plane, ADR-0027/0039) and
-the **multi** coexistence proof (a second quorum through the same NLB
-pool). An operator who only wants the stop skips straight to Step 14.
+The stop is `stop.sh`: it deletes the EtcdCluster and asserts that
+everything it projected is gone — the operators' finalizers retire the
+NLB listener and target group (the operator deletes a pool NLB with its
+last listener), the per-quorum namespaces on the planes and the member
+claims, and the volumes follow. Nothing here deletes an AWS resource.
+The two optional acts exercise the heavier lifecycle paths with their
+OWN quorums (each starts from its clean slate, so the stop runs first):
+the **move** (`move.sh`: a Dataplane deletion evacuates a member onto
+the spare plane join-first under a continuous writer, ADR-0027/0039)
+and the **multi** proof (`multi.sh`: independent quorums through the
+one NLB pool, lifecycle isolation, a shared evacuation, a one-quorum
+failover). Skip them with the control runner's `--task` (for example
+"skip the OPTIONAL steps").
 
-### Step 12 (OPTIONAL act — move): evacuate dp1's member by deleting its Dataplane
+### Step 10: stop the quorum
+Command:
+    harness/aws/e2e/stop.sh "${MCO_QUORUM_PROFILE:-one}"
+Expect: `[stop.sh] deleting EtcdCluster <qname> (placed on: <planes>)`, `[stop.sh] ready: EtcdCluster <qname> removed`, one `[stop.sh] ready: namespace <fleet-id> gone on <plane>` per data plane, `[stop.sh] stopped <s>s after delete`, then `PASS  <row>` lines (each member pod existed before the stop, the EtcdCluster is gone, every member pod terminated and Member object gone, the fleet namespace gone and no member pod left on every plane, no Secret/Certificate/Issuer of the quorum on the control plane, no hostPath data on PVC-backed planes, no data claim and no PersistentVolume left) and last `== stop.sh: <n> passed, 0 failed` — or `[stop.sh] <qname> does not exist — checking for leftovers only` before the rows. About 5–10 min
+Success: Step 11 reads every leftover class back empty, independently of the suite
+On failure: stop — report each `FAIL  <row>`; a quorum that never disappears has a stuck finalizer: report it, never strip it yourself
+Idempotent: yes (with no quorum standing it checks for leftovers only)
+
+### Step 11: read back that nothing of the quorum survives
 Command:
     profile="${MCO_QUORUM_PROFILE:-one}"
     case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    others="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp1" \
-      get members -A -o json 2>/dev/null | jq -r --arg q "$qname" \
-      '.items[] | select(.metadata.namespace != $q) | .metadata.namespace' | sort -u)"
-    if [ -n "$others" ]; then
-      echo "REFUSING: dp1 hosts members of other quorums (${others//$'\n'/ }) — a Dataplane deletion would evacuate them too (shared fleet)"
-      exit 1
-    fi
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplane dp1 \
-      -o jsonpath='before: {.status.conditions[?(@.type=="Ready")].status}{"\n"}'
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      delete dataplane dp1 --wait=false
-    for i in $(seq 1 $((5 * ${NODE_LAUNCH_S:-180} / 2))); do
-      planes="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-        -n "$qns" get etcdcluster "$qname" \
-        -o jsonpath='{.status.placement.current[*].name}' 2>/dev/null)"
-      healthy="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-        -n "$qns" get etcdcluster "$qname" \
-        -o jsonpath='{.status.conditions[?(@.type=="QuorumHealthy")].status}')"
-      [ "$healthy" = True ] && ! printf '%s\n' "$planes" | grep -qw dp1 && break
-      sleep 2
-    done
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" get etcdcluster "$qname" \
-      -o jsonpath='after: healthy={.status.conditions[?(@.type=="QuorumHealthy")].status} planes={.status.placement.current[*].name} settled={.status.placement.target[*].name}{"\n"}'
-Expect: `before: True`, the dataplane delete line, then a bounded wait, then the `after:` line showing dp1 gone from the plane set and the quorum healthy
-Success: the evacuated member's replacement joined on a free plane (dp2 for `one`, dp4 for `three` — the first eligible plane that was not already hosting the quorum) with `QuorumHealthy=True` and `target` equal to `current` set-wise — the join-first evacuation never dropped the quorum below its member count
-On failure: stop — report the plane lists and the quorum's conditions; a Dataplane object that never disappears has a stuck finalizer (report it, never strip it yourself)
-Idempotent: no (a destructive act: deleting a Dataplane that already exists-as-deleted is a no-op, but the evacuation moves a member)
-CI equivalent: `harness/aws/e2e/move.sh` (Act A)
-
-### Step 13 (OPTIONAL act — move, continued): restore dp1 in the fleet's AWS shape
-Command:
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" apply -f - <<EOF
-    apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
-    kind: Dataplane
-    metadata:
-      name: dp1
-      labels:
-        harness-dataplane: dp1
-    spec:
-      volumeClaimTemplates:
-        - name: data
-          spec:
-            accessModes:
-              - ReadWriteOnce
-            storageClassName: $MEMBER_STORAGE_CLASS
-            resources:
-              requests:
-                storage: 8Gi
-      sts:
-        clusterName: $FLEET-dp1
-    EOF
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      wait --for=condition=Ready dataplane/dp1 --timeout=300s
-Expect: the apply line, then `dataplane.etcd-multicluster.managed.openshift.io/dp1 condition met`
-Success: dp1 is registered and Ready again in the fleet's AWS shape (STS auth + the gp3 claim template — re-applying the shared kind-shaped registry would trip the exactly-one-of Dataplane webhook on sts-flipped planes), so the fleet ends whole
-On failure: stop — report the Dataplane's conditions
-Idempotent: yes (apply + wait converge)
-CI equivalent: `harness/aws/e2e/move.sh` (`restore_plane`)
-
-### Step 14 (OPTIONAL act — multi): prove a second quorum coexists through the same pool
-Command:
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    image="$(sed -n 's/^ECR_ETCD_IMAGE_V2=//p' "$AWS_STATE_DIR/images.env")"
-    delivered="$(sed -n 's/^ETCD_DELIVERED_V2="\([^"]*\)".*$/\1/p' scripts/lib.sh)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" apply -f - <<EOF
-    apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
-    kind: EtcdCluster
-    metadata:
-      name: eqo-second
-      namespace: $qns
-      labels:
-        harness-quorum: "true"
-    spec:
-      members: 3
-      image: $image
-      deliveredVersion: "$delivered"
-      failureDomain: cluster
-      endpoint:
-        provider: aws-nlb
-    EOF
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" wait --for=condition=QuorumHealthy etcdcluster/eqo-second \
-      --timeout="$((5 * ${NODE_LAUNCH_S:-180}))s"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" wait --for=condition=EndpointReady etcdcluster/eqo-second --timeout=600s
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" get etcdclusters -l harness-quorum=true \
-      -o jsonpath='{range .items[*]}{.metadata.name} -> {.status.endpoint}{"\n"}{end}'
-Expect: the apply line, both condition-met lines (a brand-new NLB takes 2–5 min to provision if the pool was empty), then one URL row per live harness quorum
-Success: `eqo-second` is healthy with its own `status.endpoint` distinct from the first quorum's — operator-assigned ports mean two quorums coexist on the shared planes and the shared NLB pool with no coordination; every member port is distinct on every plane (the plane's API server is the allocator)
-On failure: stop — a `PortConflict` EndpointReady reason is a product defect (the allocator must re-pick); report both endpoints
-Idempotent: yes (apply + wait converge)
-CI equivalent: `harness/aws/e2e/multi.sh` (its create act)
-
-### Step 15: delete the quorums this skill created
-Command:
-    profile="${MCO_QUORUM_PROFILE:-one}"
-    case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
-    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" delete etcdcluster eqo-second --ignore-not-found --wait=false
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" delete etcdcluster "$qname" --wait=false
-    for q in eqo-second "$qname"; do
-      for i in $(seq 1 300); do
-        if ! kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-             -n "$qns" get etcdcluster "$q" >/dev/null 2>&1; then break; fi
-        sleep 2
-      done
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-        -n "$qns" get etcdcluster "$q" 2>&1 | tail -1
-    done
-Expect: the two delete lines (or `not found` for the optional act's quorum when it was skipped), then per quorum a bounded wait and a `NotFound` line
-Success: both EtcdClusters are gone — their finalizers retired the NLB listeners and target groups (the pool NLB itself is deleted with its last listener), the per-quorum namespaces on the planes and the member PVCs; the harness never deletes an AWS resource here (ADR-0031 D2/D7)
-On failure: stop — a quorum that never disappears has a stuck finalizer; report it, never strip it yourself
-Idempotent: yes (`--ignore-not-found`)
-CI equivalent: `harness/aws/e2e/stop.sh` (its delete)
-
-### Step 16: wait for every per-plane namespace, claim and volume to be gone
-Command:
-    profile="${MCO_QUORUM_PROFILE:-one}"
-    case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
+    echo "control: $(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" get etcdcluster "$qname" -o name 2>&1 | tail -1)"
+    echo "control objects: $(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" \
+      get secret,certificate,issuer -o name 2>/dev/null | grep -F "/$qname-" | paste -sd' ' - || true)"
     for dp in "${DATA_PLANES[@]}"; do
-      for i in $(seq 1 300); do
-        if ! kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" \
-             get namespace "$qname" >/dev/null 2>&1; then break; fi
-        sleep 2
-      done
-      if kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" \
-           get namespace "$qname" >/dev/null 2>&1; then
-        echo "$dp: namespace $qname STILL PRESENT"
-      else
-        echo "$dp: namespace $qname gone"
-      fi
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" \
-        get pvc -A -o name 2>/dev/null | grep -F "/$qname-" || echo "$dp: no PVCs of $qname"
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" \
-        get pv -o jsonpath='{range .items[*]}{.spec.claimRef.namespace}/{.spec.claimRef.name}{"\n"}{end}' 2>/dev/null \
-        | grep -F "^$qname/" || echo "$dp: no PVs of $qname"
+      pods="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" get pods -A \
+        -l "etcd-multicluster.managed.openshift.io/cluster=$qname" -o name 2>/dev/null | paste -sd' ' - || true)"
+      pvcs="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" get pvc -A -o name 2>/dev/null \
+        | grep -F "/$qname-" | paste -sd' ' - || true)"
+      pvs="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" get pv \
+        -o jsonpath='{range .items[*]}{.metadata.name}={.spec.claimRef.name}{"\n"}{end}' 2>/dev/null | grep -F "=$qname-" | paste -sd' ' - || true)"
+      echo "$dp: pods=[$pods] pvcs=[$pvcs] pvs=[$pvs]"
     done
-Expect: per data plane a namespace line and a PVC/PV line each
-Success: on EVERY data plane the quorum's namespace is gone, no PVC named for its members remains, and no PV's claimRef names the quorum — the claims go with the namespace and the volumes follow asynchronously, so re-run this step once if a PV row still lists one
+Expect: `control: Error from server (NotFound): ... "<qname>" not found`, `control objects:` with nothing after it, and one `<dp>: pods=[] pvcs=[] pvs=[]` line per data plane
+Success: the EtcdCluster is gone, no Secret, Certificate or Issuer named for it remains on the control plane, and on EVERY data plane no member pod of it, no claim named for its members and no PV whose claim was one of them remains — the claims go with the fleet namespace and the volumes follow asynchronously
 On failure: retry once (the CSI driver's volume delete is asynchronous), then stop and report the plane and the object
-Idempotent: yes (read-only waits)
-CI equivalent: `harness/aws/e2e/stop.sh` (its per-plane asserts)
+Idempotent: yes (read-only)
 
-### Step 17: sweep the mgmt-side objects and the client namespace
+### Step 12 (OPTIONAL act — move): prove dp1 hosts no foreign member
 Command:
-    profile="${MCO_QUORUM_PROFILE:-one}"
-    case "$profile" in one) qname=eqo-one ;; three) qname=eqo-three ;; *) exit 1 ;; esac
+    harness="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get etcdclusters -A -l harness-quorum=true \
+      -o jsonpath='{range .items[*]}{.status.fleet.id}{"\n"}{end}')"
+    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp1" get members -A \
+      -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' | sort -u | while read -r ns; do
+      [ -n "$ns" ] || continue
+      if printf '%s\n' "$harness" | grep -qx "$ns"; then echo "harness: $ns (cleared by move.sh's clean slate)"; else echo "FOREIGN: $ns"; fi
+    done
+    echo "dp1 member namespaces checked"
+Expect: zero or more `harness:` lines, then `dp1 member namespaces checked`
+Success: no `FOREIGN:` line — `move.sh` deletes dp1's Dataplane (Act A), which evacuates EVERY member on dp1; on a shared fleet a foreign quorum's member there must never be moved by this skill
+On failure: escalate: `dp1 hosts members of foreign quorums (<namespaces>) — the move act would evacuate them; skip it`
+Idempotent: yes (read-only)
+
+### Step 13 (OPTIONAL act — move): evacuate a member by Dataplane deletion and restore the plane
+Command:
+    harness/aws/e2e/move.sh
+Expect: the clean slate, `[move.sh] ready: eqo-move healthy on dp1 dp2 dp3`, `[move.sh] Act A: deleting Dataplane dp1 (operator-driven evacuation onto dp4)`, `[move.sh] ready: Dataplane dp1 Ready again`, then `[move.sh] Act B: dp4 hosts other quorums (<namespaces>) — shared fleet; act B SKIPPED ...`. That skip is what this fleet prints: the suite compares dp4's Member namespaces against the quorum NAME, but members live in fleet-id namespaces (ADR-0049), so its own moved member counts as "other". Or, where the comparison holds, `Act B: deleting Dataplane dp4 (operator-driven evacuation to dp1)`. Then `[move.sh] writer: ok=<n> fail=0 last=<n>`, `[move.sh] tearing down eqo-move`, and `PASS  <row>` lines ending `== move.sh: <n> passed, 0 failed`. The rows cover: launched healthy, the placement policy after each act, TG targets tracking the pods, the moved member advertising its pod's node IP, exactly three voters, each vacated Dataplane released and re-registered Ready, `status.endpoint` unchanged across the acts, the writer with at least 40 acknowledged writes and zero failures, and the last value readable. Budgeted 45–75 min. That is over the control runner's 30-min default, so give the call the 60-min maximum; the top of the budget can exceed even that
+Success: Step 14 reads the fleet back whole — every Dataplane Ready on `spec.sts`, the suite's `eqo-move` quorum gone, its client namespace gone. The join-first evacuation never dropping the quorum below its member count is the suite's writer verdict (zero failed writes)
+On failure: on `[move.sh] FAIL: timed out after <n>s waiting for: eqo-move healthy on dp1 dp2 dp3`, escalate: `move.sh expects its quorum founded on dp1,dp2,dp3; load-aware placement (#53) chose <status.placement.current> — harness-shape defect`. Never re-run into it. Any other failure: re-run this step once. The suite starts over from its clean slate and deletes a half-done `eqo-move`. If a run died between deleting a Dataplane and restoring it, Step 14 shows that plane missing. Re-register it first with `scripts/aws/deploy.sh dataplanes` (`mco-launch-eks` Step 11), which creates a missing plane and flips it to sts. A Dataplane that never disappears has a stuck finalizer: report it, never strip it yourself
+Idempotent: yes (re-runnable from its clean slate; see On failure)
+
+### Step 14 (OPTIONAL act — move): read back the fleet whole after the move
+Command:
     qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" \
-      -n "$qns" get secret,certificate,issuer -o name 2>/dev/null | grep -F "/$qname-" \
-      || echo "mgmt: no Secret/Certificate/Issuer of $qname left"
-    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" \
-      delete namespace eqo-e2e-client --ignore-not-found --wait=false
-Expect: the mgmt row (or its `no ... left` line), then the client namespace delete line
-Success: no Secret, Certificate or Issuer named for the quorum remains on mgmt, and the consumer namespace on the spare plane is gone or terminating — a client pod left behind holds a paid node on a zero-scale plane, which is why this delete runs
-On failure: stop — report the leftover names
-Idempotent: yes (`--ignore-not-found`)
-CI equivalent: `harness/aws/e2e/stop.sh` (its mgmt sweep) + `operate.sh` (its EXIT trap)
+    for dp in "${DATA_PLANES[@]}"; do
+      echo "$dp: $(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplane "$dp" \
+        -o jsonpath='Ready={.status.conditions[?(@.type=="Ready")].status} sts={.spec.sts.clusterName} claims={.spec.volumeClaimTemplates[*].spec.storageClassName}' 2>&1)"
+    done
+    echo "eqo-move: $(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" get etcdcluster eqo-move -o name 2>&1 | tail -1)"
+    for dp in "${DATA_PLANES[@]}"; do
+      echo "$dp eqo-move pods: [$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" get pods -A \
+        -l etcd-multicluster.managed.openshift.io/cluster=eqo-move -o name 2>/dev/null | paste -sd' ' - || true)]"
+    done
+    echo "dp4 eqo-e2e-client: $(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" get namespace eqo-e2e-client \
+      -o jsonpath='{.status.phase}' 2>/dev/null || echo gone)"
+Expect: one `<dp>: Ready=True sts=<fleet>-<dp> claims=<class>` line per data plane, `eqo-move: Error from server (NotFound) ...`, one `<dp> eqo-move pods: []` line per data plane, and `dp4 eqo-e2e-client: gone` (or `Terminating`)
+Success: every Dataplane is `Ready=True` in the fleet's AWS shape (STS auth + the gp3 claim template): dp1, and dp4 too when Act B ran. The suite's quorum is gone, no member pod of it is left on any plane, and its client namespace is gone or terminating. The fleet ends whole. The suite's own teardown waits cannot prove the pods gone (see the report), so this read-back is the proof
+On failure: retry once (the finalizer's namespace cleanup can trail the suite's exit by minutes), then stop — a missing or non-Ready Dataplane: see Step 13's On failure
+Idempotent: yes (read-only)
+
+### Step 15 (OPTIONAL act — multi): prove dp2 hosts no foreign member
+Command:
+    harness="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get etcdclusters -A -l harness-quorum=true \
+      -o jsonpath='{range .items[*]}{.status.fleet.id}{"\n"}{end}')"
+    kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp2" get members -A \
+      -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' | sort -u | while read -r ns; do
+      [ -n "$ns" ] || continue
+      if printf '%s\n' "$harness" | grep -qx "$ns"; then echo "harness: $ns (cleared by multi.sh's clean slate)"; else echo "FOREIGN: $ns"; fi
+    done
+    echo "dp2 member namespaces checked"
+Expect: zero or more `harness:` lines, then `dp2 member namespaces checked`
+Success: no `FOREIGN:` line — `multi.sh`'s shared-evacuation act deletes dp2's Dataplane, which evacuates EVERY member on dp2
+On failure: escalate: `dp2 hosts members of foreign quorums (<namespaces>) — the multi act would evacuate them; skip it`
+Idempotent: yes (read-only)
+
+### Step 16 (OPTIONAL act — multi): prove independent quorums coexist through the shared NLB pool
+Command:
+    harness/aws/e2e/multi.sh
+Expect: the clean slate, `[multi.sh] AWS multi-quorum suite: K=3 3-member quorums, load-aware spread across <planes>, through <fleet>-vip`, one `[multi.sh] awsq<i> healthy; endpoint https://<nlb-dns>:<port> ready and targets healthy` per quorum, `act 2: killing ...`, `act 3: deleting Dataplane dp2 — ...`, `act 4: holding ...`, and `PASS  <row>` lines (each quorum's pool slot and TG targets, placement, no NodePort collisions on any plane, one tagged listener and one distinct endpoint per quorum, the load spread, zero failed writes and zero data gaps on the undisturbed quorums, dp2 released and re-registered Ready, the failover recovering with three voters) ending `== multi.sh: <n> passed, 0 failed`. Budgeted 75–120 min at the default `QUORUM_COUNT=3` — longer than the control runner's 60-min single-call maximum, so a control run cannot complete it in one call: run it by hand (or through `mco-suite-run`'s detached chain) when the act is wanted
+Success: Step 17 reads the fleet back whole — dp2 Ready on `spec.sts`, no `awsq*` quorum left, the writer namespace gone. Distinct operator-assigned slots on the shared pool (no `PortConflict`) and every member port distinct on every plane are the suite's asserts
+On failure: re-run this step: the suite starts over from its clean slate (and its per-quorum leftover branch). A run that died after deleting dp2's Dataplane leaves it missing — re-register it with `scripts/aws/deploy.sh dataplanes` (`mco-launch-eks` Step 11) first; a `PortConflict` EndpointReady reason is a product defect — escalate it with both endpoints
+Idempotent: yes (re-runnable from its clean slate; see On failure)
+
+### Step 17 (OPTIONAL act — multi): read back the fleet whole after the multi act
+Command:
+    qns="$(sed -n 's/^QUORUM_NAMESPACE="\(\${QUORUM_NAMESPACE:-\)\?\([^"}]*\)}\?".*$/\2/p' scripts/lib.sh)"
+    echo "dp2: $(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" get dataplane dp2 \
+      -o jsonpath='Ready={.status.conditions[?(@.type=="Ready")].status} sts={.spec.sts.clusterName} claims={.spec.volumeClaimTemplates[*].spec.storageClassName}' 2>&1)"
+    echo "multi quorums left: $(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-mgmt" -n "$qns" get etcdclusters \
+      -o name 2>/dev/null | grep -E '/awsq[0-9]+$' | paste -sd' ' - || true)"
+    for dp in "${DATA_PLANES[@]}"; do
+      echo "$dp awsq pods: [$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$dp" get pods -A \
+        -l 'etcd-multicluster.managed.openshift.io/cluster in (awsq1,awsq2,awsq3)' -o name 2>/dev/null | paste -sd' ' - || true)]"
+    done
+    echo "dp4 eqo-multi-client: $(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-dp4" get namespace eqo-multi-client \
+      -o jsonpath='{.status.phase}' 2>/dev/null || echo gone)"
+Expect: `dp2: Ready=True sts=<fleet>-dp2 claims=<class>`, `multi quorums left:` with nothing after it, one `<dp> awsq pods: []` line per data plane, and `dp4 eqo-multi-client: gone` (or `Terminating`)
+Success: dp2 is re-registered `Ready=True` in the fleet's AWS shape, every suite quorum is deleted, no member pod of one is left on any plane, and the writer namespace is gone or terminating. The suite's per-plane namespace wait keys on the quorum name, not its fleet id, so this read-back is the proof
+On failure: retry once (the finalizer's namespace cleanup can trail the suite's exit), then stop — a missing dp2: see Step 16's On failure
+Idempotent: yes (read-only)
 
 ## Verification
 
 The converged end state, re-queried after the last step:
 
-- Build mode: the quorum is `QuorumHealthy=True` and
-  `EndpointReady=True`, `status.endpoint`'s port lies in
+- Build mode (Steps 4–7, 9): the quorum is labelled, `QuorumHealthy`
+  and `EndpointReady` True, `status.endpoint`'s port lies in
   `ENDPOINT_PORT_RANGE`, placement counts `spec.members` with target
-  equal to current, every member pod is Running/Ready behind a Local
-  Service publishing its status NodePorts with its claim Bound on
-  `$MEMBER_STORAGE_CLASS`, etcdctl answers member list/health/status
-  from inside a member, and the consumer checks (Step 10) all held.
-- Teardown mode: no EtcdCluster of the skill's names on mgmt, the
-  per-plane namespaces, PVCs and PVs are gone on every data plane, no
-  Secret/Certificate/Issuer of the names remains on mgmt, the client
-  namespace is gone, and (if the optional acts ran) `Dataplane/dp1` is
-  Ready again.
+  equal to current and `PlacementVerified=True`, every member pod is
+  Running/Ready behind a Local Service publishing its status NodePorts
+  with its claim Bound on `$MEMBER_STORAGE_CLASS` and its advertisement
+  equal to its node IP, etcdctl answers member list/health/status from
+  inside a member, and after the consumer run (Step 8) the quorum is
+  still healthy with the client namespace gone.
+- Teardown mode (Step 11, and Steps 14/17 when the acts ran): no
+  EtcdCluster of the profile's name, no Secret/Certificate/Issuer of
+  it on the control plane, no member pod, claim or volume of it on any
+  data plane; every Dataplane Ready in the fleet's AWS shape; no
+  `eqo-move` or `awsq*` quorum and no suite client namespace left.
 
 ## Failure taxonomy
 
 - **product defect** — the system under test misbehaved: a quorum that
   never turns healthy with members Pending on a launchable plane, a
-  `PortConflict` on the second quorum, a member advertising an address
-  that is not its pod's node IP, an `EndpointReady` reason naming a
-  provider failure (`NoTargets`, `TargetsUnhealthy`,
-  `ProviderNotConfigured`). Escalate with the EtcdCluster's conditions
-  and the operator's logs; never work around it in the fleet.
-- **harness-shape defect** — this skill disagreeing with the suites or
-  the fleet's shape (a missing `images.env` line, a name the profile
-  table does not carry, a manifest the apply rejects). Stop; report the
-  step and the mismatch.
+  `PortConflict` on a coexisting quorum, a member advertising an
+  address that is not its pod's node IP, an `EndpointReady` reason
+  naming a provider failure (`NoTargets`, `TargetsUnhealthy`,
+  `ProviderNotConfigured`), a moved `status.endpoint`. Escalate with
+  the EtcdCluster's conditions and the operator's logs; never work
+  around it in the fleet.
+- **harness-shape defect** — a read-back disagreeing with the suite's
+  own row, a missing `images.env` line, a profile or policy value the
+  suites reject (`usage: ... one|three`). Stop; report the step and
+  the mismatch.
 - **flake** — an endpoint-tier registration lagging a member churn, a
-  fresh NLB provisioning (2–5 min, budgeted in the waits). Retry the
-  step once, then stop.
-- **environment blip** — credentials; and **every context timing out at
-  once is the workstation's egress IP falling off the clusters'
+  fresh NLB provisioning (2–5 min, budgeted in the suites' waits).
+  Retry the step once, then stop.
+- **environment blip** — credentials; and **every context timing out
+  at once is the workstation's egress IP falling off the clusters'
   publicAccessCidrs**, not the fleet: compare `curl -s
   https://checkip.amazonaws.com` with the allowlist read-back in
   `mco-aws-eks-cluster` and let the owner update `EKS_ADMIN_CIDRS` in
-  the binding (the old and new addresses together, so a move back does
-  not lock you out again).
+  the binding (the old and new addresses together, so a move back
+  does not lock you out again).
 
 ## Blast radius
 
-- Creates (build mode): one EtcdCluster labelled `harness-quorum: "true"`
-  in the quorum namespace on mgmt (and, through the operators, its
-  Members, pods, Services, claims and per-plane namespaces on the
-  chosen planes, its client Secret and certificates on mgmt, its NLB
-  listener/target-group slot on the operator's pool), and the
-  `eqo-e2e-client` namespace with a client pod and Secret on the spare
-  plane.
-- Teardown mode: the optional move deletes and re-registers
-  `Dataplane/dp1` (it refuses when dp1 hosts another quorum's members);
-  the optional multi act creates and removes a second labelled quorum
-  `eqo-second`; the stop deletes exactly the quorums, namespaces,
-  claims and mgmt objects this skill created. The pool NLB itself is
-  the operator's to delete (with its last listener) — never deleted
-  here.
+- Creates (build mode, through the suites): one EtcdCluster labelled
+  `harness-quorum: "true"` in the quorum namespace on the control plane
+  (and, through the operators, its Members, pods, Services, claims and
+  fleet namespaces on the chosen planes, its client Secret and
+  certificates, its NLB listener/target-group slot on the operator's
+  pool); short-lived hostPath inspection pods in `default` on the
+  planes (the suites' data-dir checks); and the `eqo-e2e-client`
+  namespace with a client pod on dp4, removed when `operate.sh` exits.
+- Deletes in build mode, by design: `launch.sh`'s clean slate deletes
+  every harness-labelled quorum (Step 2 makes that visible first).
+- Teardown mode: `stop.sh` deletes exactly the profile's quorum; the
+  optional move deletes and re-registers `Dataplane/dp1` (and `dp4`
+  when Act B runs — the suite skips Act B when dp4 hosts another
+  quorum) around its own `eqo-move` quorum; the optional multi act
+  creates and removes its own `awsq*` quorums and deletes and
+  re-registers `Dataplane/dp2`. The pool NLB is the operator's to
+  delete (with its last listener) — never deleted here.
 - Never touches: AWS resources (every AWS-facing decision is the
-  operators'), foreign quorums and their namespaces, any Dataplane
-  other than dp1 in the optional move, and any resource outside the
-  fleet's names.
+  operators'), foreign quorums (never deleted; the optional acts refuse
+  a plane hosting their members), any Dataplane other than dp1/dp4
+  (move) and dp2 (multi), and any resource outside the fleet's names.
