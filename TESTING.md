@@ -46,7 +46,7 @@ evidence.
 | `harness/iam-neutrality.sh` | superproject | IAM templates that name a site |
 | `harness/portability-gate.sh` | superproject | region, zone, account, owner or binding values in portable files |
 | `harness/zero-state-gate.sh` | superproject | zero-state helpers outside `harness/aws/e2e/lib.sh` |
-| `harness/skills-gate.sh` | superproject | skill contract, control-guard replay, `.claude/skills` wiring |
+| `harness/skills-gate.sh` | superproject | skill contract, control-guard replay, `.claude/skills` wiring. The AWS chain's four skills carry no here-document in a Command block |
 | `scripts/sop-control/guard-test.sh` | superproject | the control guard, the verdict, chain certification, the repo hook |
 | `.agents/agents/code-chunk/guard-test.sh` | superproject | the coding-chunk guard |
 | `harness/select-suites-test.sh` | superproject | the suite selector's table |

@@ -217,14 +217,8 @@ Command:
         apply -f "$PWD/aws/manifests/storage-class.yaml"
       dir="$PWD/state/aws-deploy/kustomize/member-operator-$c"
       mkdir -p "$dir"
-      cat > "$dir/kustomization.yaml" <<EOF
-    resources:
-      - $(realpath --relative-to="$dir" "$PWD/member-operator/config/default")
-    images:
-      - name: controller
-        newName: ${img%@*}
-        digest: ${img#*@}
-    EOF
+      jq -n --arg r "$(realpath --relative-to="$dir" "$PWD/member-operator/config/default")" --arg n "${img%@*}" --arg d "${img#*@}" \
+        '{resources: [$r], images: [{name: "controller", newName: $n, digest: $d}]}' > "$dir/kustomization.yaml"
       kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" apply -k "$dir"
       kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" \
         -n etcd-multicluster-member-operator \
@@ -283,67 +277,20 @@ Command:
     [ -n "$vip_vpc" ] && [ "$vip_vpc" != None ] || { echo "SHAPE-DEFECT: no VpcId from the $VIP_VPC_NAME stack"; exit 1; }
     mkdir -p "$PWD/state/aws-deploy/kustomize/control-operator"
     dir="$PWD/state/aws-deploy/kustomize/control-operator"
-    cat > "$dir/control-operator-aws-nlb-args.yaml" <<EOF
-    - op: add
-      path: /spec/template/spec/containers/0/args/-
-      value: --aws-region=$AWS_REGION
-    - op: add
-      path: /spec/template/spec/containers/0/args/-
-      value: --aws-nlb-name=$FLEET-vip
-    - op: add
-      path: /spec/template/spec/containers/0/args/-
-      value: --aws-nlb-vpc-id=$vip_vpc
-    - op: add
-      path: /spec/template/spec/containers/0/args/-
-      value: --aws-nlb-subnets=$vip_subnets
-    - op: add
-      path: /spec/template/spec/containers/0/args/-
-      value: --endpoint-port-range=${ENDPOINT_PORT_RANGE:-2379-2428}
-    EOF
-    cat > "$dir/control-operator-aws-sts-args.yaml" <<EOF
-    - op: add
-      path: /spec/template/spec/containers/0/args/-
-      value: --aws-sts-role-arn=arn:aws:iam::$account:role/$DP_ADMIN_ROLE
-    EOF
-    cat > "$dir/control-operator-tuning.yaml" <<EOF
-    - op: add
-      path: /spec/template/spec/containers/0/args/-
-      value: --max-concurrent-reconciles=${MAX_CONCURRENT_RECONCILES:-8}
-    - op: add
-      path: /spec/template/spec/containers/0/args/-
-      value: --dataplane-qps=50
-    - op: add
-      path: /spec/template/spec/containers/0/args/-
-      value: --dataplane-burst=100
-    - op: replace
-      path: /spec/template/spec/containers/0/resources/requests
-      value:
-        cpu: 250m
-        memory: 256Mi
-    - op: remove
-      path: /spec/template/spec/containers/0/resources/limits
-    EOF
-    cat > "$dir/kustomization.yaml" <<EOF
-    resources:
-      - $(realpath --relative-to="$dir" "$PWD/control-operator/config/default")
-    images:
-      - name: controller
-        newName: ${img%@*}
-        digest: ${img#*@}
-    patches:
-      - path: control-operator-aws-nlb-args.yaml
-        target:
-          kind: Deployment
-          name: controller-manager
-      - path: control-operator-aws-sts-args.yaml
-        target:
-          kind: Deployment
-          name: controller-manager
-      - path: control-operator-tuning.yaml
-        target:
-          kind: Deployment
-          name: controller-manager
-    EOF
+    jq -n --arg r "$AWS_REGION" --arg f "$FLEET" --arg v "$vip_vpc" --arg s "$vip_subnets" --arg p "${ENDPOINT_PORT_RANGE:-2379-2428}" \
+      '["--aws-region=\($r)", "--aws-nlb-name=\($f)-vip", "--aws-nlb-vpc-id=\($v)", "--aws-nlb-subnets=\($s)", "--endpoint-port-range=\($p)"]
+       | map({op: "add", path: "/spec/template/spec/containers/0/args/-", value: .})' > "$dir/control-operator-aws-nlb-args.yaml"
+    jq -n --arg a "$account" --arg r "$DP_ADMIN_ROLE" \
+      '[{op: "add", path: "/spec/template/spec/containers/0/args/-", value: "--aws-sts-role-arn=arn:aws:iam::\($a):role/\($r)"}]' > "$dir/control-operator-aws-sts-args.yaml"
+    jq -n --arg m "${MAX_CONCURRENT_RECONCILES:-8}" \
+      '(["--max-concurrent-reconciles=\($m)", "--dataplane-qps=50", "--dataplane-burst=100"]
+        | map({op: "add", path: "/spec/template/spec/containers/0/args/-", value: .}))
+       + [{op: "replace", path: "/spec/template/spec/containers/0/resources/requests", value: {cpu: "250m", memory: "256Mi"}},
+          {op: "remove", path: "/spec/template/spec/containers/0/resources/limits"}]' > "$dir/control-operator-tuning.yaml"
+    jq -n --arg r "$(realpath --relative-to="$dir" "$PWD/control-operator/config/default")" --arg n "${img%@*}" --arg d "${img#*@}" \
+      '{resources: [$r], images: [{name: "controller", newName: $n, digest: $d}],
+        patches: (["control-operator-aws-nlb-args.yaml", "control-operator-aws-sts-args.yaml", "control-operator-tuning.yaml"]
+          | map({path: ., target: {kind: "Deployment", name: "controller-manager"}}))}' > "$dir/kustomization.yaml"
     kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" apply -k "$dir"
     kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" \
       -n etcd-multicluster-operator \

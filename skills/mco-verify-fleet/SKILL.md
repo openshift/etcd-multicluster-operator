@@ -165,20 +165,10 @@ Command:
       | kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" apply -f -
     kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" label namespace "$ns" \
       pod-security.kubernetes.io/enforce=privileged --overwrite
-    kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n "$ns" apply -f - <<EOF
-    apiVersion: v1
-    kind: Pod
-    metadata: {name: client}
-    spec:
-      hostNetwork: false
-      restartPolicy: Never
-      terminationGracePeriodSeconds: 1
-      containers:
-      - name: c
-        image: $image
-        command: ["/bin/bash", "-c", $(printf '%s' "exec sleep infinity" | jq -Rs .)]
-        securityContext: {runAsUser: 0}
-    EOF
+    jq -n --arg i "$image" '{apiVersion: "v1", kind: "Pod", metadata: {name: "client"},
+      spec: {hostNetwork: false, restartPolicy: "Never", terminationGracePeriodSeconds: 1,
+        containers: [{name: "c", image: $i, command: ["/bin/bash", "-c", "exec sleep infinity"], securityContext: {runAsUser: 0}}]}}' \
+      | kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n "$ns" apply -f -
     kubectl --kubeconfig "$cp_cfg" --context "$cp_ctx" -n "$ns" \
       wait --for=condition=Ready pod/client --timeout=360s
     for c in "${DATA_PLANES[@]}"; do
@@ -228,28 +218,15 @@ Command:
     for c in "${DATA_PLANES[@]}"; do
       node="$(kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" get pods -A \
         -l app.kubernetes.io/name=etcd-member -o jsonpath='{.items[0].spec.nodeName}' 2>/dev/null || true)"
-      sel=""
-      [ -n "$node" ] && sel="  nodeName: $node"
       kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" wait --for=delete "namespace/$ns" --timeout=180s >/dev/null 2>&1 || true
       kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" create namespace "$ns" --dry-run=client -o yaml \
         | kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" apply -f -
       kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" label namespace "$ns" \
         pod-security.kubernetes.io/enforce=privileged --overwrite
-      kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n "$ns" apply -f - <<EOF
-    apiVersion: v1
-    kind: Pod
-    metadata: {name: client}
-    spec:
-    $sel
-      hostNetwork: true
-      restartPolicy: Never
-      terminationGracePeriodSeconds: 1
-      containers:
-      - name: c
-        image: $image
-        command: ["/bin/bash", "-c", $(printf '%s' "exec sleep infinity" | jq -Rs .)]
-        securityContext: {runAsUser: 0}
-    EOF
+      jq -n --arg n "$node" --arg i "$image" '{apiVersion: "v1", kind: "Pod", metadata: {name: "client"},
+        spec: ((if $n != "" then {nodeName: $n} else {} end) + {hostNetwork: true, restartPolicy: "Never", terminationGracePeriodSeconds: 1,
+          containers: [{name: "c", image: $i, command: ["/bin/bash", "-c", "exec sleep infinity"], securityContext: {runAsUser: 0}}]})}' \
+        | kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n "$ns" apply -f -
       kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n "$ns" \
         wait --for=condition=Ready pod/client --timeout=360s
       echo "$c: hostNetwork client ready (node: ${node:-unpinned})"
@@ -1078,33 +1055,14 @@ Command:
       kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" label namespace "$ns" \
         pod-security.kubernetes.io/enforce=privileged --overwrite
       probe() {
-        name="$1"; setype="$2"; priv="$3"; script="$4"; sel=""
-        [ -n "$setype" ] && sel="      seLinuxOptions: {type: $setype}"
-        kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n "$ns" apply -f - <<EOF
-    apiVersion: v1
-    kind: Pod
-    metadata: {name: $name}
-    spec:
-      nodeName: $node
-      hostNetwork: true
-      restartPolicy: Never
-      containers:
-      - name: probe
-        image: $image
-        command: ["/bin/sh", "-c", $(printf '%s' "$script" | jq -Rs .)]
-        securityContext:
-          runAsUser: 0
-          privileged: $priv
-    $sel
-        volumeMounts:
-        - {name: data, mountPath: /data}
-        - {name: host, mountPath: /host, readOnly: true}
-      volumes:
-      - name: data
-        hostPath: {path: $data_root, type: DirectoryOrCreate}
-      - name: host
-        hostPath: {path: /}
-    EOF
+        name="$1"; setype="$2"; priv="$3"; script="$4"
+        jq -n --arg n "$name" --arg node "$node" --arg i "$image" --arg s "$script" --argjson p "$priv" --arg t "$setype" --arg d "$data_root" \
+          '{apiVersion: "v1", kind: "Pod", metadata: {name: $n}, spec: {nodeName: $node, hostNetwork: true, restartPolicy: "Never",
+            containers: [{name: "probe", image: $i, command: ["/bin/sh", "-c", $s],
+              securityContext: ({runAsUser: 0, privileged: $p} + (if $t != "" then {seLinuxOptions: {type: $t}} else {} end)),
+              volumeMounts: [{name: "data", mountPath: "/data"}, {name: "host", mountPath: "/host", readOnly: true}]}],
+            volumes: [{name: "data", hostPath: {path: $d, type: "DirectoryOrCreate"}}, {name: "host", hostPath: {path: "/"}}]}}' \
+          | kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n "$ns" apply -f -
         kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n "$ns" wait --for=condition=Ready "pod/$name" --timeout=300s >/dev/null 2>&1 || true
         kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=300s >/dev/null 2>&1 || true
         kubectl --kubeconfig "$AWS_STATE_DIR/kubeconfig" --context "$FLEET-$c" -n "$ns" logs "$name" 2>&1 || true
