@@ -431,6 +431,15 @@ target_ecr() {
   awsx ecr describe-repositories --repository-names "$ECR_OPERAND_REPO" >/dev/null 2>&1 \
     || fail "ECR repository $ECR_OPERAND_REPO does not exist in $reg — run scripts/aws/registry.sh repos first"
   WORK="${WORK:-$(mktemp -d /tmp/eqo-operand-pin.XXXXXX)}"
+  # Seed the authfile from the pull secret, then add the ECR login on
+  # top: podman treats an explicit --authfile as the WHOLE auth source,
+  # so publish_push's child-manifest reads from quay.io (the composed
+  # lists reference their verbatim quay digests) need the pull secret's
+  # registry auth IN this file — an ECR-only authfile fails those reads
+  # with "unauthorized" (found live: the mirror path compose pulled
+  # both components fine and the ECR push still failed).
+  need_secret
+  cp "$SECRET_FILE" "$WORK/ecr-auth.json"
   awsx ecr get-login-password \
     | podman login --username AWS --password-stdin --authfile "$WORK/ecr-auth.json" "$reg" >/dev/null
   T_PUSH_REPO="$reg/$ECR_OPERAND_REPO"
