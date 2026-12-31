@@ -314,8 +314,15 @@ log "writer: ok=$OK fail=$BAD last=$LAST"
 assert "writer ran throughout both acts (>= 40 acknowledged writes, got ${OK:-0})" test "${OK:-0}" -ge 40
 assert "writer had no failed writes across both acts (got ${BAD:-0})" test "${BAD:-0}" -eq 0
 GOT="$(etcdc get /eqo/move/counter --print-value-only)"
-assert "last acknowledged value is readable after both acts (got '$GOT', expected '$LAST')" \
-  test "$GOT" = "$LAST"
+# >=, never equality: the writer is pkilled between its etcd ack and
+# the log line, and a put killed mid-flight (or whose ack was lost in
+# the move churn) may still have committed server-side — so the store
+# can legitimately read ONE OR MORE past the last logged ack. Lost
+# data reads LOW (a committed write gone missing); that is the failure
+# this row guards. Found live: two consecutive merge-batch runs failed
+# equality on got=last+1 with zero write failures.
+assert "last acknowledged value is readable after both acts (got '$GOT', expected >= '$LAST')" \
+  test "$GOT" -ge "${LAST:-0}"
 assert "exactly three members after the round trip (got $(voter_count))" test "$(voter_count)" -eq 3
 
 # --- residue --------------------------------------------------------------
