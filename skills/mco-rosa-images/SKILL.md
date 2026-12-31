@@ -50,6 +50,14 @@ teardown (`mco-rosa-teardown`).
   `$AWS_STATE_DIR/rosa/puller-token` and
   `$AWS_STATE_DIR/rosa/images.env` (the ROSA-side refs the launch
   layer reads).
+- **Mixed fleet (#9 C3c): this layer runs ONCE PER RECORD.** The skill
+  takes no arguments and acts on the ACTIVE record — the seam pointer
+  (`cp cluster-<role>.env cluster.env`) selects the cluster. `mco-rosa-launch`
+  part B requires the `eqo-openshift` namespace, the `eqo-puller` SA and
+  the copied imagestreams on the CONTROL cluster too, and its token
+  re-mint fails closed without them. The refs are service-DNS based and
+  resolve in-cluster on every record, so the shared `images.env` is
+  safe across records.
 
 ## Preconditions
 

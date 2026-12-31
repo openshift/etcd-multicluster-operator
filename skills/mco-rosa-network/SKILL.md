@@ -41,6 +41,12 @@ the same fields the same way.
   `ROSA_MGMT_CIDR` (`scripts/openshift/params.env`).
 - The active cluster's `ROSA_VPC`, `ROSA_NODE_SG`, `ROSA_BASTION_EIP`:
   the OpenShift site binding, or `$AWS_STATE_DIR/rosa/cluster.env`.
+- **Mixed fleet (#9 C3c): this layer runs ONCE PER RECORD.** The skill
+  acts on the ACTIVE record only — the seam pointer
+  (`cp cluster-<role>.env cluster.env`) selects the cluster. `mco-rosa-launch`
+  part B's Dataplane waits (the control cluster reaching every EKS
+  plane's public endpoint, the publicAccessCidrs append) require this
+  layer for the CONTROL record too.
 - State: none written.
 
 ## Preconditions
