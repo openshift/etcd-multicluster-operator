@@ -559,9 +559,11 @@ delete_cluster() {
   if rosa list clusters 2>/dev/null | awk -v p="$FLEET-rosa-" 'index($2,p)==1{f=1} END{exit !f}'; then
     log "a $FLEET-rosa-* cluster still stands — account roles and the oidc config stay"
   else
+    shared_iam_done=0
     if rosa list account-roles 2>/dev/null | awk -v r="$FLEET-HCP-ROSA-Installer-Role" '$1==r{f=1} END{exit !f}'; then
       rosa delete account-roles --prefix "$FLEET" --mode auto --yes
       log "account roles under prefix $FLEET deleted (no fleet cluster remains)"
+      shared_iam_done=1
     fi
     if [ -f "$ROSA_OIDC_ENV" ]; then
       # shellcheck source=/dev/null
@@ -569,7 +571,10 @@ delete_cluster() {
       rosa delete oidc-config --oidc-config-id "$ROSA_OIDC_CONFIG_ID" --mode auto --yes
       rm -f "$ROSA_OIDC_ENV"
       log "oidc config $ROSA_OIDC_CONFIG_ID deleted (no fleet cluster remains)"
+      shared_iam_done=1
     fi
+    [ "$shared_iam_done" = 1 ] \
+      || log "no fleet cluster remains and the shared IAM is already gone (no account roles under prefix $FLEET, no oidc config at $ROSA_OIDC_ENV) — nothing shared to delete"
   fi
 
   # 6. State cleanup — this role's record and creds; the hydration
