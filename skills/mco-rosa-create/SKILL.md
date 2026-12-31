@@ -152,10 +152,16 @@ Command:
     ctx="$(sed -n 's/^ROSA_CONTEXT=//p' "$rec")"
     oc --kubeconfig "$HOME/.kube/config" --context "$ctx" whoami
     oc --kubeconfig "$HOME/.kube/config" --context "$ctx" get clusterversion version -o jsonpath='{.status.desired.version}{"\n"}'
-    oc --kubeconfig "$HOME/.kube/config" --context "$ctx" get nodes -o jsonpath='{range .items[*]}{.metadata.labels.node\.kubernetes\.io/instance-type} {.status.nodeInfo.architecture}{"\n"}{end}'
-Expect: eleven `ROSA_<FIELD>=<value>` lines, `pointer role: <role>`, the cluster-admin user name, the cluster version, then three `m7i.xlarge amd64` lines
+    out=""
+    for _ in $(seq 1 20); do
+      out="$(oc --kubeconfig "$HOME/.kube/config" --context "$ctx" get nodes -o jsonpath='{range .items[*]}{.metadata.labels.node\.kubernetes\.io/instance-type} {.status.nodeInfo.architecture}{"\n"}{end}')"
+      [ "$(printf '%s' "$out" | grep -c . || true)" -ge 3 ] && break
+      sleep 30
+    done
+    printf '%s\n' "$out"
+Expect: eleven `ROSA_<FIELD>=<value>` lines, `pointer role: <role>`, the cluster-admin user name, the cluster version, then three `m7i.xlarge amd64` lines (HCP machine-pool nodes register minutes after rosa reports the cluster ready; the loop waits up to 10 minutes for the pool and exits as soon as it is complete)
 Success: EVERY record field is non-empty and `ROSA_ROLE`/the pointer name `$ROLE`; the recorded context answers as the break-glass cluster-admin (credentials cached 600 at `$AWS_STATE_DIR/rosa/$ROLE-admin-creds`); the live version equals `ROSA_VERSION` (Step 2's pin); and the compute is the D7 amd64 pool, three m7i.xlarge workers over the VPC's three private subnets. HCP quirks the verb already handles: no `Infra ID` field (derived from the API URL's first label), the node SG named `<cluster-id>-default-sg` and the worker tag keyed by the cluster id
-On failure: stop — an empty field or a non-answering context is a record defect: re-run Step 7 (it re-records a ready cluster); a login that never activated within the verb's 600 s window is an environment blip — re-run Step 7
+On failure: stop — an empty field or a non-answering context is a record defect: re-run Step 7 (it re-records a ready cluster); a login that never activated within the verb's 600 s window is an environment blip — re-run Step 7; fewer than three node lines after the 10-minute wait is a provisioning problem, not a retry — report `rosa describe machinepool` output for the cluster
 Idempotent: yes (read-only)
 
 ### Teardown (run ONLY with --mode teardown)
