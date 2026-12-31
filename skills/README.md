@@ -106,6 +106,14 @@ Rules the gate enforces and reviewers expect:
 - **Success is a read-back**, never the command's exit code or the
   verb's own log alone — an independent live query proves the state the
   verb claims.
+- **Read-only raw CLI calls pass on the exit code.** For a read-only
+  `aws`/`rosa`/`kubectl`/`oc`/`skopeo` precondition or read-back, the
+  stoppers are exactly two: a failing exit code, or a failure-kind
+  message on rc=0 (`FAIL`, `error`, `denied`, …). Expect must not
+  demand an affirmative text line the CLI may not print — silence,
+  empty output, `OK`/`Success`, informational and warning lines all
+  pass; only a step's own Success can demand a named non-empty
+  read-back.
 - **Steps are self-contained.** Shell state does NOT persist between
   a control run's commands, so a Command block never sources the
   binding and never `export`s; any value an earlier step produced (a
