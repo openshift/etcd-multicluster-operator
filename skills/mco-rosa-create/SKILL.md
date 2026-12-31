@@ -84,8 +84,8 @@ Idempotent: yes (read-only; the version file is rewritten from the live list)
 Command:
     sed -n 's/^ROSA_VERSION=//p' "$AWS_STATE_DIR/rosa/version"
     rosa verify quota --region "$AWS_REGION"
-Expect: one version line (e.g. `4.x.y`), then rosa's quota-ok line
-Success: the pin is non-empty — READ from `rosa list versions --hosted-cp` (the DEFAULT row, else the newest), never assumed — and rosa reports sufficient quota
+Expect: one version line (e.g. `4.x.y`); `rosa verify quota` then completes — rosa CLI 1.2.x prints nothing on success, and insufficient quota fails non-zero with rosa's quota message
+Success: the pin is non-empty — READ from `rosa list versions --hosted-cp` (the DEFAULT row, else the newest), never assumed — and the command block exits 0 (the silent rc=0 IS rosa's quota-ok verdict)
 On failure: stop — report the empty pin or rosa's quota message
 Idempotent: yes (read-only)
 
@@ -192,8 +192,8 @@ The converged end state, re-queried after Step 9 (or Step 11 in
 teardown mode):
 
 - Step 0: `rosa whoami` names the OCM user.
-- Step 2: `$AWS_STATE_DIR/rosa/version` holds the live-read pin; rosa
-  reports sufficient quota.
+- Step 2: `$AWS_STATE_DIR/rosa/version` holds the live-read pin; the
+  quota read-back exits 0 (rosa 1.2.x is silent on success).
 - Step 4: the three `$FLEET-HCP-ROSA-*` account roles resolve in IAM
   (`--controlplane-iam-role-arn` is never passed: classic-only, and
   HCP has no customer ControlPlane role).
