@@ -64,6 +64,45 @@ same layers with the binding in HYDRATE MODE — `ROSA_CLUSTER_ID`
 empty, so `lib.sh`'s seam sources the created cluster's fields from
 `$AWS_STATE_DIR/rosa/cluster.env` instead of the site binding.
 
+## Lifecycle ordering (the catalog's implicit edges, stated once)
+
+The layer skills carry their own dependencies as Preconditions; the
+orderings below are the only sequences the verification cadence
+certifies. A driver script may sequence COMMANDS ONLY — pointer
+flips, per-record iteration and retry judgment live HERE and in the
+skills, never in a wrapper.
+
+**AWS fleet build** (when the fleet does not stand):
+
+    mco-aws-vpc -> mco-aws-tgw -> mco-aws-eks-cluster -> mco-aws-identity
+
+Each layer's Step 1 proves the previous layer complete; identity
+wires against the clusters' OIDC providers and so runs LAST. The
+merge-batch chain (`scripts/sop-control/aws-verify-chain.sh --mode
+merge-batch --full-sop`) then owns registry -> deploy -> verify-fleet
+-> e2e: it assumes the fleet stands and certifies the rest.
+
+**ROSA hydrate-mode lifecycle** (#9 C3c):
+
+    mco-rosa-create (ROLE=mgmt)
+    mco-rosa-create (ROLE=dp)
+    mco-rosa-hydrate   (seam pointer -> dp record)
+    mco-rosa-hydrate   (seam pointer -> mgmt record)
+    mco-rosa-verify
+    mco-rosa-teardown                (the layer; leaves the clusters)
+    mco-rosa-create --mode teardown  (per role; the second run cleans
+                                      the shared account roles and the
+                                      managed OIDC config)
+
+`mco-rosa-hydrate` IS the per-record orchestrator: network ->
+images -> identity (the control record's alone) -> cert-manager ->
+its launch part, against whichever record the seam pointer names —
+set it with `cp "$AWS_STATE_DIR/rosa"/cluster-<role>.env
+"$AWS_STATE_DIR/rosa/cluster.env"` before the run (`mco-rosa-launch`
+re-pins it around its own parts). The standalone layer skills exist
+for focused single-layer repair and for the standing-cluster shape;
+a full hydrate-mode lifecycle never sequences them by hand.
+
 ## The contract (six sections, every skill)
 
 | Section | Holds |
