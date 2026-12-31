@@ -111,12 +111,12 @@ Idempotent: yes (read-only)
 
 ### Step 5: read back the puller grant, its token and the resolved refs
 Command:
-    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" -n eqo-openshift auth can-i get imagestreams/layers --as=system:serviceaccount:eqo-openshift:eqo-puller
+    oc --kubeconfig "$HOME/.kube/config" --context "$ROSA_CONTEXT" --token "$(cat "$AWS_STATE_DIR/rosa/puller-token")" auth can-i get imagestreams --subresource=layers -n eqo-openshift
     printf 'token bytes: %s\n' "$(wc -c < "$AWS_STATE_DIR/rosa/puller-token")"
     sed -n 's/^ROSA_IMAGE_[A-Z_]*=//p' "$AWS_STATE_DIR/rosa/images.env"
-Expect: `yes`, then `token bytes: <n>`, then four in-cluster refs (`image-registry.openshift-image-registry.svc.cluster.local:5000/eqo-openshift/…`)
-Success: the `eqo-puller` serviceaccount can pull from `eqo-openshift` (`system:image-puller`), the cached token is non-empty, the member-operator, control-operator and vip refs end `:main`, and the operand ref ends `etcd-payload@sha256:<digest>` with Step 4's digest — the EtcdCluster CRD rejects mutable tags on spec.image (#44 OD-2 CEL), and pods pull through the service name while the host pushed through the route
-On failure: stop — a `no` means the grant is missing; an empty token or refs file means the verb did not finish (re-run Step 2)
+Expect: `yes` (the puller's own token is authorized for imagestreams/layers in eqo-openshift), then `token bytes: <n>`, then four in-cluster refs (`image-registry.openshift-image-registry.svc.cluster.local:5000/eqo-openshift/…`)
+Success: the `eqo-puller` serviceaccount's cached token can pull from `eqo-openshift` (`system:image-puller`) — the review runs AS the puller (its own token), the functional authorization the registry evaluates, which also catches a non-empty-but-invalid token; the member-operator, control-operator and vip refs end `:main`, and the operand ref ends `etcd-payload@sha256:<digest>` with Step 4's digest — the EtcdCluster CRD rejects mutable tags on spec.image (#44 OD-2 CEL), and pods pull through the service name while the host pushed through the route
+On failure: stop — a `no` means the grant is missing or the token invalid; an empty token or refs file means the verb did not finish (re-run Step 2). NOTE: the positional `imagestreams/layers` shorthand is broken in oc 5.0.6 and kubectl 1.38 (the client mis-attributes the review and the answer is a false `no`); the subresource MUST go through `--subresource=layers`
 Idempotent: yes (read-only)
 
 ### Step 6: run the layer's own read-back
