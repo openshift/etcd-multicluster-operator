@@ -1,5 +1,7 @@
 # etcd-multicluster-operator
 
+<img align="right" width="112" alt="etcd-multicluster-operator icon" src="docs/assets/etcd-multicluster-operator-icon.png">
+
 Design repository for a multi-cluster etcd quorum operator: a Kubernetes
 operator that provisions and operates an etcd quorum spanning multiple
 independent OpenShift/Kubernetes clusters — a control-plane cluster running
