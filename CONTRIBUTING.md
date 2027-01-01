@@ -160,8 +160,9 @@ from the worktree (`make dev-down dev-up`) so its mount is this tree.
 
 ### Operational skills (`skills/mco-*`)
 
-Fleet SOPs, written for a careful operator who follows them literally; the
-`scripts/` wrapper is the CI equivalent of each. Full table:
+Fleet SOPs, written for a careful operator who follows them literally. Each
+change step runs a `scripts/` or `harness/aws/e2e/` verb and the skill keeps the
+checks around it (ADR-0058). Full table:
 [`skills/README.md`](skills/README.md).
 
 | Family | Skills | Use |

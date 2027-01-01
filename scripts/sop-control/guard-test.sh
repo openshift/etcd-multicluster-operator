@@ -177,6 +177,39 @@ allow@@teardown@@scripts/aws/fleet.sh cycle 2
 allow@@build@@scripts/aws/fleet.sh sanity
 allow@@build@@scripts/aws/fleet.sh status
 allow@@build@@scripts/aws/fleet.sh up --sanity
+# --- #80: the remaining destructive verbs and the OpenShift wrappers ---------
+block@@build@@scripts/aws/deploy.sh fleet-reset
+block@@build@@scripts/aws/deploy.sh fleet-reset --confirm-fleet-reset
+allow@@teardown@@scripts/aws/deploy.sh fleet-reset --confirm-fleet-reset
+block@@build@@scripts/aws/sts.sh decommission-static
+allow@@build@@scripts/aws/deploy.sh operators
+allow@@build@@scripts/aws/clusters.sh create
+block@@build@@scripts/aws/clusters.sh destroy
+block@@build@@scripts/openshift/create.sh delete mgmt
+block@@build@@bash scripts/openshift/create.sh delete "$ROLE"
+allow@@teardown@@bash scripts/openshift/create.sh delete "$ROLE"
+allow@@build@@bash scripts/openshift/create.sh create "$ROLE"
+block@@build@@scripts/openshift/iam.sh down
+allow@@teardown@@scripts/openshift/iam.sh down
+allow@@build@@scripts/openshift/iam.sh up
+block@@build@@scripts/openshift/network.sh down
+block@@build@@scripts/openshift/network.sh detach
+allow@@build@@scripts/openshift/network.sh up
+allow@@build@@scripts/openshift/network.sh attach
+block@@build@@scripts/openshift/teardown.sh
+block@@build@@bash scripts/openshift/teardown.sh
+block@@build@@bash "scripts/openshift/teardown.sh"
+allow@@teardown@@bash scripts/openshift/teardown.sh
+allow@@build@@scripts/openshift/verify.sh pilot-a
+allow@@build@@scripts/openshift/deploy.sh member
+allow@@build@@harness/aws/e2e/launch.sh three
+allow@@build@@harness/aws/e2e/operate.sh one
+allow@@build@@harness/aws/e2e/run.sh smoke
+block@@build@@harness/aws/e2e/stop.sh three
+block@@build@@bash harness/aws/e2e/move.sh
+block@@build@@FAILURE_DOMAIN=clusterZone harness/aws/e2e/multi.sh
+allow@@teardown@@harness/aws/e2e/stop.sh three
+allow@@teardown@@harness/aws/e2e/move.sh
 # --- blocked always: git, tracker, nesting ----------------------------------
 block@@build@@git push
 block@@build@@git -C /tmp/repo push origin main
@@ -336,6 +369,53 @@ run_raw block build unbound 'rosa version'
 # oc/aws in earlier steps) — it must not gain one
 run_raw allow build unbound 'skopeo inspect docker://x'
 run_raw allow build unbound 'echo hello'
+run_raw block build unbound 'scripts/openshift/iam.sh up'
+
+# --- #80 lint mode (MCO_GUARD_LINT=raw-mutation, skills-gate only) ----------
+# run_lint <verdict> <mode> <command> — the guard with the gate's lint flag:
+# a raw state-changing CLI call is a violation, a repository verb and a
+# read-only query are not. Live runs never set the flag (cases above).
+run_lint() {
+  local verdict="$1" mode="$2" cmd="$3" rc
+  MCO_GUARD_LINT=raw-mutation MCO_CONTROL_MODE="$mode" AWS_REGION="$TEST_REGION" AWS_PROFILE="$TEST_PROFILE" \
+    bash "$GUARD" <<<"$(jq -n --arg c "$cmd" '{tool_name:"Bash", tool_input:{command:$c}}')" \
+    >/dev/null 2>&1
+  rc=$?
+  judge "$verdict" "$rc" "lint: $cmd"
+}
+# shellcheck disable=SC2016
+{
+run_lint allow build 'aws ec2 describe-vpcs --profile "$AWS_PROFILE" --region "$AWS_REGION"'
+run_lint allow build 'aws eks update-kubeconfig --profile "$AWS_PROFILE" --region "$AWS_REGION" --name c'
+run_lint allow build 'aws ssm send-command --profile "$AWS_PROFILE" --region "$AWS_REGION" --instance-ids i-1 --document-name AWS-RunShellScript'
+run_lint block build 'aws ec2 create-route --profile "$AWS_PROFILE" --region "$AWS_REGION" --route-table-id rtb-1'
+run_lint block build 'aws cloudformation deploy --profile "$AWS_PROFILE" --region "$AWS_REGION" --stack-name s'
+run_lint block build 'aws --profile "$AWS_PROFILE" --region "$AWS_REGION" iam put-role-policy --role-name r'
+run_lint block teardown 'aws ec2 delete-transit-gateway --profile "$AWS_PROFILE" --region "$AWS_REGION" --transit-gateway-id t'
+run_lint allow build 'kubectl --kubeconfig k --context c get pods -A'
+run_lint allow build 'kubectl --kubeconfig k --context c wait --for=condition=Ready pod/p'
+run_lint allow build 'kubectl --kubeconfig k --context c exec p -- etcdctl member list'
+run_lint allow build 'kubectl --kubeconfig k --context c apply --dry-run=server -f x.yaml'
+run_lint block build 'kubectl --kubeconfig k --context c apply -f x.yaml'
+run_lint block build 'kubectl --kubeconfig k --context c -n ns patch dataplane d --type merge -p x'
+run_lint block build 'kubectl --kubeconfig k --context c rollout restart deploy/x'
+run_lint allow build 'kubectl --kubeconfig k --context c rollout status deploy/x'
+run_lint block build 'oc --kubeconfig k --context c adm policy add-scc-to-user x -z y'
+run_lint allow build 'oc --kubeconfig k --context c whoami'
+run_lint allow build 'eksctl create cluster -f - --dry-run'
+run_lint block build 'eksctl create cluster -f x.yaml'
+run_lint block build 'helm --kubeconfig k --kube-context c upgrade --install x y'
+run_lint allow build 'helm --kubeconfig k --kube-context c list'
+run_lint block build 'rosa create cluster --name x --region "$AWS_REGION"'
+run_lint allow build 'rosa describe cluster -c x --region "$AWS_REGION"'
+run_lint block build 'skopeo copy docker://a docker://b'
+run_lint allow build 'skopeo inspect docker://a'
+run_lint allow build 'scripts/aws/tgw.sh up'
+run_lint allow build 'bash scripts/openshift/network.sh up'
+run_lint allow build 'harness/aws/e2e/run.sh smoke'
+run_lint allow build 'echo "never run aws ec2 delete-route here"'
+run_lint block build 'aws ec2 describe-vpcs --profile "$AWS_PROFILE" --region "$AWS_REGION" && kubectl --kubeconfig k --context c label ns x a=b'
+}
 
 # --- tool matcher ------------------------------------------------------------
 run_tool block Edit

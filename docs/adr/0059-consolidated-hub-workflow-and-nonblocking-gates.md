@@ -1,4 +1,4 @@
-# ADR-0058: Consolidated hub workflow and non-blocking gates
+# ADR-0059: Consolidated hub workflow and non-blocking gates
 
 - **Status:** Accepted 2027-01-01 (witnessed by Tier 1 `make gates` + `-race`, all 15 Tier 2 kind suites including `perf-smoke` Wave 3 replace-class wave at 116 s / 8 concurrent, and certified Tier 3 AWS EKS `merge-batch` `CHAIN_RESULT: PASS 798 FAIL 0 rc=0`)
 - **Date:** 2027-01-01

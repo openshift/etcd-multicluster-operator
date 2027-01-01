@@ -1,4 +1,4 @@
-# ADR-0059: Risk-tiered suite selection and verification lanes
+# ADR-0060: Risk-tiered suite selection and verification lanes
 
 - **Status:** Accepted 2027-01-01 (witnessed by `harness/select-suites-test.sh` 226/226, all 15 Tier 2 kind suites including live `multi.sh` Act 6 `act_shared_name`, and certified Tier 3 AWS EKS `merge-batch` `CHAIN_RESULT: PASS 798 FAIL 0 rc=0` including live `move.sh` Act B)
 - **Date:** 2027-01-01

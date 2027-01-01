@@ -45,9 +45,15 @@
 #       creds as "$(oc ... whoami -t)" substitutions and the judge
 #       reviews every command (residual, accepted, same class as SSM
 #       payloads).
-#     - scripts/aws/*.sh invoked with down|destroy|park|detach/cycle or a
-#       *-down verb (runner-down, mgmt-role-down; cycle downs the fleet
-#       twice — #45 C5)
+#     - scripts/aws/*.sh and scripts/openshift/*.sh invoked with
+#       down|destroy|park|detach|cycle|delete|fleet-reset|
+#       decommission-static or a *-down verb (runner-down, mgmt-role-down;
+#       cycle downs the fleet twice — #45 C5), and
+#       scripts/openshift/teardown.sh at all (it has no verbs: every run
+#       of it deletes)
+#     - harness/aws/e2e/stop.sh, move.sh and multi.sh (they delete
+#       quorums or a Dataplane; launch/operate and the run.sh chain stay
+#       build-ok)
 #     - helm uninstall (helm's delete)
 #     exactly TWO build-mode exceptions:
 #     - aws ec2 revoke-security-group-ingress with
@@ -73,6 +79,16 @@
 # therefore cannot trip a rule — and a verb inside a quoted --query
 # cannot hide one, because the block is decided on the unquoted tokens
 # of the same segment only.
+#
+# Lint mode (MCO_GUARD_LINT=raw-mutation, used by harness/skills-gate.sh
+# only, never by a control run): the same tokenizer additionally reports
+# every raw CLI invocation that changes cloud or cluster state (aws
+# create/delete/put/..., kubectl/oc apply/patch/label/..., eksctl
+# create/delete, helm install/upgrade, rosa create/edit, skopeo copy) as
+# a `raw mutation:` violation, so the gate can hold the skills to
+# invoking repository verbs (ADR-0058). `--dry-run` invocations and
+# aws ssm send-command (the probe vehicle) are not mutations. A control
+# run never sets the variable, so live guarding is unchanged.
 #
 # Residual, accepted: SSM Run Command payloads are quoted and therefore
 # not inspected — the skills fix their payloads, and the judge reviews
@@ -137,6 +153,13 @@ function blank(s,  i, c, q, o, save, n) {
 }
 function stripq(s) { sub(/^["']/, "", s); sub(/["']$/, "", s); return s }
 function basename_(p,   m) { p = stripq(p); m = split(p, pa, "/"); return pa[m] }
+# scriptprog — the classified program of a repository wrapper invocation:
+# awsscript:<name> for scripts/aws/*.sh, ocpscript:<name> for
+# scripts/openshift/*.sh.
+function scriptprog(r) {
+  if (r ~ /harness\/aws\/e2e\//) return "e2escript:" basename_(r)
+  return ((r ~ /scripts\/openshift\//) ? "ocpscript:" : "awsscript:") basename_(r)
+}
 function viol(msg) { nv++; v[nv] = msg }
 function checkval(kind, val,  ok) {
   val = stripq(val)
@@ -194,8 +217,65 @@ function probe_ns_delete(   j, t, skip, np, ok) {
   }
   return (np >= 3 && ok)
 }
+# pos(k) — the k-th positional token of the invocation, skipping flags and
+# the separate values of the value-taking global flags (aws/rosa/kubectl).
+function pos(k,   j, t, n) {
+  n = 0
+  for (j = 1; j <= nt; j++) {
+    t = toks[j]
+    if (t ~ /^-/) {
+      if (t ~ /^(-n|--kubeconfig|--context|--kube-context|--namespace|--cluster|--request-timeout|--region|--profile|--output|--endpoint-url)(=|$)/ \
+          && t !~ /=/) j++
+      continue
+    }
+    if (++n == k) return t
+  }
+  return ""
+}
+function hasdryrun(   j) {
+  for (j = 1; j <= nt; j++) if (toks[j] ~ /^--dry-run(=|$)/) return 1
+  return 0
+}
+# rawmut — lint mode only (see the header): report a raw CLI invocation that
+# changes cloud or cluster state. Read-only verbs, --dry-run validations,
+# local-file writers (aws eks update-kubeconfig, helm repo, oc registry
+# login) and the probe vehicles (aws ssm send-command, kubectl exec) pass.
+function rawmut(p,   op, sub2) {
+  if (p == "aws") {
+    op = pos(2)
+    if (op == "update-kubeconfig" || op == "send-command" || op == "start-session") return
+    if (op ~ /^(create|delete|put|update|attach|detach|authorize|revoke|modify|tag|untag|associate|disassociate|register|deregister|terminate|deploy|request|start|stop|reboot|replace|enable|disable|import|accept|reject|allocate|release|set|add|remove|cancel|copy|upload|batch|initiate|complete|run|reset|restore|rotate|execute|invoke|publish|mb|rb|rm|cp|mv|sync)([a-z-]|$)/)
+      viol("raw mutation: aws " pos(1) " " op " — call the repository verb that owns it (ADR-0058)")
+  } else if (p == "kubectl" || p == "oc") {
+    if (hasdryrun()) return
+    op = pos(1); sub2 = pos(2)
+    if (op ~ /^(apply|create|patch|delete|replace|scale|label|annotate|set|edit|cordon|uncordon|drain|taint|expose|run|autoscale|tag|import-image|new-project|new-app|policy)$/ \
+        || (op == "rollout" && sub2 ~ /^(restart|undo|pause|resume)$/) \
+        || (op == "adm" && sub2 !~ /^(top|inspect|must-gather|release)$/) \
+        || (op == "image" && sub2 == "mirror"))
+      viol("raw mutation: " p " " op " — call the repository verb that owns it (ADR-0058)")
+  } else if (p == "eksctl") {
+    if (hasdryrun()) return
+    op = pos(1)
+    if (op ~ /^(create|delete|upgrade|update|scale|set|unset|drain|enable|disable|associate)$/)
+      viol("raw mutation: eksctl " op " — call the repository verb that owns it (ADR-0058)")
+  } else if (p == "helm") {
+    op = pos(1)
+    if (op ~ /^(install|upgrade|uninstall|delete|rollback)$/)
+      viol("raw mutation: helm " op " — call the repository verb that owns it (ADR-0058)")
+  } else if (p == "rosa") {
+    op = pos(1)
+    if (op ~ /^(create|edit|delete|upgrade|grant|revoke|install|uninstall)$/)
+      viol("raw mutation: rosa " op " — call the repository verb that owns it (ADR-0058)")
+  } else if (p == "skopeo") {
+    op = pos(1)
+    if (op ~ /^(copy|delete|sync)$/)
+      viol("raw mutation: skopeo " op " — call the repository verb that owns it (ADR-0058)")
+  }
+}
 function applyrules(p,   j, t, haskc, hasctx, hasruleids, verb) {
-  if (p == "aws" || p == "eksctl" || p == "kubectl" || p == "oc" || p == "helm" || p == "rosa" || p ~ /^awsscript:/) {
+  if (lint == "raw-mutation") rawmut(p)
+  if (p == "aws" || p == "eksctl" || p == "kubectl" || p == "oc" || p == "helm" || p == "rosa" || p ~ /^(awsscript|ocpscript|e2escript):/) {
     if (region == "" || profile == "")
       viol("the binding is not loaded (the guard has no AWS_REGION/AWS_PROFILE) — refusing to run " p)
   }
@@ -268,12 +348,24 @@ function applyrules(p,   j, t, haskc, hasctx, hasruleids, verb) {
       viol("rosa must name --region \"$AWS_REGION\" explicitly (no ambient region)")
     if (!teardown && verb ~ /^(delete|uninstall)([a-z-]|$)/)
       viol("rosa " verb " is a destructive verb and this run is in build mode")
-  } else if (p ~ /^awsscript:/) {
-    if (!teardown && nt >= 1) {
+  } else if (p ~ /^(awsscript|ocpscript):/) {
+    if (p == "ocpscript:teardown.sh") {
+      if (!teardown)
+        viol("scripts/openshift/teardown.sh deletes on every run and this run is in build mode (teardown steps need --mode teardown)")
+    } else if (!teardown && nt >= 1) {
       t = toks[1]
-      if (t == "down" || t == "destroy" || t == "park" || t == "detach" || t == "cycle" || t ~ /-down$/)
-        viol(substr(p, 11) " " t " is a destructive verb and this run is in build mode (teardown steps need --mode teardown)")
+      if (t == "down" || t == "destroy" || t == "park" || t == "detach" || t == "cycle" || t == "delete" \
+          || t == "fleet-reset" || t == "decommission-static" || t ~ /-down$/)
+        viol(substr(p, index(p, ":") + 1) " " t " is a destructive verb and this run is in build mode (teardown steps need --mode teardown)")
     }
+  } else if (p ~ /^e2escript:/) {
+    # #80: the suites a skill may call directly. stop.sh deletes its
+    # profile's quorum, move.sh deletes and restores a Dataplane, multi.sh
+    # creates and deletes a second quorum — teardown-mode only, as the raw
+    # kubectl deletes they replace were. run.sh (the chain) and the
+    # launch/operate suites stay build-ok.
+    if (!teardown && (p == "e2escript:stop.sh" || p == "e2escript:move.sh" || p == "e2escript:multi.sh"))
+      viol("harness/aws/e2e/" substr(p, 11) " deletes fleet objects and this run is in build mode (teardown steps need --mode teardown)")
   } else if (p == "claude") {
     viol("launching nested claude sessions is blocked in a control run")
   } else if (p == "gh") {
@@ -287,8 +379,8 @@ function flushseg() {
   # slipped through — check here instead, covering both.
   if (pending != "") { viol("--" pending " is missing its value"); pending = "" }
   if (prog == "bash" || prog == "sh" || prog == "source" || prog == ".") {
-    if (nt >= 1 && rtoks[1] ~ /scripts\/aws\/[a-z-]+\.sh/) {
-      prog = "awsscript:" basename_(rtoks[1])
+    if (nt >= 1 && rtoks[1] ~ /(scripts\/(aws|openshift)|harness\/aws\/e2e)\/[a-z-]+\.sh/) {
+      prog = scriptprog(rtoks[1])
       for (j = 2; j <= nt; j++) { toks[j-1] = toks[j]; rtoks[j-1] = rtoks[j] }
       nt--
     }
@@ -341,8 +433,8 @@ END {
               || tok == "do" || tok == "while" || tok == "until" || tok == "for" \
               || tok == "!" || tok == "{" || tok == "}" || tok == "\\") {
         # transparent: the command is still to come
-      } else if (rtok ~ /scripts\/aws\/[a-z-]+\.sh/) {
-        prog = "awsscript:" basename_(rtok); segfresh = 0
+      } else if (rtok ~ /(scripts\/(aws|openshift)|harness\/aws\/e2e)\/[a-z-]+\.sh/) {
+        prog = scriptprog(rtok); segfresh = 0
       } else {
         prog = basename_(rtok); segfresh = 0
       }
@@ -358,6 +450,7 @@ AWK
 
 violations="$(awk -v mode="${MCO_CONTROL_MODE:-build}" \
   -v region="${AWS_REGION:-}" -v profile="${AWS_PROFILE:-}" \
+  -v lint="${MCO_GUARD_LINT:-}" \
   "$guard_awk" <<<"$raw")"
 rc=$?
 if [ "$rc" -ne 0 ]; then

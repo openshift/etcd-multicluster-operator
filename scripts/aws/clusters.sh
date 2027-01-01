@@ -182,15 +182,20 @@ open_cluster_sg() {
 # EKS does not create the Auto Mode node access entry (create-node-class
 # docs): EC2 type + AmazonEKSAutoNodePolicy.
 node_access_entry() {
-  local c="$1" name arn
+  local c="$1" name arn policy
   name="$(cluster_name "$c")"; arn="arn:aws:iam::$ACCOUNT_ID:role/$EKS_NODE_ROLE"
-  if awsx eks describe-access-entry --cluster-name "$name" --principal-arn "$arn" >/dev/null 2>&1; then
-    return 0
+  policy=arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy
+  if ! awsx eks describe-access-entry --cluster-name "$name" --principal-arn "$arn" >/dev/null 2>&1; then
+    awsx eks create-access-entry --cluster-name "$name" --principal-arn "$arn" --type EC2 >/dev/null
   fi
-  awsx eks create-access-entry --cluster-name "$name" --principal-arn "$arn" --type EC2 >/dev/null
-  awsx eks associate-access-policy --cluster-name "$name" --principal-arn "$arn" \
-    --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSAutoNodePolicy \
-    --access-scope type=cluster >/dev/null
+  # The policy association is converged on its own, not only on create: a
+  # run that died between the two calls left an entry with no policy, and
+  # a re-run that returned on "entry exists" never attached it (#80).
+  if ! awsx eks list-associated-access-policies --cluster-name "$name" --principal-arn "$arn" \
+      --query 'associatedAccessPolicies[].policyArn' --output text 2>/dev/null | tr '\t' '\n' | grep -qxF "$policy"; then
+    awsx eks associate-access-policy --cluster-name "$name" --principal-arn "$arn" \
+      --policy-arn "$policy" --access-scope type=cluster >/dev/null
+  fi
   log "$c: node access entry for $EKS_NODE_ROLE"
 }
 

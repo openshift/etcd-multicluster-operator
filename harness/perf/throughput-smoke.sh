@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Throughput smoke on kind (#43, #55; ADR-0044, ADR-0058). Run it with
+# Throughput smoke on kind (#43, #55; ADR-0044, ADR-0059). Run it with
 # `make perf-smoke`.
 #
 # 8 one-member external quorums are created (the operator picks 8 distinct

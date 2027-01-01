@@ -18,8 +18,8 @@ confirmed unchanged.
 
 | Changed | Update |
 |---|---|
-| `scripts/aws/*`, `aws/*` | `skills/mco-aws-*` (the step's Command and its CI-equivalent cell), `skills/README.md` |
-| `scripts/openshift/*` | `skills/mco-rosa-*`, `scripts/openshift/README.md`, `skills/README.md` |
+| `scripts/aws/*`, `aws/*` | `skills/mco-aws-*` (the steps that run the verb: Expect, Success read-back, arguments), `skills/README.md` |
+| `scripts/openshift/*` | `skills/mco-rosa-*` (the steps that run the verb), `scripts/openshift/README.md`, `skills/README.md` |
 | `harness/e2e/*`, `harness/aws/e2e/*` | `scripts/select-suites.sh` (and `harness/select-suites-test.sh`), `skills/mco-suite-run/` (`SKILL.md`, `references/suites.md`), `TESTING.md` |
 | `api/v1alpha1/*` (either operator) | `control-operator/vendor/` (`go mod vendor`), `docs/api-review-checklist.md`, `DESIGN.md`, the submodule `AGENTS.md` files |
 | `Makefile`, `scripts/sop-control/*` | `AGENTS.md`, `CONTRIBUTING.md`, `TESTING.md`, `.agents/skills/verify-change/`, `.agents/agents/sop-runner/` |

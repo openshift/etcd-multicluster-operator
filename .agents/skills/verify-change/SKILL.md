@@ -8,7 +8,7 @@ metadata:
 # verify-change
 
 Prove a branch with the cheapest sufficient evidence. `TESTING.md`, ADR-0051,
-and ADR-0059 define the verification policy. Use the selector to choose suites.
+and ADR-0060 define the verification policy. Use the selector to choose suites.
 
 ## 1. Choose
 

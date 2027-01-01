@@ -2,7 +2,7 @@
 
 **Status:** Draft v0.1 · **Date:** 2026-11-05 · **Owner:** S. Cuppett
 **System:** `etcd-multicluster-operator` / API group `etcd-multicluster.managed.openshift.io` (ADR-0024)
-**Contributors and agents** start at `AGENTS.md`, then `CONTRIBUTING.md`, `TESTING.md` and `REVIEW.md`. ADR-0051 describes the repository's agent-first structure and verification tiers. ADR-0059 defines the routine, branch and release profiles.
+**Contributors and agents** start at `AGENTS.md`, then `CONTRIBUTING.md`, `TESTING.md` and `REVIEW.md`. ADR-0051 describes the repository's agent-first structure and verification tiers. ADR-0060 defines the routine, branch and release profiles.
 
 ---
 
@@ -207,7 +207,7 @@ one disruptive workflow step per quorum per reconcile pass. Health
 observation supplies fresh status independently of that authorization.
 Membership, replacement and in-place finalizer gates requeue while they
 wait. The member operator converges local resources and reports stale pod
-templates for the hub to act on. [ADR-0058](docs/adr/0058-consolidated-hub-workflow-and-nonblocking-gates.md)
+templates for the hub to act on. [ADR-0059](docs/adr/0059-consolidated-hub-workflow-and-nonblocking-gates.md)
 
 - **Bootstrap:** hub creates quorum CA → member certs → first member starts
   → others join as **learners**, catch up, are promoted (etcd-native, safe).
@@ -495,8 +495,8 @@ document. Known gaps that shaped the current implementation:
 | #71 | Official OCP release-payload operand: a composed amd64+arm64 index of verbatim per-arch etcd digests (mixed-arch quorums, one digest-pinned ref), an X.Y channel registry with `operand-pin.sh resolve`, graph-resolved update-suite act pairs (test tooling only), the pull secret as a private prerequisite | 0053 |
 | #6 | Backup and restore: management-cluster S3/KMS snapshot Jobs with on-demand trigger and retention pruning, SigV4 presigned creation-time restore with restore-then-grow `1 -> 3` HA bootstrap, the data planes cloud-IAM-free | 0055 |
 | #15 | HyperShift-parity workload tuning and hub-coordinated maintenance: the typed `spec.tuning` policy and the immutable Member effective configuration with the frozen production baseline, durable adoption, fail-closed roll guards, the tuning-flag canary preflight and the leader-last defrag scheduler; the `e2e-tuning` drill | 0057 |
-| #83, #55 | Hub workflow arbitration, health observation independent of dispatch, and non-blocking membership and replacement gates | 0058 |
-| #82 | Routine, branch and release verification profiles, fixture-safe kind suite order, and targeted AWS suite selection | 0059 |
+| #83, #55 | Hub workflow arbitration, health observation independent of dispatch, and non-blocking membership and replacement gates | 0059 |
+| #82 | Routine, branch and release verification profiles, fixture-safe kind suite order, and targeted AWS suite selection | 0060 |
 
 Multi-tenancy on a shared data plane — pod-network members, API-server
 allocated NodePorts, density-aware placement and one shared VIP fronting

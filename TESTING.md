@@ -2,7 +2,7 @@
 
 How this repository proves a change, and where a new test belongs. The
 verification decisions are recorded in [ADR-0051](docs/adr/0051-agent-first-repository-architecture-and-tiered-verification.md)
-and [ADR-0059](docs/adr/0059-risk-tiered-suite-selection-and-verification-lanes.md).
+and [ADR-0060](docs/adr/0060-risk-tiered-suite-selection-and-verification-lanes.md).
 Agent summary: [`AGENTS.md`](AGENTS.md). Suite-by-suite
 detail (what each proves, budgets, judgment boundaries):
 [`skills/mco-suite-run/references/suites.md`](skills/mco-suite-run/references/suites.md).
@@ -70,7 +70,7 @@ See the path-to-suite and AWS command table in the [suite reference](skills/mco-
 | `harness/iam-neutrality.sh` | superproject | IAM templates that name a site |
 | `harness/portability-gate.sh` | superproject | region, zone, account, owner or binding values in portable files |
 | `harness/zero-state-gate.sh` | superproject | zero-state helpers outside `harness/aws/e2e/lib.sh` |
-| `harness/skills-gate.sh` | superproject | skill contract, control-guard replay, `.claude/skills` wiring. The AWS chain's four skills carry no here-document in a Command block |
+| `harness/skills-gate.sh` | superproject | skill contract, control-guard replay, `.claude/skills` wiring; no raw state-changing CLI call, no here-document, and only dispatched wrapper verbs in a Command block (ADR-0058) |
 | `scripts/sop-control/guard-test.sh` | superproject | the control guard, the verdict, chain certification, the repo hook |
 | `.agents/agents/code-chunk/guard-test.sh` | superproject | the coding-chunk guard |
 | `harness/select-suites-test.sh` | superproject | the suite selector's table |
@@ -183,7 +183,7 @@ quorums' etcd member IDs for changes, and records wall time, per-roll
 p50/max and peak concurrent `Updating=True/Replacing`. The single-voter
 successor lands on a spare plane, where the full member name changes
 even when both names end in `-a`. `SMOKE_REPLACE_WAVE=0 make perf-smoke`
-runs just the in-place waves. [ADR-0058](docs/adr/0058-consolidated-hub-workflow-and-nonblocking-gates.md)
+runs just the in-place waves. [ADR-0059](docs/adr/0059-consolidated-hub-workflow-and-nonblocking-gates.md)
 
 ## AWS and OpenShift (ROSA HCP) fleet verification
 

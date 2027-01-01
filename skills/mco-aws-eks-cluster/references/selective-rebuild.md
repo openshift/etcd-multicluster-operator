@@ -29,25 +29,30 @@ is `mco-aws-eks-cluster` (create) + `mco-aws-identity` (re-wire).
    original drill no EtcdCluster used the spare plane, so the delete
    returned immediately.
 2. **Destroy the cluster**: `scripts/aws/clusters.sh destroy <plane>`,
-   or the teardown step of `mco-aws-eks-cluster`. It deletes the
-   plane's NodePools (`--all`), then the eksctl CloudFormation stack.
+   or `mco-aws-eks-cluster`'s teardown Steps 17–18 (destroy, then the
+   `NONE` read-back). It deletes the plane's NodePools (`--all`), then
+   the eksctl CloudFormation stack, settling and retrying when EKS
+   reports an update in progress. Always name the plane: with no
+   argument the verb destroys EVERY fleet cluster.
    Measured 2026-11-09: **3m27s**.
 3. **Create it again**: `scripts/aws/clusters.sh create <plane>`, or
-   re-run `mco-aws-eks-cluster`'s data-plane steps. Reuses the VPC and
-   subnets from `params.env`, creates the cluster, the node access
-   entry, the `eqo-member` NodeClass + NodePool, re-syncs the
-   public-endpoint allowlist and re-opens the (new) cluster security
-   group's fleet rules, writes the context.
+   re-run `mco-aws-eks-cluster`'s data-plane Steps 8–16 (render,
+   dry run, create, read-backs). Reuses the VPC and subnets of the
+   plane's VPC stack, creates the cluster, writes the context, re-syncs
+   the public-endpoint allowlist, re-opens the (new) cluster security
+   group's fleet rules, and creates the node access entry and the
+   `eqo-member` NodeClass + NodePool.
    Measured: **11m25s** (the control-plane wait dominates; the cluster
    stack itself completed at about 11 minutes).
 4. **Re-wire the Kubernetes side**: `scripts/aws/deploy.sh rbac &&
    scripts/aws/deploy.sh operators && scripts/aws/deploy.sh
-   dataplanes`, or re-run `mco-aws-identity` (access entry + control
-   RBAC) and `mco-launch-eks` (member operator + Dataplane). This
-   recreates the plane's EKS access entry and control RBAC (`sts.sh
-   up`), rolls the member operator, and waits for `Dataplane <plane>
-   Ready` over the STS client. Measured (pre-#18 static-token path):
-   **66s**.
+   dataplanes`, or re-run `mco-aws-identity` (`sts.sh up`: access entry
+   + control RBAC; `lbc.sh up`: the plane's LBC role re-trusted to the
+   new cluster's OIDC provider and the LBC reinstalled) and
+   `mco-launch-eks` (member operator + Dataplane). This recreates the
+   plane's EKS access entry and control RBAC, rolls the member
+   operator, and waits for `Dataplane <plane> Ready` over the STS
+   client. Measured (pre-#18 static-token path): **66s**.
 5. **Check the paths**: `scripts/aws/verify.sh` / `mco-verify-fleet` —
    read the caveat below first if any EtcdCluster is live.
 

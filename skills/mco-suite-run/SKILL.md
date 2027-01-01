@@ -25,7 +25,7 @@ classifying any failure. The suite reference also covers the verification
 profiles, measured wall-time baselines and witness re-run scoping. For targeted
 verification, use the selector's `AWS_SUITES` in order. Run `smoke`,
 `merge-batch`, and `tuning` as separate modes. Release qualification names
-`merge-batch tuning mixed-arch` as three chains (ADR-0059).
+`merge-batch tuning mixed-arch` as three chains (ADR-0060).
 
 CI equivalent: the chain runner itself (the skill's Step 2 launches
 it); the suites it runs are the `harness/aws/e2e/*.sh` scripts. On a CI

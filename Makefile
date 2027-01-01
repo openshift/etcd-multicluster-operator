@@ -267,7 +267,7 @@ e2e-backup: dev-up
 e2e-tuning: dev-up
 	@$(call in-dev) harness/e2e/tuning.sh
 
-# Throughput smoke (#43, #55; ADR-0044, ADR-0058). Eight one-member quorums
+# Throughput smoke (#43, #55; ADR-0044, ADR-0059). Eight one-member quorums
 # roll through two in-place respin waves and a replace-class wave by default.
 # Needs the cached V0/V1 rungs and V0 respin published by `make images`.
 # Set SMOKE_REPLACE_WAVE=0 to run only the in-place waves.
