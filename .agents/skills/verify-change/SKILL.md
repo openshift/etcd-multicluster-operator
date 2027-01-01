@@ -17,16 +17,17 @@ against `origin/main` across all three repositories. Record its output verbatim,
 including kind suites in producer order, witnesses, and targeted `AWS_SUITES`
 when `AWS_TOUCHING=1`. Run every suite the selected profile names.
 
-- `scripts/select-suites.sh --profile routine` selects smoke plus explicitly
+- `make verify-plan PROFILE=routine` selects smoke plus explicitly
   matched suites for local iteration. A docs, skills or gates diff with zero
   kind coverage stays at zero. An unclassified path owes smoke.
-- `scripts/select-suites.sh --profile branch` applies the diff-driven floor with
+- `make verify-plan PROFILE=branch` applies the diff-driven floor with
   the full kind hostPath and PVC fallback.
-- `scripts/select-suites.sh --profile release` selects all 15 kind suites and all
+- `make verify-plan PROFILE=release` selects all 15 kind suites and all
   witnesses, with `AWS_SUITES="merge-batch tuning mixed-arch"`, the real S3/KMS
   backup and restore witness and ROSA pilots.
 
-Variants are `--base <ref>`, `--stdin`, and `--format markdown|env|targets`.
+`scripts/select-suites.sh` also accepts `--base <ref>`, `--stdin`, and
+`--format markdown|env|targets`.
 `env` includes `PROFILE` and `AWS_SUITES`. The exact [path mappings](../../../skills/mco-suite-run/references/suites.md#the-change-class-table)
 are in the suite reference.
 

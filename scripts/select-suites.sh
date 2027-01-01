@@ -233,6 +233,8 @@ classify() {
         case "$p" in
           internal/awsbackup/*)
             m=1; suites e2e-backup; aws_suites verify; SEEN[real-backup]=1 ;;
+          config/aws/iam/*nlb*)
+            m=1; suites e2e-backup; rule_aws verify launch:one operate:one stop:one pool; wit failover ;;
           config/aws/iam/*)
             m=1; suites e2e-backup; rule_aws verify launch:one operate:one stop:one ;;
         esac

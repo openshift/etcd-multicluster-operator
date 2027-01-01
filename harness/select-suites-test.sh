@@ -159,14 +159,12 @@ expect_has  "claim file witnesses W2" WITNESSES W2 'control:internal/controller/
 expect_has  "storage witnesses W1" WITNESSES W1 'member:internal/controller/member_controller.go'
 
 # --- endpoint / IAM / AWS scripts: kind + aws-touching ----------------------------------
-expect_line "IAM policy is AWS touching" 'AWS_TOUCHING=1' 'control:config/aws/iam/policy.json'
-expect_line "IAM policy kind suites" 'TIER2_SUITES="e2e-create e2e-consumer e2e-destroy e2e-backup e2e-multi"' 'control:config/aws/iam/policy.json'
-expect_line "endpoint tier is AWS touching" 'AWS_TOUCHING=1' 'control:internal/endpoint/nlb.go'
+expect_line "IAM policy kind suites" 'TIER2_SUITES="e2e-create e2e-consumer e2e-destroy e2e-backup e2e-multi"' \
+  'control:config/aws/iam/dataplane-admin.policy.json.tpl'
 expect_line "scripts/aws is AWS touching" 'AWS_TOUCHING=1' scripts/aws/deploy.sh
 expect_line "scripts/openshift is AWS touching" 'AWS_TOUCHING=1' scripts/openshift/deploy.sh
 expect_line "harness/aws is AWS touching" 'AWS_TOUCHING=1' harness/aws/e2e/run.sh
 expect_line "aws/ templates are AWS touching" 'AWS_TOUCHING=1' aws/roles/harness-runner.policy.json.tpl
-expect_has  "failover witness on the endpoint tier" WITNESSES failover 'control:internal/endpoint/nlb.go'
 # The act-pair resolver and its committed cache (#71) feed BOTH update suites.
 expect_line "the act-pair resolver is AWS touching" 'AWS_TOUCHING=1' scripts/operand-pin.sh
 expect_line "the act-pair resolver owes the full kind set" "$FULL" scripts/act-pairs.sh
@@ -174,18 +172,24 @@ expect_line "the committed pair cache is AWS touching" 'AWS_TOUCHING=1' scripts/
 expect_line "the mixed-arch witness is AWS touching" 'AWS_TOUCHING=1' harness/aws/e2e/mixed-arch.sh
 
 # --- targeted AWS paths ----------------------------------------------------------
-for path in internal/awsnlb/pool.go internal/endpointalloc/alloc.go internal/endpoint/nlb.go \
+for path in internal/awsnlb/client.go internal/awsnlb/pool.go internal/endpointalloc/alloc.go \
             internal/controller/awsnlb_provider.go internal/controller/endpoint.go internal/controller/tgb.go; do
   expect_line "$path kind suites" 'TIER2_SUITES="e2e-create e2e-consumer e2e-destroy e2e-multi"' "control:$path"
   expect_line "$path is AWS touching" 'AWS_TOUCHING=1' "control:$path"
   expect_line "$path AWS suites" 'AWS_SUITES="verify launch:three operate:three failover stop:three pool"' "control:$path"
   expect_line "$path failover witness" 'WITNESSES="failover"' "control:$path"
 done
-for path in internal/awssts/client.go internal/awsiam/policy.go config/aws/iam/policy.json; do
+expect_line "legacy endpoint path still owes failover" 'WITNESSES="failover"' 'control:internal/endpoint/nlb.go'
+for path in internal/awssts/client.go internal/awsiam/policy.go \
+            config/aws/iam/control-operator-backup.policy.json.tpl config/aws/iam/dataplane-admin.policy.json.tpl; do
   expect_has "$path owes multi" TIER2_SUITES e2e-multi "control:$path"
   expect_line "$path is AWS touching" 'AWS_TOUCHING=1' "control:$path"
   expect_line "$path AWS suites" 'AWS_SUITES="verify launch:one operate:one stop:one"' "control:$path"
 done
+expect_line "NLB IAM AWS suites include pool" 'AWS_SUITES="verify launch:one operate:one stop:one pool"' \
+  'control:config/aws/iam/control-operator-nlb.policy.json.tpl'
+expect_line "NLB IAM owes the failover witness" 'WITNESSES="failover"' \
+  'control:config/aws/iam/control-operator-nlb.policy.json.tpl'
 expect_line "S3 backup AWS suite" 'AWS_SUITES="verify"' 'control:internal/awsbackup/uploader.go'
 expect_line "S3 backup is AWS touching" 'AWS_TOUCHING=1' 'control:internal/awsbackup/uploader.go'
 expect_has "S3 backup names the real witness" TIER3 S3/KMS 'control:internal/awsbackup/uploader.go'
@@ -300,7 +304,7 @@ out="$(sel targets harness/e2e/admission.sh)"
 if [ "$out" = "make gates e2e-create e2e-admission" ]; then ok; else bad "targets format: $out"; fi
 out="$(sel targets AGENTS.md)"
 if [ "$out" = "make gates" ]; then ok; else bad "targets format, docs only: $out"; fi
-out="$(sel markdown 'control:config/aws/iam/policy.json')"
+out="$(sel markdown 'control:config/aws/iam/dataplane-admin.policy.json.tpl')"
 for want in 'Tier 1' 'Tier 2' 'Tier 3' 'aws-touching=true' 'make gates' 'aws-verify-chain.sh --mode merge-batch' \
             '**AWS_SUITES:** `verify launch:one operate:one stop:one`'; do
   if grep -qF -- "$want" <<<"$out"; then ok; else bad "markdown lacks [$want]: $out"; fi

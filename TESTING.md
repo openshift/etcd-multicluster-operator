@@ -16,7 +16,7 @@ per merge batch. Release qualification selects every suite and witness.
 | Tier | Cadence | Command | What it covers |
 |---|---|---|---|
 | 1 | every commit and chunk | `make gates` | `test lint api-lint` in **both** submodules, then superproject `lint meta-test image-gate` |
-| 2 | routine iteration, each work-item branch, and release qualification | `scripts/select-suites.sh --profile routine\|branch\|release`, then `make fips-check` and the kind suites it names | fixture-safe producer order and the witness list. `make verify-plan` uses `branch` |
+| 2 | routine iteration, each work-item branch, and release qualification | `make verify-plan PROFILE=routine\|branch\|release`, then `make fips-check` and the kind suites it names | fixture-safe producer order and the witness list. `PROFILE` defaults to `branch` |
 | 3 | each merge batch and release qualification | `scripts/sop-control/aws-verify-chain.sh --mode merge-batch` plus the merge-batch kind set (`make e2e e2e-multi e2e-pvc`) | `AWS_SUITES` lists targeted live checks. Release adds `make e2e-release`, separate `tuning` and `mixed-arch` chains, real S3/KMS backup and restore, and ROSA pilots |
 
 Rules that make the tiers trustworthy:

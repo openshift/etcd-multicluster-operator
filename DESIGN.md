@@ -485,10 +485,10 @@ document. Known gaps that shaped the current implementation:
 | M11 | One-swap member replacement; dead-retiree ordering; retired-plane janitor | 0021 |
 | #4, #56 | Stale-data wipe in every member pod (founders too), no cleaner pods, OpenShift SCC/PSA posture; crash-safe in-place replacement (durable intent + retained-claim provenance) | 0050 |
 | #65, #49, #61 | Agent-first repository architecture: context-budgeted `AGENTS.md`, two-tier skills, repo guards, three-tier verification with a mechanical selector and certified Tier-3 chain (hosted CI: #64) | 0051 |
-| #82 | Routine, branch and release verification profiles, fixture-safe kind suite order, and targeted AWS suite selection | 0059 |
 | #71 | Official OCP release-payload operand: a composed amd64+arm64 index of verbatim per-arch etcd digests (mixed-arch quorums, one digest-pinned ref), an X.Y channel registry with `operand-pin.sh resolve`, graph-resolved update-suite act pairs (test tooling only), the pull secret as a private prerequisite | 0053 |
 | #6 | Backup and restore: management-cluster S3/KMS snapshot Jobs with on-demand trigger and retention pruning, SigV4 presigned creation-time restore with restore-then-grow `1 -> 3` HA bootstrap, the data planes cloud-IAM-free | 0055 |
-| #15 | HyperShift-parity workload tuning and hub-coordinated maintenance: the typed `spec.tuning` policy and the immutable Member effective configuration with the frozen production baseline, durable adoption, fail-closed roll guards, the tuning-flag canary preflight and the leader-last defrag scheduler; the `e2e-tuning` drill | 0056 (Proposed — the kind witness and Tier-3 chain are the owner's pending step) |
+| #15 | HyperShift-parity workload tuning and hub-coordinated maintenance: the typed `spec.tuning` policy and the immutable Member effective configuration with the frozen production baseline, durable adoption, fail-closed roll guards, the tuning-flag canary preflight and the leader-last defrag scheduler; the `e2e-tuning` drill | 0057 |
+| #82 | Routine, branch and release verification profiles, fixture-safe kind suite order, and targeted AWS suite selection | 0059 (Proposed) |
 
 Multi-tenancy on a shared data plane — pod-network members, API-server
 allocated NodePorts, density-aware placement and one shared VIP fronting

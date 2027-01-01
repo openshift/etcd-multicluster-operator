@@ -527,7 +527,7 @@ as a harness fix.
 | Tier | Cadence | Command | Coverage |
 |---|---|---|---|
 | 1 | every commit and chunk | `make gates` | both submodules' `test lint api-lint`, then superproject `lint meta-test image-gate` |
-| 2 | routine iteration, each work-item branch, and release qualification | `scripts/select-suites.sh --profile routine\|branch\|release` (`make verify-plan` defaults to `branch`) | kind suites in producer order and the selected witnesses |
+| 2 | routine iteration, each work-item branch, and release qualification | `make verify-plan PROFILE=routine\|branch\|release` (`PROFILE` defaults to `branch`) | kind suites in producer order and the selected witnesses |
 | 3 | once per merge batch and release qualification | `scripts/sop-control/aws-verify-chain.sh --mode merge-batch` plus `make e2e e2e-multi e2e-pvc` for a merge batch | certified live chain plus targeted AWS coverage from `AWS_SUITES`. Release uses the full kind set, separate AWS chains for `merge-batch tuning mixed-arch`, a real S3/KMS backup and restore witness, and ROSA pilots |
 
 `scripts/select-suites.sh` accepts `--base <ref>`, `--stdin`, and
@@ -592,6 +592,7 @@ that the fleet is empty before it creates fixtures.
 | `control:internal/fips/*` | `e2e-create e2e-destroy`, after `fips-check` | — | — |
 | `control:internal/endpoint/*`, `internal/awsnlb/*`, `internal/endpointalloc/*`; `control:internal/controller/awsnlb_provider*.go`, `endpoint*.go`, `tgb*.go` | `e2e-create e2e-consumer e2e-destroy e2e-multi` | failover | `verify launch:three operate:three failover stop:three pool` |
 | `control:internal/awssts/*`, `internal/awsiam/*` | `e2e-create e2e-consumer e2e-destroy e2e-multi` | — | `verify launch:one operate:one stop:one` |
+| `control:config/aws/iam/*nlb*` | `e2e-create e2e-consumer e2e-destroy e2e-backup e2e-multi` | failover | `verify launch:one operate:one stop:one pool` |
 | `control:config/aws/iam/*` | `e2e-create e2e-consumer e2e-destroy e2e-backup e2e-multi` | — | `verify launch:one operate:one stop:one`. Backup IAM also needs a real S3/KMS witness. |
 | `control:internal/awsbackup/*` | `e2e-backup` | — | `verify`. The real S3/KMS backup and restore witness runs separately. |
 | `harness/aws/e2e/failover.sh` | `e2e-create e2e-consumer e2e-destroy e2e-multi` | failover | `launch:three operate:three failover stop:three` |

@@ -17,6 +17,7 @@ DEV_NAME  := eqo-dev
 DEV_WORK  := /workspaces/etcd-multicluster-operator
 PODMAN    ?= podman
 DEV_NET   := eqo
+PROFILE   ?= branch
 
 # Host uid/gid and podman socket are dynamic (rootless, per-user runtime dir)
 DEV_UID := $(shell id -u)
@@ -314,10 +315,9 @@ gates: dev-up
 	@$(call in-dev) make -C control-operator test lint api-lint
 	@$(MAKE) lint meta-test image-gate
 
-# Tier 2 of the cadence: print the kind suites this branch owes (and the
-# witnesses and AWS flag), from the files it changed against origin/main.
+# Tier 2 of the cadence: print the suites and witnesses for the selected profile.
 verify-plan: dev-up
-	@$(call in-dev) scripts/select-suites.sh
+	@$(call in-dev) scripts/select-suites.sh --profile "$(PROFILE)"
 
 e2e: lint meta-test image-gate fips-check e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-update e2e-destroy
 	@echo "e2e: all suites green"

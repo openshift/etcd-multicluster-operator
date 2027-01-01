@@ -34,7 +34,7 @@ Both tiers are symlinked into `.claude/skills/` (`harness/skills-gate.sh` enforc
 | Command | Does |
 |---|---|
 | `make gates` | Tier 1, owed on every commit: `test lint api-lint` in BOTH submodules, then superproject `lint meta-test image-gate` |
-| `make verify-plan` | `scripts/select-suites.sh --profile branch` by default. Prints kind suites, witnesses, `AWS_TOUCHING` and targeted `AWS_SUITES`. Use `--profile routine` for smoke plus matching suites or `--profile release` for all suites and witnesses |
+| `make verify-plan` | Prints kind suites, witnesses, `AWS_TOUCHING` and targeted `AWS_SUITES` for the `branch` profile by default. Use `make verify-plan PROFILE=routine` for smoke plus matching suites or `make verify-plan PROFILE=release` for all suites and witnesses |
 | `make lint` | superproject gates (pipelines, paths, portability, zero-state, skills, guard tests) |
 | `make update-pairs` → `make respin` → `make warm-ladder` | resolve the update suite's act pairs from the graphs (host-side), publish the respin references for the RESOLVED rungs, pre-pull the rungs; in this order, before `e2e-update` |
 | `make e2e` | the kind suite chain (`e2e-*` targets run singly) |
