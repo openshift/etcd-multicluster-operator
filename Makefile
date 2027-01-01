@@ -267,13 +267,12 @@ e2e-backup: dev-up
 e2e-tuning: dev-up
 	@$(call in-dev) harness/e2e/tuning.sh
 
-# Throughput smoke (#43, ADR-0044): the shape of harness/aws/perf/
-# throughput.sh at 8 one-member quorums on kind — patched at once, rolled in
-# place, member IDs unchanged — so the wave mechanics are proven before the
-# AWS perf run spends money. Self-contained and NOT part of `make e2e`; needs
-# the respin reference `make images` publishes.
+# Throughput smoke (#43, #55; ADR-0044, ADR-0058). Eight one-member quorums
+# roll through two in-place respin waves and a replace-class wave by default.
+# Needs the cached V0/V1 rungs and V0 respin published by `make images`.
+# Set SMOKE_REPLACE_WAVE=0 to run only the in-place waves.
 perf-smoke: dev-up
-	@$(call in-dev) harness/perf/throughput-smoke.sh
+	@$(call in-dev) env SMOKE_REPLACE_WAVE="$${SMOKE_REPLACE_WAVE:-1}" harness/perf/throughput-smoke.sh
 
 lint: dev-up
 	@$(call in-dev) harness/lint-pipelines.sh

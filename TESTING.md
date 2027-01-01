@@ -175,6 +175,16 @@ registry. Every make target runs inside the devcontainer `eqo-dev` through
    run it on a clean fleet, after `e2e-destroy` or on its own). Run an
    explicit subset in that order; `make verify-plan` already does.
 
+`make perf-smoke` uses the cached V0 and V1 rungs and the V0 respin from
+`make images`. It runs two in-place respin waves and then a replace-class
+wave across eight one-member quorums by default. The replacement crosses
+an etcd minor, checks every placement member name and the first and last
+quorums' etcd member IDs for changes, and records wall time, per-roll
+p50/max and peak concurrent `Updating=True/Replacing`. The single-voter
+successor lands on a spare plane, where the full member name changes
+even when both names end in `-a`. `SMOKE_REPLACE_WAVE=0 make perf-smoke`
+runs just the in-place waves. [ADR-0058](docs/adr/0058-consolidated-hub-workflow-and-nonblocking-gates.md)
+
 ## AWS and OpenShift (ROSA HCP) fleet verification
 
 **Binding versus shape.** `scripts/aws/site.env` (gitignored; profile, region,

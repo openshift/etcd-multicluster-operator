@@ -1,21 +1,20 @@
 #!/usr/bin/env bash
-# Throughput smoke on kind (#43; ADR-0044): the SHAPE of harness/aws/perf/
-# throughput.sh at 8 quorums, so the wave mechanics are proven before the
-# AWS run spends money. Not part of `make e2e`; run it with `make perf-smoke`.
+# Throughput smoke on kind (#43, #55; ADR-0044, ADR-0058). Run it with
+# `make perf-smoke`.
 #
 # 8 one-member external quorums are created (the operator picks 8 distinct
 # ports from its --endpoint-port-range; nothing is declared), then patched AT
-# ONCE with a single server-side apply, exactly as the AWS script does, in two
-# waves that toggle every quorum between the 4.20 reference and its respin
-# (same digest, delivered patch +1). Per wave, GATED:
+# ONCE per wave with a single server-side apply. Two in-place waves toggle
+# the cached V0 reference and its respin (same digest, delivered patch +1).
+# A third wave moves from V0 to V1 across an etcd minor.
+# Per wave, GATED:
 #   - all 8 reach appliedImage/appliedVersion == target within the budget;
-#   - every roll is in place: placement member names unchanged, no
-#     Updating=True/Replacing sampled, and the etcd member IDs of a sample
-#     identical before and after;
+#   - in place: placement member names and sampled raft IDs stay the same,
+#     and no Updating=True/Replacing is sampled;
+#   - replacement: every placement member name and sampled raft ID changes;
 #   - the control operator did not restart.
-# RECORDED: wall time, per-roll p50/max and peak concurrent Updating=True.
-# Self-contained: removes its own quorums. Needs `make images` (the respin
-# reference) and the harness deploy. Runs inside the devcontainer.
+# RECORDED: wall time, per-roll p50/max and peak concurrent Updating conditions.
+# Needs `make images` (cached V0/V1 and the V0 respin) and the harness deploy.
 set -euo pipefail
 # shellcheck source=../e2e/lib.sh disable=SC1091
 source "$(dirname "$0")/../e2e/lib.sh"
@@ -25,6 +24,7 @@ N="${SMOKE_QUORUMS:-8}"
 PREFIX=smoke
 LABEL=perf-smoke=true
 WAVES="${SMOKE_WAVES:-2}"
+SMOKE_REPLACE_WAVE="${SMOKE_REPLACE_WAVE:-1}"
 BUDGET_S="${SMOKE_BUDGET_S:-900}"
 POLL_S=3
 OPERATOR_NS=etcd-multicluster-operator
@@ -36,11 +36,13 @@ cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
 
 smoke_json() { kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdclusters -l "$LABEL" -o json; }
-operator_restarts() {
+operator_snapshot() {
   kubectl --context "$MGMT" -n "$OPERATOR_NS" get pods -o json \
-    | jq --arg d "$OPERATOR_DEPLOY" '[.items[] | select(.metadata.name | startswith($d)) | .status.containerStatuses[0].restartCount] | add // 0'
+    | jq -ce --arg d "$OPERATOR_DEPLOY" '
+      [.items[] | select(.metadata.name | startswith($d + "-"))
+       | {uid: .metadata.uid, restarts: [.status.containerStatuses[]? | {name, restartCount}] | sort_by(.name)}]
+      | sort_by(.uid) | select(length > 0 and all(.[]; (.restarts | length) > 0))'
 }
-bump_patch() { printf '%s.%s.%s' "${1%%.*}" "$(cut -d. -f2 <<< "$1")" "$(( ${1##*.} + 1 ))"; }
 pctl() { sort -n "$1" | awk -v p="$2" '{a[NR] = $1} END {if (NR == 0) {print "n/a"; exit} i = int(p * NR + 0.999999); if (i < 1) i = 1; print a[i]}'; }
 
 # smoke_not_ready — the smoke quorums not yet both EndpointReady and QuorumHealthy
@@ -68,10 +70,18 @@ placement_snapshot() { # "<name> <member names>" per quorum
   smoke_json | jq -r '.items[] | [.metadata.name, ([.status.placement.current[]?.member] | sort | join(","))] | join(" ")' | sort
 }
 
-# member_ids <quorum> — sorted etcd member IDs through the quorum's published
-# endpoint (the client cert material comes from its secret)
-member_ids() {
-  local q="$1" dir ids
+# Names alternate -a/-b per plane. A lone voter's successor starts on a
+# spare plane, where it can use -a again under a different full name.
+placements_replaced() {
+  paste <(printf '%s\n' "$1") <(printf '%s\n' "$2") | awk -v n="$N" '
+    NF != 4 || $1 != $3 || $2 !~ /^[^,]+-[ab]$/ || $4 !~ /^[^,]+-[ab]$/ || $2 == $4 { exit 1 }
+    END { if (NR != n) exit 1 }'
+}
+
+# member_id <quorum> — the exact hex etcd member ID through its published
+# endpoint (jq can round the 64-bit numeric ID in etcdctl's JSON output).
+member_id() {
+  local q="$1" dir id k
   dir="$(mktemp -d "$TMP/cert-XXXXXX")"
   for k in ca.crt tls.crt tls.key; do
     kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get secret "$q-client-tls" \
@@ -81,19 +91,27 @@ member_ids() {
   # roll the VIP's 3s watch may not have reloaded yet, and a one-member
   # quorum is briefly unreachable across its own restart.
   for _ in 1 2 3 4 5 6; do
-    ids="$(etcd_client "$dir" "$(quorum_endpoint "$QUORUM_NAMESPACE" "$q" 30)" --command-timeout=10s \
-        member list -w json 2>/dev/null | jq -r '.members[].ID' | sort | paste -sd, - || true)"
-    if [ -n "$ids" ]; then printf '%s' "$ids"; return 0; fi
+    if id="$(etcd_client "$dir" "$(quorum_endpoint "$QUORUM_NAMESPACE" "$q" 30)" --command-timeout=10s \
+        member list -w simple 2>/dev/null | cut -d, -f1)" && [[ "$id" =~ ^[0-9a-f]+$ ]]; then
+      printf '%s' "$id"
+      return 0
+    fi
     sleep 10
   done
   return 1
 }
-SAMPLE=("${NAMES[0]}" "${NAMES[$((N - 1))]}")
-ids_snapshot() { local q; for q in "${SAMPLE[@]}"; do printf '%s %s\n' "$q" "$(member_ids "$q" || true)"; done; }
+SAMPLE=("${NAMES[0]}")
+if [ "$N" -gt 1 ]; then SAMPLE+=("${NAMES[$((N - 1))]}"); fi
+ids_snapshot() { local q; for q in "${SAMPLE[@]}"; do printf '%s %s\n' "$q" "$(member_id "$q" || true)"; done; }
 # ids_complete <snapshot> — every sampled quorum's IDs were actually read: an
 # unreadable quorum leaves an empty ID column, and two empty snapshots must
 # never compare equal as "unchanged"
 ids_complete() { [ -n "$1" ] && ! grep -qE ' $' <<< "$1"; }
+ids_replaced() {
+  paste <(printf '%s\n' "$1") <(printf '%s\n' "$2") | awk -v n="${#SAMPLE[@]}" '
+    NF != 4 || $1 != $3 || ("id:" $2) == ("id:" $4) { exit 1 }
+    END { if (NR != n) exit 1 }'
+}
 
 delete_all() {
   kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" delete etcdclusters -l "$LABEL" --wait=false >/dev/null 2>&1 || true
@@ -104,10 +122,24 @@ delete_all() {
 }
 
 # --- preconditions ---------------------------------------------------------------
-curl -sf -o /dev/null \
-  -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json' \
-  "http://$(registry_api):5000/v2/etcd-operand-respin/manifests/$ETCD_IMAGE_V0_DIGEST" \
-  || fail "respin $ETCD_IMAGE_V0_DIGEST not published — run 'make images' first (scripts/kind/registry.sh respin)"
+registry_has_manifest() {
+  local ref="${1#*/}"
+  curl -sf -o /dev/null \
+    -H 'Accept: application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json' \
+    "http://$(registry_api):5000/v2/${ref%@*}/manifests/${ref##*@}"
+}
+
+registry_has_manifest "$ETCD_IMAGE_V0_RESPIN" \
+  || fail "respin $ETCD_IMAGE_V0_DIGEST not published — run 'make images' first"
+if [ "$SMOKE_REPLACE_WAVE" = 1 ]; then
+  [ "${ETCD_VERSION_V0%.*}" != "${ETCD_VERSION_V1%.*}" ] \
+    || fail "cached V0 and V1 must cross an etcd minor for the replace-class wave"
+  registry_has_manifest "$ETCD_IMAGE_V1" \
+    || fail "replace-class target $ETCD_IMAGE_V1 not published — run 'make images' first"
+  log "replace-class wave uses cached V1 $ETCD_DELIVERED_V1 (etcd $ETCD_VERSION_V0 -> $ETCD_VERSION_V1)"
+else
+  log "replace-class wave disabled (SMOKE_REPLACE_WAVE=$SMOKE_REPLACE_WAVE)"
+fi
 if [ -n "$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdclusters -l "$LABEL" -o name 2>/dev/null)" ]; then
   log "removing smoke quorums from a previous run"
   delete_all
@@ -168,16 +200,26 @@ wait_for "Dataplane status.members sum >= $N across ${DATA_PLANES[*]}" 90 bash -
 assert "Dataplane status.members reflects all $N batch members" bash -c "
   [ \"\$(kubectl --context '$MGMT' get dataplanes -o json | jq '[.items[].status.members // 0] | add // 0')\" -ge '$N' ]"
 
-# --- waves: patch all at once, in place ---------------------------------------------
-for ((w = 1; w <= WAVES; w++)); do
-  log "wave $w: patching all $N quorums at once"
+# --- waves: patch all at once ----------------------------------------------------
+total_waves="$WAVES"
+if [ "$SMOKE_REPLACE_WAVE" = 1 ]; then total_waves=$((WAVES + 1)); fi
+for ((w = 1; w <= total_waves; w++)); do
+  wave="wave $w (in place)"
+  if [ "$w" -gt "$WAVES" ]; then wave="wave $w (replace class)"; fi
+  log "$wave: patching all $N quorums at once"
   before_place="$(placement_snapshot)"
   before_ids="$(ids_snapshot)"
-  restarts0="$(operator_restarts)"
+  operator_before="$(operator_snapshot)" || fail "could not read the control operator's pod and restart counts"
   targets="{}"; yaml=""
+  wave_sources="$(smoke_json | jq -r '.items[] | [.metadata.name, .spec.image, .spec.deliveredVersion] | @tsv')"
   while IFS=$'\t' read -r n img del; do
-    if [ "$img" = "$ETCD_IMAGE_V0" ]; then timg="$ETCD_IMAGE_V0_RESPIN"; else timg="$ETCD_IMAGE_V0"; fi
-    tdel="$(bump_patch "$del")"
+    if [ "$w" -gt "$WAVES" ]; then
+      timg="$ETCD_IMAGE_V1"
+      tdel="$ETCD_DELIVERED_V1"
+    else
+      if [ "$img" = "$ETCD_IMAGE_V0" ]; then timg="$ETCD_IMAGE_V0_RESPIN"; else timg="$ETCD_IMAGE_V0"; fi
+      tdel="$(bump_patch "$del" 1)"
+    fi
     targets="$(jq -c --arg n "$n" --arg i "$timg" --arg d "$tdel" '. + {($n): {image: $i, delivered: $d}}' <<< "$targets")"
     yaml+="apiVersion: etcd-multicluster.managed.openshift.io/v1alpha1
 kind: EtcdCluster
@@ -185,53 +227,64 @@ metadata: {name: $n, namespace: $QUORUM_NAMESPACE}
 spec: {image: \"$timg\", deliveredVersion: \"$tdel\"}
 ---
 "
-  done < <(smoke_json | jq -r '.items[] | [.metadata.name, .spec.image, .spec.deliveredVersion] | @tsv')
+  done <<< "$wave_sources"
+  for n in "${NAMES[@]}"; do
+    jq -e --arg n "$n" 'has($n)' <<< "$targets" >/dev/null || fail "$wave: missing smoke quorum $n"
+  done
+  [ "$(jq length <<< "$targets")" -eq "$N" ] || fail "$wave: expected exactly $N smoke quorums"
 
   declare -A APPLIED_AT=()
-  peak=0; replacing=0
+  peak=0; peak_replacing=0
   t0="$(date +%s)"
   printf '%s' "$yaml" | kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" apply --server-side --force-conflicts \
     --field-manager=eqo-perf -f - >/dev/null
   while :; do
-    el=$(( $(date +%s) - t0 )); upd=0; pending=0
+    wave_status="$(smoke_json | jq -r --argjson tgt "$targets" '
+        .items[] | .metadata.name as $n | select($tgt | has($n))
+        | [$n,
+           ((.status.appliedImage == $tgt[$n].image) and (.status.appliedVersion == $tgt[$n].delivered)),
+           any(.status.conditions[]?; .type == "Updating" and .status == "True"),
+           any(.status.conditions[]?; .type == "Updating" and .status == "True" and .reason == "Replacing")] | @tsv')"
+    el=$(( $(date +%s) - t0 )); upd=0; replacing=0; pending="$N"
     while IFS=$'\t' read -r n applied updating isreplacing; do
       [ -n "$n" ] || continue
       if [ "$updating" = true ]; then upd=$((upd + 1)); fi
       if [ "$isreplacing" = true ]; then replacing=$((replacing + 1)); fi
       if [ "$applied" = true ]; then
+        pending=$((pending - 1))
         if [ -z "${APPLIED_AT[$n]:-}" ]; then APPLIED_AT[$n]="$el"; fi
-      else
-        pending=$((pending + 1))
       fi
-    done < <(smoke_json | jq -r --argjson tgt "$targets" '
-        .items[] | .metadata.name as $n
-        | [$n,
-           ((.status.appliedImage == $tgt[$n].image) and (.status.appliedVersion == $tgt[$n].delivered)),
-           ([.status.conditions[]? | select(.type == "Updating" and .status == "True")] | length > 0),
-           ([.status.conditions[]? | select(.type == "Updating" and .status == "True" and .reason == "Replacing")] | length > 0)] | @tsv')
+    done <<< "$wave_status"
     if [ "$upd" -gt "$peak" ]; then peak="$upd"; fi
+    if [ "$replacing" -gt "$peak_replacing" ]; then peak_replacing="$replacing"; fi
     if [ "$pending" -eq 0 ] || [ "$el" -ge "$BUDGET_S" ]; then break; fi
     sleep "$POLL_S"
   done
-  wall=$(( $(date +%s) - t0 ))
+  wall="$el"
   : > "$TMP/applied.txt"
   for n in "${NAMES[@]}"; do
     if [ -n "${APPLIED_AT[$n]:-}" ]; then echo "${APPLIED_AT[$n]}" >> "$TMP/applied.txt"; fi
   done
 
-  assert "GATED wave $w: all $N quorums reached the target within ${BUDGET_S}s (pending $pending)" test "$pending" = 0
-  wait_for "wave $w: all quorums settled (EndpointReady and QuorumHealthy)" "$BUDGET_S" smoke_ready
-  assert "GATED wave $w: every roll was in place — placement member names unchanged" \
-    test "$before_place" = "$(placement_snapshot)"
-  assert "GATED wave $w: no Updating=True/Replacing was ever sampled (saw $replacing)" test "$replacing" = 0
+  assert "GATED $wave: all $N quorums reached the target within ${BUDGET_S}s (pending $pending, elapsed ${wall}s)" \
+    test "$pending" -eq 0 -a "$wall" -le "$BUDGET_S"
+  wait_for "$wave: all quorums settled (EndpointReady and QuorumHealthy)" "$BUDGET_S" smoke_ready
+  after_place="$(placement_snapshot)"
   after_ids="$(ids_snapshot)"
-  assert "GATED wave $w: the sampled etcd member IDs were readable before and after" \
-    test "$(ids_complete "$before_ids" && ids_complete "$after_ids" && echo ok)" = ok
-  assert "GATED wave $w: sampled etcd member IDs identical before and after (${SAMPLE[*]})" \
-    test "$before_ids" = "$after_ids"
-  assert "GATED wave $w: the control operator did not restart ($restarts0 -> $(operator_restarts))" \
-    test "$(operator_restarts)" = "$restarts0"
-  log "wave $w: wall ${wall}s, per-roll p50/max $(pctl "$TMP/applied.txt" 0.5)/$(pctl "$TMP/applied.txt" 1)s, peak concurrent Updating=True $peak"
+  assert "GATED $wave: the sampled etcd member IDs were readable before and after" \
+    ids_complete "$before_ids"$'\n'"$after_ids"
+  if [ "$w" -gt "$WAVES" ]; then
+    assert "GATED $wave: every quorum changed its placement member name" placements_replaced "$before_place" "$after_place"
+    assert "GATED $wave: each sampled etcd member ID changed (${SAMPLE[*]})" ids_replaced "$before_ids" "$after_ids"
+  else
+    assert "GATED $wave: placement member names unchanged" test "$before_place" = "$after_place"
+    assert "GATED $wave: no Updating=True/Replacing was sampled" test "$peak_replacing" = 0
+    assert "GATED $wave: sampled etcd member IDs identical before and after (${SAMPLE[*]})" test "$before_ids" = "$after_ids"
+  fi
+  operator_after="$(operator_snapshot)" || fail "could not read the control operator's pod and restart counts"
+  assert "GATED $wave: the control operator pod UIDs and container restart counts stayed the same" \
+    test "$operator_before" = "$operator_after"
+  log "$wave: wall ${wall}s, per-roll p50/max $(pctl "$TMP/applied.txt" 0.5)/$(pctl "$TMP/applied.txt" 1)s, peak concurrent Updating=True $peak, peak concurrent Updating=True/Replacing $peak_replacing"
   unset APPLIED_AT
 done
 

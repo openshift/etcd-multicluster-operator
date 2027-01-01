@@ -202,6 +202,13 @@ an assumed topology.
 
 ## 9. Operational flows (day-2 first-class)
 
+The control operator's `decideWorkflow` orders the holds and authorizes
+one disruptive workflow step per quorum per reconcile pass. Health
+observation supplies fresh status independently of that authorization.
+Membership, replacement and in-place finalizer gates requeue while they
+wait. The member operator converges local resources and reports stale pod
+templates for the hub to act on. [ADR-0058](docs/adr/0058-consolidated-hub-workflow-and-nonblocking-gates.md)
+
 - **Bootstrap:** hub creates quorum CA → member certs → first member starts
   → others join as **learners**, catch up, are promoted (etcd-native, safe).
 - **Member replacement:** new member joins as learner; only after catch-up
@@ -488,6 +495,7 @@ document. Known gaps that shaped the current implementation:
 | #71 | Official OCP release-payload operand: a composed amd64+arm64 index of verbatim per-arch etcd digests (mixed-arch quorums, one digest-pinned ref), an X.Y channel registry with `operand-pin.sh resolve`, graph-resolved update-suite act pairs (test tooling only), the pull secret as a private prerequisite | 0053 |
 | #6 | Backup and restore: management-cluster S3/KMS snapshot Jobs with on-demand trigger and retention pruning, SigV4 presigned creation-time restore with restore-then-grow `1 -> 3` HA bootstrap, the data planes cloud-IAM-free | 0055 |
 | #15 | HyperShift-parity workload tuning and hub-coordinated maintenance: the typed `spec.tuning` policy and the immutable Member effective configuration with the frozen production baseline, durable adoption, fail-closed roll guards, the tuning-flag canary preflight and the leader-last defrag scheduler; the `e2e-tuning` drill | 0057 |
+| #83, #55 | Hub workflow arbitration, health observation independent of dispatch, and non-blocking membership and replacement gates | 0058 (Proposed) |
 | #82 | Routine, branch and release verification profiles, fixture-safe kind suite order, and targeted AWS suite selection | 0059 (Proposed) |
 
 Multi-tenancy on a shared data plane — pod-network members, API-server

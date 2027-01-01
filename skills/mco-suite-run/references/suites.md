@@ -557,6 +557,10 @@ Run explicitly selected kind targets with `make -j1 fips-check` followed by
 the printed targets in order on the same command line. Before `e2e-update`,
 run `make update-pairs` on the host, then `make respin`, then `make warm-ladder`.
 
+The `perf` witness on kind runs `make perf-smoke` with the cached V0/V1
+rungs and V0 respin published by `make images`. Its default sequence
+covers both in-place and replace-class rolls.
+
 ### The change-class table
 
 The kind column shows `branch` selections in emitted order. If the union
