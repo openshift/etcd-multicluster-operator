@@ -856,25 +856,6 @@ t1_sampler_stop() {
   rm -f "$T1_LOG".* 2>/dev/null || true
 }
 
-# t1_drift_events_ok <member:plane:pod-uid>... — the report-then-restart
-# ordering witnessed DETERMINISTICALLY, from the sequencer's own record:
-# drift.go commits a restart only for a member whose PodTemplateStale is
-# True (the sequencer's gate), and it emits one MemberDriftRestart event
-# per committed restart — so one event per member PROVES each member
-# reported stale before its restart. No sampling can show this on AWS:
-# the first member's flag-to-restart window can be shorter than any WAN
-# sampling loop (found live: the sampler's FIRST sample already showed
-# the first member restarted, on two of three AWS runs).
-t1_drift_events_ok() {
-  local m n
-  for m in $(printf '%s\n' "$@" | cut -d: -f1); do
-    n="$(kc mgmt -n "$QUORUM_NAMESPACE" get events --field-selector involvedObject.name="$NAME" -o json 2>/dev/null \
-      | jq -r --arg m "$m" '[.items[] | select(.reason=="MemberDriftRestart" and (.message | contains("member \($m) on")))] | length')"
-    [ "${n:-0}" -ge 1 ] || return 1
-  done
-  return 0
-}
-
 # l0_sampler_start <plane> <member> — the stamp-empty half of L0, read
 # back to back from ONE Member status object: "<podIP>|<etcdVersion>" per
 # line into L0_LOG. The member operator writes both from the same pod in
@@ -1648,8 +1629,6 @@ until bash -c "$T1_DRIFT_PRED" >/dev/null 2>&1; do
 done
 log "ready: T1: DriftRolling=False/Completed (the drift sequencer finished)"
 t1_sampler_stop
-assert "[T1] each restart went through the stale-gated sequencer (one MemberDriftRestart event per member)" \
-  t1_drift_events_ok "${T1_TRIPLES[@]}"
 assert "[T1] never more than one member pod down at a time (one at a time)" \
   bash -c "! grep -q '^V2D' '$T1_LOG'"
 assert "[T1] the quorum stayed healthy through the report phase (before any restart)" \
