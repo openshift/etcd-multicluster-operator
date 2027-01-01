@@ -31,6 +31,8 @@ persistent volumes (83 assertions).
   roles live in [`.agents/`](.agents/).
 - [`docs/adr/`](docs/adr/) — architecture decision records. Index:
   [`docs/adr/README.md`](docs/adr/README.md).
+- [`docs/INSTALL-ROSA.md`](docs/INSTALL-ROSA.md) & [`docs/RELEASE.md`](docs/RELEASE.md) —
+  ROSA HCP OLM installation (unified File-Based Catalog) and multi-arch release packaging (ADR-0061).
 - [`scripts/`](scripts/) — the harness lifecycle scripts: `kind/`
   (clusters, registry, deploy, images, VIP), `aws/` (the EKS fleet),
   `sop-control/` (the control-run tooling).

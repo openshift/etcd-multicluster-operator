@@ -22,3 +22,10 @@ harness/e2e/backup/s3mock/s3mock-*
 
 # Local plan scratch (work-item plans live in the issue tracker, #65)
 /plans/
+
+# Local multi-repo Go workspace (when hacking across control + member)
+/go.work
+/go.work.sum
+
+# Generated release and OLM catalog artifacts
+/dist/
