@@ -1,6 +1,6 @@
 # ADR-0059: Risk-tiered suite selection and verification lanes
 
-- **Status:** Proposed
+- **Status:** Accepted 2027-01-01 (witnessed by `harness/select-suites-test.sh` 226/226, all 15 Tier 2 kind suites including live `multi.sh` Act 6 `act_shared_name`, and certified Tier 3 AWS EKS `merge-batch` `CHAIN_RESULT: PASS 798 FAIL 0 rc=0` including live `move.sh` Act B)
 - **Date:** 2027-01-01
 - **Work items:** #82
 - **Amends:** [ADR-0051](0051-agent-first-repository-architecture-and-tiered-verification.md) D3
@@ -40,6 +40,10 @@ kind coverage for each change class is recorded in the suite reference.
 ## Verification
 
 `harness/select-suites-test.sh` covers profiles, path routing, producer order,
-the tuning fixture boundary, and AWS output. Live witnesses for this change
-remain pending for kind smoke, functional and release qualification, the
-same-name multi-quorum act, and the AWS move act on a single-quorum fleet.
+the tuning fixture boundary, and AWS output (226/226 cases pass). Live
+witnesses passed on 2027-01-01 (`abe2a87`, control `aa46247`, member `89ddf0b`):
+all 15 Tier 2 kind suites including `multi.sh` Act 6 (`act_shared_name`,
+disjoint fleet namespaces and hub-1 survival on hub-2 teardown) and `e2e-tuning`
+(209 PASS after verified empty-fleet teardown), plus certified Tier 3 AWS EKS
+`merge-batch` (`CHAIN_RESULT: PASS 798 FAIL 0 rc=0`) with `move.sh` Act B
+(35/0, return evacuation to the restored plane).

@@ -1,6 +1,6 @@
 # ADR-0058: Consolidated hub workflow and non-blocking gates
 
-- **Status:** Proposed
+- **Status:** Accepted 2027-01-01 (witnessed by Tier 1 `make gates` + `-race`, all 15 Tier 2 kind suites including `perf-smoke` Wave 3 replace-class wave at 116 s / 8 concurrent, and certified Tier 3 AWS EKS `merge-batch` `CHAIN_RESULT: PASS 798 FAIL 0 rc=0`)
 - **Date:** 2027-01-01
 - **Work items:** #83, #55
 - **Amends:** [ADR-0044](0044-in-place-step-machine-and-concurrent-reconciles.md)
@@ -90,6 +90,7 @@ initiate those disruptions.
 | `shrinkMember` in `scale.go` | Verify mutation evidence, transfer leadership if required, remove the member and clean the retired plane's projection when applicable. `quorumStabilized` checks that the roster lists, has no learners or unnamed members and has a leader. | If unsettled, persist `Scaling=True/AwaitingQuorumStabilization` (stamping a fresh transition time on entry from any earlier `Scaling` reason) and requeue after 5 s. `checkScaleStabilization` rechecks this checkpoint before the next membership change. The 180 s deadline is anchored to that transition time, and the checkpoint survives timeout and error backoff. |
 | `gateMember` and `gateMemberOn` in `update.go` | Read the successor and observe the roster and quorum once. Verify the target image and ready pod, effective configuration, distinct endpoints, the voting ID and unchanged baseline IDs, a healthy quorum with a leader, and the measured etcd version where supplied. Tuned Members also prove the running configuration. `gateMemberOn` accepts an explicit target for a pinned step. | `errGateWaiting` carries the reason and 5 s requeue through `reportReplacementWait` as `Updating=True/Replacing` (`waiting for member <name>: ...`). The 180 s deadline starts when that member's wait prefix is first recorded on `Updating` (so hours-old settled members and post-flip successors do not fail on a first blip) and is preserved across unmet-reason changes. Expiry returns a health-gate error. |
 | `awaitMemberGone` in `update.go` and `recoverInPlaceIntent` in `inplace_intent.go` | Persist `in-place-intent` and latch retention before the UID-preconditioned delete. A single Get tests whether the finalizer has released the old name. Recovery runs before placement resolution and recreates the same-name successor from the intent when the name is free, with the required retained-data proof for pinned rollback. | A terminating Member yields `errInPlaceDeleteWaiting` and a 1 s requeue. The 120 s deadline uses its deletion timestamp. The persisted intent keeps ordinary projection from taking over the name while the delete is outstanding. |
+| `voterSafeClient` and `voterPassEndpoints` in `health.go` | Prefer endpoints of already-settled `status.placement.current` members when building `quorumClient`. On any multi-endpoint client (`len(endpoints) > 1`), if a voter-only Cluster RPC fails with `ErrGRPCNotSupportedForLearner`, probe `Status` in parallel (bounded per-probe timeout), remove only endpoints positively reporting `IsLearner=true` while keeping unreachable voters, re-pin with `SetEndpoints`, and retry once. Single-endpoint pinned probes (ADR-0056) never fall back. | Eliminates cross-pass `rpc not supported for learner` stalls during scale-up and cross-plane gap evacuation when a newly joined learner runs before promotion. |
 
 ## Rejected options
 
@@ -118,12 +119,14 @@ initiate those disruptions.
 ## Verification
 
 Control-operator Tier 1 unit, envtest and race checks passed for #83 and
-#55 (`0fb37ad`, `5bb311a`, `93faa4f`, `03b164b`). The tests in
+#55 (`0fb37ad`, `5bb311a`, `93faa4f`, `03b164b`, `823eae9`, `aa46247`;
+84.8% statement coverage in `internal/controller`). The tests in
 `workflow_test.go` cover precedence, and `TestObserveHealthOnlyReads`
 checks observation without disruptive dispatch. `nonblocking_gates_test.go`
 covers retry, wait-entry deadline anchoring on aged Members, timeouts and
 resumption, including lost add and promote replies and learner-to-stabilization
-clock resets.
+clock resets. `health_test.go` covers parallel learner-endpoint filtering,
+unreachable-voter preservation, and strict single-endpoint pinned probes.
 
 `TestConcurrencyLearnerGates` and `TestConcurrencyReplacementGates` use a
 real controller-runtime queue with eight workers and fake plane clients and
@@ -133,11 +136,9 @@ requeue after one observation. The ninth healthy quorum reaches
 `QuorumHealthy=True` within the test's ten-second context, before any retry
 is due.
 
-The live kind branch suites and `make perf-smoke` are pending for this
-branch. The perf witness runs two in-place respin waves and a default
-replace-class wave across eight one-member quorums. The replacement wave
-requires the target applied image and delivered version within budget,
-a changed placement member name per quorum, a changed etcd member ID for
-each sampled quorum, and unchanged control-operator pod identities and
-restart counts. It records wall time, per-roll p50/max and peak concurrent
-`Updating=True/Replacing`.
+Live witnesses (2027-01-01, superproject `abe2a87`, control `aa46247`,
+member `89ddf0b`):
+
+- **Tier 1:** `make gates` passed (`rc=0`, 640 s); `make -C control-operator test-race` passed; `mco-local-gates` SOP exited `SOP-DONE`.
+- **Tier 2 (kind, all 15 suites):** `e2e-create`, `e2e-admission`, `e2e-scale`, `e2e-readvertise`, `e2e-consumer`, `e2e-replace`, `e2e-update` (204 PASS, including Act S1 gap evacuation), `e2e-destroy`, `e2e-availability`, `e2e-recovery`, `e2e-backup`, `e2e-multi` (including Act 6 `act_shared_name`), `e2e-pvc`, `e2e-tuning` (209 PASS, 1508 s), and `perf-smoke` (681 s; Wave 1 in-place 134 s, Wave 2 in-place 126 s, Wave 3 V0→V1 replace-class 116 s wall / p50 110 s / max 116 s / peak concurrent `Updating=True/Replacing` 8, every placement member name and sampled etcd member ID changed, 0 operator restarts); `scripts/watchdog.sh --report` reported zero interventions.
+- **Tier 3 (AWS EKS, `merge-batch`):** certified `CHAIN_RESULT: PASS 798 FAIL 0 rc=0` (`stopped_at=-`, 18/18 steps including `move` 35/0 with Act B return evacuation, `multi` 46/0, `pool` 51/0, `update` 183/0, and zero-state verification).
