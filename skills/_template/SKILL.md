@@ -6,7 +6,9 @@ description: "Template for fleet SOP skills: copy this dir, fill every section, 
 # <skill title>
 
 One sentence: what this skill builds or operates, and which fleet
-layer it owns. State the CI equivalent script up front.
+layer it owns. Name the repository verbs it drives (ADR-0058: the
+scripts are the one home of the procedure; the skill holds the
+judgment).
 
 ## Inputs
 
@@ -23,7 +25,7 @@ layer it owns. State the CI equivalent script up front.
 Checks the executor runs and judges before anything mutating happens.
 Each is a read-only command with its expected output, e.g. quota
 arithmetic, "the layer below exists", "zero owned objects". A failed
-precondition stops the skill before the first create.
+precondition stops the skill before the first verb runs.
 
 ## Procedure
 
@@ -32,6 +34,15 @@ NOT persist between steps, so every later step is self-contained: no
 sourcing, no `export`, and any value an earlier step produced is
 re-derived by a read-only query.
 
+A step that changes cloud or cluster state runs ONE repository verb
+(`scripts/aws/<x>.sh <verb>`, `scripts/openshift/<x>.sh <verb>`,
+`harness/aws/e2e/<suite>.sh`, a `make` target) — never a raw
+`aws`/`kubectl`/`oc`/`eksctl`/`helm`/`rosa`/`skopeo` call that creates,
+changes or deletes something (`harness/skills-gate.sh` fails it). Raw
+CLI calls are for READ-ONLY checks: preconditions and the Success
+read-backs, which query the live API independently of the verb's own
+log. No here-documents.
+
 ### Step 0: confirm the site binding is loaded
 Command:
     printf '%s %s %s %s\n' "$AWS_PROFILE" "$AWS_REGION" "$FLEET" "${#AWS_CLUSTERS[@]}"
@@ -39,23 +50,29 @@ Expect: one line: `<profile> <region> <fleet> <member-count>`
 Success: all four fields are non-empty and the member count matches the shape (`AWS_CLUSTERS` in scripts/aws/params.env)
 On failure: stop — the binding is not loaded. Under the control runner that means CLAUDE_ENV_FILE is not set; a human operator loads it once in their own shell with `set -a; source scripts/aws/site.env; source scripts/aws/params.env; set +a; export AWS_STATE_DIR="$PWD/state/aws/$FLEET.$AWS_REGION"` (from the repository root) and re-runs this step
 Idempotent: yes (read-only)
-CI equivalent: `scripts/aws/lib.sh` sourcing the binding before params.env
 
-### Step 1: <one purpose>
+### Step 1: <one purpose — a change>
 Command:
-    <one command; every aws call carries --profile "$AWS_PROFILE" --region "$AWS_REGION";
+    scripts/aws/<x>.sh <verb>
+Expect: <the verb's own log lines that mark progress and its last line>
+Success: <a read-only query against the live API that proves the converged end state — never the verb's exit code or its log alone>
+On failure: retry once | stop | escalate: <exact report line>
+Idempotent: yes|no (<why>; most verbs are re-runnable and resume)
+
+### Step 2: <one purpose — a read-back>
+Command:
+    <one read-only query; every aws call carries --profile "$AWS_PROFILE" --region "$AWS_REGION";
      every kubectl names --kubeconfig "$KCFG" --context "$FLEET-<c>">
 Expect: <output shape>
-Success: <converged end-state check, a read-back query; never an exit code alone>
-On failure: retry once | stop | escalate: <exact report line>
-Idempotent: yes|no (<why>)
-CI equivalent: <harness verb> (when one exists)
+Success: <the checkable fact>
+On failure: stop | escalate: <exact report line>
+Idempotent: yes (read-only)
 
 Repeat `### Step N` blocks in execution order. One command, one
-purpose; state expected output, the read-back success check, the
-on-failure action, idempotency and the CI equivalent for every step.
-Mark teardown-only steps: they run under `--mode teardown` only (the
-control guard blocks their verbs otherwise).
+purpose; state the expected output, the read-back success check, the
+on-failure action and idempotency for every step. Mark teardown-only
+steps: they run under `--mode teardown` only (the control guard blocks
+destructive verbs otherwise).
 
 ## Verification
 
@@ -81,11 +98,11 @@ everything else is `escalate:` with the exact report line.
 
 ## Blast radius
 
-- Creates/destroys: exactly the resources this skill names, tagged
-  `eqo:fleet=$FLEET`.
+- Creates/destroys: exactly the resources this skill's verbs name,
+  tagged `eqo:fleet=$FLEET`.
 - Never touches: resources outside the fleet's names or the
   `eqo:fleet` tag; the account is shared (other fleets, unrelated
   clusters, OIDC providers, IAM roles). No delete by pattern or
-  prefix-match listing — only exact, named resources this skill
+  prefix-match listing — only exact, named resources the verbs
   created.
 - Teardown steps run only in teardown mode.

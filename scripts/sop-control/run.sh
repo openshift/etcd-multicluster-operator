@@ -119,7 +119,33 @@ OPENSHIFT_ENV_BLOCK='# no OpenShift site binding — this run is AWS-only'
 if [ -f "$OPENSHIFT_SITE_ENV_ABS" ]; then
   OPENSHIFT_ENV_BLOCK="set -a
 source \"$OPENSHIFT_SITE_ENV_ABS\"
-set +a"
+set +a
+# Hydrate the seam's run-start SNAPSHOT (#9 Phase 2): with
+# ROSA_CLUSTER_ID empty, the ACTIVE record
+# (\$AWS_STATE_DIR/rosa/cluster.env) supplies ROSA_CONTEXT and the
+# other record fields the skills' read-backs reference. lib.sh owns
+# the seam: the verbs re-hydrate per invocation, and a step that must
+# follow a SPECIFIC record derives its context from the record file,
+# never from this snapshot. Tolerant on purpose: a teardown run may
+# delete the record mid-run, and the snapshot must not fail every
+# later command.
+if [ -z \"\${ROSA_CLUSTER_ID:-}\" ] && [ -f \"\$AWS_STATE_DIR/rosa/cluster.env\" ]; then
+  set -a
+  source \"\$AWS_STATE_DIR/rosa/cluster.env\"
+  set +a
+  # ROSA_CLUSTER_ID stays EMPTY: the skills read it as the
+  # standing-vs-hydrate MODE DISCRIMINATOR — non-empty means the
+  # binding is a standing cluster and their pointer-management cp's
+  # are skipped. Setting it from the snapshot made mco-rosa-launch
+  # Step 2 skip its cp to the dp record and register the CONTROL
+  # cluster's kubeconfig as the dp0-rosa member plane (found live:
+  # a member-plane registration re-written with the control API at
+  # 2026-12-31T17:19Z). The record's other fields (ROSA_CONTEXT,
+  # ROSA_API, ...) are the run-start values the read-backs reference;
+  # skills that flip the pointer mid-run derive their contexts from
+  # the record files, never from this snapshot.
+  unset ROSA_CLUSTER_ID
+fi"
 fi
 if [ "$LOCAL_ONLY" = 1 ]; then
   # No AWS binding: the control mode only; the forwarded parameters and
@@ -139,10 +165,10 @@ OPERAND_REPO_NAME="$OPERAND_REPO_NAME"
 source "$SITE_ENV_ABS"
 source "$AWS_DIR/params.env"
 set +a
-$OPENSHIFT_ENV_BLOCK
 export AWS_STATE_DIR="$AWS_STATE_DIR"
 export ROSA_STATE_DIR="$AWS_STATE_DIR/rosa"
 export AWS_PROFILE AWS_REGION
+$OPENSHIFT_ENV_BLOCK
 export MCO_CONTROL_MODE="$MODE"
 EOF
 fi

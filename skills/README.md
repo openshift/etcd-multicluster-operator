@@ -2,11 +2,14 @@
 
 Every harness operation that launches, verifies, exercises or tears
 down the fleet has a skill here: a step-by-step SOP a careful junior
-operator (human, CI runner, or agent) can follow literally, with raw
-commands first — the wrapper scripts are the CI equivalent, cited per
-step, not a prerequisite. Skills are versioned with the code they
-describe: a change to a `scripts/aws/` or `scripts/openshift/` verb
-updates its skill in the same pull request.
+operator (human, CI runner, or agent) can follow literally. A step that
+changes the fleet runs one repository verb (`scripts/aws/*.sh`,
+`scripts/openshift/*.sh`, `harness/aws/e2e/*.sh`, `make`); the skill
+holds the judgment — preconditions, the expected output, an independent
+read-only Success check, and what to do on failure (ADR-0058). Skills
+are versioned with the code they describe: a change to a verb's
+behavior, output or arguments updates its skill in the same pull
+request.
 
 Authoring conventions live in
 `skills/_template/SKILL.md`; the gate that enforces them is
@@ -17,11 +20,9 @@ the repository README's "Skills" section.
 ## The catalog
 
 One row per skill, in fleet-layer order (the order a cold operator
-builds in). The "CI equivalent" is the repo script that automates the
-same procedure — the skill's raw steps are the operator-facing form,
-not a prerequisite for it.
+builds in). "Verbs" names the repository scripts the skill drives.
 
-| Skill | Owns | CI equivalent |
+| Skill | Owns | Verbs |
 |---|---|---|
 | `mco-aws-vpc` | the network layer: one VPC + bastion/NAT per member plus the VIP VPC | `scripts/aws/network.sh` |
 | `mco-aws-tgw` | the Transit Gateway: attachments, routes, the ICMP proof | `scripts/aws/tgw.sh` |
@@ -63,6 +64,45 @@ same layers with the binding in HYDRATE MODE — `ROSA_CLUSTER_ID`
 empty, so `lib.sh`'s seam sources the created cluster's fields from
 `$AWS_STATE_DIR/rosa/cluster.env` instead of the site binding.
 
+## Lifecycle ordering (the catalog's implicit edges, stated once)
+
+The layer skills carry their own dependencies as Preconditions; the
+orderings below are the only sequences the verification cadence
+certifies. A driver script may sequence COMMANDS ONLY — pointer
+flips, per-record iteration and retry judgment live HERE and in the
+skills, never in a wrapper.
+
+**AWS fleet build** (when the fleet does not stand):
+
+    mco-aws-vpc -> mco-aws-tgw -> mco-aws-eks-cluster -> mco-aws-identity
+
+Each layer's Step 1 proves the previous layer complete; identity
+wires against the clusters' OIDC providers and so runs LAST. The
+merge-batch chain (`scripts/sop-control/aws-verify-chain.sh --mode
+merge-batch --full-sop`) then owns registry -> deploy -> verify-fleet
+-> e2e: it assumes the fleet stands and certifies the rest.
+
+**ROSA hydrate-mode lifecycle** (#9 C3c):
+
+    mco-rosa-create (ROLE=mgmt)
+    mco-rosa-create (ROLE=dp)
+    mco-rosa-hydrate   (seam pointer -> dp record)
+    mco-rosa-hydrate   (seam pointer -> mgmt record)
+    mco-rosa-verify
+    mco-rosa-teardown                (the layer; leaves the clusters)
+    mco-rosa-create --mode teardown  (per role; the second run cleans
+                                      the shared account roles and the
+                                      managed OIDC config)
+
+`mco-rosa-hydrate` IS the per-record orchestrator: network ->
+images -> identity (the control record's alone) -> cert-manager ->
+its launch part, against whichever record the seam pointer names —
+set it with `cp "$AWS_STATE_DIR/rosa"/cluster-<role>.env
+"$AWS_STATE_DIR/rosa/cluster.env"` before the run (`mco-rosa-launch`
+re-pins it around its own parts). The standalone layer skills exist
+for focused single-layer repair and for the standing-cluster shape;
+a full hydrate-mode lifecycle never sequences them by hand.
+
 ## The contract (six sections, every skill)
 
 | Section | Holds |
@@ -79,23 +119,40 @@ empty, so `lib.sh`'s seam sources the created cluster's fields from
 ```
 ### Step N: <one purpose>
 Command:
-    <one command; every aws call carries --profile "$AWS_PROFILE" --region "$AWS_REGION";
-     every kubectl names --kubeconfig "$KCFG" --context "$FLEET-<c>">
-Expect: <output shape>
+    <one repository verb for a change (scripts/aws|openshift/<x>.sh <verb>,
+     harness/aws/e2e/<suite>.sh, make <target>), or one read-only query; every
+     aws call carries --profile "$AWS_PROFILE" --region "$AWS_REGION"; every
+     kubectl names --kubeconfig "$KCFG" --context "$FLEET-<c>">
+Expect: <output shape — for a verb, the log lines it prints>
 Success: <converged end-state check, a read-back query; never an exit code alone>
 On failure: retry once | stop | escalate: <exact report line>
 Idempotent: yes|no (<why>)
-CI equivalent: <harness verb> (when one exists)
 ```
 
 Rules the gate enforces and reviewers expect:
 
+- **A change runs a repository verb** (ADR-0058). No raw
+  `aws`/`kubectl`/`oc`/`eksctl`/`helm`/`rosa`/`skopeo` call that creates,
+  changes or deletes something: `skills-gate.sh` replays every block
+  through the control guard's raw-mutation lint and fails it, and fails a
+  `scripts/...sh <verb>` whose verb the script does not dispatch. The raw
+  CLI is for preconditions and read-backs.
+- **No here-documents.** A control model transcribes each indented block;
+  an indented terminator never closes.
 - **One command, one purpose.** No compound chains a weaker executor
-  must decompose; a bounded `until`/`for` loop around one action is one
-  command.
-- **Success is a read-back**, never the command's exit code alone —
-  raw steps bypass the wrapper's waits, so an exit-code criterion lets
-  the executor race convergence.
+  must decompose; a bounded `until`/`for` loop around one read-only
+  query is one command.
+- **Success is a read-back**, never the command's exit code or the
+  verb's own log alone — an independent live query proves the state the
+  verb claims.
+- **Read-only raw CLI calls pass on the exit code.** For a read-only
+  `aws`/`rosa`/`kubectl`/`oc`/`skopeo` precondition or read-back, the
+  stoppers are exactly two: a failing exit code, or a failure-kind
+  message on rc=0 (`FAIL`, `error`, `denied`, …). Expect must not
+  demand an affirmative text line the CLI may not print — silence,
+  empty output, `OK`/`Success`, informational and warning lines all
+  pass; only a step's own Success can demand a named non-empty
+  read-back.
 - **Steps are self-contained.** Shell state does NOT persist between
   a control run's commands, so a Command block never sources the
   binding and never `export`s; any value an earlier step produced (a

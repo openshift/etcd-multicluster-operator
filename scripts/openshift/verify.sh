@@ -18,7 +18,7 @@
 # cross-plane proof (one quorum, members on both plane types).
 #
 # Targeting (#9 C3d, lib.sh's seams — never the hydration pointer,
-# which mco-rosa-launch Step 13 leaves at the control record):
+# which mco-rosa-launch Step 9 leaves at the control record):
 #   - part A's and pilot C's EtcdClusters land on the CONTROL-PLANE
 #     TARGET (kcc: the fleet's EKS control member, CONTROL_PLANE_CTX,
 #     or the control record);

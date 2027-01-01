@@ -137,7 +137,7 @@ teardown() {
     rc delete clusterrolebinding quorum-control --ignore-not-found >/dev/null 2>&1 || true
     rc delete crd etcdclusters.etcd-multicluster.managed.openshift.io \
       dataplanes.etcd-multicluster.managed.openshift.io \
-      members.etcd-multicluster.managed.openshift.io --ignore-not-found >/dev/null 2>&1 || true
+      members.etcd-multicluster.managed.openshift.io --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
   else
     # Hydrate mode: per record. The MEMBER record's cluster carries the
     # member operator, the shared quorum namespace (dp-rbac + VIP) and
@@ -152,14 +152,14 @@ teardown() {
       rmc delete clusterrolebinding quorum-control --ignore-not-found >/dev/null 2>&1 || true
       rmc delete crd etcdclusters.etcd-multicluster.managed.openshift.io \
         dataplanes.etcd-multicluster.managed.openshift.io \
-        members.etcd-multicluster.managed.openshift.io --ignore-not-found >/dev/null 2>&1 || true
+        members.etcd-multicluster.managed.openshift.io --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
     fi
     if [ -n "$CRC_CTX" ]; then
       crc delete namespace etcd-multicluster-operator etcd-multicluster \
         "$OPENSHIFT_IMAGE_NS" --ignore-not-found --timeout=300s >/dev/null 2>&1 || true
       crc delete crd etcdclusters.etcd-multicluster.managed.openshift.io \
         dataplanes.etcd-multicluster.managed.openshift.io \
-        members.etcd-multicluster.managed.openshift.io --ignore-not-found >/dev/null 2>&1 || true
+        members.etcd-multicluster.managed.openshift.io --ignore-not-found --timeout=60s >/dev/null 2>&1 || true
     fi
   fi
 
