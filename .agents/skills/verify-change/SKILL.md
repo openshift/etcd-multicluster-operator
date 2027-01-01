@@ -7,16 +7,28 @@ metadata:
 
 # verify-change
 
-Prove a branch with the cheapest sufficient evidence. Policy: `TESTING.md` and
-ADR-0051. Never choose suites from memory.
+Prove a branch with the cheapest sufficient evidence. `TESTING.md`, ADR-0051,
+and ADR-0059 define the verification policy. Use the selector to choose suites.
 
 ## 1. Choose
 
-`make verify-plan` (runs `scripts/select-suites.sh` against `origin/main` over
-all three repositories). Record its output verbatim; it prints Tier 1, the Tier 2
-suites in producer order, the witnesses the diff triggers, and whether the
-change is AWS-touching. Selection is a floor: do not drop a suite it names.
-Variants: `--base <ref>`, `--format env|targets`.
+`make verify-plan` uses the default `branch` profile of `scripts/select-suites.sh`
+against `origin/main` across all three repositories. Record its output verbatim,
+including kind suites in producer order, witnesses, and targeted `AWS_SUITES`
+when `AWS_TOUCHING=1`. Run every suite the selected profile names.
+
+- `scripts/select-suites.sh --profile routine` selects smoke plus explicitly
+  matched suites for local iteration. A docs, skills or gates diff with zero
+  kind coverage stays at zero. An unclassified path owes smoke.
+- `scripts/select-suites.sh --profile branch` applies the diff-driven floor with
+  the full kind hostPath and PVC fallback.
+- `scripts/select-suites.sh --profile release` selects all 15 kind suites and all
+  witnesses, with `AWS_SUITES="merge-batch tuning mixed-arch"`, the real S3/KMS
+  backup and restore witness and ROSA pilots.
+
+Variants are `--base <ref>`, `--stdin`, and `--format markdown|env|targets`.
+`env` includes `PROFILE` and `AWS_SUITES`. The exact [path mappings](../../../skills/mco-suite-run/references/suites.md#the-change-class-table)
+are in the suite reference.
 
 ## 2. Tier 1 — every commit and chunk
 
@@ -34,7 +46,12 @@ Skip when the selector says none. Otherwise, in the devcontainer:
 2. Lab up and current: `make clusters-up images deploy` (after a CRD shape
    change, `clusters-down` first; never reuse).
 3. `make update-pairs` (host-side; resolves the update suite's act pairs from the graphs) then `make respin` (the respin references for the RESOLVED rungs; `make images` before `update-pairs` does not cover them) then `make warm-ladder` before any plan that includes `e2e-update`.
-4. Run the selected targets in the selector's order (`make e2e-create e2e-admission ...`).
+4. Run the selected targets in order (`make -j1 fips-check e2e-create e2e-admission ...`).
+   The selector adds `e2e-destroy` whenever a selected suite leaves `cluster1`
+   standing and `e2e-tuning` is due. For preset sequences, `make e2e-smoke`
+   runs `fips-check e2e-create e2e-admission e2e-destroy`, `make e2e-functional`
+   runs `fips-check e2e-create e2e-admission e2e-scale e2e-consumer e2e-destroy`,
+   and `make e2e-release` runs all 15 suites starting with `e2e`.
 5. `scripts/watchdog.sh --report` after unattended runs; an intervention is a
    failure.
 
@@ -58,6 +75,11 @@ or print it).
    `SOP-STOP` is a pass of the SOP, not of the change; classify the cause
    (product, harness, environment).
 4. Classify every failure before fixing it: product, harness, environment.
+
+For targeted evidence use the selector's `AWS_SUITES` in the printed order.
+Run `smoke`, `merge-batch` and `tuning` as standalone modes. Release uses
+`--mode merge-batch`, `--mode tuning`, and `--mode mixed-arch` in separate
+chains, plus the real S3/KMS backup and restore witness and the ROSA pilots.
 
 ## 5. The pull request evidence block
 

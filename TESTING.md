@@ -1,21 +1,23 @@
 # Testing and verification
 
-How this repository proves a change, and where a new test belongs. Decision
-record: [ADR-0051](docs/adr/0051-agent-first-repository-architecture-and-tiered-verification.md)
-(tiers: #49, #61). Agent summary: [`AGENTS.md`](AGENTS.md). Suite-by-suite
+How this repository proves a change, and where a new test belongs. The
+verification decisions are recorded in [ADR-0051](docs/adr/0051-agent-first-repository-architecture-and-tiered-verification.md)
+and [ADR-0059](docs/adr/0059-risk-tiered-suite-selection-and-verification-lanes.md).
+Agent summary: [`AGENTS.md`](AGENTS.md). Suite-by-suite
 detail (what each proves, budgets, judgment boundaries):
 [`skills/mco-suite-run/references/suites.md`](skills/mco-suite-run/references/suites.md).
 
 ## The three verification tiers
 
-Verification is tiered by cost. Tier 1 is owed always, Tier 2 is selected
-mechanically from the diff, Tier 3 runs once per merge batch.
+Verification is tiered by cost. Tier 1 is owed always. The selector derives
+Tier 2 from the diff for routine and branch verification. Tier 3 runs once
+per merge batch. Release qualification selects every suite and witness.
 
 | Tier | Cadence | Command | What it covers |
 |---|---|---|---|
 | 1 | every commit and chunk | `make gates` | `test lint api-lint` in **both** submodules, then superproject `lint meta-test image-gate` |
-| 2 | each work-item branch | `scripts/select-suites.sh` (`make verify-plan`), then the suites it names | targeted `kind` suites, in producer order, plus the one-time witnesses the diff triggers |
-| 3 | each merge batch | full `kind` set + `scripts/sop-control/aws-verify-chain.sh --mode merge-batch` | the real-infrastructure chain under `sop-control` |
+| 2 | routine iteration, each work-item branch, and release qualification | `scripts/select-suites.sh --profile routine\|branch\|release`, then `make fips-check` and the kind suites it names | fixture-safe producer order and the witness list. `make verify-plan` uses `branch` |
+| 3 | each merge batch and release qualification | `scripts/sop-control/aws-verify-chain.sh --mode merge-batch` plus the merge-batch kind set (`make e2e e2e-multi e2e-pvc`) | `AWS_SUITES` lists targeted live checks. Release adds `make e2e-release`, separate `tuning` and `mixed-arch` chains, real S3/KMS backup and restore, and ROSA pilots |
 
 Rules that make the tiers trustworthy:
 
@@ -23,9 +25,9 @@ Rules that make the tiers trustworthy:
   repository visibly changed: a sibling consumes naming schemes and API shapes
   as admission invariants without naming them in code, so "the other repo
   needs no change" is a claim the gates test, not assume (#61).
-- **Selection is a floor.** `select-suites.sh` reads the diff in all three
-  repositories (against `origin/main`); a path no rule recognizes owes the full
-  `kind` hostPath and PVC set. Its table test is `harness/select-suites-test.sh`.
+- **Selection is a floor.** The `branch` profile reads the diff in all three
+  repositories against `origin/main` by default. An unclassified path selects
+  the full kind hostPath and PVC set. The table test is `harness/select-suites-test.sh`.
 - **Evidence goes in the pull request**: the selector output, per-suite assertion tallies
   and, for Tier 3, the `VERIFY_CHAIN_RESULT:` block.
 - Hosted CI (GitHub Actions) and scheduled scans are not wired yet; that is
@@ -33,6 +35,28 @@ Rules that make the tiers trustworthy:
 
 Skill: `.agents/skills/verify-change` walks the three tiers and formats the
 evidence.
+
+## Verification profiles and kind targets
+
+| Profile | Kind selection | Convenience target |
+|---|---|---|
+| `routine` | Smoke (`e2e-create e2e-admission e2e-destroy`) plus explicitly matched suites. Unclassified changes owe smoke. Docs, skills and gates with no live rule owe zero kind suites. | `make e2e-smoke` runs `fips-check e2e-create e2e-admission e2e-destroy` (~8–10 min on a warm lab). Use the printed target order for a plan with targeted suites. |
+| `branch` (default) | Union of matched suites. Unclassified paths owe `e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-update e2e-destroy e2e-pvc` and witnesses `L0 W1 W2`. | `make verify-plan` prints the plan. `make e2e-functional` runs `fips-check e2e-create e2e-admission e2e-scale e2e-consumer e2e-destroy` (~20 min on a warm lab). |
+| `release` | All 15 kind suites and witnesses `L0 W1 W2 readvertise-1voter failover perf`, independent of the diff. | `make e2e-release` runs `e2e e2e-availability e2e-recovery e2e-backup e2e-tuning e2e-multi e2e-pvc perf-smoke`. `e2e` runs the gates and `fips-check` before the live suites. |
+
+Run an explicit kind plan with `make -j1 fips-check` followed by the printed
+targets on the same command line. Prepare the update ladder before any plan
+that includes `e2e-update`. When tuning shares a plan with any suite that
+leaves `cluster1` running, the selector inserts `e2e-destroy` after the last
+such suite and before the standalone drills. Tuning checks that the fleet is
+empty before it creates fixtures.
+
+The selector accepts `--base <ref>`, `--stdin` for repo-qualified paths, and
+`--format markdown|env|targets`. An invalid profile exits 2. `env` includes
+`PROFILE` and `AWS_SUITES` alongside the existing tier keys. The release AWS
+list is `merge-batch tuning mixed-arch`, each as a separate chain mode. Run
+`smoke` and `tuning` as separate modes when a targeted plan includes them.
+See the path-to-suite and AWS command table in the [suite reference](skills/mco-suite-run/references/suites.md#the-change-class-table).
 
 ## What Tier 1 runs
 
@@ -58,8 +82,8 @@ evidence.
 | `make image-gate` | superproject | non-Red-Hat or upstream etcd image references |
 
 `make fips-check` (every operator pod reports FIPS mode) runs against a deployed
-lab, after `make deploy` and before the suites; it is part of `make e2e`, not of
-`make gates`.
+lab after `make deploy`. `make e2e`, `make e2e-smoke`, `make e2e-functional`,
+and `make e2e-release` all run it before the live suites.
 
 ## Reading a failure
 

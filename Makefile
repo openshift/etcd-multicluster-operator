@@ -52,6 +52,7 @@ endef
         clusters-status registry-up images deploy vip-up vip-down vip-status \
         e2e-create e2e-admission e2e-update e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-destroy e2e-multi e2e-pvc \
         e2e-availability e2e-recovery e2e-backup e2e-tuning \
+        fips-check e2e-smoke e2e-functional e2e-release \
         perf-smoke lint meta-test image-gate gates verify-plan update-pairs respin warm-ladder e2e clean
 
 dev-build:
@@ -320,6 +321,19 @@ verify-plan: dev-up
 
 e2e: lint meta-test image-gate fips-check e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-update e2e-destroy
 	@echo "e2e: all suites green"
+
+# Fast routine kind smoke (~8–10 min on a warm lab).
+e2e-smoke:
+	@$(MAKE) -j1 fips-check e2e-create e2e-admission e2e-destroy
+
+# Consumer-facing functional pass (~20 min on a warm lab).
+e2e-functional:
+	@$(MAKE) -j1 fips-check e2e-create e2e-admission e2e-scale e2e-consumer e2e-destroy
+
+# All 15 kind suites. The e2e chain runs FIPS and destroys cluster1
+# before the standalone drills, including tuning's empty-fleet preflight.
+e2e-release:
+	@$(MAKE) -j1 e2e e2e-availability e2e-recovery e2e-backup e2e-tuning e2e-multi e2e-pvc perf-smoke
 
 clean: clusters-down dev-down
 	rm -rf e2e-artifacts

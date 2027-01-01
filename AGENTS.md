@@ -34,10 +34,11 @@ Both tiers are symlinked into `.claude/skills/` (`harness/skills-gate.sh` enforc
 | Command | Does |
 |---|---|
 | `make gates` | Tier 1, owed on every commit: `test lint api-lint` in BOTH submodules, then superproject `lint meta-test image-gate` |
-| `make verify-plan` | `scripts/select-suites.sh`: the kind suites, witnesses and AWS flag this branch owes |
+| `make verify-plan` | `scripts/select-suites.sh --profile branch` by default. Prints kind suites, witnesses, `AWS_TOUCHING` and targeted `AWS_SUITES`. Use `--profile routine` for smoke plus matching suites or `--profile release` for all suites and witnesses |
 | `make lint` | superproject gates (pipelines, paths, portability, zero-state, skills, guard tests) |
 | `make update-pairs` → `make respin` → `make warm-ladder` | resolve the update suite's act pairs from the graphs (host-side), publish the respin references for the RESOLVED rungs, pre-pull the rungs; in this order, before `e2e-update` |
 | `make e2e` | the kind suite chain (`e2e-*` targets run singly) |
+| `make e2e-smoke` / `make e2e-functional` / `make e2e-release` | kind smoke / consumer functional pass / all 15 kind suites. Each runs `fips-check` before live suites |
 | `scripts/sop-control/run.sh <skill>` | headless control run; exit 0 `SOP-DONE`, 2 `SOP-STOP`, 3 no marker |
 | `scripts/sop-control/aws-verify-chain.sh` | Tier 3 AWS chain, once per merge batch; certifies the chain's own exit file |
 
@@ -64,4 +65,4 @@ The devcontainer `eqo-dev` runs the make targets via `podman exec`; its bind mou
 
 ## Pointers
 
-`CONTRIBUTING.md` (the SDLC loop) · `TESTING.md` (tiers, where a test belongs) · `REVIEW.md` (review passes) · `DESIGN.md` · `docs/adr/README.md` · `docs/api-review-checklist.md` · `skills/README.md` · ADR-0051 (this layer's decision record).
+`CONTRIBUTING.md` (the SDLC loop) · `TESTING.md` (tiers, where a test belongs) · `REVIEW.md` (review passes) · `DESIGN.md` · `docs/adr/README.md` · `docs/api-review-checklist.md` · `skills/README.md` · ADR-0051 (this layer's decision record) · ADR-0059 (verification profiles).
