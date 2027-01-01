@@ -793,18 +793,36 @@ t1_sampler_start() {
       qh="$(kc mgmt -n "$QUORUM_NAMESPACE" get etcdcluster "$NAME" \
         -o jsonpath='{.status.conditions[?(@.type=="QuorumHealthy")].status}' 2>/dev/null || true)"
       down=0; stalecount=0; changedcount=0
+      # Over a WAN to EKS the seven sequential reads below cost ~40s a
+      # loop — coarser than the report phase itself (all-stale can be
+      # flagged and the first restart begun inside ONE loop), so the
+      # REPORT witness becomes a sampling lottery (found live: the
+      # first AWS run of this suite sampled the whole T1 phase four
+      # times and never caught the window; kind's fast local loops
+      # always did). The per-member pod+member reads now run in
+      # PARALLEL — one round-trip deep instead of six — so the loop is
+      # ~1/6 the cost and the window is caught.
       for t in "$@"; do
         m="${t%%:*}"; rest="${t#*:}"; p="${rest%%:*}"
-        state="$(kc "$p" -n "$(fleet_ns_of)" get pod "$m" \
-          -o jsonpath='{.metadata.uid} {.status.phase} {.metadata.deletionTimestamp}' 2>/dev/null || true)"
+        (
+          state="$(kc "$p" -n "$(fleet_ns_of)" get pod "$m" \
+            -o jsonpath='{.metadata.uid} {.status.phase} {.metadata.deletionTimestamp}' 2>/dev/null || true)"
+          st="$(kc "$p" -n "$(fleet_ns_of)" get member "$m" \
+            -o jsonpath='{.status.conditions[?(@.type=="PodTemplateStale")].status}' 2>/dev/null || true)"
+          printf '%s\n%s\n' "$state" "$st" > "$T1_LOG.$m"
+        ) &
+      done
+      wait
+      for t in "$@"; do
+        m="${t%%:*}"; rest="${t#*:}"; p="${rest%%:*}"
+        { read -r state; read -r st; } < "$T1_LOG.$m"
+        rm -f "$T1_LOG.$m"
         if [ -z "$state" ]; then
           pud="-"; d=1; del=""
         else
           read -r pud ph del <<< "$state"
           if [ "$ph" = Running ] && [ -z "$del" ]; then d=0; else d=1; fi
         fi
-        st="$(kc "$p" -n "$(fleet_ns_of)" get member "$m" \
-          -o jsonpath='{.status.conditions[?(@.type=="PodTemplateStale")].status}' 2>/dev/null || true)"
         if [ "$st" = True ]; then s=1; else s=0; fi
         printf 'S %d M %s %s %d %d\n' "$n" "$m" "$pud" "$d" "$s" >> "$T1_LOG"
         down=$((down + d)); stalecount=$((stalecount + s))
@@ -835,6 +853,7 @@ t1_sampler_stop() {
   kill "$T1_PID" 2>/dev/null || true
   wait "$T1_PID" 2>/dev/null || true
   T1_PID=""
+  rm -f "$T1_LOG".* 2>/dev/null || true
 }
 
 # l0_sampler_start <plane> <member> — the stamp-empty half of L0, read
