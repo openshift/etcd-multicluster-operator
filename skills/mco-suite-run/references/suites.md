@@ -594,7 +594,7 @@ that the fleet is empty before it creates fixtures.
 | `control:internal/controller/status_merge*.go`, `held_observation*.go`, `status_persistence_test.go`, `post68_hold_observation_test.go` | `e2e-create e2e-destroy e2e-availability e2e-recovery` | — | — |
 | `control:internal/controller/workflow*.go` | `e2e-create e2e-scale e2e-replace e2e-update e2e-destroy e2e-availability e2e-recovery e2e-pvc` | L0 W1 | — |
 | `control:internal/fips/*` | `e2e-create e2e-destroy`, after `fips-check` | — | — |
-| `control:internal/endpoint/*`, `internal/awsnlb/*`, `internal/endpointalloc/*`; `control:internal/controller/awsnlb_provider*.go`, `endpoint*.go`, `tgb*.go` | `e2e-create e2e-consumer e2e-destroy e2e-multi` | failover | `verify launch:three operate:three failover stop:three pool` |
+| `control:internal/awsnlb/*`, `internal/endpointalloc/*`; `control:internal/controller/awsnlb_provider*.go`, `endpoint*.go`, `tgb*.go` | `e2e-create e2e-consumer e2e-destroy e2e-multi` | failover | `verify launch:three operate:three failover stop:three pool` |
 | `control:internal/awssts/*`, `internal/awsiam/*` | `e2e-create e2e-consumer e2e-destroy e2e-multi` | — | `verify launch:one operate:one stop:one` |
 | `control:config/aws/iam/*nlb*` | `e2e-create e2e-consumer e2e-destroy e2e-backup e2e-multi` | failover | `verify launch:one operate:one stop:one pool` |
 | `control:config/aws/iam/*` | `e2e-create e2e-consumer e2e-destroy e2e-backup e2e-multi` | — | `verify launch:one operate:one stop:one`. Backup IAM also needs a real S3/KMS witness. |

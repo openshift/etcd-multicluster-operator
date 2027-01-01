@@ -179,7 +179,6 @@ for path in internal/awsnlb/client.go internal/awsnlb/pool.go internal/endpointa
   expect_line "$path AWS suites" 'AWS_SUITES="verify launch:three operate:three failover stop:three pool"' "control:$path"
   expect_line "$path failover witness" 'WITNESSES="failover"' "control:$path"
 done
-expect_line "legacy endpoint path still owes failover" 'WITNESSES="failover"' 'control:internal/endpoint/nlb.go'
 for path in internal/awssts/client.go internal/awsiam/policy.go \
             config/aws/iam/control-operator-backup.policy.json.tpl config/aws/iam/dataplane-admin.policy.json.tpl; do
   expect_has "$path owes multi" TIER2_SUITES e2e-multi "control:$path"

@@ -264,7 +264,7 @@ classify() {
             m=1; rule_storage ;;
         esac
         case "$p" in
-          internal/endpoint/*|internal/awsnlb/*|internal/endpointalloc/*|internal/controller/awsnlb_provider*.go|internal/controller/endpoint*.go|internal/controller/tgb*.go)
+          internal/awsnlb/*|internal/endpointalloc/*|internal/controller/awsnlb_provider*.go|internal/controller/endpoint*.go|internal/controller/tgb*.go)
             m=1; rule_aws verify "${AWS_FAILOVER[@]}" pool; wit failover ;;
           internal/awssts/*|internal/awsiam/*)
             m=1; rule_aws verify launch:one operate:one stop:one ;;

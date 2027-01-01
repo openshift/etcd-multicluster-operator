@@ -32,7 +32,13 @@ OPERATOR_DEPLOY=etcd-multicluster-operator-controller-manager
 NAMES=()
 for ((i = 1; i <= N; i++)); do NAMES+=("$(printf '%s-%02d' "$PREFIX" "$i")"); done
 TMP="$(mktemp -d)"
-cleanup() { rm -rf "$TMP"; }
+QUORUMS_CREATED=0
+cleanup() {
+  if [ "$QUORUMS_CREATED" = 1 ]; then
+    delete_all || true
+  fi
+  rm -rf "$TMP"
+}
 trap cleanup EXIT
 
 smoke_json() { kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdclusters -l "$LABEL" -o json; }
@@ -146,6 +152,7 @@ if [ -n "$(kubectl --context "$MGMT" -n "$QUORUM_NAMESPACE" get etcdclusters -l 
 fi
 
 # --- create 8 quorums; the operator picks 8 distinct ports ------------------------
+QUORUMS_CREATED=1
 log "creating $N one-member quorums (no port declared)"
 for n in "${NAMES[@]}"; do
   cat <<YAML
@@ -290,6 +297,7 @@ done
 
 # --- teardown ------------------------------------------------------------------------
 delete_all
+QUORUMS_CREATED=0
 assert "no smoke quorum remains" bash -c "
   [ -z \"\$(kubectl --context $MGMT -n $QUORUM_NAMESPACE get etcdclusters -l $LABEL -o name 2>/dev/null)\" ]"
 finish
