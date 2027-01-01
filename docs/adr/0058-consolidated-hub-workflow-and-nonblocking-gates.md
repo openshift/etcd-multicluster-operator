@@ -86,9 +86,9 @@ initiate those disruptions.
 
 | Gate | Work in a pass | Wait and deadline |
 |---|---|---|
-| `growMember` in `scale.go` | Adopt the scheduled shell's peer address, add a learner if needed, and project its bootstrap list. Read the roster and attempt promotion once when the learner has a name. If an add reply is ambiguous, re-list and match the learner by peer URL. If a promotion reply is ambiguous, re-list by Raft ID and accept an observed voter. | `learnerWait` returns `errScaleWaiting`. `finishMembershipPhase` publishes `Scaling=True/AwaitingLearner` and requeues after 5 s. The 180 s deadline uses the Member's creation time, falling back to the `Scaling` transition time when creation is unavailable. |
-| `shrinkMember` in `scale.go` | Verify mutation evidence, transfer leadership if required, remove the member and clean the retired plane's projection when applicable. `quorumStabilized` checks that the roster lists, has no learners or unnamed members and has a leader. | If unsettled, persist `Scaling=True/AwaitingQuorumStabilization` and requeue after 5 s. `checkScaleStabilization` rechecks this checkpoint before the next membership change. The 180 s deadline is anchored to the condition's transition time, and the checkpoint survives timeout and error backoff. |
-| `gateMember` and `gateMemberOn` in `update.go` | Read the successor and observe the roster and quorum once. Verify the target image and ready pod, effective configuration, distinct endpoints, the voting ID and unchanged baseline IDs, a healthy quorum with a leader, and the measured etcd version where supplied. Tuned Members also prove the running configuration. `gateMemberOn` accepts an explicit target for a pinned step. | `errGateWaiting` carries the reason and 5 s requeue through `reportReplacementWait` as `Updating=True/Replacing`. The 180 s deadline uses the Member's creation time, falling back to the `Updating` transition time. Expiry returns a health-gate error. |
+| `growMember` in `scale.go` | Adopt the scheduled shell's peer address, add a learner if needed, and project its bootstrap list. Read the roster and attempt promotion once when the learner has a name. If an add reply is ambiguous, re-list and match the learner by peer URL. If a promotion reply is ambiguous, re-list by Raft ID and accept an observed voter. | `learnerWait` returns `errScaleWaiting`. `finishMembershipPhase` publishes `Scaling=True/AwaitingLearner` for that member and requeues after 5 s. The 180 s deadline starts when `Scaling=True/AwaitingLearner` is first recorded for that member and is preserved across retries even when the wait message updates. |
+| `shrinkMember` in `scale.go` | Verify mutation evidence, transfer leadership if required, remove the member and clean the retired plane's projection when applicable. `quorumStabilized` checks that the roster lists, has no learners or unnamed members and has a leader. | If unsettled, persist `Scaling=True/AwaitingQuorumStabilization` (stamping a fresh transition time on entry from any earlier `Scaling` reason) and requeue after 5 s. `checkScaleStabilization` rechecks this checkpoint before the next membership change. The 180 s deadline is anchored to that transition time, and the checkpoint survives timeout and error backoff. |
+| `gateMember` and `gateMemberOn` in `update.go` | Read the successor and observe the roster and quorum once. Verify the target image and ready pod, effective configuration, distinct endpoints, the voting ID and unchanged baseline IDs, a healthy quorum with a leader, and the measured etcd version where supplied. Tuned Members also prove the running configuration. `gateMemberOn` accepts an explicit target for a pinned step. | `errGateWaiting` carries the reason and 5 s requeue through `reportReplacementWait` as `Updating=True/Replacing` (`waiting for member <name>: ...`). The 180 s deadline starts when that member's wait prefix is first recorded on `Updating` (so hours-old settled members and post-flip successors do not fail on a first blip) and is preserved across unmet-reason changes. Expiry returns a health-gate error. |
 | `awaitMemberGone` in `update.go` and `recoverInPlaceIntent` in `inplace_intent.go` | Persist `in-place-intent` and latch retention before the UID-preconditioned delete. A single Get tests whether the finalizer has released the old name. Recovery runs before placement resolution and recreates the same-name successor from the intent when the name is free, with the required retained-data proof for pinned rollback. | A terminating Member yields `errInPlaceDeleteWaiting` and a 1 s requeue. The 120 s deadline uses its deletion timestamp. The persisted intent keeps ordinary projection from taking over the name while the delete is outstanding. |
 
 ## Rejected options
@@ -118,19 +118,20 @@ initiate those disruptions.
 ## Verification
 
 Control-operator Tier 1 unit, envtest and race checks passed for #83 and
-#55 (`0fb37ad`, `5bb311a`, `93faa4f`). The tests in
+#55 (`0fb37ad`, `5bb311a`, `93faa4f`, `03b164b`). The tests in
 `workflow_test.go` cover precedence, and `TestObserveHealthOnlyReads`
 checks observation without disruptive dispatch. `nonblocking_gates_test.go`
-covers retry, timeouts and resumption, including the lost add and
-promote replies.
+covers retry, wait-entry deadline anchoring on aged Members, timeouts and
+resumption, including lost add and promote replies and learner-to-stabilization
+clock resets.
 
-`TestConcurrencyLearnerGates` uses a real controller-runtime queue with
-eight workers and fake plane clients and Raft probes. Eight learner
-promotions enter concurrently, a ninth healthy quorum is queued, and
-the promotion attempts are released to report that the learners are
-still catching up. All eight return a one-minute requeue after one
-promotion attempt. The healthy quorum reaches `QuorumHealthy=True`
-within the test's ten-second context, before any learner retry is due.
+`TestConcurrencyLearnerGates` and `TestConcurrencyReplacementGates` use a
+real controller-runtime queue with eight workers and fake plane clients and
+Raft probes. Eight learner promotions or eight replacement gates enter
+concurrently, a ninth healthy quorum is queued, and all eight return a
+requeue after one observation. The ninth healthy quorum reaches
+`QuorumHealthy=True` within the test's ten-second context, before any retry
+is due.
 
 The live kind branch suites and `make perf-smoke` are pending for this
 branch. The perf witness runs two in-place respin waves and a default
