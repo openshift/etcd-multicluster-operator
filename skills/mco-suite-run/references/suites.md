@@ -522,63 +522,96 @@ per window and attributed per act; a witness must fail on one bad
 sample; a FAIL that becomes PASS after only harness edits is reported
 as a harness fix.
 
-## Suite selection (#49): three tiers
+## Suite selection (#49, #82)
 
-Verification is owed in three tiers, each with a cadence and one
-command. "Item" is a work-item branch; "merge batch" is the gate before
-merge.
-
-| Tier | Cadence | Command | What it runs |
+| Tier | Cadence | Command | Coverage |
 |---|---|---|---|
-| **1** | every commit / branch | `make gates` | both submodules' `test lint api-lint` (unconditionally — the sibling operator consumes naming schemes as admission invariants, so "the other repo did not change" is tested, never assumed; #61), then the superproject's `lint meta-test image-gate` |
-| **2** | per work-item branch | `scripts/select-suites.sh` (`make verify-plan`), then the `make` targets it prints | the kind suites the diff's change classes owe, producers included, in producer order |
-| **3** | once per merge batch | `scripts/sop-control/aws-verify-chain.sh --mode merge-batch`, plus the full kind `make e2e e2e-multi e2e-pvc` | `gates` → `registry` → `deploy` → `verify-fleet` → `e2e`, the chain result certified from its own `chain-*.exit` |
+| 1 | every commit and chunk | `make gates` | both submodules' `test lint api-lint`, then superproject `lint meta-test image-gate` |
+| 2 | routine iteration, each work-item branch, and release qualification | `make verify-plan PROFILE=routine\|branch\|release` (`PROFILE` defaults to `branch`) | kind suites in producer order and the selected witnesses |
+| 3 | once per merge batch and release qualification | `scripts/sop-control/aws-verify-chain.sh --mode merge-batch` plus `make e2e e2e-multi e2e-pvc` for a merge batch | certified live chain plus targeted AWS coverage from `AWS_SUITES`. Release uses the full kind set, separate AWS chains for `merge-batch tuning mixed-arch`, a real S3/KMS backup and restore witness, and ROSA pilots |
 
-`scripts/select-suites.sh [--base <ref>] [--stdin] [--format
-markdown|env|targets]` reads the files changed in all three repositories
-(against `origin/main` by default; `--stdin` takes repo-qualified paths
-for deterministic tests) and prints what is owed; its table test is
-`harness/select-suites-test.sh`, part of `make lint`. Selection is a
-floor: any path no rule recognizes owes the full kind hostPath + PVC set
-(`e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer
-e2e-replace e2e-update e2e-destroy e2e-pvc`).
+`scripts/select-suites.sh` accepts `--base <ref>`, `--stdin`, and
+`--format markdown|env|targets`. The diff profiles read all three repositories
+against `origin/main` by default. `--stdin` accepts repo-qualified paths.
+`env` includes `PROFILE` and `AWS_SUITES`. An invalid profile exits 2.
+`harness/select-suites-test.sh` is part of `make lint`.
 
-Tier 2 kind suites run in producer order — `e2e-create` →
-`e2e-admission` → `e2e-scale` → `e2e-readvertise` → `e2e-consumer` →
-`e2e-replace` → `e2e-update` → `e2e-destroy` — with the self-contained
-`e2e-multi`, `e2e-pvc` and `perf-smoke` after them, and the
-self-contained drills (`e2e-availability`, `e2e-recovery`,
-`e2e-backup`, `e2e-tuning`) owed by their own change classes and never
-part of the fallback set. `make warm-ladder`
-pre-pulls the update ladder's rungs onto the kind nodes first so
-`e2e-update` never meets a cold registry pull (`CanaryTimedOut`); run
-`make update-pairs` on the host before it (the update suite's replace /
-patch / delivered-only pairs are resolved from the update graphs there
-and the suite fails closed without them).
+- `routine` selects `e2e-create e2e-admission e2e-destroy` plus explicitly
+  matched suites. Unclassified paths get smoke. Docs, skills, and gates that
+  owe zero live suites still get an empty kind plan.
+- `branch` selects the union of matched suites. Unclassified paths trigger
+  `e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-update e2e-destroy e2e-pvc`
+  and `L0 W1 W2`.
+- `release` selects every suite regardless of diff. The order is
+  `e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-update e2e-destroy e2e-availability e2e-recovery e2e-backup e2e-tuning e2e-multi e2e-pvc perf-smoke`.
+  It includes `L0 W1 W2 readvertise-1voter failover perf` and sets
+  `AWS_TOUCHING=1`.
+
+`make e2e-smoke` runs `fips-check e2e-create e2e-admission e2e-destroy`
+(~8–10 min on a warm lab). `make e2e-functional` runs
+`fips-check e2e-create e2e-admission e2e-scale e2e-consumer e2e-destroy`
+(~20 min). `make e2e-release` runs
+`e2e e2e-availability e2e-recovery e2e-backup e2e-tuning e2e-multi e2e-pvc perf-smoke`.
+The `e2e` chain starts with the superproject gates and `fips-check`.
+Run explicitly selected kind targets with `make -j1 fips-check` followed by
+the printed targets in order on the same command line. Before `e2e-update`,
+run `make update-pairs` on the host, then `make respin`, then `make warm-ladder`.
+
+The `perf` witness on kind runs `make perf-smoke` with the cached V0/V1
+rungs and V0 respin published by `make images`. Its default sequence
+covers both in-place and replace-class rolls.
 
 ### The change-class table
 
-| Change class | Tier 2 kind suites | Witnesses | AWS (Tier 3) |
-|---|---|---|---|
-| docs / contributor agent infra (`AGENTS.md`, `docs/**`, `.agents/**`, `.claude/**`, `.github/**` …) | none — covered by Tier-1 lint, skills-gate, portability-gate | — | unchanged |
-| `skills/mco-*`, `scripts/sop-control/*` | none — Tier-1 skills-gate + guard-test validate them | — | the live SOP witness runs when cloud scripts/SOPs change |
-| `harness/e2e/<suite>.sh` | that suite and its kind producers (`admission.sh` → create + admission; `readvertise.sh` → create + scale + readvertise; `replace.sh` → create + scale + replace; `destroy.sh` → create + destroy; `update.sh`, `multi.sh`, `pvc.sh` are self-contained) | per suite | merge-batch |
-| API types or admission webhook (`member:`/`control:` `api/**`, `internal/webhook/**`) | `e2e-create e2e-admission e2e-update e2e-destroy` | — | merge-batch |
-| placement / failure-domain / zone / dataplane selection | `e2e-create e2e-scale e2e-replace e2e-destroy e2e-multi` | perf (density headroom) | merge-batch |
-| update / version classifier / drift / in-place intent | `e2e-update`, `e2e-pvc` | L0, W1 | merge-batch (the T0/T1/R1/R3 witnesses live in `update`) |
-| workload tuning / effective configuration / hub-coordinated maintenance (`member:pkg/effectiveconfig/**`, `member:api/v1alpha1/effective_config.go`, `control:api/v1alpha1/{tuning,maintenance}_types.go`, `control:internal/tuning/**`, `control:internal/controller/{tuning,maintenance}.go`) | the tuning drill `e2e-tuning`; the control roll guards additionally owe `e2e-update` | — | merge-batch, plus the focused opt-in `tuning` chain (`--mode tuning`) |
-| storage / PVC / data hygiene / member pod template (`member:internal/**`, `member:pkg/**`, `control:internal/controller/*project*`, `*pvc*`, `*claim*`) | `e2e-create e2e-scale e2e-readvertise e2e-replace e2e-update e2e-destroy e2e-pvc` | W1, W2, readvertise-1voter | `readvertise` (PVC-backed node loss), merge-batch |
-| endpoint / VIP / NLB / IAM / AWS or OpenShift scripts (`control:internal/endpoint/**`, `control:config/aws/iam/**`, `aws/**`, `scripts/aws/**`, `scripts/openshift/**`, `harness/aws/**`) | `e2e-create e2e-consumer e2e-destroy e2e-multi`; the selector flags `aws-touching=true` | failover (endpoint tier) | **owes live AWS/ROSA verification:** `verify`, `launch:one operate:one stop:one`, `pool`, then merge-batch |
-| CRD shape (a spec field added/removed) | kind reset (`clusters-down/up`, `make images deploy`) then the full set — a rebuilt fleet has no stale CRD | — | `deploy.sh fleet-reset --confirm-fleet-reset`, then merge-batch |
-| anything unclassified (Go, Dockerfile, Makefile, `kind/`, `kustomize/`) | the full kind hostPath + PVC set | L0, W1, W2 | merge-batch |
+The kind column shows `branch` selections in emitted order. If the union
+contains `e2e-tuning` and any of `e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-update`,
+the selector adds `e2e-destroy` before the standalone drills. Tuning verifies
+that the fleet is empty before it creates fixtures.
 
-Tier 3 is once per merge batch (the #39 acceptance is two merge-batch
-chains back to back on a fleet that is already green, run through
-`aws-verify-chain.sh` so the second run's certification is read from the
-runner's own exit file). Read every row as a floor, not a menu: a
-targeted tier is a dependency graph — several suites precondition the
-quorum an earlier suite leaves standing, and the chain's creator suites
-clear the slate, so an explicit chain runs them in the merge-batch order.
+| Change class | Kind targets | Witnesses | `AWS_SUITES` |
+|---|---|---|---|
+| Root docs, `docs/*`, `.agents/*`, `.claude/*`, `.github/*` | none, except the recovery runbook below | — | — |
+| `skills/*`, `scripts/sop-control/*`, the selector and gate scripts | none, except the canary verdict below | — | — |
+| `docs/runbooks/quorum-loss-recovery.md` | `e2e-recovery` | — | — |
+| `harness/canary-verdict.sh` | `e2e-create e2e-update` | L0 | — |
+| `harness/e2e/backup/*` | `e2e-backup e2e-tuning` | — | — |
+| `harness/e2e/<suite>.sh` | The suite and its producers. `create` selects itself. `admission`, `scale`, and `destroy` add `e2e-create`. `readvertise`, `consumer` (including `harness/e2e/consumer/*`), and `replace` add `e2e-create e2e-scale`. `update`, `availability`, `recovery`, `backup`, `tuning`, `multi`, and `pvc` are self-contained. | L0 for `update`, W1 for `pvc`, readvertise-1voter for `readvertise` | — |
+| `harness/perf/*` | `perf-smoke` | perf | — |
+| `member:` or `control:` `api/*`, `internal/webhook/*` | `e2e-create e2e-admission e2e-update e2e-destroy` | — | — |
+| `control:internal/controller/*placement*` | `e2e-create e2e-scale e2e-replace e2e-destroy e2e-multi` | perf | — |
+| `control:internal/controller/*dataplane*`, `*zone*` | `e2e-create e2e-scale e2e-replace e2e-destroy e2e-availability e2e-multi` | perf | — |
+| `control:internal/controller/*failure*`, `*backoff*`, `*health*` | `e2e-availability e2e-recovery` | — | — |
+| `control:internal/controller/*update*`, `*version*`, `*drift*`, `*inplace*`, `canary*.go`, `classify*.go`; `control:internal/version/*` | `e2e-update e2e-pvc` | L0 W1 | — |
+| `member:internal/*`, `member:pkg/*`; `control:internal/controller/*project*`, `*pvc*`, `*claim*` | `e2e-create e2e-scale e2e-readvertise e2e-replace e2e-update e2e-destroy e2e-pvc` | W1 W2 readvertise-1voter | — |
+| `member:pkg/effectiveconfig/*`, `member:api/v1alpha1/effective_config.go`; `control:api/v1alpha1/tuning_types.go`, `maintenance_types.go`; `control:internal/tuning/*`, `control:internal/controller/maintenance.go` | `e2e-tuning` in addition to any matching API or storage rule | from any other matching rule | — |
+| `control:internal/controller/tuning.go` | `e2e-update e2e-destroy e2e-tuning` | — | — |
+| `control:internal/controller/*backup*`, `*restore*`; `control:cmd/backup_upload*` | `e2e-backup` | — | — |
+| `control:internal/controller/scale*.go`, `replace_test.go`, `withdrawn_scale_test.go` | `e2e-create e2e-scale e2e-replace e2e-destroy` | — | — |
+| `control:internal/controller/readvertise*.go` | `e2e-create e2e-scale e2e-readvertise e2e-destroy` | readvertise-1voter | — |
+| `control:internal/controller/pki*.go` | `e2e-create e2e-admission e2e-consumer e2e-destroy` | — | — |
+| `control:internal/controller/leadership*.go` | `e2e-create e2e-scale e2e-replace e2e-update e2e-destroy` | — | — |
+| `control:internal/controller/fleet_identity*.go`; `control:internal/fleet/*` | `e2e-create e2e-destroy e2e-multi` | — | `samename` |
+| `control:internal/controller/status_merge*.go`, `held_observation*.go`, `status_persistence_test.go`, `post68_hold_observation_test.go` | `e2e-create e2e-destroy e2e-availability e2e-recovery` | — | — |
+| `control:internal/controller/workflow*.go` | `e2e-create e2e-scale e2e-replace e2e-update e2e-destroy e2e-availability e2e-recovery e2e-pvc` | L0 W1 | — |
+| `control:internal/fips/*` | `e2e-create e2e-destroy`, after `fips-check` | — | — |
+| `control:internal/awsnlb/*`, `internal/endpointalloc/*`; `control:internal/controller/awsnlb_provider*.go`, `endpoint*.go`, `tgb*.go` | `e2e-create e2e-consumer e2e-destroy e2e-multi` | failover | `verify launch:three operate:three failover stop:three pool` |
+| `control:internal/awssts/*`, `internal/awsiam/*` | `e2e-create e2e-consumer e2e-destroy e2e-multi` | — | `verify launch:one operate:one stop:one` |
+| `control:config/aws/iam/*nlb*` | `e2e-create e2e-consumer e2e-destroy e2e-backup e2e-multi` | failover | `verify launch:one operate:one stop:one pool` |
+| `control:config/aws/iam/*` | `e2e-create e2e-consumer e2e-destroy e2e-backup e2e-multi` | — | `verify launch:one operate:one stop:one`. Backup IAM also needs a real S3/KMS witness. |
+| `control:internal/awsbackup/*` | `e2e-backup` | — | `verify`. The real S3/KMS backup and restore witness runs separately. |
+| `harness/aws/e2e/failover.sh` | `e2e-create e2e-consumer e2e-destroy e2e-multi` | failover | `launch:three operate:three failover stop:three` |
+| `harness/aws/e2e/{move,multi,readvertise,samename,pool,update,mixed-arch,tuning}.sh` | `e2e-create e2e-consumer e2e-destroy e2e-multi` | — | The named suite. Run `tuning` alone. |
+| `scripts/operand-pin.sh`, `scripts/act-pairs.sh`, `scripts/operand-pairs.cache.env` | `branch` fallback or `e2e-create e2e-admission e2e-update e2e-destroy` for `routine` | `L0 W1 W2` for branch, `L0` for routine | `update` |
+| Other `harness/aws/*`, `scripts/aws/*`, `scripts/openshift/*`, `aws/*` | `e2e-create e2e-consumer e2e-destroy e2e-multi` | perf for `harness/aws/perf/*` | `smoke verify` |
+| Unclassified paths | branch fallback or routine smoke | `L0 W1 W2` for branch | — |
+
+Every AWS entry sets `AWS_TOUCHING=1`. The AWS list is ordered and deduplicated.
+Run `smoke`, `merge-batch`, and `tuning` as separate chain modes. Remaining
+suite words can run together in the printed order. Use
+`scripts/sop-control/aws-verify-chain.sh --mode <mode>` for each chain.
+The per-batch `merge-batch` evidence comes from the runner's certified exit
+file. For a CRD shape change, reset the lab before running the selected kind
+targets as described in `TESTING.md`.
 
 ## Witness re-run scoping (#49)
 

@@ -35,12 +35,16 @@
 #   5. density probe: K=3 members per kind node; WAL-shaped fsync latency
 #      and commit percentiles are recorded as smoke numbers (no bounds —
 #      the measured cloud version is Chunk 4)
+#   6. same-name quorums in both hub namespaces have distinct fleet identities
+#      and VIP ports; deleting hub 2's quorum leaves hub 1's healthy (#54)
 # Run inside the devcontainer after 'make deploy'. Members of different
 # quorums share each plane's single kind node: the control operator selects
 # no node (ADR-0036), so the only spread is the soft pod anti-affinity,
 # which kind's one node cannot honour — by design, the density probe
 # measures the cost.
 set -euo pipefail
+# shellcheck source-path=SCRIPTDIR
+# shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
 
 MGMT="$(kctx mgmt)"
@@ -840,6 +844,7 @@ density_probe() {
     # and the member is not in a namespace named after it.
     q_probe_ns="$(fleet_ns "$ns" "$q")"
     [ -n "$q_probe_ns" ] || fail "density probe: $q published no fleet identity"
+    # shellcheck disable=SC2016 # The pod's shell expands the probe variables.
     avg="$(kubectl --context "$(kctx "$q_probe_plane")" -n "$q_probe_ns" exec "$q_probe_member" -- /usr/bin/sh -c '
       d=/var/lib/etcd-member/.fsync-probe; mkdir -p "$d"
       s=$(date +%s%N)
@@ -892,13 +897,6 @@ ensure_clean
   echo "- second hub: namespace $HUB2_NS, quorum $HUB2_QUORUM on the same planes, VIP port picked by hub 2's operator on the same host"
 } > "$FINDINGS"
 
-act_create
-act_port_picking
-act_isolation
-act_two_hubs
-act_vip_death
-density_probe
-
 # --- Act 6: the same quorum name held by both hubs (#54, ADR-0049) --------
 # The kill case the item exists for. Hub 1 creates a quorum with the SAME NAME
 # as hub 2's, so both hubs own a quorum called $HUB2_QUORUM in one fleet. Their
@@ -907,7 +905,7 @@ density_probe
 # must leave hub 1's members, pods, claims and listener untouched — the silent
 # cross-hub takeover this ADR removes.
 act_shared_name() {
-  local shared="$HUB2_QUORUM" ns1 ns2 ns2_after dp member survived=0
+  local shared="$HUB2_QUORUM" ns1 ns2 dp member survived=0
   log "act 6: hub 1 creates a quorum ALSO named $shared, while hub 2 holds that name"
   create_quorum "$QUORUM_NAMESPACE" "$shared"
   wait_healthy "$QUORUM_NAMESPACE" "$shared" 600
@@ -924,9 +922,11 @@ act_shared_name() {
     [ -n "$member" ] || continue
     assert "hub1's $member lives in $ns1 on $dp" \
       kubectl --context "$(kctx "$dp")" -n "$ns1" get member "$member"
+    # shellcheck disable=SC2016 # The child shell expands the positional parameters.
     assert "hub1's $ns1 holds no object owned by hub2's quorum ($dp)" \
-      bash -c "! kubectl --context $(kctx "$dp") -n '$ns1' get member -o name 2>/dev/null | grep -q . || \
-               [ \"\$(kubectl --context $(kctx "$dp") -n '$ns1' get member -o jsonpath='{.items[*].spec.owner.namespace}' | tr ' ' '\n' | sort -u)\" = '$QUORUM_NAMESPACE' ]"
+      bash -o pipefail -c 'kubectl --context "$1" -n "$2" get members -o json |
+        jq -e --arg owner "$3" "(.items | length > 0) and all(.items[]; .spec.owner.namespace == \$owner)"' \
+      _ "$(kctx "$dp")" "$ns1" "$QUORUM_NAMESPACE"
   done < <(placement_members "$QUORUM_NAMESPACE" "$shared")
 
   # Distinct endpoint slots: two listeners, two target groups, two tags.
@@ -957,27 +957,37 @@ act_shared_name() {
         -o jsonpath='{.status.conditions[?(@.type==\"QuorumHealthy\")].status}')\" = True ]"
   findings "- act 6 (#54, ADR-0049): both hubs held the quorum name $shared; identities $ns1 (hub1) and $ns2 (hub2) were disjoint; deleting hub 2's left all $survived of hub 1's members running"
 
-  # Leave the fleet as the teardown expects: hub 1's copy goes now.
   delete_quorum "$QUORUM_NAMESPACE" "$shared"
   wait_quorum_gone "$QUORUM_NAMESPACE" "$shared"
   wait_q_ns_gone "$ns1"
+  residue_check "$HUB2_NS" "$shared" "$ns2"
+  residue_check "$QUORUM_NAMESPACE" "$shared" "$ns1"
+  clean_member_data "$ns2"
+  clean_member_data "$ns1"
 }
 
+act_create
+act_port_picking
+act_isolation
+act_two_hubs
+act_vip_death
+density_probe
+act_shared_name
+
 # --- teardown: remove every suite quorum, keep the fleet VIP --------------
-local_qs=("${ALL_QUORUMS[@]}")
+# Act 6 has already removed both same-name quorums and checked their residue.
+local_qs=("${QUORUMS[@]}" "${PICK_QUORUMS[@]}")
 declare -A LOCAL_FNS=()
 for q in "${local_qs[@]}"; do
-  ns="$QUORUM_NAMESPACE"; [ "$q" = "$HUB2_QUORUM" ] && ns="$HUB2_NS"
   # Capture the identity while the CR still reports it (#54, ADR-0049).
-  LOCAL_FNS["$q"]="$(fleet_ns "$ns" "$q")"
-  delete_quorum "$ns" "$q"
+  LOCAL_FNS["$q"]="$(fleet_ns "$QUORUM_NAMESPACE" "$q")"
+  delete_quorum "$QUORUM_NAMESPACE" "$q"
 done
 for q in "${local_qs[@]}"; do
-  ns="$QUORUM_NAMESPACE"; [ "$q" = "$HUB2_QUORUM" ] && ns="$HUB2_NS"
-  wait_quorum_gone "$ns" "$q"
+  wait_quorum_gone "$QUORUM_NAMESPACE" "$q"
   [ -n "${LOCAL_FNS[$q]}" ] || continue
   wait_q_ns_gone "${LOCAL_FNS[$q]}"
-  residue_check "$ns" "$q" "${LOCAL_FNS[$q]}"
+  residue_check "$QUORUM_NAMESPACE" "$q" "${LOCAL_FNS[$q]}"
   clean_member_data "${LOCAL_FNS[$q]}"
 done
 hub2_down

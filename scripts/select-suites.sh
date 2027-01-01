@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # scripts/select-suites.sh [--base <git-ref>] [--stdin] [--format markdown|env|targets]
+#                         [--profile routine|branch|release]
 #
 # The mechanical half of the #49 suite-selection policy (#61): from the
 # files a branch changed, in all three repositories, print which
@@ -12,7 +13,7 @@
 #           order (a suite's kind producers ride along), plus the
 #           one-time witnesses the diff triggers.
 #   Tier 3  once per merge batch: scripts/sop-control/aws-verify-chain.sh
-#           --mode merge-batch (plus the full kind e2e e2e-multi e2e-pvc).
+#           --mode merge-batch, with targeted AWS suites reported separately.
 #
 # Input: changed files from git (superproject prefixed super:, the
 # submodules member: / control:, against --base, default origin/main;
@@ -22,34 +23,36 @@
 # deterministic form harness/select-suites-test.sh uses.
 #
 # Formats: markdown (default, PR-ready), env (TIER1= TIER2_SUITES=
-# TIER2_NOTE= WITNESSES= AWS_TOUCHING= TIER3=, shell-sourceable) and
+# TIER2_NOTE= WITNESSES= AWS_TOUCHING= TIER3= PROFILE= AWS_SUITES=) and
 # targets (one `make ...` line: Tier 1 then the Tier 2 suites).
 #
 # shellcheck disable=SC2016 # the markdown backticks are literal
-# Selection is a floor, never a ceiling: a path no rule recognizes owes
-# the full kind hostPath + PVC set. Classification rules live in
-# classify() below, one rule per change class, unioned per path.
+# Branch (default) uses the full hostPath + PVC fallback. Routine uses
+# smoke plus matched suites. Release selects every suite and witness.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 usage() {
-  echo "usage: $0 [--base <git-ref>] [--stdin] [--format markdown|env|targets]" >&2
+  echo "usage: $0 [--base <git-ref>] [--stdin] [--format markdown|env|targets] [--profile routine|branch|release]" >&2
   exit 2
 }
 
 BASE=origin/main
 STDIN=0
 FORMAT=markdown
+PROFILE=branch
 while [ $# -gt 0 ]; do
   case "$1" in
     --base)   [ $# -ge 2 ] || usage; BASE="$2"; shift 2 ;;
     --stdin)  STDIN=1; shift ;;
     --format) [ $# -ge 2 ] || usage; FORMAT="$2"; shift 2 ;;
+    --profile) [ $# -ge 2 ] || usage; PROFILE="$2"; shift 2 ;;
     *) usage ;;
   esac
 done
 case "$FORMAT" in markdown|env|targets) ;; *) usage ;; esac
+case "$PROFILE" in routine|branch|release) ;; *) usage ;; esac
 
 # Kind suites in producer (topological) order: create -> admission ->
 # scale -> readvertise -> consumer -> replace -> update -> destroy, then
@@ -63,20 +66,29 @@ ORDER=(e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer
        e2e-backup e2e-tuning e2e-multi e2e-pvc perf-smoke)
 FULL_KIND=(e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer
            e2e-replace e2e-update e2e-destroy e2e-pvc)
+SMOKE_KIND=(e2e-create e2e-admission e2e-destroy)
+LEAVES_CLUSTER1=(e2e-create e2e-admission e2e-scale e2e-readvertise
+                 e2e-consumer e2e-replace e2e-update)
 WITNESS_ORDER=(L0 W1 W2 readvertise-1voter failover perf)
+AWS_ORDER=(smoke verify launch:one operate:one stop:one launch:three operate:three
+           failover stop:three move multi readvertise samename pool update mixed-arch tuning)
+AWS_FAILOVER=(launch:three operate:three failover stop:three)
 
 NOTE_DOCS="none (docs/agent-infra only; covered by Tier-1 lint/skills-gate/portability-gate)"
 NOTE_SKILLS="none (validated by Tier-1 skills-gate + guard-test; live SOP witness runs at Tier 3 when cloud scripts/SOPs change)"
 NOTE_GATES="none (gate scripts only; covered by Tier-1 lint/meta-test/image-gate)"
 TIER3_RULE="Runs once per merge batch via scripts/sop-control/aws-verify-chain.sh --mode merge-batch (plus full kind make e2e e2e-multi e2e-pvc)"
+BACKUP_NOTE="Real S3/KMS backup and restore requires a separate live witness"
+ROSA_NOTE="ROSA pilots require separate live verification"
 
-declare -A SUITE=() WIT=() SEEN=()
+declare -A SUITE=() WIT=() AWS_SUITE=() SEEN=()
 AWS=0
 NFILES=0
 declare -A REPO_COUNT=([super]=0 [member]=0 [control]=0)
 
 suites() { local s; for s in "$@"; do SUITE[$s]=1; done; }
 wit()    { local w; for w in "$@"; do WIT[$w]=1; done; }
+aws_suites() { local s; AWS=1; for s in "$@"; do AWS_SUITE[$s]=1; done; }
 
 # rule_* — one change class each (#49 Needs 1 and 4)
 rule_api()       { suites e2e-create e2e-admission e2e-update e2e-destroy; }
@@ -84,8 +96,14 @@ rule_placement() { suites e2e-create e2e-scale e2e-replace e2e-multi e2e-destroy
 rule_update()    { suites e2e-update e2e-pvc; wit L0 W1; }
 rule_storage()   { suites e2e-create e2e-scale e2e-readvertise e2e-replace e2e-update \
                           e2e-destroy e2e-pvc; wit W1 W2 readvertise-1voter; }
-rule_aws()       { suites e2e-create e2e-consumer e2e-multi e2e-destroy; AWS=1; }
-rule_fallback()  { suites "${FULL_KIND[@]}"; wit L0 W1 W2; }
+rule_aws()       { suites e2e-create e2e-consumer e2e-multi e2e-destroy; aws_suites "$@"; }
+rule_fallback() {
+  if [ "$PROFILE" = routine ]; then
+    suites "${SMOKE_KIND[@]}"
+  else
+    suites "${FULL_KIND[@]}"; wit L0 W1 W2
+  fi
+}
 
 # kind_suite <name> — the harness/e2e/<name>.sh suite and its producers
 kind_suite() {
@@ -134,6 +152,8 @@ classify() {
   case "$repo" in
     super)
       case "$p" in
+        docs/runbooks/quorum-loss-recovery.md)
+          kind_suite recovery ;;
         AGENTS.md|CLAUDE.md|CONTRIBUTING.md|TESTING.md|REVIEW.md|DESIGN.md|README.md|docs/*|.agents/*|.claude/*|.github/*)
           SEEN[docs]=1 ;;
         skills/*|scripts/sop-control/*)
@@ -143,23 +163,27 @@ classify() {
         harness/e2e/consumer/*)
           kind_suite consumer ;;
         harness/e2e/backup/*)
-          kind_suite backup ;;
+          suites e2e-backup e2e-tuning ;;
         harness/e2e/*.sh)
           name="${p#harness/e2e/}"; name="${name%.sh}"
           kind_suite "$name" || rule_fallback ;;
         harness/perf/*)
           suites perf-smoke; wit perf ;;
         harness/aws/e2e/failover.sh)
-          rule_aws; wit failover ;;
+          rule_aws "${AWS_FAILOVER[@]}"; wit failover ;;
+        harness/aws/e2e/move.sh|harness/aws/e2e/multi.sh|harness/aws/e2e/readvertise.sh|harness/aws/e2e/samename.sh|harness/aws/e2e/pool.sh|harness/aws/e2e/update.sh|harness/aws/e2e/mixed-arch.sh|harness/aws/e2e/tuning.sh)
+          name="${p##*/}"; rule_aws "${name%.sh}" ;;
         harness/aws/perf/*)
-          rule_aws; wit perf ;;
+          rule_aws smoke verify; wit perf ;;
         harness/aws/*|scripts/aws/*|scripts/openshift/*|aws/*)
-          rule_aws ;;
+          rule_aws smoke verify ;;
         # The act-pair resolver and its committed cache (#71): the kind
         # update suite AND the AWS update suite consume them, and the ecr
         # publish target is AWS-touching — the full kind set plus the AWS flag.
         scripts/operand-pin.sh|scripts/act-pairs.sh|scripts/operand-pairs.cache.env)
-          rule_fallback; AWS=1 ;;
+          rule_fallback; kind_suite update; aws_suites update ;;
+        harness/canary-verdict.sh)
+          suites e2e-create; kind_suite update ;;
         harness/*/*) rule_fallback ;;
         harness/*.sh) SEEN[gates]=1 ;;
         *) rule_fallback ;;
@@ -207,8 +231,15 @@ classify() {
         # subcommand are proven by the backup drill; the S3 client and
         # the policy template are AWS-touching besides.
         case "$p" in
-          internal/awsbackup/*|config/aws/iam/*)
-            m=1; suites e2e-backup; AWS=1 ;;
+          internal/awsbackup/*)
+            m=1; suites e2e-backup; aws_suites verify; SEEN[real-backup]=1 ;;
+          config/aws/iam/*nlb*)
+            m=1; suites e2e-backup; rule_aws verify launch:one operate:one stop:one pool; wit failover ;;
+          config/aws/iam/*)
+            m=1; suites e2e-backup; rule_aws verify launch:one operate:one stop:one ;;
+        esac
+        case "$p" in
+          config/aws/iam/*backup*) SEEN[real-backup]=1 ;;
         esac
         case "$p" in
           internal/controller/*backup*|internal/controller/*restore*|cmd/backup_upload*)
@@ -225,7 +256,7 @@ classify() {
           internal/controller/maintenance.go) m=1; suites e2e-tuning ;;
         esac
         case "$p" in
-          internal/controller/*update*|internal/controller/*version*|internal/controller/*drift*|internal/controller/*inplace*)
+          internal/controller/*update*|internal/controller/*version*|internal/controller/*drift*|internal/controller/*inplace*|internal/controller/canary*.go|internal/controller/classify*.go|internal/version/*)
             m=1; rule_update ;;
         esac
         case "$p" in
@@ -233,8 +264,26 @@ classify() {
             m=1; rule_storage ;;
         esac
         case "$p" in
-          internal/endpoint/*|config/aws/iam/*)
-            m=1; rule_aws; wit failover ;;
+          internal/awsnlb/*|internal/endpointalloc/*|internal/controller/awsnlb_provider*.go|internal/controller/endpoint*.go|internal/controller/tgb*.go)
+            m=1; rule_aws verify "${AWS_FAILOVER[@]}" pool; wit failover ;;
+          internal/awssts/*|internal/awsiam/*)
+            m=1; rule_aws verify launch:one operate:one stop:one ;;
+          internal/controller/scale*.go|internal/controller/replace_test.go|internal/controller/withdrawn_scale_test.go)
+            m=1; suites e2e-create e2e-scale e2e-replace e2e-destroy ;;
+          internal/controller/readvertise*.go)
+            m=1; kind_suite readvertise; suites e2e-destroy ;;
+          internal/controller/pki*.go)
+            m=1; suites e2e-create e2e-admission e2e-consumer e2e-destroy ;;
+          internal/controller/leadership*.go)
+            m=1; suites e2e-create e2e-scale e2e-replace e2e-update e2e-destroy ;;
+          internal/controller/fleet_identity*.go|internal/fleet/*)
+            m=1; suites e2e-create e2e-multi e2e-destroy; aws_suites samename ;;
+          internal/controller/status_merge*.go|internal/controller/held_observation*.go|internal/controller/status_persistence_test.go|internal/controller/post68_hold_observation_test.go)
+            m=1; suites e2e-create e2e-availability e2e-recovery e2e-destroy ;;
+          internal/controller/workflow*.go)
+            m=1; suites e2e-create e2e-scale e2e-replace e2e-destroy e2e-availability e2e-recovery; rule_update ;;
+          internal/fips/*)
+            m=1; suites e2e-create e2e-destroy ;;
         esac
       fi
       if [ "$m" = 0 ]; then rule_fallback; fi ;;
@@ -264,7 +313,11 @@ git_changed() {
     git -C "$dir" diff --name-only HEAD; } | sort -u
 }
 
-if [ "$STDIN" = 1 ]; then
+if [ "$PROFILE" = release ]; then
+  suites "${ORDER[@]}"
+  wit "${WITNESS_ORDER[@]}"
+  AWS=1
+elif [ "$STDIN" = 1 ]; then
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     case "$line" in
@@ -290,6 +343,21 @@ fi
 
 # --- assemble the answer -----------------------------------------------------
 
+if [ "$PROFILE" = routine ] && [ "${#SUITE[@]}" -gt 0 ]; then
+  suites "${SMOKE_KIND[@]}"
+fi
+
+# Tuning refuses a standing quorum. Destroy can consume cluster1 from
+# any producer in the chain, including a standalone update run.
+if [ -n "${SUITE[e2e-tuning]:-}" ]; then
+  for s in "${LEAVES_CLUSTER1[@]}"; do
+    if [ -n "${SUITE[$s]:-}" ]; then
+      suites e2e-destroy
+      break
+    fi
+  done
+fi
+
 TIER2=()
 for s in "${ORDER[@]}"; do
   if [ -n "${SUITE[$s]:-}" ]; then TIER2+=("$s"); fi
@@ -298,6 +366,14 @@ WITNESSES=()
 for w in "${WITNESS_ORDER[@]}"; do
   if [ -n "${WIT[$w]:-}" ]; then WITNESSES+=("$w"); fi
 done
+AWS_SUITES=()
+if [ "$PROFILE" = release ]; then
+  AWS_SUITES=(merge-batch tuning mixed-arch)
+else
+  for s in "${AWS_ORDER[@]}"; do
+    if [ -n "${AWS_SUITE[$s]:-}" ]; then AWS_SUITES+=("$s"); fi
+  done
+fi
 
 NOTE=""
 if [ "${#TIER2[@]}" -eq 0 ]; then
@@ -315,6 +391,11 @@ fi
 TIER1="make gates"
 TIER1_DETAIL="standing: member-operator + control-operator test/lint/api-lint + superproject lint/meta-test/image-gate"
 TIER3="$TIER3_RULE"
+if [ "$PROFILE" = release ]; then
+  TIER3="Release qualification via scripts/sop-control/aws-verify-chain.sh in separate modes: ${AWS_SUITES[*]}; $BACKUP_NOTE; $ROSA_NOTE"
+elif [ -n "${SEEN[real-backup]:-}" ]; then
+  TIER3+=". $BACKUP_NOTE"
+fi
 
 case "$FORMAT" in
   env)
@@ -324,20 +405,25 @@ case "$FORMAT" in
     printf 'WITNESSES="%s"\n' "${WITNESSES[*]:-}"
     printf 'AWS_TOUCHING=%d\n' "$AWS"
     printf 'TIER3="%s"\n' "$TIER3"
+    printf 'PROFILE="%s"\n' "$PROFILE"
+    printf 'AWS_SUITES="%s"\n' "${AWS_SUITES[*]:-}"
     ;;
   targets)
     printf 'make gates%s\n' "${TIER2[*]:+ ${TIER2[*]}}"
     ;;
   markdown)
     printf '## Verification owed (scripts/select-suites.sh)\n\n'
-    printf 'Changed files: %d (super %d, member %d, control %d)\n\n' \
-      "$NFILES" "${REPO_COUNT[super]}" "${REPO_COUNT[member]}" "${REPO_COUNT[control]}"
-    printf '**Tier 1 — every commit:** `%s` (%s)\n\n' "$TIER1" "$TIER1_DETAIL"
-    if [ "${#TIER2[@]}" -gt 0 ]; then
-      printf '**Tier 2 — kind suites (this branch):** `make %s`\n\n' "${TIER2[*]}"
-    else
-      printf '**Tier 2 — kind suites (this branch):** %s\n\n' "$NOTE"
+    if [ "$PROFILE" != branch ]; then printf '**Profile:** `%s`\n\n' "$PROFILE"; fi
+    if [ "$PROFILE" != release ]; then
+      printf 'Changed files: %d (super %d, member %d, control %d)\n\n' \
+        "$NFILES" "${REPO_COUNT[super]}" "${REPO_COUNT[member]}" "${REPO_COUNT[control]}"
     fi
+    printf '**Tier 1 — every commit:** `%s` (%s)\n\n' "$TIER1" "$TIER1_DETAIL"
+    tier2_scope="$PROFILE"
+    [ "$PROFILE" != branch ] || tier2_scope="this branch"
+    tier2_display="$NOTE"
+    [ "${#TIER2[@]}" -eq 0 ] || printf -v tier2_display '`make %s`' "${TIER2[*]}"
+    printf '**Tier 2 — kind suites (%s):** %s\n\n' "$tier2_scope" "$tier2_display"
     if [ "${#WITNESSES[@]}" -gt 0 ]; then
       printf '**One-time witnesses triggered:** %s\n\n' "${WITNESSES[*]}"
     else
@@ -345,6 +431,7 @@ case "$FORMAT" in
     fi
     if [ "$AWS" = 1 ]; then
       printf '**aws-touching=true** — owes live AWS/ROSA verification at Tier 3.\n\n'
+      printf '**AWS_SUITES:** `%s`\n\n' "${AWS_SUITES[*]}"
     fi
     printf '**Tier 3 — merge batch:** %s.\n' "$TIER3"
     ;;

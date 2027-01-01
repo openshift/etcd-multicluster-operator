@@ -17,6 +17,7 @@ DEV_NAME  := eqo-dev
 DEV_WORK  := /workspaces/etcd-multicluster-operator
 PODMAN    ?= podman
 DEV_NET   := eqo
+PROFILE   ?= branch
 
 # Host uid/gid and podman socket are dynamic (rootless, per-user runtime dir)
 DEV_UID := $(shell id -u)
@@ -52,6 +53,7 @@ endef
         clusters-status registry-up images deploy vip-up vip-down vip-status \
         e2e-create e2e-admission e2e-update e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-destroy e2e-multi e2e-pvc \
         e2e-availability e2e-recovery e2e-backup e2e-tuning \
+        fips-check e2e-smoke e2e-functional e2e-release \
         perf-smoke lint meta-test image-gate gates verify-plan update-pairs respin warm-ladder e2e clean
 
 dev-build:
@@ -265,13 +267,12 @@ e2e-backup: dev-up
 e2e-tuning: dev-up
 	@$(call in-dev) harness/e2e/tuning.sh
 
-# Throughput smoke (#43, ADR-0044): the shape of harness/aws/perf/
-# throughput.sh at 8 one-member quorums on kind — patched at once, rolled in
-# place, member IDs unchanged — so the wave mechanics are proven before the
-# AWS perf run spends money. Self-contained and NOT part of `make e2e`; needs
-# the respin reference `make images` publishes.
+# Throughput smoke (#43, #55; ADR-0044, ADR-0059). Eight one-member quorums
+# roll through two in-place respin waves and a replace-class wave by default.
+# Needs the cached V0/V1 rungs and V0 respin published by `make images`.
+# Set SMOKE_REPLACE_WAVE=0 to run only the in-place waves.
 perf-smoke: dev-up
-	@$(call in-dev) harness/perf/throughput-smoke.sh
+	@$(call in-dev) env SMOKE_REPLACE_WAVE="$${SMOKE_REPLACE_WAVE:-1}" harness/perf/throughput-smoke.sh
 
 lint: dev-up
 	@$(call in-dev) harness/lint-pipelines.sh
@@ -313,13 +314,25 @@ gates: dev-up
 	@$(call in-dev) make -C control-operator test lint api-lint
 	@$(MAKE) lint meta-test image-gate
 
-# Tier 2 of the cadence: print the kind suites this branch owes (and the
-# witnesses and AWS flag), from the files it changed against origin/main.
+# Tier 2 of the cadence: print the suites and witnesses for the selected profile.
 verify-plan: dev-up
-	@$(call in-dev) scripts/select-suites.sh
+	@$(call in-dev) scripts/select-suites.sh --profile "$(PROFILE)"
 
 e2e: lint meta-test image-gate fips-check e2e-create e2e-admission e2e-scale e2e-readvertise e2e-consumer e2e-replace e2e-update e2e-destroy
 	@echo "e2e: all suites green"
+
+# Fast routine kind smoke (~8–10 min on a warm lab).
+e2e-smoke:
+	@$(MAKE) -j1 fips-check e2e-create e2e-admission e2e-destroy
+
+# Consumer-facing functional pass (~20 min on a warm lab).
+e2e-functional:
+	@$(MAKE) -j1 fips-check e2e-create e2e-admission e2e-scale e2e-consumer e2e-destroy
+
+# All 15 kind suites. The e2e chain runs FIPS and destroys cluster1
+# before the standalone drills, including tuning's empty-fleet preflight.
+e2e-release:
+	@$(MAKE) -j1 e2e e2e-availability e2e-recovery e2e-backup e2e-tuning e2e-multi e2e-pvc perf-smoke
 
 clean: clusters-down dev-down
 	rm -rf e2e-artifacts

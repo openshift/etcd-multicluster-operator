@@ -269,12 +269,15 @@ restore_plane "$MOVER"
 # placement there is no per-quorum declaration that would move only this
 # suite's member back.
 spare_other_quorums() {
+  local ns
+  ns="$(fleet_ns_of)"
+  [ -n "$ns" ] || fail "Act B: $NAME has no published fleet namespace"
   kc "$SPARE" get members -A -o json 2>/dev/null \
-    | jq -r --arg q "$NAME" '.items[]
-        | select(.metadata.namespace != $q) | .metadata.namespace' \
+    | jq -r --arg ns "$ns" '.items[]
+        | select(.metadata.namespace != $ns) | .metadata.namespace' \
     | sort -u
 }
-others="$(spare_other_quorums)"
+others="$(spare_other_quorums)" || fail "Act B: cannot verify which quorums $SPARE hosts"
 if [ -n "$others" ]; then
   log "Act B: dp4 hosts other quorums (${others//$'\n'/ }) — shared fleet; act B SKIPPED (a Dataplane deletion would evacuate them too, and placement is control-owned)"
   assert "Act B (shared): TG targets are the member pod IPs on :2379" tg_tracks_pods "$NAME"
