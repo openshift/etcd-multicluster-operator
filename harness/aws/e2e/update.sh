@@ -856,6 +856,26 @@ t1_sampler_stop() {
   rm -f "$T1_LOG".* 2>/dev/null || true
 }
 
+# t1_report_witness <member:plane:pod-uid>... — the report-keep-serving
+# contract, PER MEMBER (#48): every member was sampled serving-and-stale
+# before its own restart. The old assertion demanded one sample with ALL
+# members stale and none restarting — a kind-scale artifact: the drift
+# sequencer (drift.go) restarts stale members as they report, with no
+# all-stale gate, so over the WAN the first restart can precede the last
+# member's flag landing (found live: two AWS runs, 4- and 13-sample logs,
+# never once co-occurring; kind's ~zero flag latency always showed it).
+t1_report_witness() {
+  local m rc=0
+  for m in $(printf '%s\n' "$@" | cut -d: -f1); do
+    awk -v m="$m" '
+      $1=="S" && $3=="M" && $4==m && $6==0 && $7==1 { seen=1 }
+      $1=="CHANGE" && $3==m { exit seen?0:1 }
+      END { exit seen?0:1 }
+    ' "$T1_LOG" || rc=1
+  done
+  return $rc
+}
+
 # l0_sampler_start <plane> <member> — the stamp-empty half of L0, read
 # back to back from ONE Member status object: "<podIP>|<etcdVersion>" per
 # line into L0_LOG. The member operator writes both from the same pod in
@@ -1629,8 +1649,8 @@ until bash -c "$T1_DRIFT_PRED" >/dev/null 2>&1; do
 done
 log "ready: T1: DriftRolling=False/Completed (the drift sequencer finished)"
 t1_sampler_stop
-assert "[T1] the report phase was witnessed (all three stale, every pod still serving)" \
-  bash -c "grep -q '^REPORT' '$T1_LOG'"
+assert "[T1] every member reported stale and kept serving before its own restart" \
+  t1_report_witness "${T1_TRIPLES[@]}"
 assert "[T1] never more than one member pod down at a time (one at a time)" \
   bash -c "! grep -q '^V2D' '$T1_LOG'"
 assert "[T1] the quorum stayed healthy through the report phase (before any restart)" \
