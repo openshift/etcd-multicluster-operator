@@ -7,7 +7,7 @@
 # Built and pushed to the local kind registry by scripts/kind/images.sh
 # (kind-registry:5000/etcd-quorum-vip:dev), like every other component
 # image.
-FROM registry.access.redhat.com/ubi9/ubi@sha256:1963e00991088221a3405be7eb315a3dbc0be0f1f7440f0bd537d481cf33c83e
+FROM registry.access.redhat.com/ubi9/ubi@sha256:2d21cd0f4df65ece0483d3c4469887d09070077ebef20efb9f3da67016718096
 
 RUN dnf install -y haproxy && dnf clean all
 
