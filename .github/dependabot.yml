@@ -1,0 +1,26 @@
+version: 2
+updates:
+  - package-ecosystem: docker
+    directories:
+      - "/.devcontainer"
+      - "/kind/vip"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "14:30"
+      timezone: UTC
+    open-pull-requests-limit: 5
+    groups:
+      container-bases:
+        patterns:
+          - "*"
+
+  # Interim zero-Actions submodule pointer advancement until #64 enables
+  # GitHub Actions and lands instant repository_dispatch sync.
+  - package-ecosystem: gitsubmodule
+    directory: "/"
+    schedule:
+      interval: daily
+      time: "15:30"
+      timezone: UTC
+    open-pull-requests-limit: 5

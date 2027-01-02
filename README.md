@@ -1,5 +1,7 @@
 # etcd-multicluster-operator
 
+<img align="right" width="112" alt="etcd-multicluster-operator icon" src="docs/assets/etcd-multicluster-operator-icon.png">
+
 Design repository for a multi-cluster etcd quorum operator: a Kubernetes
 operator that provisions and operates an etcd quorum spanning multiple
 independent OpenShift/Kubernetes clusters — a control-plane cluster running
@@ -29,6 +31,8 @@ persistent volumes (83 assertions).
   roles live in [`.agents/`](.agents/).
 - [`docs/adr/`](docs/adr/) — architecture decision records. Index:
   [`docs/adr/README.md`](docs/adr/README.md).
+- [`docs/INSTALL-ROSA.md`](docs/INSTALL-ROSA.md) & [`docs/RELEASE.md`](docs/RELEASE.md) —
+  ROSA HCP OLM installation (unified File-Based Catalog) and multi-arch release packaging (ADR-0061).
 - [`scripts/`](scripts/) — the harness lifecycle scripts: `kind/`
   (clusters, registry, deploy, images, VIP), `aws/` (the EKS fleet),
   `sop-control/` (the control-run tooling).

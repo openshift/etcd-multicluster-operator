@@ -336,3 +336,30 @@ e2e-release:
 
 clean: clusters-down dev-down
 	rm -rf e2e-artifacts
+
+# Unified OLM File-Based Catalog & ROSA HCP install manifests (ADR-0061)
+VERSION ?= 0.1.0
+CONTAINER_TOOL ?= podman
+CATALOG_IMG ?= ghcr.io/openshift/etcd-multicluster-operator-catalog:v$(VERSION)
+CATALOG_DIR ?= dist/catalog
+OPM ?= opm
+PREVIOUS_CATALOG ?=
+
+.PHONY: catalog catalog-build rosa-install-manifests
+catalog:
+	python3 hack/build-fleet-catalog.py \
+		--version "$(VERSION)" \
+		--control-bundle-ref "$(CONTROL_BUNDLE_REF)" \
+		--member-bundle-ref "$(MEMBER_BUNDLE_REF)" \
+		--out-dir "$(CATALOG_DIR)" \
+		--opm "$(OPM)" \
+		--container-tool "$(CONTAINER_TOOL)" \
+		$(if $(PREVIOUS_CATALOG),--previous-catalog "$(PREVIOUS_CATALOG)")
+
+catalog-build:
+	$(CONTAINER_TOOL) manifest rm "$(CATALOG_IMG)" 2>/dev/null || true
+	$(CONTAINER_TOOL) manifest create "$(CATALOG_IMG)"
+	$(CONTAINER_TOOL) build --platform linux/amd64,linux/arm64 --manifest "$(CATALOG_IMG)" -f "$(CATALOG_DIR)/Containerfile" "$(CATALOG_DIR)"
+
+rosa-install-manifests:
+	python3 hack/render-rosa-install.py "$(VERSION)" "$(CATALOG_REF)" dist
